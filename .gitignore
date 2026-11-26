@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+data/novels/
+data/chats/
+data/settings.json
+data/active_chat.json

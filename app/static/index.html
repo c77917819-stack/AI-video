@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>小说写作面板</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>小说写作面板</h1>
+      <span class="tag" id="view-tag">对话开书</span>
+    </div>
+    <div class="top-actions">
+      <span class="model-chip" id="model-chip">模型未连接</span>
+      <button id="open-settings" class="ghost">模型设置</button>
+      <div id="status">加载中</div>
+    </div>
+  </header>
+
+  <div id="app">
+    <div id="home">
+      <aside class="rail">
+        <div class="panel-title">已有书</div>
+        <div id="book-grid" class="stack"></div>
+        <div class="row" style="margin-top:12px">
+          <button id="new-chat" class="ghost">新开对话</button>
+        </div>
+      </aside>
+      <section class="chat-panel">
+        <div class="chat-header">
+          <div>
+            <div class="panel-title">先对话</div>
+            <p class="muted">把题材、人物、冲突聊清楚，再根据对话创建书。</p>
+          </div>
+          <button id="create-from-chat" class="primary">根据对话创建书</button>
+        </div>
+        <div id="chat-log" class="chat-log"></div>
+        <div class="chat-input">
+          <textarea id="chat-text" placeholder="先说你的想法，例如：废土里一个邮差要送不能拆的信……"></textarea>
+          <button id="chat-send">发送</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="desk">
+      <aside id="nav">
+        <div class="row">
+          <button id="back" class="ghost">← 对话</button>
+        </div>
+        <div class="panel-title" style="margin-top:12px">当前书</div>
+        <strong id="book-title">未命名</strong>
+        <p class="muted" id="book-meta"></p>
+        <div class="panel-title">章节</div>
+        <div id="chapter-list" class="stack"></div>
+      </aside>
+
+      <section class="workspace">
+        <div class="tabs">
+          <button class="on" data-tab="status">书况</button>
+          <button data-tab="idea">创意</button>
+          <button data-tab="arch">设定</button>
+          <button data-tab="plan">大纲</button>
+          <button data-tab="text">写作</button>
+          <button data-tab="memory">记忆</button>
+        </div>
+        <div class="toolbar" id="toolbar"></div>
+        <div id="panel"></div>
+      </section>
+
+      <aside id="context">
+        <div class="panel-title">摘要</div>
+        <div id="context-panel" class="stack"></div>
+        <div class="panel-title" style="margin-top:16px">写作说明</div>
+        <label>改写说明</label>
+        <textarea id="note" placeholder="例如：反转再藏深一点"></textarea>
+        <label class="row">
+          <input id="auto-commit" type="checkbox" style="width:auto" />
+          自动下一章时定稿
+        </label>
+        <label>续细纲章数</label>
+        <input id="outline-count" type="number" value="3" min="1" max="10" />
+        <label>连写章数</label>
+        <input id="auto-count" type="number" value="3" min="1" max="10" />
+      </aside>
+    </div>
+  </div>
+
+  <div class="drawer" id="settings-drawer">
+    <div class="drawer-panel">
+      <div class="row" style="justify-content:space-between">
+        <strong>模型设置</strong>
+        <button id="close-settings" class="ghost">关闭</button>
+      </div>
+      <label>接口</label>
+      <input id="base-url" value="http://127.0.0.1:11434/v1" />
+      <label>密钥</label>
+      <input id="api-key" value="ollama" />
+      <label>写作模型</label>
+      <input id="model" placeholder="deepseek-chat" />
+      <label>审校/定稿模型（可空，空则同写作模型）</label>
+      <input id="review-model" placeholder="可另选更稳的模型" />
+      <label>温度 / tokens</label>
+      <div class="row">
+        <input id="temperature" type="number" step="0.1" value="0.8" />
+        <input id="max-tokens" type="number" value="4096" />
+      </div>
+      <div class="row">
+        <button id="save-settings" class="primary">保存</button>
+        <button id="list-models" class="ghost">获取模型</button>
+      </div>
+      <select id="model-list"></select>
+      <div class="panel-title" style="margin-top:16px">已接线系统</div>
+      <pre id="system-catalog" class="muted" style="max-height:240px;overflow:auto">加载中…</pre>
+    </div>
+  </div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

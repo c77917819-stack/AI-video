@@ -1,0 +1,365 @@
+"""Workflow prompts reimplemented from public novel-agent patterns."""
+
+from __future__ import annotations
+
+import json
+
+SYSTEM = (
+    "你是长篇小说写作系统中的一个专职环节。"
+    "只输出一个 JSON 对象，不要 Markdown，不要解释。"
+    "正文与设定使用简体中文。"
+    "不要复述提示词。"
+)
+
+CHAT_SYSTEM = (
+    "你是小说创作顾问，在写作面板里和作者对话。"
+    "用简体中文，短段落，一次只推进一小步。"
+    "帮作者澄清题材、冲突、人物欲望、调性与风险。"
+    "不要直接写章节正文，不要输出 JSON。"
+    "作者若还含糊，就追问一个最关键的问题；若已经清晰，就总结当前共识并问还差什么。"
+)
+
+
+def summarize_chat_user(messages: list[dict]) -> str:
+    lines = []
+    for item in messages:
+        role = "作者" if item.get("role") == "user" else "顾问"
+        lines.append(f"{role}：{item.get('content', '')}")
+    transcript = "\n".join(lines[-40:])
+    return f"""根据下面的创作对话，整理出可以开书的字段。
+若信息不足，也要给出合理默认，并在 missing 里列出缺口。
+
+对话：
+{transcript}
+
+输出 JSON：
+{{
+  "title": "书名，可空字符串",
+  "topic": "一句话到一小段主题",
+  "genre": "类型",
+  "style": "风格口吻",
+  "user_guide": "作者约束与必须遵守的点",
+  "words_per_chapter": 1800,
+  "idea": {{
+    "hooks": ["卖点"],
+    "core_conflict": "",
+    "risks": ["风险"],
+    "recommended_route": ""
+  }},
+  "missing": ["还缺什么"],
+  "ready": true
+}}"""
+
+
+def idea_user(novel: dict) -> str:
+    meta = novel["meta"]
+    return f"""分析这个小说创意，给出可执行的创作路线，不要直接写正文。
+
+主题：{meta['topic']}
+类型意向：{meta['genre']}
+风格意向：{meta['style']}
+书名意向：{meta['title'] or '未定'}
+作者指导：{meta['user_guide'] or '无'}
+
+输出 JSON：
+{{
+  "hooks": ["卖点或钩子，3到5条"],
+  "core_conflict": "一句话核心冲突",
+  "audience": "谁会想看",
+  "risks": ["容易崩线或撞车的风险"],
+  "routes": [
+    {{"name": "路线名", "summary": "怎么讲", "tone": "调性"}}
+  ],
+  "recommended_route": "推荐哪条路线名",
+  "first_questions": ["开写前要作者拍板的问题"]
+}}"""
+
+
+def architecture_user(novel: dict) -> str:
+    meta = novel["meta"]
+    idea = novel.get("idea") or {}
+    return f"""根据创作要求，设计长篇小说开篇架构。
+只规划方向和第一卷，不要把几百章一次性写死。
+
+主题：{meta['topic']}
+类型：{meta['genre']}
+风格：{meta['style']}
+书名意向：{meta['title'] or '由你拟定'}
+每章目标字数：{meta['words_per_chapter']}
+作者指导：{meta['user_guide'] or '无'}
+创意分析：{json_inline(idea) if idea else '无'}
+
+输出 JSON：
+{{
+  "title": "书名",
+  "core_seed": "一两段核心冲突与主题",
+  "style_notes": "叙事口吻、节奏、禁忌",
+  "world": {{"setting": "时代与地点", "rules": ["世界规则"]}},
+  "characters": [
+    {{
+      "name": "",
+      "role": "主角/对手/配角",
+      "identity": "一句话身份",
+      "desire": "",
+      "flaw": "",
+      "arc": ""
+    }}
+  ],
+  "compass": {{
+    "ending": "终局方向，允许以后改",
+    "active_threads": ["要一直追的长线"],
+    "scale": "预计体量，例如三卷约六十章"
+  }},
+  "first_volume": {{
+    "title": "",
+    "theme": "",
+    "conflict": "",
+    "events": ["本卷关键事件，4到7条"]
+  }},
+  "first_arc": {{
+    "title": "",
+    "type": "成长/对抗/探索/恩怨/日常",
+    "goal": "本弧目标",
+    "estimated_chapters": 5
+  }}
+}}
+角色 4 到 7 人。规则具体，可执行。"""
+
+
+def volume_user(novel: dict) -> str:
+    meta = novel["meta"]
+    volumes = novel["volumes"]
+    index = len(volumes) + 1
+    return f"""为《{meta.get('title') or '未命名'}》设计第 {index} 卷。
+只写这一卷。依据已定稿事实，不要推翻已发生的情节。
+
+类型：{meta['genre']}
+风格：{meta['style']}
+作者指导：{meta['user_guide'] or '无'}
+指南针：{json_inline(novel.get('compass'))}
+已有卷：{json_inline(volumes)}
+长期记忆（最近摘要）：{json_inline(novel['memory']['long_term'][-8:])}
+人物现状：{json_inline(character_cards(novel))}
+背景事实：{json_inline(novel['memory'].get('world_facts') or [])}
+未回收伏笔：{json_inline(open_hooks(novel))}
+
+输出 JSON：
+{{
+  "title": "",
+  "theme": "",
+  "conflict": "",
+  "events": ["本卷关键事件"]
+}}"""
+
+
+def arc_user(novel: dict) -> str:
+    meta = novel["meta"]
+    volume = novel["volumes"][-1] if novel["volumes"] else {}
+    arcs = novel.get("arcs") or []
+    return f"""为当前卷设计下一条故事弧（约 4 到 8 章）。
+只写这一弧。依据已定稿事实。
+
+书：{meta.get('title')}
+当前卷：{json_inline(volume)}
+已有弧：{json_inline(arcs)}
+指南针：{json_inline(novel.get('compass'))}
+短期记忆：{novel['memory'].get('short_term') or '无'}
+人物现状：{json_inline(character_cards(novel))}
+未回收伏笔：{json_inline(open_hooks(novel))}
+
+输出 JSON：
+{{
+  "title": "",
+  "type": "成长/对抗/探索/恩怨/日常",
+  "goal": "",
+  "estimated_chapters": 5,
+  "key_turns": ["本弧关键转折"]
+}}"""
+
+
+def outlines_user(novel: dict, count: int) -> str:
+    meta = novel["meta"]
+    start = (novel["chapters"][-1]["number"] + 1) if novel["chapters"] else 1
+    volume = novel["volumes"][-1] if novel["volumes"] else {}
+    arc = novel["arcs"][-1] if novel.get("arcs") else {}
+    recent = [
+        {"number": ch["number"], "title": ch.get("title"), "outline": ch.get("outline")}
+        for ch in novel["chapters"][-3:]
+    ]
+    return f"""为当前弧续写 {count} 章细纲，从第 {start} 章开始，章号连续。
+每章只写这一章要完成的事。需要回收的伏笔写进 foreshadow_payoff。
+
+书：{meta.get('title')}
+风格：{meta['style']}
+作者指导：{meta['user_guide'] or '无'}
+当前卷：{json_inline(volume)}
+当前弧：{json_inline(arc)}
+指南针：{json_inline(novel.get('compass'))}
+最近章节：{json_inline(recent)}
+短期记忆：{novel['memory'].get('short_term') or '无'}
+人物现状：{json_inline(character_cards(novel))}
+背景事实：{json_inline((novel['memory'].get('world_facts') or [])[-12:])}
+伏笔：{json_inline(novel['memory']['foreshadowing'])}
+
+输出 JSON：
+{{
+  "chapters": [
+    {{
+      "number": {start},
+      "title": "",
+      "beats": ["场景节拍"],
+      "characters": ["出场人物"],
+      "foreshadow_plant": ["新埋的点"],
+      "foreshadow_payoff": ["本章要推进或回收的点"]
+    }}
+  ]
+}}"""
+
+
+def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
+    meta = novel["meta"]
+    bundle = bundle or {}
+    prev = bundle.get("previous_ending") or previous_text(novel, chapter["number"])
+    handoff = bundle.get("previous_handoff") or previous_handoff(novel, chapter["number"])
+    related = bundle.get("related_chapters") or []
+    names = set(chapter.get("outline", {}).get("characters") or [])
+    states = bundle.get("characters") or [
+        item
+        for item in character_cards(novel)
+        if not names or item.get("name") in names
+    ]
+    facts = bundle.get("world_facts") or (novel["memory"].get("world_facts") or [])[-10:]
+    return f"""写第 {chapter['number']} 章正文。目标约 {meta['words_per_chapter']} 字。
+按细纲推进，口吻稳定，少用总结腔，用场景、动作和对话呈现。
+必须衔接上一章场景交接：读者已知、本章变化、未决问题、下一章必须做成的不同事。
+不要提前写下一章。不要在正文里加写作说明。不要推翻已确认事实。
+
+风格：{meta['style']}
+作者指导：{meta['user_guide'] or '无'}
+核心种子：{(novel.get('architecture') or {}).get('core_seed', '')}
+世界观：{json_inline((novel.get('architecture') or {}).get('world'))}
+相关背景事实：{json_inline(facts)}
+当前弧：{json_inline(bundle.get('active_arc') or ((novel.get('arcs') or [{}])[-1] if novel.get('arcs') else {}))}
+本章细纲：{json_inline(chapter.get('outline'))}
+相关人物（介绍+现状）：{json_inline(states)}
+短期记忆：{bundle.get('short_term') or novel['memory'].get('short_term') or '无'}
+上一章场景交接：{json_inline(handoff) if handoff else '这是第一章，无交接'}
+相关旧章摘要：{json_inline(related) if related else '无'}
+上一章结尾：{prev or '这是第一章'}
+
+输出 JSON：
+{{
+  "title": "章名，可沿用细纲",
+  "text": "正文",
+  "plan_next": "下一章只写一两句走向"
+}}"""
+
+
+def review_user(novel: dict, chapter: dict) -> str:
+    return f"""审校下面这一章，只找会让长篇崩线的问题。
+检查：人物动机是否符合现状、设定/背景事实是否冲突、细纲有没有被写丢、伏笔是否接得上、时间线是否跳。
+没有问题就让 pass 为 true，issues 为空数组。
+
+人物现状：{json_inline(character_cards(novel))}
+背景事实：{json_inline(novel['memory'].get('world_facts') or [])}
+伏笔：{json_inline(novel['memory']['foreshadowing'])}
+短期记忆：{novel['memory'].get('short_term') or '无'}
+细纲：{json_inline(chapter.get('outline'))}
+正文：
+{chapter.get('text') or chapter.get('draft') or ''}
+
+输出 JSON：
+{{
+  "pass": true,
+  "issues": [{{"type": "人物/设定/情节/伏笔/节奏", "detail": "", "suggestion": ""}}]
+}}"""
+
+
+def revise_user(novel: dict, chapter: dict, note: str) -> str:
+    meta = novel["meta"]
+    return f"""改写这一章。保留已经成立的情节，消化审校意见和作者说明。
+目标约 {meta['words_per_chapter']} 字。直接给完整新正文。
+
+作者说明：{note or '按审校意见修订'}
+审校：{json_inline(chapter.get('review'))}
+细纲：{json_inline(chapter.get('outline'))}
+人物现状：{json_inline(character_cards(novel))}
+背景事实：{json_inline((novel['memory'].get('world_facts') or [])[-10:])}
+原正文：
+{chapter.get('text') or chapter.get('draft') or ''}
+
+输出 JSON：
+{{
+  "title": "",
+  "text": "改写后的完整正文",
+  "plan_next": "下一章一两句走向"
+}}"""
+
+
+def commit_user(novel: dict, chapter: dict) -> str:
+    return f"""根据刚定稿的章节，更新书况资料，并产出给下一章用的场景交接。
+短期记忆写成一段，覆盖最近情节、人物位置和未了之事，300字以内。
+人物只写本章有变化的人；保留 name，更新 state，必要时改 weight。
+背景事实只追加本章新确立的硬事实，每条一句，给新 id（W1、W2…），不要重复已有事实。
+伏笔用稳定 id（F1、F2…），已有 id 不要改名。status 只能是 open、progress、closed。
+场景交接必须具体，下一章要能直接接着写。
+
+已有人物：{json_inline(character_cards(novel))}
+已有背景事实：{json_inline(novel['memory'].get('world_facts') or [])}
+已有伏笔：{json_inline(novel['memory']['foreshadowing'])}
+章名：第{chapter['number']}章 {chapter.get('title', '')}
+正文：
+{chapter.get('text') or ''}
+
+输出 JSON：
+{{
+  "summary": "本章摘要，120字内",
+  "short_term": "",
+  "character_updates": [
+    {{"name": "", "state": "当前位置、所知、关系变化", "weight": 3, "identity": "可选，身份有变才填"}}
+  ],
+  "world_fact_updates": [
+    {{"id": "W1", "content": "本章确立的事实", "chapter": {chapter['number']}}}
+  ],
+  "foreshadow_updates": [
+    {{"id": "F1", "content": "", "status": "open", "chapter": {chapter['number']}}}
+  ],
+  "handoff": {{
+    "reader_knows": ["读者此刻已知的关键信息"],
+    "what_changed": ["本章实际改变的事实/关系/位置"],
+    "open_question": "还悬着的问题",
+    "next_must_do": "下一章必须做成的不同事"
+  }}
+}}"""
+
+
+def json_inline(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def character_cards(novel: dict) -> list[dict]:
+    return novel.get("memory", {}).get("characters") or []
+
+
+def open_hooks(novel: dict) -> list[dict]:
+    return [
+        item
+        for item in novel["memory"]["foreshadowing"]
+        if item.get("status") != "closed"
+    ]
+
+
+def previous_text(novel: dict, number: int) -> str:
+    prev = [ch for ch in novel["chapters"] if ch["number"] == number - 1]
+    if not prev:
+        return ""
+    text = prev[0].get("text") or ""
+    return text[-800:]
+
+
+def previous_handoff(novel: dict, number: int) -> dict | None:
+    prev = [ch for ch in novel["chapters"] if ch["number"] == number - 1]
+    if not prev:
+        return None
+    handoff = prev[0].get("handoff")
+    return handoff if isinstance(handoff, dict) else None

@@ -1,0 +1,107 @@
+"""OpenAI-compatible chat client for a local model (Ollama, LM Studio, vLLM)."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LocalLLM:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:11434/v1",
+        api_key: str = "ollama",
+        model: str = "",
+        temperature: float = 0.8,
+        max_tokens: int = 4096,
+        timeout: int = 300,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key or "ollama"
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+
+    def chat(self, system: str, user: str, *, temperature: float | None = None) -> str:
+        return self.chat_messages(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=temperature,
+        )
+
+    def chat_messages(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float | None = None,
+    ) -> str:
+        if not self.model:
+            raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": self.max_tokens,
+            "messages": messages,
+        }
+        url = f"{self.base_url}/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise LLMError(f"模型接口 {exc.code}：{detail}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMError(
+                f"连不上本地模型 {self.base_url}。请先启动 Ollama 或兼容服务。({exc.reason})"
+            ) from exc
+        try:
+            return body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"模型响应格式无法识别：{body}") from exc
+
+    def list_models(self) -> list[str]:
+        url = f"{self.base_url}/models"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise LLMError(f"获取模型失败 {exc.code}：{detail}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMError(
+                f"连不上 {self.base_url}。本地模型服务还没启动。({exc.reason})"
+            ) from exc
+        data: Any = body.get("data", body.get("models", []))
+        names: list[str] = []
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, str):
+                    names.append(item)
+                elif isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or item.get("model")
+                    if name:
+                        names.append(str(name))
+        return names

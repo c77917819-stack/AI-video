@@ -1,0 +1,481 @@
+"""File-backed novel tools. Agents call these; they do not invent facts."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from app.store import Store
+
+
+class ToolKit:
+    """Named tools with effect metadata for the orchestrator catalog."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self._specs: dict[str, dict[str, Any]] = {}
+        self._register_all()
+
+    def catalog(self) -> list[dict[str, str]]:
+        return [
+            {
+                "name": name,
+                "effect": meta["effect"],
+                "description": meta["description"],
+            }
+            for name, meta in sorted(self._specs.items())
+        ]
+
+    def call(self, name: str, **kwargs: Any) -> Any:
+        if name not in self._specs:
+            raise KeyError(f"未知工具：{name}")
+        return self._specs[name]["fn"](**kwargs)
+
+    def _add(self, name: str, description: str, effect: str, fn: Callable) -> None:
+        self._specs[name] = {
+            "description": description,
+            "effect": effect,
+            "fn": fn,
+        }
+
+    def _register_all(self) -> None:
+        s = self.store
+
+        self._add("list_novels", "列出书架上的全部书", "read", s.list_novels)
+        self._add("create_novel", "用元数据创建一本新书", "write", s.create_novel)
+        self._add("get_novel", "读取一本书的完整 JSON", "read", s.load_novel)
+        self._add("save_novel", "保存一本书", "write", s.save_novel)
+        self._add("get_chat", "读取当前创意对话", "read", s.get_or_create_active_chat)
+        self._add("new_chat", "开一段新的创意对话", "write", s.new_chat)
+        self._add("load_chat", "按 id 读取对话", "read", s.load_chat)
+        self._add("save_chat", "保存对话", "write", s.save_chat)
+
+        self._add(
+            "get_chapter",
+            "取某一章；没有则报错",
+            "read",
+            self.get_chapter,
+        )
+        self._add(
+            "get_chapter_bundle",
+            "写章前打包：细纲、相关人物、伏笔、短记忆、上章结尾",
+            "read",
+            self.get_chapter_bundle,
+        )
+        self._add("apply_architecture", "把架构结果写进书况", "write", self.apply_architecture)
+        self._add("append_volume", "追加一卷", "write", self.append_volume)
+        self._add("append_arc", "追加一弧并结束上一弧", "write", self.append_arc)
+        self._add("apply_outlines", "合并细纲到章节表", "write", self.apply_outlines)
+        self._add("save_draft", "写入章节草稿", "write", self.save_draft)
+        self._add("save_review", "写入审查结果", "write", self.save_review)
+        self._add("save_revision", "写入改写正文", "write", self.save_revision)
+        self._add("unlock_chapter", "解锁已定稿章节", "write", self.unlock_chapter)
+        self._add("apply_commit", "定稿并回写人物/背景/伏笔/记忆", "write", self.apply_commit)
+        self._add("patch_novel_fields", "手改书的字段", "write", self.patch_novel_fields)
+
+    def get_chapter(self, novel_id: str, number: int) -> dict:
+        novel = self.store.load_novel(novel_id)
+        for chapter in novel["chapters"]:
+            if chapter["number"] == number:
+                return {"novel": novel, "chapter": chapter}
+        raise RuntimeError(f"没有第 {number} 章细纲。先生成章节目录。")
+
+    def get_chapter_bundle(self, novel_id: str, number: int) -> dict:
+        data = self.get_chapter(novel_id, number)
+        novel, chapter = data["novel"], data["chapter"]
+        names = set((chapter.get("outline") or {}).get("characters") or [])
+        characters = [
+            item
+            for item in novel["memory"].get("characters") or []
+            if not names or item.get("name") in names
+        ]
+        prev = ""
+        prev_handoff = None
+        for item in novel["chapters"]:
+            if item["number"] == number - 1:
+                prev = (item.get("text") or "")[-800:]
+                if isinstance(item.get("handoff"), dict):
+                    prev_handoff = item["handoff"]
+                break
+        return {
+            "novel_id": novel_id,
+            "chapter": chapter,
+            "characters": characters,
+            "world_facts": (novel["memory"].get("world_facts") or [])[-10:],
+            "foreshadowing": [
+                h
+                for h in novel["memory"].get("foreshadowing") or []
+                if h.get("status") != "closed"
+            ],
+            "short_term": novel["memory"].get("short_term") or "",
+            "previous_ending": prev,
+            "previous_handoff": prev_handoff,
+            "related_chapters": self.recommend_related_chapters(novel, number),
+            "compass": novel.get("compass") or {},
+            "active_arc": next(
+                (a for a in reversed(novel.get("arcs") or []) if a.get("status") == "active"),
+                (novel.get("arcs") or [None])[-1] if novel.get("arcs") else None,
+            ),
+        }
+
+    def recommend_related_chapters(self, novel: dict, number: int, limit: int = 3) -> list[dict]:
+        """Pick 2–3 committed chapters relevant by cast and open foreshadowing."""
+        chapter = next((ch for ch in novel["chapters"] if ch["number"] == number), None)
+        if not chapter:
+            return []
+        outline = chapter.get("outline") or {}
+        cast = {name for name in (outline.get("characters") or []) if name}
+        payoff = " ".join(outline.get("foreshadow_payoff") or [])
+        plant = " ".join(outline.get("foreshadow_plant") or [])
+        open_hooks = [
+            h
+            for h in novel["memory"].get("foreshadowing") or []
+            if h.get("status") != "closed"
+        ]
+        scored: list[tuple[int, dict]] = []
+        for ch in novel["chapters"]:
+            if ch["number"] >= number or ch.get("status") != "committed":
+                continue
+            score = 0
+            reasons: list[str] = []
+            ch_cast = set((ch.get("outline") or {}).get("characters") or [])
+            overlap = cast & ch_cast
+            if overlap:
+                score += 3 * len(overlap)
+                reasons.append("人物:" + ",".join(sorted(overlap)[:3]))
+            for person in novel["memory"].get("characters") or []:
+                if person.get("name") in cast and number != ch["number"]:
+                    if ch["number"] in (person.get("chapters") or []):
+                        score += 2
+                        reasons.append(f"履历:{person.get('name')}")
+            for hook in open_hooks:
+                hook_ch = int(hook.get("chapter") or 0)
+                content = hook.get("content") or ""
+                if hook_ch == ch["number"]:
+                    score += 4
+                    reasons.append(f"伏笔:{hook.get('id')}")
+                elif content and (content in payoff or content in plant):
+                    score += 2
+                    reasons.append(f"伏笔呼应:{hook.get('id')}")
+            if ch.get("handoff"):
+                score += 1
+            if score <= 0:
+                continue
+            scored.append(
+                (
+                    score,
+                    {
+                        "number": ch["number"],
+                        "title": ch.get("title") or "",
+                        "summary": ch.get("summary") or "",
+                        "score": score,
+                        "why": list(dict.fromkeys(reasons))[:4],
+                    },
+                )
+            )
+        scored.sort(key=lambda item: (-item[0], -item[1]["number"]))
+        return [item[1] for item in scored[:limit]]
+
+    def apply_architecture(self, novel_id: str, data: dict) -> dict:
+        novel = self.store.load_novel(novel_id)
+        if data.get("title"):
+            novel["meta"]["title"] = data["title"]
+        novel["architecture"] = {
+            "core_seed": data.get("core_seed", ""),
+            "style_notes": data.get("style_notes", ""),
+            "world": data.get("world") or {},
+            "characters": data.get("characters") or [],
+        }
+        if data.get("style_notes"):
+            novel["meta"]["style"] = data["style_notes"]
+        novel["compass"] = data.get("compass") or novel["compass"]
+        first = data.get("first_volume") or {}
+        if first:
+            novel["volumes"] = [
+                {
+                    "index": 1,
+                    "title": first.get("title", "第一卷"),
+                    "theme": first.get("theme", ""),
+                    "conflict": first.get("conflict", ""),
+                    "events": first.get("events") or [],
+                }
+            ]
+        first_arc = data.get("first_arc") or {}
+        if first_arc:
+            novel["arcs"] = [
+                {
+                    "index": 1,
+                    "volume_index": 1,
+                    "title": first_arc.get("title", "第一弧"),
+                    "type": first_arc.get("type", "成长"),
+                    "goal": first_arc.get("goal", ""),
+                    "estimated_chapters": int(first_arc.get("estimated_chapters") or 5),
+                    "key_turns": first_arc.get("key_turns") or [],
+                    "status": "active",
+                }
+            ]
+        novel["memory"]["characters"] = [
+            {
+                "name": item.get("name", ""),
+                "role": item.get("role", ""),
+                "identity": item.get("identity") or item.get("role") or "",
+                "desire": item.get("desire", ""),
+                "flaw": item.get("flaw", ""),
+                "arc": item.get("arc", ""),
+                "state": f"欲望：{item.get('desire', '')}；缺陷：{item.get('flaw', '')}",
+                "weight": 5 if item.get("role") == "主角" else 3,
+                "chapters": [],
+            }
+            for item in novel["architecture"]["characters"]
+            if item.get("name")
+        ]
+        world = novel["architecture"].get("world") or {}
+        facts = []
+        if world.get("setting"):
+            facts.append({"id": "W0", "content": f"舞台：{world['setting']}", "chapter": 0})
+        for i, rule in enumerate(world.get("rules") or [], start=1):
+            facts.append({"id": f"W0-{i}", "content": f"规则：{rule}", "chapter": 0})
+        novel["memory"]["world_facts"] = facts
+        return self.store.save_novel(novel)
+
+    def append_volume(self, novel_id: str, data: dict) -> dict:
+        novel = self.store.load_novel(novel_id)
+        novel["volumes"].append(
+            {
+                "index": len(novel["volumes"]) + 1,
+                "title": data.get("title", f"第{len(novel['volumes']) + 1}卷"),
+                "theme": data.get("theme", ""),
+                "conflict": data.get("conflict", ""),
+                "events": data.get("events") or [],
+            }
+        )
+        return self.store.save_novel(novel)
+
+    def append_arc(self, novel_id: str, data: dict) -> dict:
+        novel = self.store.load_novel(novel_id)
+        for arc in novel.get("arcs") or []:
+            if arc.get("status") == "active":
+                arc["status"] = "done"
+        novel.setdefault("arcs", []).append(
+            {
+                "index": len(novel["arcs"]) + 1,
+                "volume_index": novel["volumes"][-1]["index"],
+                "title": data.get("title", f"弧{len(novel['arcs']) + 1}"),
+                "type": data.get("type", "成长"),
+                "goal": data.get("goal", ""),
+                "estimated_chapters": int(data.get("estimated_chapters") or 5),
+                "key_turns": data.get("key_turns") or [],
+                "status": "active",
+            }
+        )
+        return self.store.save_novel(novel)
+
+    def apply_outlines(self, novel_id: str, chapters_data: list[dict]) -> dict:
+        novel = self.store.load_novel(novel_id)
+        existing = {ch["number"]: ch for ch in novel["chapters"]}
+        active_arc = next(
+            (a for a in reversed(novel.get("arcs") or []) if a.get("status") == "active"),
+            (novel.get("arcs") or [None])[-1] if novel.get("arcs") else None,
+        )
+        for item in chapters_data:
+            number = int(item["number"])
+            chapter = existing.get(number) or {
+                "number": number,
+                "title": "",
+                "outline": {},
+                "draft": "",
+                "text": "",
+                "plan_next": "",
+                "review": None,
+                "status": "planned",
+                "arc_index": active_arc.get("index") if active_arc else None,
+            }
+            if chapter.get("status") == "committed":
+                continue
+            chapter["title"] = item.get("title") or chapter["title"]
+            chapter["outline"] = {
+                "beats": item.get("beats") or [],
+                "characters": item.get("characters") or [],
+                "foreshadow_plant": item.get("foreshadow_plant") or [],
+                "foreshadow_payoff": item.get("foreshadow_payoff") or [],
+            }
+            chapter["status"] = "planned"
+            if active_arc:
+                chapter["arc_index"] = active_arc.get("index")
+            existing[number] = chapter
+        novel["chapters"] = [existing[n] for n in sorted(existing)]
+        return self.store.save_novel(novel)
+
+    def save_draft(self, novel_id: str, number: int, data: dict) -> dict:
+        packed = self.get_chapter(novel_id, number)
+        novel, chapter = packed["novel"], packed["chapter"]
+        chapter["title"] = data.get("title") or chapter["title"]
+        chapter["draft"] = data.get("text", "")
+        chapter["text"] = chapter["draft"]
+        chapter["plan_next"] = data.get("plan_next", "")
+        chapter["status"] = "drafted"
+        chapter["review"] = None
+        return self.store.save_novel(novel)
+
+    def save_review(self, novel_id: str, number: int, data: dict) -> dict:
+        packed = self.get_chapter(novel_id, number)
+        novel, chapter = packed["novel"], packed["chapter"]
+        chapter["review"] = {
+            "pass": bool(data.get("pass")),
+            "issues": data.get("issues") or [],
+        }
+        chapter["status"] = "reviewed"
+        return self.store.save_novel(novel)
+
+    def save_revision(self, novel_id: str, number: int, data: dict) -> dict:
+        packed = self.get_chapter(novel_id, number)
+        novel, chapter = packed["novel"], packed["chapter"]
+        chapter["title"] = data.get("title") or chapter["title"]
+        chapter["text"] = data.get("text", "")
+        chapter["plan_next"] = data.get("plan_next", chapter.get("plan_next", ""))
+        chapter["status"] = "revised"
+        return self.store.save_novel(novel)
+
+    def unlock_chapter(self, novel_id: str, number: int) -> dict:
+        packed = self.get_chapter(novel_id, number)
+        novel, chapter = packed["novel"], packed["chapter"]
+        if chapter.get("status") == "committed":
+            chapter["status"] = "revised"
+        return self.store.save_novel(novel)
+
+    def apply_commit(self, novel_id: str, number: int, data: dict) -> dict:
+        packed = self.get_chapter(novel_id, number)
+        novel, chapter = packed["novel"], packed["chapter"]
+        if not chapter.get("text"):
+            raise RuntimeError("这一章还没有正文。")
+        chapter["summary"] = data.get("summary", "")
+        chapter["status"] = "committed"
+        handoff = data.get("handoff") if isinstance(data.get("handoff"), dict) else {}
+        chapter["handoff"] = {
+            "reader_knows": handoff.get("reader_knows") or [],
+            "what_changed": handoff.get("what_changed") or [],
+            "open_question": handoff.get("open_question") or "",
+            "next_must_do": handoff.get("next_must_do") or data.get("plan_next") or "",
+        }
+        chapter["pending_updates"] = {
+            "character_updates": data.get("character_updates") or [],
+            "world_fact_updates": data.get("world_fact_updates") or [],
+            "foreshadow_updates": data.get("foreshadow_updates") or [],
+            "handoff": chapter["handoff"],
+        }
+        novel["memory"]["short_term"] = data.get("short_term") or novel["memory"]["short_term"]
+        novel["memory"]["last_handoff"] = {
+            "chapter": number,
+            **chapter["handoff"],
+        }
+        long_term = [item for item in novel["memory"]["long_term"] if item.get("chapter") != number]
+        long_term.append({"chapter": number, "summary": chapter["summary"]})
+        novel["memory"]["long_term"] = long_term
+        self._merge_characters(novel, data.get("character_updates") or [], number)
+        self._merge_facts(novel, data.get("world_fact_updates") or [], number)
+        self._merge_hooks(novel, data.get("foreshadow_updates") or [], number)
+        return self.store.save_novel(novel)
+
+    def patch_novel_fields(self, novel_id: str, patch: dict) -> dict:
+        novel = self.store.load_novel(novel_id)
+        if patch.get("meta"):
+            novel["meta"].update({k: v for k, v in patch["meta"].items() if v is not None})
+        if "architecture" in patch and patch["architecture"] is not None:
+            novel["architecture"] = patch["architecture"]
+        if "compass" in patch and patch["compass"] is not None:
+            novel["compass"] = patch["compass"]
+        if "idea" in patch and patch["idea"] is not None:
+            novel["idea"] = patch["idea"]
+        if patch.get("characters") is not None:
+            novel["memory"]["characters"] = patch["characters"]
+        if patch.get("world_facts") is not None:
+            novel["memory"]["world_facts"] = patch["world_facts"]
+        if patch.get("foreshadowing") is not None:
+            novel["memory"]["foreshadowing"] = patch["foreshadowing"]
+        if patch.get("chapter_number") is not None:
+            for chapter in novel["chapters"]:
+                if chapter["number"] == patch["chapter_number"]:
+                    if patch.get("chapter_text") is not None:
+                        chapter["text"] = patch["chapter_text"]
+                        if chapter.get("status") == "committed":
+                            chapter["status"] = "revised"
+                    if patch.get("chapter_title") is not None:
+                        chapter["title"] = patch["chapter_title"]
+                    if patch.get("chapter_outline") is not None:
+                        chapter["outline"] = patch["chapter_outline"]
+                    break
+        return self.store.save_novel(novel)
+
+    def _merge_characters(self, novel: dict, updates: list[dict], number: int) -> None:
+        by_name = {
+            item["name"]: item
+            for item in novel["memory"].get("characters") or []
+            if item.get("name")
+        }
+        for item in updates:
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+            current = by_name.get(
+                name,
+                {
+                    "name": name,
+                    "role": "",
+                    "identity": "",
+                    "desire": "",
+                    "flaw": "",
+                    "arc": "",
+                    "state": "",
+                    "weight": 1,
+                    "chapters": [],
+                },
+            )
+            if item.get("state"):
+                current["state"] = item["state"]
+            if item.get("identity"):
+                current["identity"] = item["identity"]
+            if item.get("weight") is not None:
+                current["weight"] = item["weight"]
+            chapters = list(current.get("chapters") or [])
+            if number not in chapters:
+                chapters.append(number)
+            current["chapters"] = chapters
+            by_name[name] = current
+        novel["memory"]["characters"] = list(by_name.values())
+
+    def _merge_facts(self, novel: dict, updates: list[dict], number: int) -> None:
+        facts = list(novel["memory"].get("world_facts") or [])
+        by_id = {item["id"]: item for item in facts if item.get("id")}
+        by_content = {item.get("content", "").strip(): item for item in facts}
+        for item in updates:
+            content = (item.get("content") or "").strip()
+            if not content or content in by_content:
+                continue
+            fact_id = (item.get("id") or "").strip() or f"W{len(by_id) + 1}"
+            if fact_id in by_id:
+                fact_id = f"W{len(by_id) + 1}"
+            entry = {"id": fact_id, "content": content, "chapter": item.get("chapter") or number}
+            by_id[fact_id] = entry
+            by_content[content] = entry
+        novel["memory"]["world_facts"] = list(by_id.values())
+
+    def _merge_hooks(self, novel: dict, updates: list[dict], number: int) -> None:
+        by_id = {
+            item["id"]: item
+            for item in novel["memory"]["foreshadowing"]
+            if item.get("id")
+        }
+        for item in updates:
+            hook_id = (item.get("id") or "").strip()
+            if not hook_id:
+                continue
+            current = by_id.get(
+                hook_id,
+                {"id": hook_id, "content": "", "status": "open", "chapter": number},
+            )
+            if item.get("content"):
+                current["content"] = item["content"]
+            if item.get("status") in {"open", "progress", "closed"}:
+                current["status"] = item["status"]
+            current["chapter"] = item.get("chapter") or number
+            by_id[hook_id] = current
+        novel["memory"]["foreshadowing"] = list(by_id.values())
