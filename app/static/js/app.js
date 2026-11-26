@@ -4,6 +4,13 @@
   let current = null;
   let tab = "status";
   let selectedChapter = null;
+  let progressTimer = null;
+  let progressLog = [];
+  let jobWaiting = false;
+  let streamEs = null;
+  let streamSeq = 0;
+  let streamNovelId = null;
+  const LONG_ACTS = new Set(["autorun", "resume", "writebook", "writebook-resume"]);
 
   const $ = (id) => document.getElementById(id);
   const status = (text, kind = "") => {
@@ -16,10 +23,15 @@
     );
 
   async function api(path, options = {}) {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
+    let res;
+    try {
+      res = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...options,
+      });
+    } catch (err) {
+      throw new Error("连不上写作服务（网络中断或面板未启动），请刷新后重试");
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(
@@ -38,11 +50,14 @@
   }
 
   function showHome() {
+    stopWatchRun();
+    stopStream();
     current = null;
     selectedChapter = null;
     $("home").classList.remove("hidden");
     $("desk").classList.remove("open");
     $("view-tag").textContent = "对话开书";
+    if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
     renderChat();
     location.hash = "#/";
@@ -59,7 +74,294 @@
     renderToolbar();
     renderPanel();
     renderContext();
+    renderProgress(current.run);
+    maybeWatchRun();
     location.hash = `#/book/${current.id}`;
+  }
+
+  function taskTitle(run) {
+    if ((run?.task || "") === "write_book") return "一键写完全书";
+    if (run?.goal_chapters) return "连写任务";
+    if (run?.status === "running") return "写作任务";
+    return "任务进度";
+  }
+
+  function pushProgressLog(line) {
+    if (!line) return;
+    if (progressLog[progressLog.length - 1] === line) return;
+    progressLog.push(line);
+    progressLog = progressLog.slice(-40);
+  }
+
+  function stopStream() {
+    if (streamEs) {
+      try {
+        streamEs.close();
+      } catch (_) {}
+      streamEs = null;
+    }
+  }
+
+  function appendStreamRow(row) {
+    const box = $("task-stream");
+    if (!box || !row) return;
+    const seq = Number(row.seq || 0);
+    if (seq && seq <= streamSeq && row.kind !== "end") return;
+    if (seq) streamSeq = Math.max(streamSeq, seq);
+    const kind = row.kind || "info";
+    const at = (row.at || "").replace("T", " ").replace("+00:00", "Z");
+    const line = document.createElement("div");
+    line.className = `stream-line kind-${kind}`;
+    line.textContent = `${at ? at + " " : ""}${row.text || ""}`;
+    box.appendChild(line);
+    while (box.childNodes.length > 800) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function connectStream(novelId, { reset = false } = {}) {
+    if (!novelId) return;
+    if (reset) {
+      streamSeq = 0;
+      const box = $("task-stream");
+      if (box) box.textContent = "";
+    }
+    if (streamEs && streamNovelId === novelId) return;
+    stopStream();
+    streamNovelId = novelId;
+    const panel = $("task-progress");
+    if (panel) panel.hidden = false;
+    const url = `/api/novels/${novelId}/stream?after=${streamSeq}`;
+    streamEs = new EventSource(url);
+    streamEs.onmessage = (ev) => {
+      try {
+        appendStreamRow(JSON.parse(ev.data));
+      } catch (_) {}
+    };
+    streamEs.addEventListener("ping", () => {});
+    streamEs.onerror = () => {
+      // browser will retry EventSource; if job ended, pullRun will stop watch
+    };
+  }
+
+  function phaseLabel(phase) {
+    const map = {
+      select: "选章",
+      outline: "写细纲",
+      outline_done: "细纲完成",
+      draft: "起草正文",
+      draft_done: "草稿完成",
+      iterate: "审校改写",
+      iterate_done: "改写完成",
+      commit: "定稿",
+      committed: "已定稿",
+      done: "完成",
+      batch_start: "开始连写",
+      book_start: "开始写书",
+    };
+    return map[phase] || phase || "—";
+  }
+
+  function renderProgress(run, stats, snap) {
+    const panel = $("task-progress");
+    const side = $("task-progress-side-body");
+    if (!panel || !side) return;
+    run = run || current?.run || {};
+    snap = snap || {};
+    const live = snap.live || run.live || {};
+    const outputs = snap.outputs || run.outputs || snap.recent_chapters || [];
+    const currentCh = snap.current_chapter || null;
+    const done = Number(run.done || 0);
+    const goal = Number(run.goal_chapters || 0);
+    const busy = !!run.job_alive || run.status === "running";
+    const pct =
+      goal > 0
+        ? Math.min(100, Math.round((Math.min(done, goal) / goal) * 100))
+        : run.status === "idle" && run.step === "book_done"
+          ? 100
+          : 0;
+    const goalHint =
+      goal > 0 && done >= goal && !busy
+        ? `目标${goal}已达成（现有${done}章）。把「全书目标」调高后再写。`
+        : "";
+    const show =
+      busy ||
+      run.status === "error" ||
+      (goal > 0 && !!(run.step || run.message)) ||
+      !!live.text_preview ||
+      (outputs && outputs.length) ||
+      !!($("task-stream") && $("task-stream").childNodes.length);
+    panel.hidden = !show;
+    panel.classList.toggle("is-running", busy);
+    panel.classList.toggle("is-error", run.status === "error");
+    $("task-progress-title").textContent = taskTitle(run);
+    $("task-progress-pct").textContent = goal > 0 ? `${pct}% · ${done}/${goal}` : busy ? "进行中" : "—";
+    $("task-progress-fill").style.width = `${pct}%`;
+    const msg = live.detail || run.message || run.step || (busy ? "写作中…" : "待命");
+    const chapter =
+      (live.number != null ? `当前第${live.number}章` : "") ||
+      (run.current_chapter != null ? `当前第${run.current_chapter}章` : "");
+    const statsLine = stats
+      ? `书内 ${stats.committed} 定稿 / ${stats.drafted} 有正文 / 共 ${stats.chapters} 章`
+      : "";
+    $("task-progress-meta").textContent = [msg, goalHint, chapter, live.title ? `《${live.title}》` : ""]
+      .filter(Boolean)
+      .join(" · ");
+
+    const phases = ["outline", "draft", "iterate", "commit", "committed"];
+    const phaseNow = live.phase || run.step || "";
+    const phaseBox = $("task-progress-phases");
+    if (phaseBox) {
+      phaseBox.innerHTML = phases
+        .map((p) => {
+          const on =
+            phaseNow === p ||
+            phaseNow === `${p}_done` ||
+            (p === "committed" && ["committed", "done"].includes(phaseNow));
+          const passed =
+            phases.indexOf(p) < phases.findIndex((x) => phaseNow.startsWith(x)) ||
+            ["committed", "done"].includes(phaseNow);
+          return `<span class="phase-chip ${on ? "on" : ""} ${passed && !on ? "done" : ""}">${esc(phaseLabel(p))}</span>`;
+        })
+        .join("");
+    }
+
+    const beats = (live.beats || currentCh?.beats || []).map((b) => `<li>${esc(b)}</li>`).join("");
+    const textPreview = live.text_preview || currentCh?.text || "";
+    const extra = $("task-progress-extra");
+    if (extra) {
+      extra.innerHTML = `
+        ${beats ? `<div class="live-beats"><div class="live-text-h">本章细纲</div><ul>${beats}</ul></div>` : ""}
+        ${
+          textPreview
+            ? `<div class="live-text"><div class="live-text-h">正在写的内容${live.text_chars ? `（${live.text_chars}字）` : ""}</div><pre>${esc(textPreview)}</pre></div>`
+            : busy
+              ? `<div class="live-text muted">正文生成中，输出流会逐行出现…</div>`
+              : ""
+        }
+      `;
+    }
+
+    if (!show) {
+      side.innerHTML = `<span class="muted">当前没有进行中的写作任务。</span>`;
+      return;
+    }
+    side.innerHTML = `
+      <div><strong>${esc(taskTitle(run))}</strong><span class="pct">${goal > 0 ? `${done}/${goal}（${pct}%）` : busy ? "进行中" : ""}</span></div>
+      <div>${esc(msg)}</div>
+      ${chapter ? `<div class="muted">${esc(chapter)}${live.title ? " · " + esc(live.title) : ""}</div>` : ""}
+      <div class="muted">阶段：${esc(phaseLabel(phaseNow))}</div>
+      ${statsLine ? `<div class="muted">${esc(statsLine)}</div>` : ""}
+      ${textPreview ? `<div class="side-preview"><strong>正文摘录</strong><pre>${esc(textPreview.slice(0, 900))}</pre></div>` : ""}
+      ${run.error ? `<div class="muted">错误：${esc(run.error)}</div>` : ""}
+      <div class="muted">下方「任务输出流」会逐行显示后台过程。</div>
+    `;
+  }
+
+  function stopWatchRun() {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+  }
+
+  async function pullRun(novelId) {
+    const snap = await api(`/api/novels/${novelId}/run`);
+    if (!current || current.id !== novelId) return snap;
+    current.run = snap.run || {};
+    // Fallback: if EventSource missed lines, hydrate from poll snapshot.
+    for (const row of snap.stream || []) appendStreamRow(row);
+    connectStream(novelId);
+    renderProgress(snap.run, snap.stats, snap);
+    if (snap.stats && current.meta) {
+      $("book-meta").textContent = `${current.meta.genre} · 定稿 ${snap.stats.committed}/${snap.stats.chapters}`;
+    }
+    const run = snap.run || {};
+    const liveNo = snap.live?.number || run.current_chapter;
+    if (liveNo != null && selectedChapter !== liveNo) {
+      selectedChapter = liveNo;
+      renderChapters();
+    } else {
+      renderChapters();
+    }
+    // Live-update writing tab with full text while a chapter is being produced.
+    if (snap.current_chapter && snap.current_chapter.text) {
+      const liveText = snap.current_chapter.text || "";
+      if (tab !== "text") {
+        // keep user on writing tab during auto jobs so they can follow along
+        if (run.job_alive) {
+          tab = "text";
+          selectedChapter = snap.current_chapter.number;
+          syncTabs();
+          renderToolbar();
+          renderPanel();
+        }
+      }
+      if (tab === "text" && $("edit-text")) {
+        if ($("edit-text").value !== liveText) $("edit-text").value = liveText;
+        const titleNode = document.querySelector("#panel .section-h");
+        if (titleNode && snap.current_chapter.title) {
+          titleNode.textContent = `第${snap.current_chapter.number}章 ${snap.current_chapter.title}`;
+        }
+      } else if (tab === "text" && !$("edit-text")) {
+        selectedChapter = snap.current_chapter.number;
+        renderPanel();
+      }
+    }
+    if (snap.stats && snap.stats.suggested_goal) {
+      const goalInput = Number($("book-chapters").value) || 0;
+      if (goalInput && goalInput < snap.stats.committed) {
+        $("book-chapters").value = snap.stats.suggested_goal;
+      }
+    }
+    if (run.status === "running" && run.job_alive) {
+      status((snap.live && snap.live.detail) || run.message || "写作进行中…");
+    } else if (run.status === "error") {
+      status(run.error || run.message || "任务中断", "err");
+    }
+    return snap;
+  }
+
+  function maybeWatchRun() {
+    stopWatchRun();
+    if (!current) return;
+    const run = current.run || {};
+    // Only trust a live worker; heal stale running via /run.
+    if (!run.job_alive) {
+      renderProgress(run, null, { live: run.live, events: run.events, outputs: run.outputs });
+      if (run.status === "running") {
+        pullRun(current.id).catch(() => {});
+      }
+      // keep stream connected briefly to drain remaining lines
+      connectStream(current.id);
+      return;
+    }
+    connectStream(current.id);
+    progressTimer = setInterval(() => {
+      pullRun(current.id).catch((err) => status(err.message || "进度刷新失败", "err"));
+    }, 1000);
+    pullRun(current.id).catch((err) => status(err.message || "进度刷新失败", "err"));
+  }
+
+  async function waitForJob(novelId) {
+    jobWaiting = true;
+    try {
+      for (;;) {
+        let snap;
+        try {
+          snap = await pullRun(novelId);
+        } catch (err) {
+          status(err.message || "网络中断，重试进度…", "err");
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        const run = snap.run || {};
+        // Background worker is source of truth; chapter steps may briefly set idle.
+        if (!run.job_alive) return snap;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    } finally {
+      jobWaiting = false;
+    }
   }
 
   function renderBooks() {
@@ -135,18 +437,20 @@
   function renderToolbar() {
     const buttons = {
       status: [
+        ["一键写完全书", "writebook"],
         ["分析创意", "idea"],
         ["生成架构", "architecture"],
         ["下一卷", "volume"],
         ["下一弧", "arc"],
         ["导出MD", "export"],
       ],
-      idea: [["分析创意", "idea"]],
-      arch: [["生成架构", "architecture"]],
+      idea: [["分析创意", "idea"], ["一键写完全书", "writebook"]],
+      arch: [["生成架构", "architecture"], ["一键写完全书", "writebook"]],
       plan: [
         ["下一卷", "volume"],
         ["下一弧", "arc"],
         ["续细纲", "outlines"],
+        ["一键写完全书", "writebook"],
       ],
       text: [
         ["生成", "draft"],
@@ -155,27 +459,43 @@
         ["迭代本章", "iterate"],
         ["自动下一章", "auto"],
         ["连写多章", "autorun"],
+        ["一键写完全书", "writebook"],
         ["定稿", "commit"],
         ["解锁", "unlock"],
         ["导出MD", "export"],
       ],
       memory: [
         ["定稿刷新记忆", "commit"],
+        ["一键写完全书", "writebook"],
         ["导出MD", "export"],
       ],
     };
     const run = current?.run || {};
+    const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
+    const goal = Number(run.goal_chapters || 0);
     const canResume =
-      run.status === "error" &&
-      Number(run.goal_chapters || 0) > Number(run.done || 0);
-    if (canResume && (tab === "text" || tab === "status")) {
-      (buttons[tab] || buttons.text).splice(
-        tab === "text" ? 6 : 0,
-        0,
-        ["从断点继续", "resume"]
-      );
+      (run.status === "error" || run.status === "idle") &&
+      goal > committed;
+    if (canResume && (tab === "text" || tab === "status" || tab === "plan")) {
+      const label =
+        (run.task || "") === "write_book"
+          ? `继续写下一章（${committed}/${goal}）`
+          : "从断点继续连写";
+      const act = (run.task || "") === "write_book" ? "writebook-resume" : "resume";
+      (buttons[tab] || buttons.text).splice(tab === "text" ? 7 : 0, 0, [label, act]);
     }
-    const primary = new Set(["commit", "architecture", "auto", "autorun", "resume"]);
+    if (goal > 0 && committed >= goal && (tab === "status" || tab === "text")) {
+      (buttons[tab] || buttons.text).splice(0, 0, ["目标已达成·调高后再写", "bump-goal"]);
+    }
+    const primary = new Set([
+      "commit",
+      "architecture",
+      "auto",
+      "autorun",
+      "resume",
+      "writebook",
+      "writebook-resume",
+    ]);
     $("toolbar").innerHTML = (buttons[tab] || [])
       .map(
         ([label, act]) =>
@@ -430,14 +750,21 @@
     status("正文已保存", "ok");
   }
 
+  function setBusy(on) {
+    document.querySelectorAll("button").forEach((b) => {
+      if (b.id === "open-settings" || b.id === "close-settings") return;
+      b.disabled = !!on;
+    });
+  }
+
   async function run(label, path, options) {
     status(label + "…");
-    document.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    setBusy(true);
     try {
       const data = await api(path, options);
       return data;
     } finally {
-      document.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      if (!jobWaiting) setBusy(false);
     }
   }
 
@@ -446,6 +773,13 @@
     if (act === "export") {
       window.open(`/api/novels/${current.id}/export`, "_blank");
       status("已开始导出 Markdown", "ok");
+      return;
+    }
+    if (act === "bump-goal") {
+      const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
+      const next = Math.max(committed + 1, Number($("book-chapters").value) || 0);
+      $("book-chapters").value = next;
+      status(`全书目标已设为 ${next}，可再点一键写书`, "ok");
       return;
     }
     const ch = chapter();
@@ -514,34 +848,95 @@
           }),
         },
       ],
+      writebook: [
+        "一键写完全书",
+        `/api/novels/${current.id}/write-book`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            target_chapters: Math.max(
+              Number($("book-chapters").value) || 20,
+              ((current.chapters || []).filter((c) => c.status === "committed").length || 0) + 1
+            ),
+            note,
+            auto_commit: true,
+            // 每章定稿后再编下一章细纲，避免一批细纲写穿导致重复磨章
+            outline_count: 1,
+            resume: false,
+          }),
+        },
+      ],
+      "writebook-resume": [
+        "继续写下一章",
+        `/api/novels/${current.id}/write-book`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            target_chapters: Math.max(
+              Number($("book-chapters").value) || 20,
+              ((current.chapters || []).filter((c) => c.status === "committed").length || 0) + 1
+            ),
+            note,
+            auto_commit: true,
+            outline_count: 1,
+            resume: true,
+          }),
+        },
+      ],
     };
     const spec = map[act];
     if (!spec) return status("先选一章", "err");
     try {
-      const data = await run(spec[0], spec[1], spec[2]);
-      current = data;
+      progressLog = [];
+      const started = await run(spec[0], spec[1], spec[2]);
+      current = started;
+      if (LONG_ACTS.has(act)) {
+        connectStream(current.id, { reset: true });
+        renderProgress(current.run, null);
+        status(spec[0] + "已开始，输出流实时刷新", "ok");
+        setBusy(true);
+        await waitForJob(current.id);
+        current = await api("/api/novels/" + current.id);
+      }
       const drafted = [...(current.chapters || [])].reverse().find((c) => c.text || c.draft);
       if (
         drafted &&
-        ["draft", "review", "revise", "iterate", "auto", "autorun", "resume", "commit", "unlock"].includes(
-          act
-        )
+        [
+          "draft",
+          "review",
+          "revise",
+          "iterate",
+          "auto",
+          "autorun",
+          "resume",
+          "writebook",
+          "writebook-resume",
+          "commit",
+          "unlock",
+        ].includes(act)
       ) {
         selectedChapter = drafted.number;
         if (act !== "commit") tab = "text";
       }
-      if (act === "architecture" || act === "commit") tab = "status";
+      if (act === "architecture" || act === "commit" || act === "writebook" || act === "writebook-resume") {
+        tab = "status";
+      }
       syncTabs();
       await refreshBooks();
       await loadBundle(selectedChapter);
       showDesk();
-      status(spec[0] + "完成", "ok");
+      const finalRun = current.run || {};
+      if (finalRun.status === "error") status(finalRun.error || spec[0] + "失败", "err");
+      else status(spec[0] + "完成", "ok");
     } catch (err) {
       try {
         current = await api("/api/novels/" + current.id);
+        renderProgress(current.run);
         renderContext();
       } catch (_) {}
       status(err.message, "err");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -553,7 +948,19 @@
       review_model: $("review-model").value,
       temperature: Number($("temperature").value),
       max_tokens: Number($("max-tokens").value),
+      outline_count: Number($("outline-count").value) || 3,
+      auto_count: Number($("auto-count").value) || 3,
+      book_chapters: Number($("book-chapters").value) || 20,
+      auto_commit: !!$("auto-commit").checked,
     };
+  }
+
+  function fillWritePrefs(s) {
+    if (!$("outline-count")) return;
+    $("outline-count").value = s.outline_count ?? 3;
+    $("auto-count").value = s.auto_count ?? 3;
+    $("book-chapters").value = s.book_chapters ?? 20;
+    $("auto-commit").checked = !!s.auto_commit;
   }
 
   function fillSettings(s) {
@@ -563,6 +970,7 @@
     $("review-model").value = s.review_model || "";
     $("temperature").value = s.temperature;
     $("max-tokens").value = s.max_tokens;
+    fillWritePrefs(s);
     syncModelChip();
   }
 
@@ -650,6 +1058,89 @@
   $("save-settings").onclick = async () => {
     fillSettings(await api("/api/settings", { method: "PUT", body: JSON.stringify(readSettings()) }));
     status("模型设置已保存", "ok");
+  };
+
+  $("save-write-prefs").onclick = async () => {
+    try {
+      fillWritePrefs(
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            outline_count: Number($("outline-count").value) || 3,
+            auto_count: Number($("auto-count").value) || 3,
+            book_chapters: Number($("book-chapters").value) || 20,
+            auto_commit: !!$("auto-commit").checked,
+          }),
+        })
+      );
+      status("写作参数已保存", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    }
+  };
+
+  document.querySelectorAll("#task-controls [data-job]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!current) return status("先打开一本书", "err");
+      try {
+        const data = await api(`/api/novels/${current.id}/job-control`, {
+          method: "POST",
+          body: JSON.stringify({ action: btn.dataset.job }),
+        });
+        status(`已发送：${btn.dataset.job}`, data.job_alive ? "ok" : "");
+        connectStream(current.id);
+      } catch (err) {
+        status(err.message, "err");
+      }
+    };
+  });
+
+  $("rewrite-range").onclick = async () => {
+    if (!current) return status("先打开一本书", "err");
+    const start = Number($("rewrite-from").value) || 1;
+    const end = Number($("rewrite-to").value) || start;
+    if (!confirm(`将清空并重写第 ${start}-${end} 章，且先自动快照。继续？`)) return;
+    try {
+      progressLog = [];
+      connectStream(current.id, { reset: true });
+      setBusy(true);
+      const started = await api(`/api/novels/${current.id}/rewrite-range`, {
+        method: "POST",
+        body: JSON.stringify({
+          start,
+          end,
+          note: $("note").value,
+          auto_commit: true,
+        }),
+      });
+      current = { ...current, run: started.run || started };
+      renderProgress(current.run, null, started);
+      status("批量重写已开始", "ok");
+      await waitForJob(current.id);
+      current = await api("/api/novels/" + current.id);
+      showDesk();
+      status("批量重写结束", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  $("snapshot-now").onclick = async () => {
+    if (!current) return status("先打开一本书", "err");
+    try {
+      const snap = await api(`/api/novels/${current.id}/snapshot`, { method: "POST" });
+      status(`快照已保存：${snap.snapshot}`, "ok");
+    } catch (err) {
+      status(err.message, "err");
+    }
+  };
+
+  $("export-zip").onclick = () => {
+    if (!current) return status("先打开一本书", "err");
+    window.open(`/api/novels/${current.id}/export.zip`, "_blank");
+    status("已开始导出 ZIP", "ok");
   };
 
   $("list-models").onclick = async () => {

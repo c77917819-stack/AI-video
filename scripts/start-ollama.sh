@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Start local Ollama for the novel writing desk (CUDA V100).
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+export LD_LIBRARY_PATH="$HOME/.local/lib/ollama/cuda_v12:$HOME/.local/lib/ollama:${LD_LIBRARY_PATH:-}"
+export OLLAMA_HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
+
+if curl -fsS "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
+  echo "Ollama already running on $OLLAMA_HOST"
+  ~/.local/bin/ollama list
+  exit 0
+fi
+
+nohup ~/.local/bin/ollama serve > /tmp/ollama-serve.log 2>&1 &
+echo $! > /tmp/ollama-serve.pid
+for i in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
+    echo "Ollama ready on $OLLAMA_HOST (pid $(cat /tmp/ollama-serve.pid))"
+    ~/.local/bin/ollama list
+    exit 0
+  fi
+  sleep 1
+done
+echo "Ollama failed to start; see /tmp/ollama-serve.log" >&2
+exit 1

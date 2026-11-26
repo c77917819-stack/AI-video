@@ -112,7 +112,13 @@ class PlannerAgent(Agent):
     name = "planner"
     skill_file = "planning.md"
     model_role = "write"
-    allowed_tools = ("get_novel", "append_volume", "append_arc", "apply_outlines")
+    allowed_tools = (
+        "get_novel",
+        "append_volume",
+        "append_arc",
+        "apply_outlines",
+        "prune_future_outlines",
+    )
 
     def volume(self, novel_id: str, architect: ArchitectAgent) -> dict:
         novel = self.use("get_novel", novel_id=novel_id)
@@ -131,6 +137,10 @@ class PlannerAgent(Agent):
         return self.use("append_arc", novel_id=novel_id, data=data)
 
     def outlines(self, novel_id: str, count: int = 3) -> dict:
+        from app import runlog
+        from app.prompts import recent_digests
+        from app.quality import outline_repetition_report
+
         novel = self.use("get_novel", novel_id=novel_id)
         if not novel["volumes"]:
             raise RuntimeError("先生成分卷。")
@@ -138,11 +148,37 @@ class PlannerAgent(Agent):
             self.arc(novel_id)
             novel = self.use("get_novel", novel_id=novel_id)
         count = max(1, min(int(count), 10))
-        data = self.ask_json(outlines_user(novel, count), temperature=0.7)
+        recent = recent_digests(novel, 8)
+        chapters_data: list[dict] = []
+        for attempt in range(1, 4):
+            data = self.ask_json(outlines_user(novel, count), temperature=0.7 + 0.05 * (attempt - 1))
+            chapters_data = data.get("chapters") or []
+            if not chapters_data:
+                continue
+            bad = None
+            for ch in chapters_data:
+                report = outline_repetition_report(ch, recent)
+                if report.get("repeat"):
+                    bad = report
+                    break
+            if not bad:
+                break
+            runlog.log(
+                f"[planner] 细纲撞车，第{attempt}次重规划：{bad.get('reason')}",
+                kind="review",
+            )
+            # ask again with stronger anti-repeat note baked into user_guide temporarily
+            novel = dict(novel)
+            meta = dict(novel.get("meta") or {})
+            meta["user_guide"] = (
+                (meta.get("user_guide") or "")
+                + f"\n硬性：禁止与近作重复。上次被拒原因：{bad.get('reason')}。必须换地点/冲突/信息增量。"
+            )
+            novel["meta"] = meta
         return self.use(
             "apply_outlines",
             novel_id=novel_id,
-            chapters_data=data.get("chapters") or [],
+            chapters_data=chapters_data,
         )
 
 

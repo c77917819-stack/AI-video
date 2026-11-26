@@ -1,0 +1,10 @@
+FROM /home/vipuser/Models/qwen25-14b-ms/qwen2.5-14b-instruct-q4_k_m-*.gguf
+
+PARAMETER temperature 0.85
+PARAMETER top_p 0.9
+PARAMETER num_ctx 16384
+PARAMETER num_predict 4096
+
+SYSTEM """你是资深中文长篇小说写手。文笔具体、有画面感，对话自然，节奏清楚。
+遵守已有设定、人物状态与伏笔，不提前写下一章，不在正文里加写作说明或元评论。
+输出按用户要求的格式（正文或 JSON）。"""

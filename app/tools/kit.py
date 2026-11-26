@@ -65,6 +65,12 @@ class ToolKit:
         self._add("append_volume", "追加一卷", "write", self.append_volume)
         self._add("append_arc", "追加一弧并结束上一弧", "write", self.append_arc)
         self._add("apply_outlines", "合并细纲到章节表", "write", self.apply_outlines)
+        self._add(
+            "prune_future_outlines",
+            "清掉超前未写细纲，保证每章按定稿后现编",
+            "write",
+            self.prune_future_outlines,
+        )
         self._add("save_draft", "写入章节草稿", "write", self.save_draft)
         self._add("save_review", "写入审查结果", "write", self.save_review)
         self._add("save_revision", "写入改写正文", "write", self.save_revision)
@@ -96,6 +102,8 @@ class ToolKit:
                 if isinstance(item.get("handoff"), dict):
                     prev_handoff = item["handoff"]
                 break
+        from app.prompts import chapter_digest, recent_digests
+
         return {
             "novel_id": novel_id,
             "chapter": chapter,
@@ -109,6 +117,9 @@ class ToolKit:
             "short_term": novel["memory"].get("short_term") or "",
             "previous_ending": prev,
             "previous_handoff": prev_handoff,
+            "recent_chapters": [
+                d for d in recent_digests(novel, 8) if d.get("number") != number
+            ],
             "related_chapters": self.recommend_related_chapters(novel, number),
             "compass": novel.get("compass") or {},
             "active_arc": next(
@@ -117,8 +128,10 @@ class ToolKit:
             ),
         }
 
-    def recommend_related_chapters(self, novel: dict, number: int, limit: int = 3) -> list[dict]:
-        """Pick 2–3 committed chapters relevant by cast and open foreshadowing."""
+    def recommend_related_chapters(self, novel: dict, number: int, limit: int = 5) -> list[dict]:
+        """Pick committed chapters by cast/foreshadowing; always keep recent priors."""
+        from app.prompts import chapter_digest
+
         chapter = next((ch for ch in novel["chapters"] if ch["number"] == number), None)
         if not chapter:
             return []
@@ -132,6 +145,7 @@ class ToolKit:
             if h.get("status") != "closed"
         ]
         scored: list[tuple[int, dict]] = []
+        by_number: dict[int, dict] = {}
         for ch in novel["chapters"]:
             if ch["number"] >= number or ch.get("status") != "committed":
                 continue
@@ -156,24 +170,54 @@ class ToolKit:
                 elif content and (content in payoff or content in plant):
                     score += 2
                     reasons.append(f"伏笔呼应:{hook.get('id')}")
+            # always keep immediate prior chapters visible
+            gap = number - ch["number"]
+            if gap == 1:
+                score += 8
+                reasons.append("紧邻上一章")
+            elif gap <= 3:
+                score += 5
+                reasons.append("近章")
+            elif gap <= 6:
+                score += 2
+                reasons.append("近期")
             if ch.get("handoff"):
+                score += 1
+            if ch.get("summary"):
                 score += 1
             if score <= 0:
                 continue
-            scored.append(
-                (
-                    score,
-                    {
-                        "number": ch["number"],
-                        "title": ch.get("title") or "",
-                        "summary": ch.get("summary") or "",
-                        "score": score,
-                        "why": list(dict.fromkeys(reasons))[:4],
-                    },
-                )
-            )
+            digest = chapter_digest(ch)
+            item = {
+                "number": ch["number"],
+                "title": digest.get("title") or "",
+                "summary": digest.get("summary") or "",
+                "plan_next": digest.get("plan_next") or "",
+                "next_must_do": digest.get("next_must_do") or "",
+                "location_hint": digest.get("location_hint") or "",
+                "score": score,
+                "why": list(dict.fromkeys(reasons))[:4],
+            }
+            scored.append((score, item))
+            by_number[ch["number"]] = item
         scored.sort(key=lambda item: (-item[0], -item[1]["number"]))
-        return [item[1] for item in scored[:limit]]
+        picked = [item[1] for item in scored[:limit]]
+        # ensure last 3 committed priors are present even if limit fills with older hits
+        priors = [
+            ch
+            for ch in novel["chapters"]
+            if ch["number"] < number and ch.get("status") == "committed"
+        ][-3:]
+        for ch in priors:
+            if any(p["number"] == ch["number"] for p in picked):
+                continue
+            picked.append(by_number.get(ch["number"]) or {
+                **chapter_digest(ch),
+                "score": 1,
+                "why": ["近章兜底"],
+            })
+        picked.sort(key=lambda item: item["number"])
+        return picked[-limit:]
 
     def apply_architecture(self, novel_id: str, data: dict) -> dict:
         novel = self.store.load_novel(novel_id)
@@ -297,6 +341,7 @@ class ToolKit:
                 "characters": item.get("characters") or [],
                 "foreshadow_plant": item.get("foreshadow_plant") or [],
                 "foreshadow_payoff": item.get("foreshadow_payoff") or [],
+                "why_new": item.get("why_new") or "",
             }
             chapter["status"] = "planned"
             if active_arc:
@@ -304,6 +349,31 @@ class ToolKit:
             existing[number] = chapter
         novel["chapters"] = [existing[n] for n in sorted(existing)]
         return self.store.save_novel(novel)
+
+    def prune_future_outlines(self, novel_id: str, keep_next: bool = True) -> dict:
+        """Drop uncommitted future outlines so the next chapter is planned after latest commits."""
+        novel = self.store.load_novel(novel_id)
+        committed_nums = [
+            ch["number"] for ch in novel["chapters"] if ch.get("status") == "committed"
+        ]
+        next_num = (max(committed_nums) + 1) if committed_nums else 1
+        keep_numbers = {next_num} if keep_next else set()
+        changed = False
+        kept: list[dict] = []
+        for ch in novel["chapters"]:
+            if ch.get("status") == "committed":
+                kept.append(ch)
+                continue
+            has_body = bool(ch.get("text") or ch.get("draft"))
+            if has_body or ch["number"] in keep_numbers:
+                kept.append(ch)
+                continue
+            # discard unused ahead-of-time outlines
+            changed = True
+        if changed:
+            novel["chapters"] = kept
+            return self.store.save_novel(novel)
+        return novel
 
     def save_draft(self, novel_id: str, number: int, data: dict) -> dict:
         packed = self.get_chapter(novel_id, number)

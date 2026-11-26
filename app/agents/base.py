@@ -32,22 +32,41 @@ class Agent:
         return self._llm_factory(self.model_role)
 
     def ask_json(self, prompt: str, *, temperature: float | None = None) -> dict:
+        from app import runlog
+
         system = SYSTEM
         if self.skill:
             system = SYSTEM + "\n\n你必须遵守下列技能说明：\n" + self.skill
+        runlog.log(f"[{self.name}] 调用模型生成 JSON…", kind="agent")
         text = self.llm().chat(system, prompt, temperature=temperature)
+        runlog.log(f"[{self.name}] 模型返回 {len(text or '')} 字，解析中", kind="agent")
         try:
-            return extract_json(text)
+            data = extract_json(text)
         except Exception as exc:
+            runlog.log(f"[{self.name}] JSON 解析失败：{exc}", kind="error")
             raise RuntimeError(f"模型没有返回可解析的 JSON：{text[:400]}") from exc
+        preview = str(data)[:240].replace("\n", " ")
+        runlog.log(f"[{self.name}] 解析成功：{preview}{'…' if len(str(data)) > 240 else ''}", kind="agent")
+        return data
 
     def ask_text(self, messages: list[dict], *, temperature: float | None = None) -> str:
-        return self.llm().chat_messages(messages, temperature=temperature)
+        from app import runlog
+
+        runlog.log(f"[{self.name}] 调用模型生成文本…", kind="agent")
+        text = self.llm().chat_messages(messages, temperature=temperature)
+        runlog.log(f"[{self.name}] 文本返回 {len(text or '')} 字", kind="agent")
+        return text
 
     def use(self, tool_name: str, **kwargs):
+        from app import runlog
+
         allowed = self.__class__.allowed_tools
         if allowed and tool_name not in allowed:
             raise RuntimeError(f"{self.name} 不能调用工具 {tool_name}")
+        skip = {"get_novel", "get_chapter", "get_chapter_bundle", "load_chat", "get_chat"}
+        if tool_name not in skip:
+            nice = {k: v for k, v in kwargs.items() if k not in {"novel", "data", "chat"} or not isinstance(v, (dict, list))}
+            runlog.log(f"[{self.name}] 工具 {tool_name} {nice}", kind="tool")
         return self.toolkit.call(tool_name, **kwargs)
 
     def info(self) -> dict:

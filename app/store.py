@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _chapter_stub(chapter: dict) -> dict:
+    return {
+        "number": chapter.get("number"),
+        "title": chapter.get("title") or "",
+        "status": chapter.get("status") or "planned",
+        "summary": chapter.get("summary") or "",
+        "plan_next": chapter.get("plan_next") or "",
+        "arc_index": chapter.get("arc_index"),
+        "split": True,
+    }
 
 
 DEFAULT_SETTINGS = {
@@ -19,6 +33,11 @@ DEFAULT_SETTINGS = {
     "review_model": "",  # 审校/定稿模型；空则用写作模型
     "temperature": 0.8,
     "max_tokens": 4096,
+    # 写作任务参数（面板右侧/顶栏可编辑并保存）
+    "outline_count": 1,
+    "auto_count": 3,
+    "book_chapters": 20,
+    "auto_commit": False,
 }
 
 
@@ -125,9 +144,28 @@ class Store:
     def list_novels(self) -> list[dict]:
         items = []
         for path in self.novels.glob("*/novel.json"):
-            novel = normalize_novel(json.loads(path.read_text(encoding="utf-8")))
-            chapters = novel.get("chapters", [])
-            committed = sum(1 for ch in chapters if ch.get("status") == "committed")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            novel = normalize_novel(raw)
+            # Prefer chapter-file count when split storage is active.
+            chapter_dir = path.parent / "chapters"
+            if chapter_dir.exists():
+                chapter_files = list(chapter_dir.glob("*.json"))
+                chapters_n = len(chapter_files) or len(novel.get("chapters") or [])
+                committed = 0
+                for stub in novel.get("chapters") or []:
+                    if stub.get("status") == "committed":
+                        committed += 1
+                if not committed and chapter_files:
+                    for fp in chapter_files:
+                        try:
+                            if json.loads(fp.read_text(encoding="utf-8")).get("status") == "committed":
+                                committed += 1
+                        except Exception:
+                            pass
+            else:
+                chapters = novel.get("chapters", [])
+                chapters_n = len(chapters)
+                committed = sum(1 for ch in chapters if ch.get("status") == "committed")
             chars = novel["memory"].get("characters") or []
             items.append(
                 {
@@ -136,7 +174,7 @@ class Store:
                     "genre": novel["meta"].get("genre", ""),
                     "topic": novel["meta"].get("topic", ""),
                     "updated_at": novel.get("updated_at", ""),
-                    "chapters": len(chapters),
+                    "chapters": chapters_n,
                     "committed": committed,
                     "characters": len(chars),
                     "has_architecture": bool(novel.get("architecture")),
@@ -218,9 +256,35 @@ class Store:
             raise FileNotFoundError(novel_id)
         return path
 
+    def chapters_dir(self, novel_id: str) -> Path:
+        path = self.novel_dir(novel_id) / "chapters"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _load_chapter_files(self, novel_id: str, stubs: list[dict]) -> list[dict]:
+        folder = self.novels / novel_id / "chapters"
+        by_num: dict[int, dict] = {}
+        for stub in stubs or []:
+            num = int(stub.get("number") or 0)
+            if num:
+                by_num[num] = dict(stub)
+        if folder.exists():
+            for fp in folder.glob("*.json"):
+                try:
+                    ch = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                num = int(ch.get("number") or 0)
+                if not num:
+                    continue
+                by_num[num] = ch
+        return [by_num[n] for n in sorted(by_num)]
+
     def load_novel(self, novel_id: str) -> dict:
         path = self.novel_dir(novel_id) / "novel.json"
-        return normalize_novel(json.loads(path.read_text(encoding="utf-8")))
+        novel = normalize_novel(json.loads(path.read_text(encoding="utf-8")))
+        novel["chapters"] = self._load_chapter_files(novel_id, novel.get("chapters") or [])
+        return novel
 
     def save_novel(self, novel: dict) -> dict:
         novel = normalize_novel(novel)
@@ -236,11 +300,87 @@ class Store:
         ]
         folder = self.novels / novel["id"]
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "novel.json").write_text(
-            json.dumps(novel, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        chapters_dir = folder / "chapters"
+        chapters_dir.mkdir(parents=True, exist_ok=True)
+
+        full_chapters = list(novel.get("chapters") or [])
+        keep_numbers = set()
+        for ch in full_chapters:
+            num = int(ch.get("number") or 0)
+            if not num:
+                continue
+            keep_numbers.add(num)
+            ch_path = chapters_dir / f"{num:04d}.json"
+            tmp_ch = chapters_dir / f"{num:04d}.json.tmp"
+            tmp_ch.write_text(json.dumps(ch, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_ch.replace(ch_path)
+        # drop removed chapter files
+        for fp in chapters_dir.glob("*.json"):
+            try:
+                num = int(fp.stem)
+            except ValueError:
+                continue
+            if num not in keep_numbers:
+                fp.unlink(missing_ok=True)
+
+        # novel.json keeps stubs only (texts live in chapters/*.json)
+        slim = dict(novel)
+        slim["chapters"] = [_chapter_stub(ch) for ch in full_chapters]
+        slim["storage"] = {"chapters": "split", "version": 2}
+        path = folder / "novel.json"
+        tmp = folder / "novel.json.tmp"
+        tmp.write_text(json.dumps(slim, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
         self._export_markdown(novel)
         return novel
+
+    def snapshot_novel(self, novel_id: str, *, label: str = "") -> dict:
+        """Copy current novel folder into snapshots/ for rollback."""
+        src = self.novel_dir(novel_id)
+        # ensure chapter files exist
+        novel = self.load_novel(novel_id)
+        self.save_novel(novel)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        name = f"{stamp}{('-' + label) if label else ''}"
+        dest_root = src / "snapshots"
+        dest_root.mkdir(parents=True, exist_ok=True)
+        dest = dest_root / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        # copy essentials only
+        dest.mkdir(parents=True)
+        shutil.copy2(src / "novel.json", dest / "novel.json")
+        if (src / "chapters").exists():
+            shutil.copytree(src / "chapters", dest / "chapters")
+        if (src / "book.md").exists():
+            shutil.copy2(src / "book.md", dest / "book.md")
+        meta = {"id": novel_id, "snapshot": name, "created_at": _now(), "label": label}
+        (dest / "snapshot.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return meta
+
+    def export_zip(self, novel_id: str) -> Path:
+        novel = self.load_novel(novel_id)
+        self._export_markdown(novel)
+        folder = self.novel_dir(novel_id)
+        title = (novel.get("meta") or {}).get("title") or novel_id
+        safe = "".join(ch for ch in title if ch.isalnum() or ch in "._-（）()《》") or novel_id
+        out = folder / f"{safe}.zip"
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            book = folder / "book.md"
+            if book.exists():
+                zf.write(book, arcname=f"{safe}/book.md")
+            manuscript = folder / "manuscript"
+            if manuscript.exists():
+                for fp in sorted(manuscript.glob("*.md")):
+                    zf.write(fp, arcname=f"{safe}/manuscript/{fp.name}")
+            chapters = folder / "chapters"
+            if chapters.exists():
+                for fp in sorted(chapters.glob("*.json")):
+                    zf.write(fp, arcname=f"{safe}/chapters/{fp.name}")
+            zf.write(folder / "novel.json", arcname=f"{safe}/novel.json")
+        return out
 
     def _export_markdown(self, novel: dict) -> None:
         folder = self.novels / novel["id"] / "manuscript"

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -62,16 +64,45 @@ class LocalLLM:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise LLMError(f"模型接口 {exc.code}：{detail}") from exc
-        except urllib.error.URLError as exc:
-            raise LLMError(
-                f"连不上本地模型 {self.base_url}。请先启动 Ollama 或兼容服务。({exc.reason})"
-            ) from exc
+
+        result: dict[str, Any] = {"body": None, "error": None}
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    result["body"] = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - funnel into result
+                result["error"] = exc
+
+        thread = threading.Thread(target=worker, name="llm-call", daemon=True)
+        thread.start()
+        started = time.time()
+        last_beat = 0
+        while thread.is_alive():
+            thread.join(timeout=1.0)
+            waited = int(time.time() - started)
+            if waited and waited - last_beat >= 5:
+                last_beat = waited
+                try:
+                    from app import runlog
+
+                    runlog.log(
+                        f"…模型生成中（{self.model}）已等待 {waited}s",
+                        kind="heartbeat",
+                    )
+                except Exception:
+                    pass
+        if result["error"] is not None:
+            exc = result["error"]
+            if isinstance(exc, urllib.error.HTTPError):
+                detail = exc.read().decode("utf-8", errors="replace")[:500]
+                raise LLMError(f"模型接口 {exc.code}：{detail}") from exc
+            if isinstance(exc, urllib.error.URLError):
+                raise LLMError(
+                    f"连不上本地模型 {self.base_url}。请先启动 Ollama 或兼容服务。({exc.reason})"
+                ) from exc
+            raise LLMError(str(exc)) from exc
+        body = result["body"]
         try:
             return body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -101,7 +132,7 @@ class LocalLLM:
                 if isinstance(item, str):
                     names.append(item)
                 elif isinstance(item, dict):
-                    name = item.get("id") or item.get("name") or item.get("model")
+                    name = item.get("id") or item.get("name")
                     if name:
                         names.append(str(name))
         return names

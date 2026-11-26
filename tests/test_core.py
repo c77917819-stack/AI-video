@@ -19,6 +19,76 @@ class JsonTests(unittest.TestCase):
         self.assertFalse(data["pass"])
 
 
+class QualityAndStorageTests(unittest.TestCase):
+    def test_outline_repetition_gate(self):
+        from app.quality import outline_repetition_report
+
+        recent = [
+            {
+                "number": 10,
+                "title": "矿场探秘",
+                "summary": "陈烬夜探矿场寻找旧案线索",
+                "beats": ["夜探矿场", "发现刻字", "遭遇陈屠手下"],
+            }
+        ]
+        bad = {
+            "title": "矿场夜探",
+            "beats": ["再次夜探矿场", "寻找旧案线索", "遭遇陈屠手下"],
+            "summary": "",
+        }
+        report = outline_repetition_report(bad, recent)
+        self.assertTrue(report["repeat"])
+        good = {
+            "title": "赵府外院对质",
+            "beats": ["闯入赵府外院", "对质二十年前追杀令", "取得账册"],
+        }
+        report2 = outline_repetition_report(good, recent)
+        self.assertFalse(report2["repeat"])
+
+    def test_split_chapter_storage_and_snapshot_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel({"topic": "送信", "genre": "奇幻"})
+            novel["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "启程",
+                    "status": "committed",
+                    "summary": "上船",
+                    "text": "林洄上船。" * 20,
+                    "outline": {"beats": ["上船"]},
+                }
+            ]
+            store.save_novel(novel)
+            chapter_file = store.novels / novel["id"] / "chapters" / "0001.json"
+            self.assertTrue(chapter_file.exists())
+            slim = json.loads((store.novels / novel["id"] / "novel.json").read_text(encoding="utf-8"))
+            self.assertTrue(slim["chapters"][0].get("split"))
+            self.assertNotIn("林洄上船。", json.dumps(slim, ensure_ascii=False))
+            loaded = store.load_novel(novel["id"])
+            self.assertIn("林洄上船。", loaded["chapters"][0]["text"])
+            snap = store.snapshot_novel(novel["id"], label="test")
+            self.assertTrue((store.novels / novel["id"] / "snapshots" / snap["snapshot"]).exists())
+            zpath = store.export_zip(novel["id"])
+            self.assertTrue(zpath.exists())
+            self.assertGreater(zpath.stat().st_size, 50)
+
+    def test_job_control_flags(self):
+        from app.jobctl import CONTROL, SkipChapter, StopJob
+
+        CONTROL.reset("n1")
+        CONTROL.set_pause("n1", True)
+        self.assertTrue(CONTROL.snapshot("n1")["pause"])
+        CONTROL.request_skip("n1")
+        with self.assertRaises(SkipChapter):
+            CONTROL.checkpoint("n1")
+        CONTROL.reset("n1")
+        CONTROL.request_stop("n1")
+        with self.assertRaises(StopJob):
+            CONTROL.checkpoint("n1")
+        CONTROL.clear("n1")
+
+
 class StoreEngineTests(unittest.TestCase):
     def test_create_book_portal_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,6 +204,52 @@ class StoreEngineTests(unittest.TestCase):
             self.assertEqual(bundle["previous_handoff"]["open_question"], "收信人是谁")
             self.assertTrue(bundle["related_chapters"])
             self.assertEqual(bundle["related_chapters"][0]["number"], 1)
+            self.assertTrue(bundle.get("recent_chapters"))
+            self.assertEqual(bundle["recent_chapters"][0]["number"], 1)
+            self.assertIn("上船", bundle["recent_chapters"][0].get("summary", ""))
+
+    def test_prune_future_outlines_keeps_sequential_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            tools = ToolKit(store)
+            novel = tools.call("create_novel", meta={"topic": "送信", "genre": "奇幻"})
+            novel["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "启程",
+                    "outline": {"beats": ["上船"]},
+                    "text": "上船",
+                    "status": "committed",
+                    "summary": "上船",
+                },
+                {
+                    "number": 2,
+                    "title": "盘问",
+                    "outline": {"beats": ["盘问"]},
+                    "text": "",
+                    "status": "planned",
+                },
+                {
+                    "number": 3,
+                    "title": "又盘问",
+                    "outline": {"beats": ["再盘问一次"]},
+                    "text": "",
+                    "status": "planned",
+                },
+                {
+                    "number": 4,
+                    "title": "还盘问",
+                    "outline": {"beats": ["第三次盘问"]},
+                    "text": "",
+                    "status": "planned",
+                },
+            ]
+            tools.call("save_novel", novel=novel)
+            pruned = tools.call("prune_future_outlines", novel_id=novel["id"], keep_next=True)
+            nums = [ch["number"] for ch in pruned["chapters"]]
+            self.assertEqual(nums, [1, 2])
+            cleared = tools.call("prune_future_outlines", novel_id=novel["id"], keep_next=False)
+            self.assertEqual([ch["number"] for ch in cleared["chapters"]], [1])
 
 
     def test_migrate_legacy_character_state(self):
@@ -270,6 +386,102 @@ class StoreEngineTests(unittest.TestCase):
             self.assertEqual(resumed["run"]["done"], 3)
             self.assertEqual(resumed["run"]["finished_chapters"], [1, 11, 12])
             self.assertEqual(calls["n"], 2)
+
+    def test_write_book_one_click(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel({"topic": "全书", "genre": "奇幻"})
+            store.save_novel(novel)
+            engine = NovelEngine(store)
+            calls = {"n": 0}
+
+            def fake_arch(novel_id):
+                n = store.load_novel(novel_id)
+                n["architecture"] = {"core_seed": "seed"}
+                n["volumes"] = [{"index": 1, "title": "一", "conflict": "c"}]
+                n["arcs"] = [
+                    {
+                        "index": 1,
+                        "title": "a",
+                        "type": "main",
+                        "goal": "g",
+                        "status": "active",
+                        "estimated_chapters": 10,
+                    }
+                ]
+                return store.save_novel(n)
+
+            def fake_next(novel_id, **kwargs):
+                calls["n"] += 1
+                n = store.load_novel(novel_id)
+                num = len(n.get("chapters") or []) + 1
+                if calls["n"] == 2:
+                    store.save_novel(n)
+                    raise RuntimeError("book fail")
+                n.setdefault("chapters", []).append(
+                    {
+                        "number": num,
+                        "title": f"第{num}章",
+                        "text": "正文",
+                        "status": "committed",
+                        "outline": {"beats": ["a"]},
+                        "arc_index": 1,
+                    }
+                )
+                store.save_novel(n)
+                return engine.orch._set_run(
+                    novel_id,
+                    status="idle",
+                    step="done",
+                    last_finished=num,
+                    current_chapter=num,
+                )
+
+            engine.orch.generate_architecture = fake_arch  # type: ignore
+            engine.orch.analyze_idea = lambda novel_id: store.load_novel(novel_id)  # type: ignore
+            engine.orch.auto_next_chapter = fake_next  # type: ignore
+
+            with self.assertRaises(RuntimeError):
+                engine.write_book(novel["id"], target_chapters=3, auto_commit=True)
+            saved = store.load_novel(novel["id"])
+            self.assertEqual(saved["run"]["task"], "write_book")
+            self.assertEqual(saved["run"]["status"], "error")
+            self.assertEqual(saved["run"]["done"], 1)
+            self.assertEqual(saved["run"]["goal_chapters"], 3)
+
+            calls["n"] = 10  # avoid fail branch
+
+            def fake_next2(novel_id, **kwargs):
+                n = store.load_novel(novel_id)
+                num = len(n.get("chapters") or []) + 1
+                n.setdefault("chapters", []).append(
+                    {
+                        "number": num,
+                        "title": f"第{num}章",
+                        "text": "正文",
+                        "status": "committed",
+                        "outline": {"beats": ["a"]},
+                        "arc_index": 1,
+                    }
+                )
+                store.save_novel(n)
+                return engine.orch._set_run(
+                    novel_id,
+                    status="idle",
+                    step="done",
+                    last_finished=num,
+                    current_chapter=num,
+                )
+
+            engine.orch.auto_next_chapter = fake_next2  # type: ignore
+            done = engine.write_book(novel["id"], target_chapters=3, resume=True)
+            self.assertEqual(done["run"]["status"], "idle")
+            self.assertEqual(done["run"]["step"], "book_done")
+            self.assertEqual(done["run"]["done"], 3)
+            self.assertEqual(
+                sum(1 for ch in done["chapters"] if ch["status"] == "committed"),
+                3,
+            )
 
 
 if __name__ == "__main__":

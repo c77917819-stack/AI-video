@@ -98,15 +98,169 @@ class Orchestrator:
             self.revise_chapter(novel_id, number, note if i == 0 else "")
         return self.tools.call("get_novel", novel_id=novel_id)
 
+    @staticmethod
+    def _run_message(fields: dict, prev: dict) -> str:
+        step = str(fields.get("step") or prev.get("step") or "")
+        chapter = fields.get("current_chapter", prev.get("current_chapter"))
+        done = fields.get("done", prev.get("done"))
+        goal = fields.get("goal_chapters", prev.get("goal_chapters"))
+        task = str(fields.get("task") or prev.get("task") or "")
+        status = str(fields.get("status") or prev.get("status") or "")
+        labels = {
+            "select": "挑选下一章",
+            "outline": "生成细纲",
+            "draft": "起草正文",
+            "iterate": "审查改写",
+            "commit": "定稿入库",
+            "done": "本章完成",
+            "idea": "分析创意",
+            "architecture": "生成架构",
+            "volume": "规划分卷",
+            "arc": "规划故事弧",
+            "batch_start": "开始连写",
+            "batch_done": "连写完成",
+            "resume": "从断点续写",
+            "book_start": "开始一键写书",
+            "book_resume": "续写全书",
+            "book_done": "全书目标已达成",
+        }
+        if step.startswith("write_"):
+            msg = f"正在写第{step.split('_', 1)[1]}章"
+        elif step.startswith("chapter_"):
+            msg = f"连写第{step.split('_', 1)[1]}章"
+        elif step.startswith("checkpoint_"):
+            msg = f"已完成检查点 {step.split('_', 1)[1]}"
+        else:
+            msg = labels.get(step, step or "待命")
+        if chapter is not None and "第" not in msg:
+            msg = f"{msg} · 第{chapter}章"
+        if done is not None and goal is not None:
+            msg = f"{msg} · 进度 {done}/{goal}"
+        if task == "write_book" and status == "running" and "全书" not in msg:
+            msg = f"全书任务 · {msg}"
+        if status == "error":
+            err = fields.get("error") or prev.get("error") or "出错"
+            msg = f"失败：{err}"
+        return msg
+
+    def _push_event(self, run: dict, text: str, *, chapter: int | None = None, step: str = "") -> None:
+        from datetime import datetime, timezone
+
+        from app import runlog
+
+        events = list(run.get("events") or [])
+        events.append(
+            {
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "text": text,
+                "chapter": chapter,
+                "step": step,
+            }
+        )
+        run["events"] = events[-80:]
+        runlog.log(text, kind="step", step=step or "", chapter=chapter)
+
+    def _live_from_chapter(self, chapter: dict | None, *, phase: str, detail: str = "") -> dict:
+        chapter = chapter or {}
+        outline = chapter.get("outline") or {}
+        text = chapter.get("text") or chapter.get("draft") or ""
+        return {
+            "phase": phase,
+            "detail": detail,
+            "number": chapter.get("number"),
+            "title": chapter.get("title") or "",
+            "status": chapter.get("status") or "",
+            "beats": (outline.get("beats") or [])[:4],
+            "why_new": outline.get("why_new") or "",
+            "summary": chapter.get("summary") or "",
+            "plan_next": chapter.get("plan_next") or "",
+            "text_preview": text[:1600],
+            "text_chars": len(text),
+            "review_pass": (chapter.get("review") or {}).get("pass")
+            if isinstance(chapter.get("review"), dict)
+            else None,
+        }
+
     def _set_run(self, novel_id: str, **fields) -> dict:
         from datetime import datetime, timezone
 
         novel = self.tools.call("get_novel", novel_id=novel_id)
         run = dict(novel.get("run") or {})
+        event_text = fields.pop("event", None)
+        if "message" not in fields:
+            fields["message"] = self._run_message(fields, run)
         run.update(fields)
+        if event_text:
+            self._push_event(
+                run,
+                str(event_text),
+                chapter=fields.get("current_chapter", run.get("current_chapter")),
+                step=str(fields.get("step") or run.get("step") or ""),
+            )
+        elif fields.get("message") and fields.get("message") != run.get("message"):
+            self._push_event(
+                run,
+                str(fields["message"]),
+                chapter=fields.get("current_chapter", run.get("current_chapter")),
+                step=str(fields.get("step") or run.get("step") or ""),
+            )
         run["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         novel["run"] = run
         return self.tools.call("save_novel", novel=novel)
+
+    def _sync_live(
+        self,
+        novel_id: str,
+        *,
+        phase: str,
+        detail: str = "",
+        number: int | None = None,
+        clear_chapter: bool = False,
+        **extra,
+    ) -> dict:
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        # Strip keys we set explicitly so callers cannot double-pass them.
+        for key in ("current_chapter", "step", "live", "outputs", "event", "message"):
+            extra.pop(key, None)
+        if clear_chapter:
+            current_chapter = None
+        elif number is not None:
+            current_chapter = number
+        else:
+            current_chapter = (novel.get("run") or {}).get("current_chapter")
+
+        chapter = None
+        if current_chapter is not None:
+            chapter = next(
+                (ch for ch in novel.get("chapters") or [] if ch.get("number") == current_chapter),
+                None,
+            )
+        live = self._live_from_chapter(chapter, phase=phase, detail=detail)
+        outputs = list((novel.get("run") or {}).get("outputs") or [])
+        if phase == "committed" and chapter:
+            entry = {
+                "number": chapter.get("number"),
+                "title": chapter.get("title") or "",
+                "summary": chapter.get("summary") or "",
+                "preview": (chapter.get("text") or "")[:500],
+                "chars": len(chapter.get("text") or ""),
+            }
+            outputs = [o for o in outputs if o.get("number") != entry["number"]]
+            outputs.append(entry)
+            outputs = outputs[-12:]
+        return self._set_run(
+            novel_id,
+            current_chapter=current_chapter,
+            step=phase,
+            live=live,
+            outputs=outputs,
+            event=detail or live.get("detail") or phase,
+            message=detail
+            or self._run_message(
+                {"step": phase, "current_chapter": current_chapter}, novel.get("run") or {}
+            ),
+            **extra,
+        )
 
     def auto_next_chapter(
         self,
@@ -115,7 +269,10 @@ class Orchestrator:
         note: str = "",
         auto_commit: bool = False,
         outline_count: int = 1,
+        settle: bool = True,
     ) -> dict:
+        from app.jobctl import CONTROL, SkipChapter, StopJob
+
         novel = self.tools.call("get_novel", novel_id=novel_id)
         if not novel.get("architecture"):
             raise RuntimeError("先生成架构。")
@@ -135,49 +292,252 @@ class Orchestrator:
         )
 
         try:
-            pending = [
-                ch
-                for ch in novel["chapters"]
-                if ch.get("status") != "committed" and ch.get("outline")
-            ]
+            CONTROL.checkpoint(novel_id)
+            # One chapter at a time: drop unused future outlines so planning sees latest commits.
+            def _pending(chapters):
+                rows = [
+                    ch
+                    for ch in chapters
+                    if ch.get("status") != "committed"
+                    and ((ch.get("outline") or {}).get("beats") or ch.get("title"))
+                ]
+                rows.sort(key=lambda ch: ch["number"])
+                return rows
+
+            novel = self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=True)
+            pending = _pending(novel["chapters"])
             if pending:
                 target = pending[0]
                 next_number = target["number"]
+                self._sync_live(
+                    novel_id,
+                    phase="select",
+                    detail=f"选用已有细纲：第{next_number}章《{target.get('title') or ''}》",
+                    number=next_number,
+                    status="running",
+                )
             else:
-                self._set_run(novel_id, step="outline", current_chapter=None)
-                self.generate_outlines(novel_id, max(1, outline_count))
+                self._sync_live(
+                    novel_id,
+                    phase="outline",
+                    detail="正在根据前文摘要生成下一章细纲…",
+                    clear_chapter=True,
+                    status="running",
+                )
+                # Always plan exactly the next chapter after the latest committed state.
+                self.generate_outlines(novel_id, 1)
                 novel = self.tools.call("get_novel", novel_id=novel_id)
-                pending = [
-                    ch
-                    for ch in novel["chapters"]
-                    if ch.get("status") != "committed" and ch.get("outline")
-                ]
+                pending = _pending(novel["chapters"])
                 if not pending:
                     raise RuntimeError("细纲生成失败。")
                 target = pending[0]
                 next_number = target["number"]
+                self._sync_live(
+                    novel_id,
+                    phase="outline_done",
+                    detail=f"细纲已出：第{next_number}章《{target.get('title') or ''}》",
+                    number=next_number,
+                    status="running",
+                )
 
-            self._set_run(novel_id, current_chapter=next_number, step="draft")
+            CONTROL.checkpoint(novel_id)
+            # Quality gate on selected outline vs recent digests
+            from app.prompts import recent_digests
+            from app.quality import outline_repetition_report
+            from app import runlog as _runlog
+
+            report = outline_repetition_report(target, recent_digests(novel, 8))
+            if report.get("repeat"):
+                _runlog.log(f"硬闸：已有细纲撞车，丢弃并重规划。{report.get('reason')}", kind="review")
+                self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=False)
+                self.generate_outlines(novel_id, 1)
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                pending = _pending(novel["chapters"])
+                if not pending:
+                    raise RuntimeError("细纲重规划失败。")
+                target = pending[0]
+                next_number = target["number"]
+
+            self._sync_live(
+                novel_id,
+                phase="draft",
+                detail=f"正在起草第{next_number}章正文（参考前文，防重复）…",
+                number=next_number,
+                status="running",
+            )
+            CONTROL.checkpoint(novel_id)
             if not (target.get("text") or target.get("draft")):
                 self.draft_chapter(novel_id, next_number)
+            drafted = self.tools.call("get_novel", novel_id=novel_id)
+            drafted_ch = next(
+                (ch for ch in drafted.get("chapters") or [] if ch.get("number") == next_number),
+                {},
+            )
+            from app import runlog
 
-            self._set_run(novel_id, step="iterate")
+            runlog.log_block(
+                f"【草稿】第{next_number}章《{drafted_ch.get('title') or ''}》",
+                drafted_ch.get("text") or drafted_ch.get("draft") or "",
+                kind="output",
+                step="draft_done",
+                chapter=next_number,
+                limit=80,
+            )
+            beats = (drafted_ch.get("outline") or {}).get("beats") or []
+            if beats:
+                runlog.log_block(
+                    f"【细纲】第{next_number}章",
+                    "\n".join(f"- {b}" for b in beats),
+                    kind="plan",
+                    step="outline",
+                    chapter=next_number,
+                    limit=20,
+                )
+            self._sync_live(
+                novel_id,
+                phase="draft_done",
+                detail=f"第{next_number}章草稿已写入，进入审校",
+                number=next_number,
+                status="running",
+            )
+
+            CONTROL.checkpoint(novel_id)
+            self._sync_live(
+                novel_id,
+                phase="iterate",
+                detail=f"正在审校/改写第{next_number}章…",
+                number=next_number,
+                status="running",
+            )
             self.iterate_chapter(novel_id, next_number, note=note, rounds=2)
+            revised = self.tools.call("get_novel", novel_id=novel_id)
+            revised_ch = next(
+                (ch for ch in revised.get("chapters") or [] if ch.get("number") == next_number),
+                {},
+            )
+            review = revised_ch.get("review") if isinstance(revised_ch.get("review"), dict) else {}
+            if review:
+                runlog.log(
+                    f"【审校】pass={review.get('pass')} issues={len(review.get('issues') or [])}",
+                    kind="review",
+                    step="iterate",
+                    chapter=next_number,
+                )
+                for issue in (review.get("issues") or [])[:8]:
+                    runlog.log(
+                        f"│ {issue.get('type')}: {issue.get('detail') or ''} → {issue.get('suggestion') or ''}",
+                        kind="review",
+                        step="iterate",
+                        chapter=next_number,
+                    )
+            runlog.log_block(
+                f"【改写后】第{next_number}章《{revised_ch.get('title') or ''}》",
+                revised_ch.get("text") or revised_ch.get("draft") or "",
+                kind="output",
+                step="iterate_done",
+                chapter=next_number,
+                limit=80,
+            )
+            self._sync_live(
+                novel_id,
+                phase="iterate_done",
+                detail=f"第{next_number}章审校改写完成",
+                number=next_number,
+                status="running",
+            )
 
             if auto_commit:
-                self._set_run(novel_id, step="commit")
+                CONTROL.checkpoint(novel_id)
+                self._sync_live(
+                    novel_id,
+                    phase="commit",
+                    detail=f"正在定稿第{next_number}章并更新记忆交接…",
+                    number=next_number,
+                    status="running",
+                )
                 self.commit_chapter(novel_id, next_number)
+                # After commit, clear any leftover ahead outlines for next loop.
+                self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=False)
+                committed_novel = self.tools.call("get_novel", novel_id=novel_id)
+                committed_ch = next(
+                    (
+                        ch
+                        for ch in committed_novel.get("chapters") or []
+                        if ch.get("number") == next_number
+                    ),
+                    {},
+                )
+                runlog.log(
+                    f"【定稿】第{next_number}章《{committed_ch.get('title') or ''}》摘要：{committed_ch.get('summary') or ''}",
+                    kind="commit",
+                    step="committed",
+                    chapter=next_number,
+                )
+                handoff = committed_ch.get("handoff") if isinstance(committed_ch.get("handoff"), dict) else {}
+                if handoff:
+                    runlog.log(
+                        f"│ 下一章必须：{handoff.get('next_must_do') or ''}",
+                        kind="commit",
+                        step="committed",
+                        chapter=next_number,
+                    )
+                    runlog.log(
+                        f"│ 未决：{handoff.get('open_question') or ''}",
+                        kind="commit",
+                        step="committed",
+                        chapter=next_number,
+                    )
+                self._sync_live(
+                    novel_id,
+                    phase="committed",
+                    detail=f"第{next_number}章已定稿",
+                    number=next_number,
+                    status="running",
+                )
 
-            novel = self._set_run(
+            # When nested under auto_run/write_book, keep status=running so the
+            # progress poller does not think the whole job finished mid-batch.
+            final_status = "idle" if settle else "running"
+            self._sync_live(
+                novel_id,
+                phase="done",
+                detail=f"第{next_number}章流程结束",
+                number=next_number,
+                status=final_status,
+                last_finished=next_number,
+                event=f"本章完成：第{next_number}章",
+            )
+            return self.tools.call("get_novel", novel_id=novel_id)
+        except SkipChapter as exc:
+            from app import runlog
+
+            runlog.log(f"⏭ 跳过当前章：{exc}", kind="system")
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            # drop unfinished non-committed chapter so next loop replans
+            self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=False)
+            final_status = "idle" if settle else "running"
+            return self._set_run(
+                novel_id,
+                status=final_status,
+                step="skipped",
+                error="",
+                message=f"已跳过一章：{exc}",
+                event=f"已跳过一章：{exc}",
+            )
+        except StopJob as exc:
+            from app import runlog
+
+            runlog.log(f"■ 用户停止：{exc}", kind="system")
+            return self._set_run(
                 novel_id,
                 status="idle",
-                step="done",
-                current_chapter=next_number,
-                last_finished=next_number,
+                step="stopped",
+                error="",
+                message=str(exc),
+                event=str(exc),
             )
-            return novel
         except Exception as exc:
-            self._set_run(novel_id, status="error", error=str(exc))
+            self._set_run(novel_id, status="error", error=str(exc), event=f"失败：{exc}")
             raise
 
     def auto_run(
@@ -221,9 +581,19 @@ class Orchestrator:
             base_done = 0
 
         count = max(1, min(int(count), 10))
+        from app.jobctl import CONTROL, StopJob
+        from app import runlog
+
+        CONTROL.reset(novel_id)
+        try:
+            self.store.snapshot_novel(novel_id, label="before-autorun")
+            runlog.log("已创建写前快照 before-autorun", kind="system")
+        except Exception as exc:
+            runlog.log(f"快照失败（继续写）：{exc}", kind="error")
         self._set_run(
             novel_id,
             status="running",
+            task="auto_run",
             goal_chapters=goal_chapters,
             done=base_done,
             note=note,
@@ -231,42 +601,71 @@ class Orchestrator:
             error="",
             finished_chapters=list(finished),
             step="resume" if resume else "batch_start",
+            message=f"连写启动 · {base_done}/{goal_chapters}",
+            event=f"连写启动 · 目标 {goal_chapters} 章",
+            events=[],
+            live={"phase": "batch_start", "detail": f"连写启动 · {base_done}/{goal_chapters}"},
+            outputs=[],
         )
         try:
+            wrote = 0
             for i in range(count):
+                CONTROL.checkpoint(novel_id)
                 self._set_run(
                     novel_id,
                     status="running",
-                    done=base_done + i,
+                    done=base_done + wrote,
                     goal_chapters=goal_chapters,
-                    step=f"chapter_{base_done + i + 1}",
+                    step=f"chapter_{base_done + wrote + 1}",
                     finished_chapters=finished,
                 )
                 novel = self.auto_next_chapter(
                     novel_id,
                     note=note,
                     auto_commit=auto_commit,
-                    outline_count=outline_count,
+                    outline_count=1,
+                    settle=False,
                 )
+                step = (novel.get("run") or {}).get("step")
+                if step == "stopped":
+                    break
+                if step == "skipped":
+                    continue
                 last = (novel.get("run") or {}).get("last_finished")
-                if last is not None:
+                if last is not None and last not in finished:
                     finished.append(last)
+                    wrote += 1
                 self._set_run(
                     novel_id,
                     status="running",
-                    done=base_done + i + 1,
+                    task="auto_run",
+                    done=base_done + wrote,
                     goal_chapters=goal_chapters,
                     finished_chapters=list(finished),
-                    step=f"checkpoint_{base_done + i + 1}",
+                    step=f"checkpoint_{base_done + wrote}",
+                    event=f"检查点 {base_done + wrote}/{goal_chapters}",
                 )
             return self._set_run(
                 novel_id,
                 status="idle",
                 step="batch_done",
-                done=base_done + count,
+                done=base_done + wrote,
                 goal_chapters=goal_chapters,
                 finished_chapters=finished,
                 error="",
+                message=f"连写结束 · {base_done + wrote}/{goal_chapters}",
+            )
+        except StopJob as exc:
+            return self._set_run(
+                novel_id,
+                status="idle",
+                step="stopped",
+                done=base_done + len(finished),
+                goal_chapters=goal_chapters,
+                finished_chapters=finished,
+                error="",
+                message=str(exc),
+                event=str(exc),
             )
         except Exception as exc:
             self._set_run(
@@ -276,5 +675,396 @@ class Orchestrator:
                 done=len(finished),
                 goal_chapters=goal_chapters,
                 finished_chapters=finished,
+            )
+            raise
+
+    def _active_arc(self, novel: dict) -> dict | None:
+        arcs = novel.get("arcs") or []
+        return next((a for a in reversed(arcs) if a.get("status") == "active"), arcs[-1] if arcs else None)
+
+    def _ensure_book_plan(self, novel_id: str) -> dict:
+        """Make sure architecture → volume → arc exist, and roll arc/volume when due."""
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        if not novel.get("idea"):
+            try:
+                self._set_run(novel_id, step="idea")
+                self.analyze_idea(novel_id)
+            except Exception:
+                pass
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+
+        if not novel.get("architecture"):
+            self._set_run(novel_id, step="architecture")
+            self.generate_architecture(novel_id)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+
+        if not novel.get("volumes"):
+            self._set_run(novel_id, step="volume")
+            self.generate_volume(novel_id)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+
+        if not novel.get("arcs"):
+            self._set_run(novel_id, step="arc")
+            self.generate_arc(novel_id)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+
+        active = self._active_arc(novel)
+        if active:
+            est = max(3, int(active.get("estimated_chapters") or 5))
+            arc_done = sum(
+                1
+                for ch in novel.get("chapters") or []
+                if ch.get("arc_index") == active.get("index") and ch.get("status") == "committed"
+            )
+            if arc_done >= est:
+                done_arcs = sum(1 for a in novel.get("arcs") or [] if a.get("status") == "done")
+                # roughly a new volume every three finished arcs
+                if done_arcs > 0 and done_arcs % 3 == 0:
+                    self._set_run(novel_id, step="volume")
+                    try:
+                        self.generate_volume(novel_id)
+                    except Exception:
+                        pass
+                self._set_run(novel_id, step="arc")
+                self.generate_arc(novel_id)
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+        return novel
+
+    def write_book(
+        self,
+        novel_id: str,
+        *,
+        target_chapters: int = 20,
+        note: str = "",
+        auto_commit: bool = True,
+        outline_count: int = 3,
+        resume: bool = False,
+    ) -> dict:
+        """One-click: plan as needed, then write/commit until target chapter count."""
+        target_chapters = max(1, min(int(target_chapters), 5000))
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        run = novel.get("run") or {}
+        finished: list = list(run.get("finished_chapters") or []) if resume else []
+
+        committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
+        if resume and (run.get("task") or "") == "write_book":
+            stored_goal = int(run.get("goal_chapters") or 0)
+            # Ignore stale goals already reached (e.g. leftover goal=1 after 15 commits).
+            if stored_goal > committed:
+                target_chapters = max(target_chapters, stored_goal)
+            note = note if note.strip() else (run.get("note") or "")
+            if "auto_commit" in run:
+                auto_commit = bool(run.get("auto_commit"))
+        # Hard floor: never start a "write book" whose target is already finished.
+        if target_chapters <= committed:
+            target_chapters = committed + 1
+
+        if committed >= target_chapters:
+            msg = (
+                f"已达目标：定稿{committed}章 ≥ 目标{target_chapters}章。"
+                f"请把「全书目标」调到大于{committed}后再点一键写书。"
+            )
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="write_book",
+                step="book_done",
+                done=committed,
+                goal_chapters=target_chapters,
+                finished_chapters=finished,
+                error="",
+                message=msg,
+                event=msg,
+                live={"phase": "book_done", "detail": msg},
+            )
+
+        from app.jobctl import CONTROL, StopJob
+        from app import runlog
+
+        CONTROL.reset(novel_id)
+        try:
+            self.store.snapshot_novel(novel_id, label="before-writebook")
+            runlog.log("已创建写前快照 before-writebook", kind="system")
+        except Exception as exc:
+            runlog.log(f"快照失败（继续写）：{exc}", kind="error")
+
+        self._set_run(
+            novel_id,
+            status="running",
+            task="write_book",
+            goal_chapters=target_chapters,
+            done=committed,
+            note=note,
+            auto_commit=auto_commit,
+            finished_chapters=list(finished),
+            step="book_start" if not resume else "book_resume",
+            error="",
+            message=f"全书任务启动 · 已有{committed}章，目标{target_chapters}章",
+            event=f"全书任务启动 · 已有{committed}章，目标{target_chapters}章",
+            events=[],  # clear stale failure logs from previous interrupted runs
+            live={
+                "phase": "book_start",
+                "detail": f"已有{committed}章，目标{target_chapters}章，开始写下一章",
+            },
+            outputs=[],
+        )
+
+        try:
+            while True:
+                CONTROL.checkpoint(novel_id)
+                novel = self._ensure_book_plan(novel_id)
+                committed = sum(
+                    1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+                )
+                if committed >= target_chapters:
+                    break
+
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="write_book",
+                    done=committed,
+                    goal_chapters=target_chapters,
+                    step=f"write_{committed + 1}",
+                    finished_chapters=finished,
+                )
+                novel = self.auto_next_chapter(
+                    novel_id,
+                    note=note,
+                    auto_commit=auto_commit,
+                    # Sequential control: each chapter is outlined only after prior commit.
+                    outline_count=1,
+                    settle=False,
+                )
+                step = (novel.get("run") or {}).get("step")
+                if step == "stopped":
+                    break
+                if step == "skipped":
+                    continue
+                last = (novel.get("run") or {}).get("last_finished")
+                if last is not None and last not in finished:
+                    finished.append(last)
+
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                committed = sum(
+                    1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+                )
+                # if not auto-committing, count drafted chapters toward progress too
+                if not auto_commit:
+                    progressed = sum(
+                        1
+                        for ch in novel.get("chapters") or []
+                        if ch.get("text") or ch.get("draft")
+                    )
+                    done_val = progressed
+                else:
+                    done_val = committed
+
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="write_book",
+                    done=done_val,
+                    goal_chapters=target_chapters,
+                    finished_chapters=list(finished),
+                    step=f"checkpoint_{done_val}",
+                    last_finished=last,
+                )
+
+                if not auto_commit:
+                    if done_val >= target_chapters:
+                        break
+                elif committed >= target_chapters:
+                    break
+
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            committed = sum(
+                1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+            )
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="write_book",
+                step="book_done",
+                done=committed if auto_commit else max(
+                    committed,
+                    sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft")),
+                ),
+                goal_chapters=target_chapters,
+                finished_chapters=finished,
+                error="",
+            )
+        except StopJob as exc:
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            committed = sum(
+                1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+            )
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="write_book",
+                step="stopped",
+                done=committed,
+                goal_chapters=target_chapters,
+                finished_chapters=finished,
+                error="",
+                message=str(exc),
+                event=str(exc),
+            )
+        except Exception as exc:
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            committed = sum(
+                1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+            )
+            self._set_run(
+                novel_id,
+                status="error",
+                task="write_book",
+                error=str(exc),
+                done=committed,
+                goal_chapters=target_chapters,
+                finished_chapters=finished,
+            )
+            raise
+
+    def rewrite_range(
+        self,
+        novel_id: str,
+        *,
+        start: int,
+        end: int,
+        note: str = "",
+        auto_commit: bool = True,
+    ) -> dict:
+        """Unlock chapters [start, end] and rewrite them sequentially."""
+        from app.jobctl import CONTROL
+        from app import runlog
+
+        start = int(start)
+        end = int(end)
+        if end < start:
+            start, end = end, start
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        CONTROL.reset(novel_id)
+        try:
+            self.store.snapshot_novel(novel_id, label=f"before-rewrite-{start}-{end}")
+            runlog.log(f"重写前快照 before-rewrite-{start}-{end}", kind="system")
+        except Exception as exc:
+            runlog.log(f"快照失败（继续）：{exc}", kind="error")
+
+        kept: list[dict] = []
+        for ch in novel.get("chapters") or []:
+            num = int(ch.get("number") or 0)
+            if start <= num <= end:
+                kept.append(
+                    {
+                        "number": num,
+                        "title": "",
+                        "outline": {},
+                        "draft": "",
+                        "text": "",
+                        "summary": "",
+                        "plan_next": "",
+                        "review": None,
+                        "handoff": {},
+                        "status": "planned",
+                        "arc_index": ch.get("arc_index"),
+                    }
+                )
+            else:
+                kept.append(ch)
+        # ensure placeholder chapters exist for every number in range
+        have = {int(ch.get("number") or 0) for ch in kept}
+        for num in range(start, end + 1):
+            if num not in have:
+                kept.append(
+                    {
+                        "number": num,
+                        "title": "",
+                        "outline": {},
+                        "draft": "",
+                        "text": "",
+                        "summary": "",
+                        "plan_next": "",
+                        "review": None,
+                        "handoff": {},
+                        "status": "planned",
+                    }
+                )
+        kept.sort(key=lambda c: c["number"])
+        novel["chapters"] = kept
+        novel["memory"]["long_term"] = [
+            item
+            for item in (novel.get("memory") or {}).get("long_term") or []
+            if not (start <= int(item.get("chapter") or 0) <= end)
+        ]
+        self.tools.call("save_novel", novel=novel)
+        runlog.log(f"已清空第{start}-{end}章，开始重写", kind="system")
+
+        CONTROL.reset(novel_id)
+        note = note or f"重写第{start}-{end}章，避免与近作重复磨章"
+        self._set_run(
+            novel_id,
+            status="running",
+            task="rewrite_range",
+            goal_chapters=end,
+            done=start - 1,
+            note=note,
+            auto_commit=auto_commit,
+            step="rewrite_start",
+            error="",
+            message=f"重写第{start}-{end}章",
+            event=f"重写第{start}-{end}章",
+            events=[],
+            live={"phase": "rewrite_start", "detail": f"重写第{start}-{end}章"},
+            outputs=[],
+        )
+        try:
+            while True:
+                CONTROL.checkpoint(novel_id)
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                target = next((ch for ch in novel.get("chapters") or [] if ch.get("number") == end), None)
+                if target and target.get("status") == "committed":
+                    break
+                # if earlier chapter in range still empty, write next pending in range
+                pending = [
+                    ch
+                    for ch in novel.get("chapters") or []
+                    if start <= int(ch.get("number") or 0) <= end and ch.get("status") != "committed"
+                ]
+                if not pending:
+                    break
+                novel = self.auto_next_chapter(
+                    novel_id,
+                    note=note,
+                    auto_commit=auto_commit,
+                    outline_count=1,
+                    settle=False,
+                )
+                if (novel.get("run") or {}).get("step") == "stopped":
+                    break
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            committed = sum(
+                1
+                for ch in novel.get("chapters") or []
+                if start <= int(ch.get("number") or 0) <= end and ch.get("status") == "committed"
+            )
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="rewrite_range",
+                step="rewrite_done",
+                done=committed,
+                goal_chapters=end - start + 1,
+                error="",
+                message=f"重写完成：第{start}-{end}章中已定稿 {committed} 章",
+            )
+        except Exception as exc:
+            self._set_run(
+                novel_id,
+                status="error",
+                task="rewrite_range",
+                error=str(exc),
+                event=f"失败：{exc}",
             )
             raise

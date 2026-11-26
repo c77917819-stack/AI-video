@@ -4,13 +4,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>小说写作面板</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/app.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <h1>小说写作面板</h1>
-      <span class="tag" id="view-tag">对话开书</span>
+      <div class="brand-mark" aria-hidden="true"></div>
+      <div>
+        <h1>小说写作面板</h1>
+        <span class="tag" id="view-tag">对话开书</span>
+      </div>
     </div>
     <div class="top-actions">
       <span class="model-chip" id="model-chip">模型未连接</span>
@@ -21,20 +27,17 @@
 
   <div id="app">
     <div id="home">
-      <aside class="rail">
-        <div class="panel-title">已有书</div>
-        <div id="book-grid" class="stack"></div>
-        <div class="row" style="margin-top:12px">
-          <button id="new-chat" class="ghost">新开对话</button>
-        </div>
-      </aside>
       <section class="chat-panel">
         <div class="chat-header">
           <div>
-            <div class="panel-title">先对话</div>
-            <p class="muted">把题材、人物、冲突聊清楚，再根据对话创建书。</p>
+            <p class="eyebrow">从想法到一本书</p>
+            <h2 class="hero-line">先对话，再开书</h2>
+            <p class="lede">把题材、人物、冲突聊清楚。聊稳了，再根据对话创建书。</p>
           </div>
-          <button id="create-from-chat" class="primary">根据对话创建书</button>
+          <div class="chat-header-actions">
+            <button id="new-chat" class="ghost">新开对话</button>
+            <button id="create-from-chat" class="primary">根据对话创建书</button>
+          </div>
         </div>
         <div id="chat-log" class="chat-log"></div>
         <div class="chat-input">
@@ -42,54 +45,115 @@
           <button id="chat-send">发送</button>
         </div>
       </section>
+
+      <aside class="rail">
+        <div class="panel-title">书架</div>
+        <div id="book-grid" class="stack"></div>
+      </aside>
     </div>
 
     <div id="desk">
       <aside id="nav">
-        <div class="row">
-          <button id="back" class="ghost">← 对话</button>
+        <button id="back" class="ghost back-btn">← 回对话</button>
+        <div class="book-head">
+          <div class="panel-title">当前书</div>
+          <strong id="book-title">未命名</strong>
+          <p class="muted" id="book-meta"></p>
         </div>
-        <div class="panel-title" style="margin-top:12px">当前书</div>
-        <strong id="book-title">未命名</strong>
-        <p class="muted" id="book-meta"></p>
         <div class="panel-title">章节</div>
-        <div id="chapter-list" class="stack"></div>
+        <div id="chapter-list" class="stack chapter-stack"></div>
       </aside>
 
       <section class="workspace">
-        <div class="tabs">
-          <button class="on" data-tab="status">书况</button>
-          <button data-tab="idea">创意</button>
-          <button data-tab="arch">设定</button>
-          <button data-tab="plan">大纲</button>
-          <button data-tab="text">写作</button>
-          <button data-tab="memory">记忆</button>
+        <div class="workspace-chrome">
+          <div class="tabs">
+            <button class="on" data-tab="status">书况</button>
+            <button data-tab="idea">创意</button>
+            <button data-tab="arch">设定</button>
+            <button data-tab="plan">大纲</button>
+            <button data-tab="text">写作</button>
+            <button data-tab="memory">记忆</button>
+          </div>
+          <div class="toolbar" id="toolbar"></div>
+          <div id="task-progress" class="task-progress" hidden>
+            <div class="task-progress-head">
+              <strong id="task-progress-title">任务进度</strong>
+              <span id="task-progress-pct">0%</span>
+            </div>
+            <div class="task-progress-bar" aria-hidden="true">
+              <i id="task-progress-fill"></i>
+            </div>
+            <div id="task-progress-meta" class="task-progress-meta">待命</div>
+            <div class="task-controls" id="task-controls">
+              <button type="button" class="ghost" data-job="pause">暂停</button>
+              <button type="button" class="ghost" data-job="resume">继续</button>
+              <button type="button" class="ghost" data-job="skip">跳过当前章</button>
+              <button type="button" class="ghost" data-job="stop">停止</button>
+            </div>
+            <div id="task-progress-phases" class="phase-row"></div>
+            <div id="task-progress-extra" class="task-progress-extra"></div>
+            <div class="live-text-h">任务输出流（自动刷新）</div>
+            <pre id="task-stream" class="task-stream" aria-live="polite"></pre>
+          </div>
         </div>
-        <div class="toolbar" id="toolbar"></div>
-        <div id="panel"></div>
+        <div id="panel" class="panel-scroll"></div>
       </section>
 
       <aside id="context">
-        <div class="panel-title">摘要</div>
-        <div id="context-panel" class="stack"></div>
-        <div class="panel-title" style="margin-top:16px">写作说明</div>
-        <label>改写说明</label>
-        <textarea id="note" placeholder="例如：反转再藏深一点"></textarea>
-        <label class="row">
-          <input id="auto-commit" type="checkbox" style="width:auto" />
-          自动下一章时定稿
-        </label>
-        <label>续细纲章数</label>
-        <input id="outline-count" type="number" value="3" min="1" max="10" />
-        <label>连写章数</label>
-        <input id="auto-count" type="number" value="3" min="1" max="10" />
+        <div class="context-block" id="task-progress-side">
+          <div class="panel-title">任务进度</div>
+          <div id="task-progress-side-body" class="task-progress-side-body muted">当前没有进行中的写作任务。</div>
+        </div>
+        <div class="context-block controls write-prefs-block">
+          <div class="panel-title">写作控制</div>
+          <div class="write-prefs" id="write-prefs">
+            <div class="pref-item">
+              <label for="outline-count">续细纲</label>
+              <input id="outline-count" type="number" value="1" min="1" max="10" title="连写/一键写书会强制每章现编1章细纲" />
+            </div>
+            <div class="pref-item">
+              <label for="auto-count">连写章数</label>
+              <input id="auto-count" type="number" value="3" min="1" max="10" />
+            </div>
+            <div class="pref-item">
+              <label for="book-chapters">全书目标</label>
+              <input id="book-chapters" type="number" value="20" min="1" max="5000" />
+            </div>
+            <label class="check-row pref-check">
+              <input id="auto-commit" type="checkbox" />
+              <span>自动定稿</span>
+            </label>
+            <button id="save-write-prefs" type="button">保存参数</button>
+          </div>
+          <div class="rewrite-box">
+            <div class="panel-title" style="margin-top:10px">批量重写</div>
+            <div class="rewrite-row">
+              <label>从第</label>
+              <input id="rewrite-from" type="number" min="1" max="5000" value="8" />
+              <label>到第</label>
+              <input id="rewrite-to" type="number" min="1" max="5000" value="15" />
+              <label>章</label>
+            </div>
+            <button id="rewrite-range" type="button" class="ghost">解锁并重写该范围</button>
+            <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+              <button id="snapshot-now" type="button" class="ghost">手动快照</button>
+              <button id="export-zip" type="button" class="ghost">导出 ZIP</button>
+            </div>
+          </div>
+          <label for="note">改写说明</label>
+          <textarea id="note" placeholder="例如：反转再藏深一点"></textarea>
+        </div>
+        <div class="context-block">
+          <div class="panel-title">现场摘要</div>
+          <div id="context-panel" class="stack"></div>
+        </div>
       </aside>
     </div>
   </div>
 
   <div class="drawer" id="settings-drawer">
     <div class="drawer-panel">
-      <div class="row" style="justify-content:space-between">
+      <div class="row between">
         <strong>模型设置</strong>
         <button id="close-settings" class="ghost">关闭</button>
       </div>
@@ -98,8 +162,8 @@
       <label>密钥</label>
       <input id="api-key" value="ollama" />
       <label>写作模型</label>
-      <input id="model" placeholder="deepseek-chat" />
-      <label>审校/定稿模型（可空，空则同写作模型）</label>
+      <input id="model" placeholder="deepseek-chat / novel-qwen" />
+      <label>审校/定稿模型（可空）</label>
       <input id="review-model" placeholder="可另选更稳的模型" />
       <label>温度 / tokens</label>
       <div class="row">
@@ -111,8 +175,8 @@
         <button id="list-models" class="ghost">获取模型</button>
       </div>
       <select id="model-list"></select>
-      <div class="panel-title" style="margin-top:16px">已接线系统</div>
-      <pre id="system-catalog" class="muted" style="max-height:240px;overflow:auto">加载中…</pre>
+      <div class="panel-title spaced">已接线系统</div>
+      <pre id="system-catalog" class="catalog muted">加载中…</pre>
     </div>
   </div>
 

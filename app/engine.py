@@ -64,6 +64,12 @@ class NovelEngine:
     def auto_run(self, novel_id: str, **kwargs) -> dict:
         return self.orch.auto_run(novel_id, **kwargs)
 
+    def write_book(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.write_book(novel_id, **kwargs)
+
+    def rewrite_range(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.rewrite_range(novel_id, **kwargs)
+
     def chapter_bundle(self, novel_id: str, number: int) -> dict:
         return self.orch.tools.call("get_chapter_bundle", novel_id=novel_id, number=number)
 

@@ -177,17 +177,82 @@ def arc_user(novel: dict) -> str:
 }}"""
 
 
+def chapter_digest(chapter: dict) -> dict:
+    outline = chapter.get("outline") or {}
+    beats = outline.get("beats") or []
+    handoff = chapter.get("handoff") if isinstance(chapter.get("handoff"), dict) else {}
+    return {
+        "number": chapter.get("number"),
+        "title": chapter.get("title") or "",
+        "summary": chapter.get("summary") or "",
+        "beats": beats[:3],
+        "plan_next": chapter.get("plan_next") or "",
+        "next_must_do": handoff.get("next_must_do") or "",
+        "open_question": handoff.get("open_question") or "",
+        "location_hint": _location_hint(chapter),
+    }
+
+
+def _location_hint(chapter: dict) -> str:
+    bits = [
+        chapter.get("title") or "",
+        chapter.get("summary") or "",
+        " ".join((chapter.get("outline") or {}).get("beats") or [])[:120],
+    ]
+    text = " ".join(bits)
+    keys = [
+        "矿场",
+        "黑市",
+        "酒馆",
+        "夜探",
+        "追踪",
+        "密谈",
+        "废墟",
+        "宗门",
+        "城主府",
+        "客栈",
+        "山道",
+        "密林",
+        "地牢",
+        "拍卖",
+        "战场",
+    ]
+    found = [k for k in keys if k in text]
+    return "、".join(found[:4])
+
+
+def recent_digests(novel: dict, limit: int = 8) -> list[dict]:
+    chapters = [ch for ch in novel.get("chapters") or [] if ch.get("status") == "committed"]
+    if not chapters:
+        chapters = novel.get("chapters") or []
+    return [chapter_digest(ch) for ch in chapters[-limit:]]
+
+
+def long_term_digest(novel: dict, limit: int = 20) -> list[dict]:
+    items = novel.get("memory", {}).get("long_term") or []
+    return items[-limit:]
+
+
 def outlines_user(novel: dict, count: int) -> str:
     meta = novel["meta"]
     start = (novel["chapters"][-1]["number"] + 1) if novel["chapters"] else 1
     volume = novel["volumes"][-1] if novel["volumes"] else {}
     arc = novel["arcs"][-1] if novel.get("arcs") else {}
-    recent = [
-        {"number": ch["number"], "title": ch.get("title"), "outline": ch.get("outline")}
-        for ch in novel["chapters"][-3:]
-    ]
+    recent = recent_digests(novel, 8)
+    prev = novel["chapters"][-1] if novel["chapters"] else None
+    prev_handoff = (prev.get("handoff") if prev else None) or novel["memory"].get("last_handoff")
+    used_titles = [d.get("title") for d in recent if d.get("title")]
+    used_locations = [d.get("location_hint") for d in recent if d.get("location_hint")]
     return f"""为当前弧续写 {count} 章细纲，从第 {start} 章开始，章号连续。
-每章只写这一章要完成的事。需要回收的伏笔写进 foreshadow_payoff。
+每章只写这一章要完成的、对全书有推进的新事。需要回收的伏笔写进 foreshadow_payoff。
+
+硬性要求（必须遵守）：
+1. 先读「前文摘要」：已发生的情节、地点、冲突不要原样重演。
+2. 必须承接上一章交接里的 next_must_do / open_question，做成不同的下一步，而不是再探一次同一地点。
+3. 本批 {count} 章彼此也要递进：地点、对手、信息增量、冲突形态至少有两项明显变化。
+4. 章名避免与近作撞车或同义反复（近作章名：{json_inline(used_titles)}）。
+5. 近作已反复出现的场景/动作尽量换舞台：{json_inline(used_locations) or '无'}。若必须回到旧地点，只能因新线索/新对手/新代价，并在 beats 里写清「比上次多知道了什么」。
+6. 禁止连续多章只做：跟踪→再跟踪、矿场外围打听→再进矿场、同一密谈换皮。
 
 书：{meta.get('title')}
 风格：{meta['style']}
@@ -195,7 +260,9 @@ def outlines_user(novel: dict, count: int) -> str:
 当前卷：{json_inline(volume)}
 当前弧：{json_inline(arc)}
 指南针：{json_inline(novel.get('compass'))}
-最近章节：{json_inline(recent)}
+前文摘要（近章）：{json_inline(recent)}
+更早章摘要：{json_inline(long_term_digest(novel, 16))}
+上一章场景交接：{json_inline(prev_handoff) if prev_handoff else '无'}
 短期记忆：{novel['memory'].get('short_term') or '无'}
 人物现状：{json_inline(character_cards(novel))}
 背景事实：{json_inline((novel['memory'].get('world_facts') or [])[-12:])}
@@ -207,10 +274,11 @@ def outlines_user(novel: dict, count: int) -> str:
     {{
       "number": {start},
       "title": "",
-      "beats": ["场景节拍"],
+      "beats": ["场景节拍，写清相对前文的新进展"],
       "characters": ["出场人物"],
       "foreshadow_plant": ["新埋的点"],
-      "foreshadow_payoff": ["本章要推进或回收的点"]
+      "foreshadow_payoff": ["本章要推进或回收的点"],
+      "why_new": "一句话说明本章相对近作新在哪里"
     }}
   ]
 }}"""
@@ -222,6 +290,7 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
     prev = bundle.get("previous_ending") or previous_text(novel, chapter["number"])
     handoff = bundle.get("previous_handoff") or previous_handoff(novel, chapter["number"])
     related = bundle.get("related_chapters") or []
+    recent = bundle.get("recent_chapters") or recent_digests(novel, 6)
     names = set(chapter.get("outline", {}).get("characters") or [])
     states = bundle.get("characters") or [
         item
@@ -232,7 +301,9 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
     return f"""写第 {chapter['number']} 章正文。目标约 {meta['words_per_chapter']} 字。
 按细纲推进，口吻稳定，少用总结腔，用场景、动作和对话呈现。
 必须衔接上一章场景交接：读者已知、本章变化、未决问题、下一章必须做成的不同事。
+必须把「前文摘要」当作已发生事实：不要让主角再经历一遍近章已经做过的打听/夜探/跟踪，除非有明确的新信息或新代价。
 不要提前写下一章。不要在正文里加写作说明。不要推翻已确认事实。
+章名若与近作雷同，请改成更能体现本章新进展的名字。
 
 风格：{meta['style']}
 作者指导：{meta['user_guide'] or '无'}
@@ -244,22 +315,28 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
 相关人物（介绍+现状）：{json_inline(states)}
 短期记忆：{bundle.get('short_term') or novel['memory'].get('short_term') or '无'}
 上一章场景交接：{json_inline(handoff) if handoff else '这是第一章，无交接'}
+前文摘要（近章，必须承接）：{json_inline(recent)}
 相关旧章摘要：{json_inline(related) if related else '无'}
 上一章结尾：{prev or '这是第一章'}
 
 输出 JSON：
 {{
-  "title": "章名，可沿用细纲",
+  "title": "章名，体现本章新进展，勿与近作撞车",
   "text": "正文",
-  "plan_next": "下一章只写一两句走向"
+  "plan_next": "下一章只写一两句走向，且必须不同于本章已完成之事"
 }}"""
 
 
 def review_user(novel: dict, chapter: dict) -> str:
+    recent = recent_digests(novel, 6)
+    # exclude self from recent for comparison
+    recent = [d for d in recent if d.get("number") != chapter.get("number")]
     return f"""审校下面这一章，只找会让长篇崩线的问题。
 检查：人物动机是否符合现状、设定/背景事实是否冲突、细纲有没有被写丢、伏笔是否接得上、时间线是否跳。
+额外检查「重复磨章」：是否与近章在地点、动作、打听对象、冲突结果上高度同构（例如又一次矿场夜探/又一次黑市跟踪却无新信息）。若重复，pass 必须为 false，并给出如何推进的建议。
 没有问题就让 pass 为 true，issues 为空数组。
 
+近章摘要：{json_inline(recent)}
 人物现状：{json_inline(character_cards(novel))}
 背景事实：{json_inline(novel['memory'].get('world_facts') or [])}
 伏笔：{json_inline(novel['memory']['foreshadowing'])}
@@ -271,7 +348,7 @@ def review_user(novel: dict, chapter: dict) -> str:
 输出 JSON：
 {{
   "pass": true,
-  "issues": [{{"type": "人物/设定/情节/伏笔/节奏", "detail": "", "suggestion": ""}}]
+  "issues": [{{"type": "人物/设定/情节/伏笔/节奏/重复", "detail": "", "suggestion": ""}}]
 }}"""
 
 
