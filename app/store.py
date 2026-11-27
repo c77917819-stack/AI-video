@@ -15,6 +15,7 @@ def _now() -> str:
 
 
 def _chapter_stub(chapter: dict) -> dict:
+    body = str(chapter.get("text") or chapter.get("draft") or "")
     return {
         "number": chapter.get("number"),
         "title": chapter.get("title") or "",
@@ -22,6 +23,7 @@ def _chapter_stub(chapter: dict) -> dict:
         "summary": chapter.get("summary") or "",
         "plan_next": chapter.get("plan_next") or "",
         "arc_index": chapter.get("arc_index"),
+        "chars": len(body.strip()),
         "split": True,
     }
 
@@ -300,7 +302,11 @@ class Store:
     def load_novel(self, novel_id: str) -> dict:
         path = self.novel_dir(novel_id) / "novel.json"
         novel = normalize_novel(json.loads(path.read_text(encoding="utf-8")))
-        novel["chapters"] = self._load_chapter_files(novel_id, novel.get("chapters") or [])
+        chapters = self._load_chapter_files(novel_id, novel.get("chapters") or [])
+        for ch in chapters:
+            if not ch.get("chars"):
+                ch["chars"] = len(str(ch.get("text") or ch.get("draft") or "").strip())
+        novel["chapters"] = chapters
         return novel
 
     def save_novel(self, novel: dict) -> dict:

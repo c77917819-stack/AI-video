@@ -841,18 +841,28 @@
     return !same;
   }
 
+  function chapterCharCount(ch) {
+    if (!ch) return 0;
+    const n = Number(ch.chars);
+    if (Number.isFinite(n) && n > 0) return n;
+    return String(ch.text || ch.draft || "").trim().length;
+  }
+
   function renderChapters() {
     const list = current?.chapters || [];
     if (!selectedChapter && list.length) selectedChapter = list[0].number;
     $("chapter-list").innerHTML =
       list
-        .map(
-          (ch) => `
+        .map((ch) => {
+          const n = chapterCharCount(ch);
+          const status = ch.status || "";
+          const countLabel = n > 0 ? ` · ${n}字` : "";
+          return `
         <div class="chapter-item ${selectedChapter === ch.number ? "active" : ""}" data-n="${ch.number}">
           <strong>第${ch.number}章 ${esc(ch.title || "")}</strong>
-          <div class="muted">${esc(ch.status)}${ch.chars ? ` · ${ch.chars}字` : ""}</div>
-        </div>`
-        )
+          <div class="muted">${esc(status)}${countLabel}</div>
+        </div>`;
+        })
         .join("") || `<p class="empty">还没有章节</p>`;
     document.querySelectorAll(".chapter-item").forEach((node) => {
       node.onclick = async () => {
