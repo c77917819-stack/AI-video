@@ -300,6 +300,29 @@ class Orchestrator:
             live={"phase": "iterate", "detail": f"第{number}章迭代启动", "number": number},
         )
 
+        # 过短草稿先自动扩到 floor，再进入审查循环（字数只计 text/draft 正文）
+        packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
+        chapter = packed["chapter"]
+        novel = packed["novel"]
+        length0 = chapter_length_report(novel, chapter)
+        if not length0.get("ok"):
+            runlog.log(
+                f"第{number}章正文约{length0.get('chars')}字 < 下限{length0.get('floor')}，先自动扩写",
+                kind="system",
+                chapter=number,
+            )
+            self._set_run(
+                novel_id,
+                step="iterate",
+                message=f"第{number}章过短，自动扩写至下限{length0.get('floor')}字",
+                live={
+                    "phase": "iterate",
+                    "detail": f"扩写第{number}章至≥{length0.get('floor')}字",
+                    "number": number,
+                },
+            )
+            self.agents.writer.ensure_min_length(novel_id, number, max_rounds=2)
+
         # 先审一轮，拿到 issues
         self.review_chapter(novel_id, number)
         applied_author_note = False

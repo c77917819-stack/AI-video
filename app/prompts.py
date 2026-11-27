@@ -605,6 +605,7 @@ def short_story_plan_user(novel: dict) -> str:
 
 def short_story_draft_user(novel: dict, plan: dict) -> str:
     from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target, rules_for_prompt
+    from app.quality import length_floor, target_words_per_chapter
 
     meta = novel["meta"]
     target = normalize_short_target(
@@ -614,16 +615,20 @@ def short_story_draft_user(novel: dict, plan: dict) -> str:
         or DEFAULT_SHORT_TARGET
     )
     chapter_plan = plan.get("chapter_plan") or []
+    per = target_words_per_chapter(novel)
+    floor = length_floor(per)
     return f"""按番茄短篇规范与规划，**分章写出**完整短篇正文（不是一章塞完全书）。
 必须遵守：
 
 {rules_for_prompt()}
 
 硬性：
-- 总字数约 {target}；严格按 chapter_plan 分章，每章正文约 600–1500 字（非虚构向尽量 ≤1200）。
+- 总字数约 {target}；严格按 chapter_plan 分章。
+- **每一章 text 必须是可独立阅读的完整场景正文**，目标约 {per} 字，硬性下限 {floor} 字（=round(0.7×{per})）；禁止写成百来字大纲/摘要/说明。
+- 用对话、动作、环境与人物反应把每章写满；不够 {floor} 字会被系统打回自动扩写。
 - 第1章开篇100字内点题；第1章内交代人物关系与主矛盾。
 - 简体中文、自然分段；禁止广告/外链/求票求收藏/作者有话说/未完待续。
-- 每章 title 为不含「第X章」前缀的短标题（5–30字）；text 为该章纯正文（不要在 text 里再写章名）。
+- 每章 title 为不含「第X章」前缀的短标题（5–30字）；text 为该章纯正文（不要在 text 里再写章名，不要把细纲当正文）。
 - 最后一章必须收束闭环。不要写作说明。
 
 风格：{meta.get('style') or ''}
@@ -635,7 +640,7 @@ def short_story_draft_user(novel: dict, plan: dict) -> str:
 {{
   "title": "书名",
   "chapters": [
-    {{"number": 1, "title": "章标题", "text": "本章正文", "word_estimate": 0}}
+    {{"number": 1, "title": "章标题", "text": "本章正文（≥{floor}字）", "word_estimate": 0}}
   ],
   "total_words": 0,
   "plan_next": ""

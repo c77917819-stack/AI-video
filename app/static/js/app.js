@@ -1079,8 +1079,10 @@
       target = Number(fromReview.target) || target;
     }
     const floor = Number(fromReview?.floor) || Math.max(1, Math.round(target * 0.7));
-    const chars = Number(fromReview?.chars) || chapterCharCount(ch);
-    const ok = fromReview && typeof fromReview.ok === "boolean" ? !!fromReview.ok : chars >= floor;
+    // 只计 text/draft 正文；有正文时以正文为准，不信过期 review/stub
+    const bodyChars = countChars(ch?.text || ch?.draft || "");
+    const chars = bodyChars > 0 ? bodyChars : chapterCharCount(ch);
+    const ok = chars >= floor;
     const deficit = Math.max(0, floor - chars);
     return {
       chars,
@@ -1088,9 +1090,9 @@
       floor,
       ok,
       deficit,
-      summary:
-        fromReview?.summary ||
-        `正文${chars}字 · 目标${target}字 · 下限${floor}字（70%）${ok ? " · 达标" : ` · 未达标还差约${deficit}字`}`,
+      summary: `正文${chars}字 · 目标${target}字 · 下限${floor}字（70%）${
+        ok ? " · 达标" : ` · 未达标还差约${deficit}字`
+      }`,
     };
   }
 

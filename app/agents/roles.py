@@ -474,7 +474,36 @@ class WriterAgent(Agent):
             retries=2,
             shorten_on_retry=False,  # never ask model to shrink below length floor
         )
-        return self.use("save_draft", novel_id=novel_id, number=number, data=data)
+        self.use("save_draft", novel_id=novel_id, number=number, data=data)
+        return self.ensure_min_length(novel_id, number)
+
+    def ensure_min_length(self, novel_id: str, number: int, *, max_rounds: int = 2) -> dict:
+        """正文未达 floor 时自动按 expand_note 补写，直到达标或用尽轮次。"""
+        from app.quality import chapter_length_report
+
+        last = self.use("get_novel", novel_id=novel_id)
+        rounds = max(1, min(int(max_rounds or 2), 4))
+        for _ in range(rounds):
+            packed = self.use("get_chapter", novel_id=novel_id, number=number)
+            chapter = packed["chapter"]
+            novel = packed["novel"]
+            if not (chapter.get("text") or chapter.get("draft") or "").strip():
+                return last
+            length = chapter_length_report(novel, chapter)
+            if length.get("ok"):
+                return last
+            note = length.get("expand_note") or (
+                f"本章过短（约{length.get('chars')}字），请补写到至少{length.get('floor')}字。"
+            )
+            data = self.ask_json(
+                revise_user(novel, chapter, note),
+                temperature=0.7,
+                max_tokens=self._chapter_token_budget(novel),
+                retries=2,
+                shorten_on_retry=False,
+            )
+            last = self.use("save_revision", novel_id=novel_id, number=number, data=data)
+        return last
 
     def revise(self, novel_id: str, number: int, note: str = "") -> dict:
         packed = self.use("get_chapter", novel_id=novel_id, number=number)
@@ -489,7 +518,9 @@ class WriterAgent(Agent):
             retries=2,
             shorten_on_retry=False,
         )
-        return self.use("save_revision", novel_id=novel_id, number=number, data=data)
+        self.use("save_revision", novel_id=novel_id, number=number, data=data)
+        # 改写后若仍低于 floor，再自动补一轮（与 draft 同源）
+        return self.ensure_min_length(novel_id, number, max_rounds=1)
 
 
 class ReviewerAgent(Agent):
@@ -935,6 +966,7 @@ class ShortStoryAgent(Agent):
         self.use("save_novel", novel=novel)
 
         last = None
+        saved_nums: list[int] = []
         for item in sorted(chapters_data, key=lambda x: int(x.get("number") or 0)):
             num = int(item.get("number") or 0)
             if not num:
@@ -949,8 +981,41 @@ class ShortStoryAgent(Agent):
                     "plan_next": "",
                 },
             )
+            saved_nums.append(num)
         if last is None:
             raise RuntimeError("短篇正文生成失败：没有章节。")
+        # 批量草稿常被模型写成百来字摘要：逐章自动扩到 floor
+        last = self._ensure_short_chapters_length(novel_id, saved_nums)
+        return last
+
+    def _ensure_short_chapters_length(self, novel_id: str, numbers: list[int], *, max_rounds: int = 2) -> dict:
+        from app.quality import chapter_length_report
+
+        last = self.use("get_novel", novel_id=novel_id)
+        rounds = max(1, min(int(max_rounds or 2), 4))
+        for num in numbers:
+            for _ in range(rounds):
+                packed = self.use("get_chapter", novel_id=novel_id, number=num)
+                chapter = packed["chapter"]
+                novel = packed["novel"]
+                body = (chapter.get("text") or chapter.get("draft") or "").strip()
+                if not body:
+                    break
+                length = chapter_length_report(novel, chapter)
+                if length.get("ok"):
+                    break
+                note = length.get("expand_note") or (
+                    f"本章过短（约{length.get('chars')}字），请用场景/对话/动作补写到至少"
+                    f"{length.get('floor')}字（目标约{length.get('target')}字）；禁止只写摘要。"
+                )
+                data = self.ask_json(
+                    revise_user(novel, chapter, note),
+                    temperature=0.75,
+                    max_tokens=max(3072, min(8192, int(length.get("target") or 1000) * 3 + 512)),
+                    retries=2,
+                    shorten_on_retry=False,
+                )
+                last = self.use("save_revision", novel_id=novel_id, number=num, data=data)
         return last
 
     def review(self, novel_id: str) -> dict:
@@ -965,7 +1030,10 @@ class ShortStoryAgent(Agent):
         plan = novel.get("short_story") if isinstance(novel.get("short_story"), dict) else {}
         data = self.ask_json(short_story_review_user(novel, chapters, plan), temperature=0.2)
         # attach same review onto every chapter; detail issues stay in batch field
+        from app.quality import chapter_length_report, reconcile_review_length
+
         novel = self.use("get_novel", novel_id=novel_id)
+        any_short = False
         for ch in novel.get("chapters") or []:
             if not (ch.get("text") or ch.get("draft") or "").strip():
                 continue
@@ -974,13 +1042,24 @@ class ShortStoryAgent(Agent):
                 for i in (data.get("issues") or [])
                 if not i.get("chapter") or int(i.get("chapter") or 0) in {0, int(ch.get("number") or 0)}
             ]
+            length = chapter_length_report(novel, ch)
+            if not length.get("ok"):
+                any_short = True
+            payload = reconcile_review_length(
+                {"pass": bool(data.get("pass")), "issues": ch_issues or data.get("issues") or []},
+                length,
+            )
             self.use(
                 "save_review",
                 novel_id=novel_id,
                 number=int(ch["number"]),
-                data={"pass": bool(data.get("pass")), "issues": ch_issues or data.get("issues") or []},
+                data=payload,
             )
         novel = self.use("get_novel", novel_id=novel_id)
+        if not isinstance(data, dict):
+            data = {}
+        if any_short:
+            data["pass"] = False
         novel["short_story_review"] = data
         return self.use("save_novel", novel=novel)
 

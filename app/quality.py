@@ -67,7 +67,7 @@ def chapter_length_report(novel: dict | None, chapter: dict | None) -> dict:
         ),
         "expand_note": (
             f"本章过短（约{chars}字）。请补写到至少{floor}字（目标{target}字的70%，还差约{deficit}字），"
-            "争取约{target}字：用场景、对话、动作与代价把细纲写满，禁止空话注水。"
+            f"争取约{target}字：用场景、对话、动作与代价把细纲写满，禁止空话注水。"
             if not ok
             else ""
         ),
