@@ -96,6 +96,7 @@ class SettingsIn(BaseModel):
     outline_count: int | None = Field(default=None, ge=1, le=10)
     auto_count: int | None = Field(default=None, ge=1, le=10)
     book_chapters: int | None = Field(default=None, ge=1, le=5000)
+    words_per_chapter: int | None = Field(default=None, ge=800, le=5000)
     auto_commit: bool | None = None
 
 
@@ -104,7 +105,7 @@ class NovelIn(BaseModel):
     topic: str
     genre: str = "玄幻"
     style: str = "网文，节奏明快，对话自然"
-    words_per_chapter: int = 1800
+    words_per_chapter: int = 1800  # ~1500–2000 recommended; panel-configurable
     user_guide: str = ""
     format: str = "serial"  # serial | short_story
 
@@ -295,7 +296,12 @@ def create_novel_from_chat(body: CreateFromChatIn = CreateFromChatIn()) -> dict:
 def create_novel(body: NovelIn) -> dict:
     if not body.topic.strip():
         raise HTTPException(status_code=400, detail="先写一个主题。")
-    return store.create_novel(body.model_dump())
+    payload = body.model_dump()
+    # Prefer panel-configured default chapter length when client left the stock default.
+    cfg_wpc = int((store.load_settings() or {}).get("words_per_chapter") or 1800)
+    if int(payload.get("words_per_chapter") or 0) in {0, 1800} and cfg_wpc >= 800:
+        payload["words_per_chapter"] = cfg_wpc
+    return store.create_novel(payload)
 
 
 @app.get("/api/novels/{novel_id}")
@@ -583,6 +589,12 @@ def get_run(novel_id: str) -> dict:
                 len(str(ch.get("text") or ch.get("draft") or ""))
                 for ch in (novel.get("chapters") or [])
             ),
+            "words_per_chapter": int(
+                run.get("words_per_chapter")
+                or (novel.get("meta") or {}).get("words_per_chapter")
+                or 1800
+            ),
+            "words_goal": int(run.get("words_goal") or 0),
             "suggested_goal": max(committed + 1, int((run.get("goal_chapters") or 0) or 0)),
         },
         "updated_at": novel.get("updated_at"),

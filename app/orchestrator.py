@@ -104,19 +104,34 @@ class Orchestrator:
     def unlock_chapter(self, novel_id: str, number: int) -> dict:
         return self.agents.memory.unlock(novel_id, number)
 
-    def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 2) -> dict:
+    def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 3) -> dict:
+        from app.quality import chapter_length_report
+
         packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
         chapter = packed["chapter"]
         if not (chapter.get("text") or chapter.get("draft")):
             self.draft_chapter(novel_id, number)
-        rounds = max(1, min(int(rounds), 3))
+        rounds = max(1, min(int(rounds), 4))
         for i in range(rounds):
             self.review_chapter(novel_id, number)
             packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
-            passed = bool((packed["chapter"].get("review") or {}).get("pass"))
+            chapter = packed["chapter"]
+            novel = packed["novel"]
+            review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+            length = chapter_length_report(novel, chapter)
+            passed = bool(review.get("pass")) and bool(length.get("ok"))
             if passed and not (note.strip() and i == 0):
                 break
-            self.revise_chapter(novel_id, number, note if i == 0 else "")
+            bits = []
+            if note.strip() and i == 0:
+                bits.append(note.strip())
+            if not length.get("ok"):
+                bits.append(length.get("expand_note") or "章长不足，请补写到目标70%以上。")
+            elif not review.get("pass"):
+                bits.append("按审校意见改写；若仅措辞问题也须保持目标字数。")
+            self.revise_chapter(novel_id, number, "；".join(bits))
+        # Final review so commit gate sees fresh pass/length.
+        self.review_chapter(novel_id, number)
         return self.tools.call("get_novel", novel_id=novel_id)
 
     @staticmethod
@@ -434,16 +449,20 @@ class Orchestrator:
                 number=next_number,
                 status="running",
             )
-            self.iterate_chapter(novel_id, next_number, note=note, rounds=2)
+            self.iterate_chapter(novel_id, next_number, note=note, rounds=3)
             revised = self.tools.call("get_novel", novel_id=novel_id)
             revised_ch = next(
                 (ch for ch in revised.get("chapters") or [] if ch.get("number") == next_number),
                 {},
             )
+            from app.quality import chapter_length_report
+
             review = revised_ch.get("review") if isinstance(revised_ch.get("review"), dict) else {}
+            length = chapter_length_report(revised, revised_ch)
             if review:
                 runlog.log(
-                    f"【审校】pass={review.get('pass')} issues={len(review.get('issues') or [])}",
+                    f"【审校】pass={review.get('pass')} issues={len(review.get('issues') or [])}"
+                    f" · 字数{length.get('chars')}/{length.get('target')}（下限{length.get('floor')}）",
                     kind="review",
                     step="iterate",
                     chapter=next_number,
@@ -455,6 +474,11 @@ class Orchestrator:
                         step="iterate",
                         chapter=next_number,
                     )
+            if not length.get("ok") or not review.get("pass"):
+                raise RuntimeError(
+                    length.get("reason")
+                    or "审校未通过，不得定稿。请续写本章补写/重写后再审。"
+                )
             runlog.log_block(
                 f"【改写后】第{next_number}章《{revised_ch.get('title') or ''}》",
                 revised_ch.get("text") or revised_ch.get("draft") or "",
@@ -466,7 +490,7 @@ class Orchestrator:
             self._sync_live(
                 novel_id,
                 phase="iterate_done",
-                detail=f"第{next_number}章审校改写完成",
+                detail=f"第{next_number}章审校通过 · {length.get('chars')}/{length.get('target')}字",
                 number=next_number,
                 status="running",
             )
@@ -858,6 +882,11 @@ class Orchestrator:
         from app.jobctl import CONTROL, StopJob
         from app import runlog
 
+        from app.quality import target_words_per_chapter
+
+        wpc = target_words_per_chapter(novel)
+        words_goal = int(target_chapters) * int(wpc)
+
         CONTROL.reset(novel_id)
         try:
             self.store.snapshot_novel(novel_id, label="before-writebook")
@@ -874,14 +903,25 @@ class Orchestrator:
             note=note,
             auto_commit=auto_commit,
             finished_chapters=list(finished),
+            words_per_chapter=wpc,
+            words_goal=words_goal,
             step="book_start" if not resume else "book_resume",
             error="",
-            message=f"全书任务启动 · 已有{committed}章，目标{target_chapters}章",
-            event=f"全书任务启动 · 已有{committed}章，目标{target_chapters}章",
+            message=(
+                f"全书任务启动 · 已有{committed}章，目标{target_chapters}章"
+                f" · 每章约{wpc}字 · 全书目标约{words_goal}字"
+            ),
+            event=(
+                f"全书任务启动 · 已有{committed}章，目标{target_chapters}章"
+                f" · 每章约{wpc}字 · 全书目标约{words_goal}字"
+            ),
             events=[],  # clear stale failure logs from previous interrupted runs
             live={
                 "phase": "book_start",
-                "detail": f"已有{committed}章，目标{target_chapters}章，开始写下一章",
+                "detail": (
+                    f"已有{committed}章，目标{target_chapters}章，每章约{wpc}字"
+                    f"（全书约{words_goal}字），开始写下一章"
+                ),
             },
             outputs=[],
         )
@@ -907,12 +947,21 @@ class Orchestrator:
                     task="write_book",
                     done=committed,
                     goal_chapters=target_chapters,
+                    words_per_chapter=wpc,
+                    words_goal=words_goal,
+                    words_done=words_done,
                     step=f"write_{committed + 1}",
                     finished_chapters=finished,
-                    message=f"全书写作 · 已定稿{committed}/{target_chapters}章 · 约{words_done}字",
+                    message=(
+                        f"全书写作 · 已定稿{committed}/{target_chapters}章"
+                        f" · 已写约{words_done}字 / 目标约{words_goal}字（每章约{wpc}字）"
+                    ),
                     live={
                         "phase": "write",
-                        "detail": f"写第{committed + 1}章 · 进度 {committed}/{target_chapters} · 约{words_done}字",
+                        "detail": (
+                            f"写第{committed + 1}章 · 进度 {committed}/{target_chapters}"
+                            f" · 已写约{words_done}/{words_goal}字 · 单章目标{wpc}"
+                        ),
                     },
                 )
                 novel = self.auto_next_chapter(
@@ -978,10 +1027,16 @@ class Orchestrator:
                     task="write_book",
                     done=done_val,
                     goal_chapters=target_chapters,
+                    words_per_chapter=wpc,
+                    words_goal=words_goal,
+                    words_done=words_done,
                     finished_chapters=list(finished),
                     step=f"checkpoint_{done_val}",
                     last_finished=last,
-                    message=f"全书写作 · 已定稿{done_val}/{target_chapters}章 · 约{words_done}字",
+                    message=(
+                        f"全书写作 · 已定稿{done_val}/{target_chapters}章"
+                        f" · 已写约{words_done}字 / 目标约{words_goal}字（每章约{wpc}字）"
+                    ),
                 )
 
                 if not auto_commit:
@@ -1006,6 +1061,12 @@ class Orchestrator:
                     sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft")),
                 )
             )
+            summary = (
+                f"全书任务完成 · {done_final}/{target_chapters}章"
+                f" · 总字数约{words_done}字"
+                f"（目标约{words_goal}字 · 每章约{wpc}字）"
+            )
+            runlog.log(f"■ {summary}", kind="system")
             return self._set_run(
                 novel_id,
                 status="idle",
@@ -1013,9 +1074,14 @@ class Orchestrator:
                 step="book_done",
                 done=done_final,
                 goal_chapters=target_chapters,
+                words_per_chapter=wpc,
+                words_goal=words_goal,
+                words_done=words_done,
                 finished_chapters=finished,
                 error="",
-                message=f"全书任务完成 · {done_final}/{target_chapters}章 · 约{words_done}字",
+                message=summary,
+                event=summary,
+                live={"phase": "book_done", "detail": summary},
             )
         except StopJob as exc:
             novel = self.tools.call("get_novel", novel_id=novel_id)

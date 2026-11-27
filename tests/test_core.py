@@ -31,7 +31,81 @@ class JsonTests(unittest.TestCase):
         self.assertIn("门开了", data["text"])
 
 
+class ChapterLengthGateTests(unittest.TestCase):
+    def test_length_report_floor_70_percent(self):
+        from app.quality import chapter_length_report, DEFAULT_WORDS_PER_CHAPTER
+
+        novel = {"meta": {"words_per_chapter": 1800, "format": "serial"}}
+        short = {"text": "字" * 500}
+        report = chapter_length_report(novel, short)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["target"], 1800)
+        self.assertEqual(report["floor"], int(round(1800 * 0.7)))
+        self.assertIn("不得定稿", report["reason"])
+
+        ok = chapter_length_report(novel, {"text": "字" * 1300})
+        self.assertTrue(ok["ok"])
+        self.assertEqual(DEFAULT_WORDS_PER_CHAPTER, 1800)
+
+    def test_review_and_commit_hard_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel(
+                {
+                    "title": "短章测试",
+                    "topic": "测字数门禁",
+                    "genre": "都市",
+                    "style": "网文",
+                    "words_per_chapter": 1800,
+                    "user_guide": "",
+                }
+            )
+            tools = ToolKit(store)
+            tools.call(
+                "apply_outlines",
+                novel_id=novel["id"],
+                chapters_data=[
+                    {
+                        "number": 1,
+                        "title": "过短章",
+                        "summary": "测试",
+                        "beats": ["开场", "冲突", "收束"],
+                        "characters": ["甲"],
+                        "location_hint": "城中",
+                        "why_new": "测门禁",
+                    }
+                ],
+            )
+            tools.call(
+                "save_draft",
+                novel_id=novel["id"],
+                number=1,
+                data={"title": "过短章", "text": "只有一点点。" * 20, "plan_next": "下章"},
+            )
+            from app.agents.roles import MemoryAgent
+            from app.quality import chapter_length_report
+
+            packed = tools.call("get_chapter", novel_id=novel["id"], number=1)
+            length = chapter_length_report(packed["novel"], packed["chapter"])
+            self.assertFalse(length["ok"])
+            tools.call(
+                "save_review",
+                novel_id=novel["id"],
+                number=1,
+                data={
+                    "pass": False,
+                    "issues": [{"type": "字数", "detail": length["reason"], "suggestion": length["expand_note"]}],
+                    "length": length,
+                },
+            )
+            mem = MemoryAgent(lambda role: None, tools)
+            with self.assertRaises(RuntimeError) as ctx:
+                mem.commit(novel["id"], 1)
+            self.assertIn("不得定稿", str(ctx.exception))
+
+
 class IdeationSkillTests(unittest.TestCase):
+
     def test_casual_chat_keeps_light_skill(self):
         from app.agents.roles import IdeationAgent
 

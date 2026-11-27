@@ -285,7 +285,11 @@ def outlines_user(novel: dict, count: int) -> str:
 
 
 def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
+    from app.quality import target_words_per_chapter
+
     meta = novel["meta"]
+    target = target_words_per_chapter(novel)
+    floor = max(1, int(round(target * 0.70)))
     bundle = bundle or {}
     prev = bundle.get("previous_ending") or previous_text(novel, chapter["number"])
     handoff = bundle.get("previous_handoff") or previous_handoff(novel, chapter["number"])
@@ -298,8 +302,8 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
         if not names or item.get("name") in names
     ]
     facts = bundle.get("world_facts") or (novel["memory"].get("world_facts") or [])[-10:]
-    return f"""写第 {chapter['number']} 章正文。目标约 {meta['words_per_chapter']} 字。
-按细纲推进，口吻稳定，少用总结腔，用场景、动作和对话呈现。
+    return f"""写第 {chapter['number']} 章正文。目标约 {target} 字（硬性下限约 {floor} 字，不足会审校打回，不得定稿）。
+按细纲推进，口吻稳定，少用总结腔，用场景、动作和对话把篇幅写满；禁止写成几百字的短摘要。
 必须衔接上一章场景交接：读者已知、本章变化、未决问题、下一章必须做成的不同事。
 必须把「前文摘要」当作已发生事实：不要让主角再经历一遍近章已经做过的打听/夜探/跟踪，除非有明确的新信息或新代价。
 不要提前写下一章。不要在正文里加写作说明。不要推翻已确认事实。
@@ -328,13 +332,19 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
 
 
 def review_user(novel: dict, chapter: dict) -> str:
+    from app.quality import chapter_body_chars, target_words_per_chapter
+
     recent = recent_digests(novel, 6)
     # exclude self from recent for comparison
     recent = [d for d in recent if d.get("number") != chapter.get("number")]
-    return f"""审校下面这一章，只找会让长篇崩线的问题。
-检查：人物动机是否符合现状、设定/背景事实是否冲突、细纲有没有被写丢、伏笔是否接得上、时间线是否跳。
-额外检查「重复磨章」：是否与近章在地点、动作、打听对象、冲突结果上高度同构（例如又一次矿场夜探/又一次黑市跟踪却无新信息）。若重复，pass 必须为 false，并给出如何推进的建议。
-没有问题就让 pass 为 true，issues 为空数组。
+    target = target_words_per_chapter(novel)
+    floor = max(1, int(round(target * 0.70)))
+    chars = chapter_body_chars(chapter)
+    return f"""审校下面这一章。审校是定稿硬门禁：不通过不得定稿。
+硬性字数：正文现约 {chars} 字；目标约 {target} 字，低于 {floor} 字（目标70%）必须 pass=false，issue type=字数，建议补写/重写扩到下限以上——不是润色几句了事。
+另查会让长篇崩线的问题：人物动机、设定冲突、细纲写丢、伏笔、时间线。
+额外检查「重复磨章」：是否与近章在地点、动作、打听对象、冲突结果上高度同构。若重复，pass 必须为 false。
+只有字数达标且无明显崩线问题时，pass 才可为 true；issues 为空数组。
 
 近章摘要：{json_inline(recent)}
 人物现状：{json_inline(character_cards(novel))}
@@ -348,14 +358,20 @@ def review_user(novel: dict, chapter: dict) -> str:
 输出 JSON：
 {{
   "pass": true,
-  "issues": [{{"type": "人物/设定/情节/伏笔/节奏/重复", "detail": "", "suggestion": ""}}]
+  "issues": [{{"type": "字数/人物/设定/情节/伏笔/节奏/重复", "detail": "", "suggestion": ""}}]
 }}"""
 
 
 def revise_user(novel: dict, chapter: dict, note: str) -> str:
-    meta = novel["meta"]
+    from app.quality import chapter_body_chars, target_words_per_chapter
+
+    target = target_words_per_chapter(novel)
+    floor = max(1, int(round(target * 0.70)))
+    chars = chapter_body_chars(chapter)
     return f"""改写这一章。保留已经成立的情节，消化审校意见和作者说明。
-目标约 {meta['words_per_chapter']} 字。直接给完整新正文。
+当前约 {chars} 字；目标约 {target} 字，改写后必须 ≥ {floor} 字（不足则算失败）。
+若审校指出「字数」问题：优先补写扩场景/对话/动作，不要只润色措辞。
+直接给完整新正文。
 
 作者说明：{note or '按审校意见修订'}
 审校：{json_inline(chapter.get('review'))}

@@ -1,8 +1,57 @@
-"""Hard quality gates against repetitive outlines/titles."""
+"""Hard quality gates against repetitive outlines/titles and short chapters."""
 
 from __future__ import annotations
 
 import re
+
+# Serial default chapter length (configurable via settings / novel.meta).
+DEFAULT_WORDS_PER_CHAPTER = 1800
+CHAPTER_LENGTH_MIN_RATIO = 0.70  # below this → review fail, no commit
+
+
+def chapter_body_chars(chapter: dict | None) -> int:
+    ch = chapter or {}
+    return len(str(ch.get("text") or ch.get("draft") or "").strip())
+
+
+def target_words_per_chapter(novel: dict | None) -> int:
+    meta = (novel or {}).get("meta") or {}
+    fmt = str(meta.get("format") or "serial").lower()
+    raw = int(meta.get("words_per_chapter") or 0)
+    if raw <= 0:
+        raw = DEFAULT_WORDS_PER_CHAPTER
+    # Short-story chapters stay shorter; serial aims ~1500–2000.
+    if fmt in {"short", "short_story", "短篇"}:
+        return max(600, min(1500, raw))
+    return max(1200, min(5000, raw))
+
+
+def chapter_length_report(novel: dict | None, chapter: dict | None) -> dict:
+    """Hard length gate: pass only if body >= ~70% of per-chapter target."""
+    target = target_words_per_chapter(novel)
+    floor = max(1, int(round(target * CHAPTER_LENGTH_MIN_RATIO)))
+    chars = chapter_body_chars(chapter)
+    ok = chars >= floor
+    reason = ""
+    if not ok:
+        reason = (
+            f"本章约{chars}字，未达目标{target}字的70%（至少{floor}字）。"
+            "须补写/重写后再审校，不得定稿。"
+        )
+    return {
+        "ok": ok,
+        "chars": chars,
+        "target": target,
+        "floor": floor,
+        "ratio": round(chars / target, 3) if target else 0.0,
+        "reason": reason,
+        "expand_note": (
+            f"本章过短（约{chars}字）。请补写或重写到至少{floor}字，争取约{target}字："
+            "用场景、对话、动作与代价把细纲写满，禁止空话注水。"
+            if not ok
+            else ""
+        ),
+    }
 
 
 _LOC_KEYS = [

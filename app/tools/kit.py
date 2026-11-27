@@ -402,10 +402,13 @@ class ToolKit:
     def save_review(self, novel_id: str, number: int, data: dict) -> dict:
         packed = self.get_chapter(novel_id, number)
         novel, chapter = packed["novel"], packed["chapter"]
-        chapter["review"] = {
+        review = {
             "pass": bool(data.get("pass")),
             "issues": data.get("issues") or [],
         }
+        if isinstance(data.get("length"), dict):
+            review["length"] = data["length"]
+        chapter["review"] = review
         chapter["status"] = "reviewed"
         return self.store.save_novel(novel)
 
@@ -426,10 +429,20 @@ class ToolKit:
         return self.store.save_novel(novel)
 
     def apply_commit(self, novel_id: str, number: int, data: dict) -> dict:
+        from app.quality import chapter_length_report
+
         packed = self.get_chapter(novel_id, number)
         novel, chapter = packed["novel"], packed["chapter"]
         if not chapter.get("text"):
             raise RuntimeError("这一章还没有正文。")
+        # First-time commit: hard gates. Re-commit (already committed) may refresh memory/handoff.
+        if chapter.get("status") != "committed":
+            length = chapter_length_report(novel, chapter)
+            if not length.get("ok"):
+                raise RuntimeError(length.get("reason") or "章长不足，不得定稿。")
+            review = chapter.get("review") if isinstance(chapter.get("review"), dict) else None
+            if not review or not review.get("pass"):
+                raise RuntimeError("审校未通过，不得定稿。请先补写/改写并通过审校。")
         chapter["summary"] = data.get("summary", "")
         chapter["status"] = "committed"
         handoff = data.get("handoff") if isinstance(data.get("handoff"), dict) else {}

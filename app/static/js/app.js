@@ -541,6 +541,17 @@
     const chapter =
       (live.number != null ? `当前第${live.number}章` : "") ||
       (run.current_chapter != null ? `当前第${run.current_chapter}章` : "");
+    const wpc = Number(run.words_per_chapter || stats?.words_per_chapter || current?.meta?.words_per_chapter || 0);
+    const wordsGoal = Number(run.words_goal || stats?.words_goal || (goal > 0 && wpc ? goal * wpc : 0));
+    const wordsDone = Number(run.words_done || stats?.words || 0);
+    const wordsLine =
+      wpc > 0
+        ? `每章目标约${wpc}字` +
+          (wordsGoal > 0 ? ` · 全书目标约${wordsGoal}字` : "") +
+          (wordsDone > 0 ? ` · 已写约${wordsDone}字` : "")
+        : wordsDone > 0
+          ? `已写约${wordsDone}字`
+          : "";
     const statsLine = stats
       ? `书内 ${stats.committed} 定稿 / ${stats.drafted} 有正文 / 共 ${stats.chapters} 章${
           stats.words != null ? ` / 约${stats.words}字` : ""
@@ -550,6 +561,7 @@
       msg,
       goalHint,
       goal > 0 ? `进度 ${done}/${goal} 章` : "",
+      wordsLine,
       chapter,
       live.title ? `《${live.title}》` : "",
       statsLine,
@@ -1543,6 +1555,7 @@
       outline_count: Number($("outline-count").value) || 3,
       auto_count: Number($("auto-count").value) || 3,
       book_chapters: Number($("book-chapters").value) || 20,
+      words_per_chapter: Number($("words-per-chapter")?.value) || 1800,
       auto_commit: !!$("auto-commit").checked,
     };
   }
@@ -1552,6 +1565,7 @@
     $("outline-count").value = s.outline_count ?? 3;
     $("auto-count").value = s.auto_count ?? 3;
     $("book-chapters").value = s.book_chapters ?? 20;
+    if ($("words-per-chapter")) $("words-per-chapter").value = s.words_per_chapter ?? 1800;
     $("auto-commit").checked = !!s.auto_commit;
   }
 
@@ -1746,6 +1760,7 @@
 
   $("save-write-prefs").onclick = async () => {
     try {
+      const wpc = Number($("words-per-chapter")?.value) || 1800;
       fillWritePrefs(
         await api("/api/settings", {
           method: "PUT",
@@ -1753,11 +1768,20 @@
             outline_count: Number($("outline-count").value) || 3,
             auto_count: Number($("auto-count").value) || 3,
             book_chapters: Number($("book-chapters").value) || 20,
+            words_per_chapter: wpc,
             auto_commit: !!$("auto-commit").checked,
           }),
         })
       );
-      status("写作参数已保存", "ok");
+      // Sync current book's meta so the gate uses the new target immediately.
+      if (current?.id && current?.meta) {
+        current = await api(`/api/novels/${current.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ meta: { ...current.meta, words_per_chapter: wpc } }),
+        });
+        renderContext();
+      }
+      status("写作参数已保存（每章目标 " + wpc + " 字）", "ok");
     } catch (err) {
       status(err.message, "err");
     }

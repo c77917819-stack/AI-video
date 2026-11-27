@@ -131,13 +131,17 @@ class IdeationAgent(Agent):
         if not user_bits:
             raise RuntimeError("先聊几句创意，再创建书。")
         is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
+        try:
+            cfg_wpc = int((self.tools.store.load_settings() or {}).get("words_per_chapter") or 1800)
+        except Exception:
+            cfg_wpc = 1800
         fallback = {
             "title": "",
             "topic": "\n".join(user_bits[-5:]),
             "genre": "短篇" if is_short else "玄幻",
             "style": "番茄短篇，开篇入题，冲突强，完结干净" if is_short else "网文，节奏明快，对话自然",
             "user_guide": "遵守番茄短篇规范：分章上传、无导流套话、完结闭环" if is_short else "",
-            "words_per_chapter": 1000 if is_short else 1800,
+            "words_per_chapter": 1000 if is_short else max(1500, min(2000, cfg_wpc or 1800)),
             "idea": {},
             "missing": ["模型未整理，已用对话原文作为主题"],
             "ready": True,
@@ -295,10 +299,12 @@ class WriterAgent(Agent):
 
     @staticmethod
     def _chapter_token_budget(novel: dict, *, shorter: bool = False) -> int:
-        words = int((novel.get("meta") or {}).get("words_per_chapter") or 1800)
+        from app.quality import target_words_per_chapter
+
+        words = target_words_per_chapter(novel)
         # Qwen Chinese ≈1.2–2 tok/char; leave headroom for JSON wrappers.
-        raw = int(words * (1.6 if shorter else 2.4)) + 768
-        return max(2048, min(16384, raw))
+        raw = int(words * (1.6 if shorter else 2.6)) + 1024
+        return max(3072, min(16384, raw))
 
     def draft(self, novel_id: str, number: int) -> dict:
         bundle = self.use("get_chapter_bundle", novel_id=novel_id, number=number)
@@ -309,7 +315,7 @@ class WriterAgent(Agent):
             temperature=0.9,
             max_tokens=self._chapter_token_budget(novel),
             retries=2,
-            shorten_on_retry=True,
+            shorten_on_retry=False,  # never ask model to shrink below length floor
         )
         return self.use("save_draft", novel_id=novel_id, number=number, data=data)
 
@@ -324,7 +330,7 @@ class WriterAgent(Agent):
             temperature=0.7,
             max_tokens=self._chapter_token_budget(novel),
             retries=2,
-            shorten_on_retry=True,
+            shorten_on_retry=False,
         )
         return self.use("save_revision", novel_id=novel_id, number=number, data=data)
 
@@ -336,11 +342,32 @@ class ReviewerAgent(Agent):
     allowed_tools = ("get_chapter", "get_novel", "save_review", "save_novel")
 
     def review(self, novel_id: str, number: int) -> dict:
+        from app.quality import chapter_length_report
+
         packed = self.use("get_chapter", novel_id=novel_id, number=number)
         chapter = packed["chapter"]
         if not (chapter.get("text") or chapter.get("draft")):
             raise RuntimeError("这一章还没有正文。")
-        data = self.ask_json(review_user(packed["novel"], chapter), temperature=0.2)
+        novel = packed["novel"]
+        data = self.ask_json(review_user(novel, chapter), temperature=0.2)
+        if not isinstance(data, dict):
+            data = {"pass": False, "issues": [{"type": "审校", "detail": "审校结果无效", "suggestion": "重审"}]}
+        # Hard gate: too short → fail (补写/重写), not mere polish.
+        length = chapter_length_report(novel, chapter)
+        data["length"] = length
+        if not length.get("ok"):
+            data["pass"] = False
+            issues = [i for i in (data.get("issues") or []) if isinstance(i, dict)]
+            issues.insert(
+                0,
+                {
+                    "type": "字数",
+                    "detail": length.get("reason") or "章长不足",
+                    "suggestion": length.get("expand_note")
+                    or f"扩写到至少{length.get('floor')}字（目标约{length.get('target')}字）",
+                },
+            )
+            data["issues"] = issues
         return self.use("save_review", novel_id=novel_id, number=number, data=data)
 
     def summarize_batch(self, novel: dict, chapter_reports: list[dict]) -> dict:
@@ -584,11 +611,20 @@ class MemoryAgent(Agent):
     allowed_tools = ("get_chapter", "apply_commit", "unlock_chapter")
 
     def commit(self, novel_id: str, number: int) -> dict:
+        from app.quality import chapter_length_report
+
         packed = self.use("get_chapter", novel_id=novel_id, number=number)
         chapter = packed["chapter"]
+        novel = packed["novel"]
         if not chapter.get("text"):
             raise RuntimeError("这一章还没有正文。")
-        data = self.ask_json(commit_user(packed["novel"], chapter), temperature=0.2)
+        length = chapter_length_report(novel, chapter)
+        if not length.get("ok"):
+            raise RuntimeError(length.get("reason") or "章长不足，不得定稿。")
+        review = chapter.get("review") if isinstance(chapter.get("review"), dict) else None
+        if not review or not review.get("pass"):
+            raise RuntimeError("审校未通过，不得定稿。请先补写/改写并通过审校。")
+        data = self.ask_json(commit_user(novel, chapter), temperature=0.2)
         return self.use("apply_commit", novel_id=novel_id, number=number, data=data)
 
     def unlock(self, novel_id: str, number: int) -> dict:

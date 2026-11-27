@@ -37,6 +37,7 @@ DEFAULT_SETTINGS = {
     "outline_count": 1,
     "auto_count": 3,
     "book_chapters": 20,
+    "words_per_chapter": 1800,  # 默认章长约 1500–2000，可配置
     "auto_commit": False,
 }
 
@@ -204,7 +205,7 @@ class Store:
                 "topic": meta.get("topic", "").strip(),
                 "genre": meta.get("genre", "玄幻").strip() or "玄幻",
                 "style": meta.get("style", "网文，节奏明快，对话自然").strip(),
-                "words_per_chapter": int(meta.get("words_per_chapter") or 1800),
+                "words_per_chapter": int(meta.get("words_per_chapter") or DEFAULT_SETTINGS["words_per_chapter"]),
                 "target_words": int(meta.get("target_words") or 0),
                 "format": (meta.get("format") or "serial").strip() or "serial",
                 "user_guide": meta.get("user_guide", "").strip(),
