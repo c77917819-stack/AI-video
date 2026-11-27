@@ -1,0 +1,93 @@
+{
+  "at": "2026-11-28T06:14:52+08:00",
+  "novel_id": "dc33e2ba6ab0",
+  "title": "AI边缘的挣扎",
+  "project_status": "done",
+  "episode": {
+    "index": 1,
+    "status": "approved",
+    "assemble": "episodes/E01/episode.mp4"
+  },
+  "voice_map": {
+    "李明": "zh-CN-XiaoyiNeural",
+    "赵刚": "zh-CN-YunxiNeural",
+    "面试官": "zh-CN-YunjianNeural",
+    "HR经理": "zh-CN-XiaoxiaoNeural",
+    "小王": "zh-CN-YunfengNeural",
+    "小李": "zh-CN-YunyeNeural",
+    "小赵": "zh-CN-XiaohanNeural"
+  },
+  "providers_config": {
+    "image": "auto",
+    "tts": "edge",
+    "video": "wan",
+    "render": {
+      "aspect": "16:9",
+      "resolution": "720p",
+      "width": 1280,
+      "height": 720,
+      "style": "live",
+      "style_label": "真人",
+      "video_kind": "short_drama",
+      "video_kind_label": "短剧场次",
+      "confirmed": true
+    }
+  },
+  "clips": [
+    {
+      "id": "SC01_01",
+      "status": "approved",
+      "provider": "svd-xt",
+      "i2v": "svd-xt",
+      "clip": "episodes/E01/clips/SC01_01/clip.mp4",
+      "tts_voice": "zh-CN-XiaoyiNeural",
+      "storyboard_provider": "sdxl-turbo",
+      "wan_error": "wan_generate: OutOfMemoryError('CUDA out of memory. Tried to allocate 100.00 MiB. GPU 0 has a total capacity of 39.56 GiB of which 20.81 MiB is free. Including non-PyTorch memory, this process has 39.52 GiB memory in use. Of the allocated memory 39.00 GiB is allocated by PyTorch, and 28.98 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)')"
+    },
+    {
+      "id": "SC01_02",
+      "status": "approved",
+      "provider": "ffmpeg_kenburns",
+      "i2v": "fallback_kenburns",
+      "clip": "episodes/E01/clips/SC01_02/clip.mp4",
+      "tts_voice": "zh-CN-XiaoyiNeural",
+      "storyboard_provider": "sdxl-turbo",
+      "wan_error": "wan_generate: "
+    },
+    {
+      "id": "SC01_03",
+      "status": "approved",
+      "provider": "ffmpeg_kenburns",
+      "i2v": "fallback_kenburns",
+      "clip": "episodes/E01/clips/SC01_03/clip.mp4",
+      "tts_voice": "zh-CN-XiaoyiNeural",
+      "storyboard_provider": "sdxl-turbo",
+      "wan_error": "wan_generate: AssertionError()"
+    }
+  ],
+  "mp4_files": [
+    {
+      "path": "data/novels/dc33e2ba6ab0/video/episodes/E01/clips/SC01_01/clip.mp4",
+      "size": 3466143
+    },
+    {
+      "path": "data/novels/dc33e2ba6ab0/video/episodes/E01/clips/SC01_02/clip.mp4",
+      "size": 853132
+    },
+    {
+      "path": "data/novels/dc33e2ba6ab0/video/episodes/E01/clips/SC01_03/clip.mp4",
+      "size": 856153
+    },
+    {
+      "path": "data/novels/dc33e2ba6ab0/video/episodes/E01/episode.mp4",
+      "size": 5173111
+    }
+  ],
+  "failures": [
+    "ComfyUI 未安装 → Flux 未起，生图用 SDXL+IP-Adapter",
+    "Wan2.1-I2V-14B 在 A800 40GB OOM（flash_attn 已改 SDPA 仍装不下）→ 回落 SVD",
+    "唇形 lip_sync 仍 reserved"
+  ],
+  "ok": true,
+  "note": "E01 已合集；SC01_01=svd-xt，其余片为本轮前 Ken Burns；一人一声 voice_map 已锁"
+}

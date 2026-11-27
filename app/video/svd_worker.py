@@ -11,6 +11,8 @@ from pathlib import Path
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("TORCH_CUDNN_V8_API_DISABLED", "1")
+os.environ.setdefault("CUDNN_FRONTEND_DISABLE", "1")
 
 
 def resolve_svd_root() -> Path | None:
@@ -67,33 +69,42 @@ def main() -> int:
         pipe.enable_model_cpu_offload()
     except Exception:
         pass
+    # A800: cuDNN flash frontend often breaks; prefer mem-efficient (not full math — OOM on SVD)
     try:
-        pipe.unet.set_attn_processor(None)
-    except Exception:
-        pass
-    # Prefer math SDP on A800 (cuDNN flash issues seen with SDXL)
-    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.enabled = False
         torch.backends.cuda.enable_flash_sdp(False)
-        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
         torch.backends.cuda.enable_math_sdp(True)
     except Exception:
         pass
 
     image = load_image(args.image)
-    image = image.resize((1024, 576))
+    image = image.resize((768, 432))  # A800 40GB safer than 1024x576
     gen = None
     if args.seed:
         gen = torch.Generator(device=device).manual_seed(int(args.seed))
 
-    result = pipe(
-        image,
-        decode_chunk_size=max(1, int(args.decode_chunk)),
-        generator=gen,
-        num_frames=max(14, min(25, int(args.frames))),
-        motion_bucket_id=int(max(1, min(255, args.motion))),
-        fps=max(5, min(10, int(args.fps))),
-        num_inference_steps=20,
-    )
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        _ctx = sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
+    except Exception:
+        from contextlib import nullcontext
+
+        _ctx = nullcontext()
+    with _ctx:
+        result = pipe(
+            image,
+            decode_chunk_size=max(1, int(args.decode_chunk)),
+            generator=gen,
+            num_frames=max(14, min(25, int(args.frames))),
+            motion_bucket_id=int(max(1, min(255, args.motion))),
+            fps=max(5, min(10, int(args.fps))),
+            num_inference_steps=20,
+        )
     frames = result.frames[0]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

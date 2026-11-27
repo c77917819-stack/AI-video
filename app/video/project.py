@@ -80,9 +80,10 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "queue_cursor": 0,
         "error": "",
         "providers": {
-            "image": "auto",  # sdxl-turbo + IP-Adapter when GPU ready
-            "tts": "auto",  # edge-tts
-            "video": "auto",  # ffmpeg kenburns / SVD I2V
+            # image: Comfy/Flux if :8188 起来，否则 SDXL-turbo + IP-Adapter
+            "image": "auto",
+            "tts": "edge",  # edge-tts · 一人一声（locks.voice_map）
+            "video": "wan",  # Wan2.1 → SVD → Ken Burns（LocalVideoProvider）
             "render": {},
         },
     }

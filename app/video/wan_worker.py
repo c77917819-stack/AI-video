@@ -11,6 +11,9 @@ from pathlib import Path
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# A800: avoid cuDNN frontend SDP graph failures in Wan CLIP / DiT
+os.environ.setdefault("TORCH_CUDNN_V8_API_DISABLED", "1")
+os.environ.setdefault("CUDNN_FRONTEND_DISABLE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VENDOR_WAN = REPO_ROOT / "vendor" / "Wan2.1"
@@ -102,11 +105,26 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": f"wan_import: {exc}", "code": str(code)}))
         return 4
 
-    # A800: math SDP more stable than flash when flash_attn missing
+    # A800: disable cuDNN frontend SDP (same as SDXL path); math SDP only
     try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.enabled = False
         torch.backends.cuda.enable_flash_sdp(False)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
         torch.backends.cuda.enable_math_sdp(True)
+    except Exception:
+        pass
+    # torch>=2.4 may warn on weights_only; Wan checkpoints need full unpickle
+    try:
+        _orig_load = torch.load
+
+        def _load(*a, **kw):
+            kw.setdefault("weights_only", False)
+            return _orig_load(*a, **kw)
+
+        torch.load = _load  # type: ignore[assignment]
     except Exception:
         pass
 
@@ -149,11 +167,14 @@ def main() -> int:
             offload_model=True,
         )
     except Exception as exc:
+        import traceback
+
         print(
             json.dumps(
                 {
                     "ok": False,
-                    "error": f"wan_generate: {exc}",
+                    "error": f"wan_generate: {exc!r}",
+                    "traceback": traceback.format_exc()[-2000:],
                     "model": str(root),
                     "device": "cuda",
                 }

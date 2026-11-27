@@ -345,18 +345,33 @@ def get_providers(config: dict | None = None) -> tuple:
     video_name = (config.get("video") or os.environ.get("AI_VIDEO_VIDEO") or "auto").lower()
 
     # --- image ---
+    def _comfy_up() -> bool:
+        import urllib.request
+
+        comfy = (os.environ.get("COMFYUI_URL") or "http://127.0.0.1:8188").rstrip("/")
+        try:
+            with urllib.request.urlopen(comfy + "/system_stats", timeout=1.0) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
     img: object
     if image_name == "placeholder":
         img = ImageProvider()
-    elif image_name in {"comfyui", "flux"}:
+    elif image_name in {"comfyui", "flux"} and _comfy_up():
+        img = ComfyUIImageProvider()
+    elif image_name == "auto" and _comfy_up():
         img = ComfyUIImageProvider()
     else:
+        # Comfy 未起或明确要本地：SDXL-turbo + IP-Adapter
         try:
             from app.video.local_image import LocalSDXLImageProvider, available, cuda_ok
 
-            if available() and (cuda_ok() or image_name in {"sdxl", "local", "ip-adapter"}):
+            if available() and (
+                cuda_ok() or image_name in {"sdxl", "local", "ip-adapter", "auto", "comfyui", "flux"}
+            ):
                 img = LocalSDXLImageProvider()
-            elif image_name in {"sdxl", "local", "ip-adapter", "auto"} and available():
+            elif available():
                 img = LocalSDXLImageProvider()
             else:
                 img = ImageProvider()

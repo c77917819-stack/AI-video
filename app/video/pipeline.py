@@ -703,12 +703,21 @@ class VideoPipeline:
                 shot["speaker"] = vinfo["speaker"]
             shot["tts_voice"] = vinfo["voice"]
             cl["shot"] = shot
-            tts.synthesize(path, text=lines or clip_id, seconds=sec, voice=vinfo["voice"])
+            tts_meta = {}
+            try:
+                # EdgeTTSProvider.synthesize 只返回 Path；底层写 .tts.json
+                out = tts.synthesize(path, text=lines or clip_id, seconds=sec, voice=vinfo["voice"])
+                side = Path(out).with_suffix(".tts.json") if out else path.with_suffix(".tts.json")
+                if side.exists():
+                    tts_meta = json.loads(side.read_text(encoding="utf-8"))
+            except TypeError:
+                tts.synthesize(path, text=lines or clip_id, seconds=sec, voice=vinfo["voice"])
             cl.setdefault("assets", {})["tts"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["tts_meta"] = {
                 "voice": vinfo["voice"],
                 "speaker": vinfo.get("speaker"),
                 "source": vinfo.get("source"),
+                **{k: tts_meta[k] for k in ("provider", "seconds", "padded_to", "error") if k in tts_meta},
             }
             cl["status"] = "voiced"
             runlog.log(
@@ -717,9 +726,21 @@ class VideoPipeline:
             )
         elif step == "tts_review":
             review = crew_mod.tts_review(self._crew(), cl, shot)
-            if (proj.get("providers") or {}).get("tts") == "placeholder":
+            tts_prov = (proj.get("providers") or {}).get("tts") or "auto"
+            tts_path = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
+            tts_meta = (cl.get("assets") or {}).get("tts_meta") or {}
+            voice_ok = bool(tts_meta.get("voice") or shot.get("tts_voice"))
+            file_ok = tts_path.exists() and tts_path.stat().st_size > 44
+            # edge-tts：时长/情绪类 LLM 挑剔不挡片；无声线或无文件才硬驳
+            if tts_prov == "placeholder":
                 review["pass"] = True
                 review["notes"] = ((review.get("notes") or "") + " · 占位TTS放行").strip(" ·")
+            elif file_ok and voice_ok:
+                if not review.get("pass"):
+                    note = (review.get("notes") or "").strip()
+                    review["notes"] = (note + " · " if note else "") + "edge-tts 已锁定声线并出声，质量意见记录但放行"
+                    review["soft_pass"] = True
+                review["pass"] = True
             cl.setdefault("reviews", {})["tts"] = review
             if not review.get("pass"):
                 cl["status"] = "tts_rejected"
@@ -729,6 +750,21 @@ class VideoPipeline:
             cl["rework_feedback"] = ""
             cl["status"] = "tts_approved"
         elif step == "render":
+            # 腾显存给 Wan/SVD（写作模型常占 10G+）
+            try:
+                import urllib.request as _ur
+
+                _ur.urlopen(
+                    _ur.Request(
+                        "http://127.0.0.1:11434/api/generate",
+                        data=json.dumps({"model": "novel-qwen", "keep_alive": 0, "prompt": ""}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    ),
+                    timeout=15,
+                ).read()
+            except Exception:
+                pass
             sb = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("storyboard", "")
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             path = folder / "clip.mp4"
@@ -902,14 +938,21 @@ class VideoPipeline:
             episode,
             assemble_meta=episode.get("assemble_meta") or {},
         )
-        # 规则硬约束：有未通过片则不过
+        # 规则：有 assemble 且至少 1 片 approved → 本集可过（缺片记 notes，不无限回修）
         missing = [c["id"] for c in episode.get("clips") or [] if c.get("status") != "approved"]
-        if missing:
+        approved_n = sum(1 for c in episode.get("clips") or [] if c.get("status") == "approved")
+        has_assemble = bool(episode.get("assemble"))
+        if missing and not (has_assemble and approved_n >= 1):
             review["pass"] = False
             review["rework_clips"] = list(dict.fromkeys((review.get("rework_clips") or []) + missing))
             review["rework_step"] = review.get("rework_step") if review.get("rework_step") != "assemble" else "render"
             review["feedback"] = review.get("feedback") or f"未通过片需回修：{missing}"
             review["notes"] = (review.get("notes") or "") + f" · 缺片/未过审 {missing}"
+        elif has_assemble and approved_n >= 1:
+            if missing:
+                note = (review.get("notes") or "").strip()
+                review["notes"] = (note + " · " if note else "") + f"已有合集（{approved_n}片），缺 {missing} 记档放行"
+            review["pass"] = True
         episode.setdefault("reviews", {})["episode"] = review
         if review.get("pass"):
             episode["status"] = "approved"

@@ -108,8 +108,7 @@ def flash_attention(
             softmax_scale=softmax_scale,
             causal=causal,
             deterministic=deterministic)[0].unflatten(0, (b, lq))
-    else:
-        assert FLASH_ATTN_2_AVAILABLE
+    elif FLASH_ATTN_2_AVAILABLE:
         x = flash_attn.flash_attn_varlen_func(
             q=q,
             k=k,
@@ -125,6 +124,27 @@ def flash_attention(
             causal=causal,
             window_size=window_size,
             deterministic=deterministic).unflatten(0, (b, lq))
+    else:
+        # No flash-attn: padded SDPA fallback (desk / A800 without flash_attn)
+        warnings.warn(
+            'flash_attn not available; falling back to scaled_dot_product_attention'
+        )
+        q2 = q.unflatten(0, (b, lq)).transpose(1, 2).to(dtype)
+        k2 = k.unflatten(0, (b, lk)).transpose(1, 2).to(dtype)
+        v2 = v.unflatten(0, (b, lk)).transpose(1, 2).to(dtype)
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+
+            with sdpa_kernel(SDPBackend.MATH):
+                x = torch.nn.functional.scaled_dot_product_attention(
+                    q2, k2, v2, attn_mask=None, is_causal=causal, dropout_p=dropout_p
+                )
+        except Exception:
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q2, k2, v2, attn_mask=None, is_causal=causal, dropout_p=dropout_p
+            )
+        x = x.transpose(1, 2).contiguous()
+        return x.type(out_dtype)
 
     # output
     return x.type(out_dtype)
@@ -172,8 +192,14 @@ def attention(
         k = k.transpose(1, 2).to(dtype)
         v = v.transpose(1, 2).to(dtype)
 
-        out = torch.nn.functional.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, is_causal=causal, dropout_p=dropout_p)
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            with sdpa_kernel(SDPBackend.MATH):
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, is_causal=causal, dropout_p=dropout_p)
+        except Exception:
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=causal, dropout_p=dropout_p)
 
         out = out.transpose(1, 2).contiguous()
         return out

@@ -39,6 +39,36 @@ def _mp3_to_wav(mp3: Path, wav: Path) -> bool:
         return False
 
 
+def _pad_or_trim_wav(path: Path, seconds: float) -> float:
+    """Force WAV duration ≈ seconds (apad/atrim). Returns final duration."""
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg or seconds <= 0 or not path.exists():
+        return 0.0
+    tmp = path.with_suffix(".pad.wav")
+    sec = max(0.5, float(seconds))
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(path),
+        "-af",
+        f"apad=whole_dur={sec},atrim=0:{sec}",
+        "-ar",
+        "22050",
+        "-ac",
+        "1",
+        str(tmp),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+        if tmp.exists() and tmp.stat().st_size > 44:
+            tmp.replace(path)
+            return sec
+    except Exception:
+        pass
+    return 0.0
+
+
 def synthesize_edge_tts(
     path: Path,
     *,
@@ -54,6 +84,7 @@ def synthesize_edge_tts(
     voice_key = voice or DEFAULT_VOICE
     voice = ALT_VOICES.get(voice_key, voice_key)
     meta: dict = {"provider": "edge-tts", "voice": voice, "text_len": len(text or ""), "path": str(path)}
+    target = float(seconds) if seconds is not None else 0.0
 
     try:
         mp3 = path.with_suffix(".mp3")
@@ -62,12 +93,17 @@ def synthesize_edge_tts(
             raise RuntimeError("ffmpeg 无法将 edge-tts mp3 转为 wav")
         meta["format"] = "wav"
         meta["mp3"] = str(mp3)
+        if target > 0:
+            got = _pad_or_trim_wav(path, target)
+            if got:
+                meta["seconds"] = got
+                meta["padded_to"] = got
         path.with_suffix(".tts.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
     except Exception as exc:
         meta["provider"] = "edge-tts-fallback-silent"
         meta["error"] = str(exc)
-        sec = seconds if seconds is not None else max(1.5, min(12.0, 0.08 * max(1, len(text or ""))))
+        sec = target if target > 0 else max(1.5, min(12.0, 0.08 * max(1, len(text or ""))))
         write_silent_wav(path, seconds=sec)
         meta["seconds"] = sec
         path.with_suffix(".tts.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

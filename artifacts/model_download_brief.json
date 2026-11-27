@@ -1,0 +1,48 @@
+{
+  "started_at": "2026-11-28T01:01:44+08:00",
+  "policy": "Wan2.1-I2V-14B on /mnt/models-extra; SVD+Flux done; panel prefers Wan→SVD→KenBurns",
+  "missing": [
+    "ComfyUI :8188 未安装/未起 → Flux 工作流暂不可用（生图回落 SDXL）"
+  ],
+  "jobs": [
+    {
+      "id": "svd-xt",
+      "role": "i2v",
+      "model_id": "AI-ModelScope/stable-video-diffusion-img2vid-xt",
+      "local_dir": "/home/vipuser/Models/modelscope/models/AI-ModelScope--stable-video-diffusion-img2vid-xt",
+      "est_gb": 12.0,
+      "status": "done",
+      "note": "真 I2V（Stable Video Diffusion XT）",
+      "path": "/home/vipuser/Models/modelscope/models/AI-ModelScope--stable-video-diffusion-img2vid-xt",
+      "size_gb": 4.58,
+      "symlink": "/home/vipuser/Models/svd-xt"
+    },
+    {
+      "id": "flux-schnell",
+      "role": "image",
+      "model_id": "AI-ModelScope/FLUX.1-schnell",
+      "local_dir": "/home/vipuser/Models/modelscope/models/AI-ModelScope--FLUX.1-schnell",
+      "est_gb": 34.0,
+      "status": "done",
+      "note": "权重已下；需 ComfyUI 才进面板生图（当前 SDXL）",
+      "path": "/home/vipuser/Models/modelscope/models/AI-ModelScope--FLUX.1-schnell",
+      "size_gb": 31.41,
+      "symlink": "/home/vipuser/Models/flux-schnell"
+    },
+    {
+      "id": "wan2.1-i2v-14b-480p",
+      "role": "i2v",
+      "model_id": "Wan-AI/Wan2.1-I2V-14B-480P",
+      "local_dir": "/mnt/models-extra/modelscope/models/Wan-AI--Wan2.1-I2V-14B-480P",
+      "est_gb": 82.0,
+      "status": "done",
+      "note": "权重+vendor 代码已接线；LocalVideoProvider 优先 Wan",
+      "path": "/mnt/models-extra/modelscope/models/Wan-AI--Wan2.1-I2V-14B-480P",
+      "size_gb": 76.62,
+      "symlink": "/home/vipuser/Models/wan2.1-i2v-14b-480p"
+    }
+  ],
+  "updated_at": "2026-11-28T04:58:00+08:00",
+  "wan_ready": true,
+  "app_wired": true
+}

@@ -69,6 +69,10 @@ def _run_wan_raw(
         str(int(seed or 0)),
         "--motion",
         str(float(motion)),
+        "--frames",
+        "17",  # 4n+1；A800 40GB 先短片再 mux 拉到 target_sec
+        "--steps",
+        "28",
         "--prompt",
         prompt or "cinematic natural motion",
     ]
