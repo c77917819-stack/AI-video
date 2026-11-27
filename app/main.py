@@ -442,6 +442,15 @@ def architecture(novel_id: str) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/novels/{novel_id}/short-plan")
+def short_plan(novel_id: str) -> dict:
+    """刷新短篇设定/分章规划（不写正文）。"""
+    try:
+        return engine.plan_short_story(novel_id)
+    except (LLMError, RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/volume")
 def volume(novel_id: str) -> dict:
     try:

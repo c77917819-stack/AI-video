@@ -251,15 +251,21 @@ class IdeationAgent(Agent):
             self.skill = old_skill
         topic = (data.get("topic") or "").strip() or fallback["topic"]
         if is_short:
-            from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target
-
-            target = normalize_short_target(
-                data.get("target_words") or data.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+            from app.fanqie_rules import (
+                DEFAULT_SHORT_TARGET,
+                coerce_book_target,
+                per_chapter_words,
+                suggested_chapter_count,
             )
-            words = 1000
+
+            # 禁止用 words_per_chapter 冒充全书目标（否则常变成 1500 字/1 章）
+            target = coerce_book_target(data.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+            words = per_chapter_words(target)
+            meta_chapter_goal = suggested_chapter_count(target)
         else:
             target = 0
             words = int(data.get("words_per_chapter") or fallback["words_per_chapter"])
+            meta_chapter_goal = 0
         meta = {
             "title": (data.get("title") or "").strip(),
             "topic": topic,
@@ -268,6 +274,7 @@ class IdeationAgent(Agent):
             "user_guide": (data.get("user_guide") or fallback["user_guide"] or "").strip(),
             "words_per_chapter": words,
             "target_words": target if is_short else 0,
+            "target_chapters": meta_chapter_goal if is_short else 0,
             "format": "short_story" if is_short else "serial",
             "idea": data.get("idea") if isinstance(data.get("idea"), dict) else {},
             "chat_id": chat_id,
@@ -569,14 +576,55 @@ class ShortStoryAgent(Agent):
         "apply_commit",
     )
 
+    @staticmethod
+    def _build_chapter_plan(
+        *,
+        raw_plan: list,
+        beats: list,
+        need: int,
+        per: int,
+    ) -> list[dict]:
+        """Always produce exactly `need` chapters (≥4). Never keep a 1-chapter whole-book plan."""
+        cleaned: list[dict] = []
+        for item in raw_plan or []:
+            if isinstance(item, dict):
+                cleaned.append(item)
+        beat_list = [str(b) for b in (beats or []) if str(b).strip()]
+        defaults = ["开端入题", "人物加压", "冲突升级", "反转", "高潮", "收束闭环"]
+        while len(beat_list) < need:
+            beat_list.append(defaults[len(beat_list) % len(defaults)] + f"·{len(beat_list)+1}")
+        out = []
+        for i in range(need):
+            prev = cleaned[i] if i < len(cleaned) else {}
+            out.append(
+                {
+                    "number": i + 1,
+                    "title": str(prev.get("title") or beat_list[i] or f"节点{i+1}")[:20],
+                    "focus": str(prev.get("focus") or beat_list[i] or ""),
+                    "approx_words": int(prev.get("approx_words") or per),
+                }
+            )
+        return out
+
     def plan(self, novel_id: str) -> dict:
-        from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target, suggested_chapter_count
+        from app.fanqie_rules import (
+            DEFAULT_SHORT_TARGET,
+            coerce_book_target,
+            per_chapter_words,
+            suggested_chapter_count,
+        )
 
         novel = self.use("get_novel", novel_id=novel_id)
         meta0 = dict(novel.get("meta") or {})
-        meta0["target_words"] = normalize_short_target(
-            meta0.get("target_words") or meta0.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+        # 只用全书 target_words；不要用 words_per_chapter 顶替
+        meta0["target_words"] = coerce_book_target(
+            meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET
         )
+        meta0["target_chapters"] = int(
+            meta0.get("target_chapters") or suggested_chapter_count(meta0["target_words"])
+        )
+        if meta0["target_chapters"] < 4:
+            meta0["target_chapters"] = suggested_chapter_count(meta0["target_words"])
         novel["meta"] = meta0
         data = self.ask_json(short_story_plan_user(novel), temperature=0.75)
         if not isinstance(data, dict):
@@ -584,11 +632,19 @@ class ShortStoryAgent(Agent):
         meta = dict(novel.get("meta") or {})
         if data.get("title"):
             meta["title"] = data["title"]
-        target = normalize_short_target(data.get("target_words") or meta.get("target_words"))
+        target = coerce_book_target(
+            data.get("target_words") if int(data.get("target_words") or 0) >= 5000 else None,
+            fallback=meta.get("target_words") or DEFAULT_SHORT_TARGET,
+        )
+        # 设定页指定的目标章数优先（≥4）；未设则按总字数建议（默认必 >1）
+        need = int(meta.get("target_chapters") or 0)
+        if need < 4:
+            need = suggested_chapter_count(target)
+        need = max(4, min(40, need))
+        per = per_chapter_words(target, need)
         meta["target_words"] = target
-        need = suggested_chapter_count(target)
-        per = max(600, min(1500, target // max(1, need)))
-        meta["words_per_chapter"] = max(800, min(1500, per))
+        meta["target_chapters"] = need
+        meta["words_per_chapter"] = per
         meta["format"] = "short_story"
         novel["meta"] = meta
 
@@ -620,35 +676,12 @@ class ShortStoryAgent(Agent):
             }
             novel["idea"] = idea
 
-        chapter_plan = list(data.get("chapter_plan") or [])
-        # 短篇禁止「全书塞一章」：不足建议章数时强制按 ~千字/章 拆开
-        min_chapters = max(4, min(need, 8))
-        if len(chapter_plan) < min_chapters:
-            beats = list(data.get("beats") or [])
-            if len(beats) < need:
-                defaults = ["开端入题", "人物加压", "冲突升级", "反转", "高潮", "收束闭环"]
-                while len(beats) < need:
-                    beats.append(defaults[len(beats) % len(defaults)] + f"·{len(beats)+1}")
-            chapter_plan = [
-                {
-                    "number": i + 1,
-                    "title": str(
-                        (chapter_plan[i].get("title") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
-                        or beats[i]
-                        or f"节点{i+1}"
-                    )[:20],
-                    "focus": str(
-                        (chapter_plan[i].get("focus") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
-                        or beats[i]
-                        or ""
-                    ),
-                    "approx_words": int(
-                        (chapter_plan[i].get("approx_words") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
-                        or per
-                    ),
-                }
-                for i in range(need)
-            ]
+        chapter_plan = self._build_chapter_plan(
+            raw_plan=list(data.get("chapter_plan") or []),
+            beats=list(data.get("beats") or []),
+            need=need,
+            per=per,
+        )
         data["chapter_plan"] = chapter_plan
         data["target_words"] = target
         data["chapter_count"] = len(chapter_plan)
@@ -659,15 +692,23 @@ class ShortStoryAgent(Agent):
         novel["architecture"]["chapter_count"] = len(chapter_plan)
         novel["short_story"] = data
 
+        # 保留已有正文，仅补齐/刷新规划章
+        existing = {
+            int(c.get("number") or 0): c
+            for c in (novel.get("chapters") or [])
+            if int(c.get("number") or 0) > 0
+        }
         char_names = [c.get("name") for c in (data.get("characters") or []) if c.get("name")]
         chapters = []
         for item in chapter_plan:
             num = int(item.get("number") or (len(chapters) + 1))
             title = (item.get("title") or f"节点{num}").strip()
+            prev = existing.get(num) or {}
             chapters.append(
                 {
+                    **prev,
                     "number": num,
-                    "title": title,
+                    "title": title or prev.get("title") or f"节点{num}",
                     "outline": {
                         "title": title,
                         "summary": item.get("focus") or "",
@@ -675,7 +716,75 @@ class ShortStoryAgent(Agent):
                         "characters": char_names,
                         "foreshadow_plant": [],
                         "foreshadow_payoff": [],
-                        "approx_words": item.get("approx_words") or 1000,
+                        "approx_words": item.get("approx_words") or per,
+                    },
+                    "draft": prev.get("draft") or "",
+                    "text": prev.get("text") or "",
+                    "summary": prev.get("summary") or "",
+                    "plan_next": prev.get("plan_next") or "",
+                    "review": prev.get("review"),
+                    "handoff": prev.get("handoff") or {},
+                    "status": prev.get("status") or "planned",
+                }
+            )
+        chapters.sort(key=lambda c: c["number"])
+        novel["chapters"] = chapters
+        return self.use("save_novel", novel=novel)
+
+    def expand_outlines(self, novel_id: str, count: int = 3) -> dict:
+        """短篇续细纲：在目标章数未达前继续扩章，不依赖分卷。"""
+        from app.fanqie_rules import (
+            DEFAULT_SHORT_TARGET,
+            coerce_book_target,
+            per_chapter_words,
+            suggested_chapter_count,
+        )
+
+        novel = self.use("get_novel", novel_id=novel_id)
+        meta = dict(novel.get("meta") or {})
+        target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+        need = int(meta.get("target_chapters") or 0) or suggested_chapter_count(target)
+        need = max(4, min(40, need))
+        meta["target_words"] = target
+        meta["target_chapters"] = need
+        meta["format"] = "short_story"
+        per = per_chapter_words(target, need)
+        meta["words_per_chapter"] = per
+        novel["meta"] = meta
+
+        chapters = list(novel.get("chapters") or [])
+        have = len(chapters)
+        if have >= need:
+            # 已达目标：仍允许微调末章细纲，但不无章
+            return self.use("save_novel", novel=novel)
+
+        add_n = max(1, min(int(count or 3), need - have))
+        ss = dict(novel.get("short_story") or {})
+        plan = list(ss.get("chapter_plan") or [])
+        beats = list(ss.get("beats") or [])
+        defaults = ["加压推进", "冲突升级", "信息反转", "高潮铺垫", "收束闭环"]
+        for i in range(add_n):
+            num = have + i + 1
+            focus = beats[num - 1] if num - 1 < len(beats) else defaults[i % len(defaults)]
+            title = f"{focus}"[:20]
+            item = {"number": num, "title": title, "focus": focus, "approx_words": per}
+            plan.append(item)
+            chapters.append(
+                {
+                    "number": num,
+                    "title": title,
+                    "outline": {
+                        "title": title,
+                        "summary": focus,
+                        "beats": [focus],
+                        "characters": [
+                            c.get("name")
+                            for c in (ss.get("characters") or [])
+                            if c.get("name")
+                        ],
+                        "foreshadow_plant": [],
+                        "foreshadow_payoff": [],
+                        "approx_words": per,
                     },
                     "draft": "",
                     "text": "",
@@ -686,18 +795,102 @@ class ShortStoryAgent(Agent):
                     "status": "planned",
                 }
             )
-        chapters.sort(key=lambda c: c["number"])
-        novel["chapters"] = chapters
+        # 若仍不足 need，用完整 rebuild 补齐标题骨架
+        if len(chapters) < need:
+            plan = self._build_chapter_plan(raw_plan=plan, beats=beats, need=need, per=per)
+            existing = {int(c.get("number") or 0): c for c in chapters}
+            chapters = []
+            for item in plan:
+                num = int(item["number"])
+                prev = existing.get(num) or {}
+                chapters.append(
+                    {
+                        **prev,
+                        "number": num,
+                        "title": item.get("title") or prev.get("title") or f"节点{num}",
+                        "outline": prev.get("outline")
+                        or {
+                            "title": item.get("title"),
+                            "summary": item.get("focus") or "",
+                            "beats": [item.get("focus") or ""],
+                            "characters": [],
+                            "foreshadow_plant": [],
+                            "foreshadow_payoff": [],
+                            "approx_words": per,
+                        },
+                        "draft": prev.get("draft") or "",
+                        "text": prev.get("text") or "",
+                        "summary": prev.get("summary") or "",
+                        "plan_next": prev.get("plan_next") or "",
+                        "review": prev.get("review"),
+                        "handoff": prev.get("handoff") or {},
+                        "status": prev.get("status") or "planned",
+                    }
+                )
+        ss["chapter_plan"] = plan if len(plan) >= need else self._build_chapter_plan(
+            raw_plan=plan, beats=beats, need=need, per=per
+        )
+        ss["target_words"] = target
+        ss["chapter_count"] = need
+        ss["chapter_note"] = (
+            f"短篇目标约 {target} 字，规划 {need} 章（现有 {len(chapters)} 章，约 {per} 字/章）。"
+        )
+        novel["short_story"] = ss
+        arch = dict(novel.get("architecture") or {})
+        arch["target_words"] = target
+        arch["chapter_count"] = need
+        novel["architecture"] = arch
+        novel["chapters"] = sorted(chapters, key=lambda c: int(c.get("number") or 0))
         return self.use("save_novel", novel=novel)
 
+    @staticmethod
+    def _split_text_across_plan(text: str, plan_items: list[dict]) -> list[dict]:
+        """Salvage: one blob → N planned chapters by paragraph chunks."""
+        import re
+
+        parts = [p.strip() for p in re.split(r"\n\s*\n+", text or "") if p.strip()]
+        n = max(1, len(plan_items))
+        if not parts:
+            return [
+                {"number": int(it.get("number") or i + 1), "title": it.get("title") or f"节点{i+1}", "text": ""}
+                for i, it in enumerate(plan_items)
+            ]
+        # distribute paragraphs round-robin into n buckets preserving order via contiguous slices
+        if len(parts) <= n:
+            buckets = [[p] for p in parts] + [[] for _ in range(n - len(parts))]
+        else:
+            size = max(1, len(parts) // n)
+            buckets = []
+            idx = 0
+            for i in range(n):
+                take = size if i < n - 1 else len(parts) - idx
+                buckets.append(parts[idx : idx + take])
+                idx += take
+        out = []
+        for i, it in enumerate(plan_items):
+            out.append(
+                {
+                    "number": int(it.get("number") or i + 1),
+                    "title": it.get("title") or f"节点{i+1}",
+                    "text": "\n\n".join(buckets[i]) if i < len(buckets) else "",
+                }
+            )
+        return out
+
     def draft(self, novel_id: str) -> dict:
+        from app.fanqie_rules import DEFAULT_SHORT_TARGET, coerce_book_target
+
         novel = self.use("get_novel", novel_id=novel_id)
         plan = novel.get("short_story") if isinstance(novel.get("short_story"), dict) else {}
-        if not plan or not plan.get("chapter_plan"):
+        if not plan or not plan.get("chapter_plan") or len(plan.get("chapter_plan") or []) < 4:
             novel = self.plan(novel_id)
             plan = novel.get("short_story") or {}
+        plan_items = [p for p in (plan.get("chapter_plan") or []) if isinstance(p, dict)]
         # Short stories still return multi-chapter JSON; give a large budget + salvage.
-        target_words = int(plan.get("target_words") or (novel.get("meta") or {}).get("target_words") or 3000)
+        target_words = coerce_book_target(
+            plan.get("target_words") or (novel.get("meta") or {}).get("target_words"),
+            fallback=DEFAULT_SHORT_TARGET,
+        )
         budget = max(4096, min(16384, int(target_words * 2.2) + 1024))
         data = self.ask_json(
             short_story_draft_user(novel, plan),
@@ -708,14 +901,11 @@ class ShortStoryAgent(Agent):
         )
         chapters_data = data.get("chapters") or []
         if not chapters_data and data.get("text"):
-            # fallback: single blob → chapter 1
-            chapters_data = [
-                {
-                    "number": 1,
-                    "title": data.get("title") or (plan.get("title") or "短篇"),
-                    "text": data.get("text") or "",
-                }
-            ]
+            chapters_data = self._split_text_across_plan(str(data.get("text") or ""), plan_items)
+        elif len(chapters_data) == 1 and len(plan_items) >= 4:
+            # 模型又把全书塞一章：按规划切开
+            blob = str(chapters_data[0].get("text") or data.get("text") or "")
+            chapters_data = self._split_text_across_plan(blob, plan_items)
         if data.get("title"):
             novel = self.use("get_novel", novel_id=novel_id)
             meta = dict(novel.get("meta") or {})

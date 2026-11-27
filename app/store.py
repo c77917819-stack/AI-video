@@ -61,6 +61,7 @@ def normalize_novel(novel: dict) -> dict:
     meta = novel.setdefault("meta", {})
     meta.setdefault("format", "serial")
     meta.setdefault("target_words", 0)
+    meta.setdefault("target_chapters", 0)
     novel.setdefault("compass", {"ending": "", "active_threads": [], "scale": ""})
     novel.setdefault("architecture", {})
     novel.setdefault("volumes", [])

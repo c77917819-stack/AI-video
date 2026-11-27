@@ -521,9 +521,14 @@ def short_story_plan_user(novel: dict) -> str:
 
     meta = novel["meta"]
     target = normalize_short_target(
-        meta.get("target_words") or meta.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+        meta.get("target_words") or DEFAULT_SHORT_TARGET
     )
-    n_ch = suggested_chapter_count(target)
+    # 拒绝把每章字数误当全书目标
+    from app.fanqie_rules import coerce_book_target
+
+    target = coerce_book_target(target, fallback=DEFAULT_SHORT_TARGET)
+    n_ch = max(int(meta.get("target_chapters") or 0) or 0, suggested_chapter_count(target))
+    n_ch = max(4, n_ch)
     return f"""你在为「番茄小说」平台规划可上传的短篇/短故事（不是长连载）。
 必须遵守下列规范摘要（官方公告 + 标明的非官方摘要）：
 

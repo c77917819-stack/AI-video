@@ -108,8 +108,26 @@ def normalize_short_target(raw: int | None) -> int:
     return n
 
 
+def coerce_book_target(raw, *, fallback: int | None = None) -> int:
+    """全书目标字数。拒绝把「每章字数」(如 800–2000) 误当成全书目标。"""
+    try:
+        n = int(raw or 0)
+    except (TypeError, ValueError):
+        n = 0
+    # 明显是单章体量，不当全书
+    if 0 < n < SHORT_STORY_MIN:
+        n = 0
+    return normalize_short_target(n or fallback or DEFAULT_SHORT_TARGET)
+
+
 def suggested_chapter_count(target_words: int) -> int:
     target = normalize_short_target(target_words)
-    # aim ~1000 chars/chapter
+    # aim ~1000 chars/chapter；短篇默认至少 4 章，禁止 1 章写完全书
     n = max(4, min(40, round(target / 1000)))
     return int(n)
+
+
+def per_chapter_words(target_words: int, chapter_count: int | None = None) -> int:
+    need = int(chapter_count or suggested_chapter_count(target_words))
+    need = max(1, need)
+    return max(CHAPTER_SOFT_MIN, min(CHAPTER_SOFT_MAX, normalize_short_target(target_words) // need))

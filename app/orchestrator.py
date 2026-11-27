@@ -116,6 +116,15 @@ class Orchestrator:
     def generate_architecture(self, novel_id: str) -> dict:
         return self.agents.architect.generate(novel_id)
 
+    def plan_short_story(self, novel_id: str) -> dict:
+        """Only refresh short-story plan / architecture / chapter outlines — no draft."""
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        meta = dict(novel.get("meta") or {})
+        meta["format"] = "short_story"
+        novel["meta"] = meta
+        self.tools.call("save_novel", novel=novel)
+        return self.agents.short_story.plan(novel_id)
+
     def generate_volume(self, novel_id: str) -> dict:
         return self.agents.planner.volume(novel_id, self.agents.architect)
 
@@ -123,6 +132,11 @@ class Orchestrator:
         return self.agents.planner.arc(novel_id)
 
     def generate_outlines(self, novel_id: str, count: int = 3) -> dict:
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        fmt = str((novel.get("meta") or {}).get("format") or "").lower()
+        if fmt in {"short", "short_story", "短篇"}:
+            # 短篇无分卷：按全书目标继续扩章细纲
+            return self.agents.short_story.expand_outlines(novel_id, count)
         return self.agents.planner.outlines(novel_id, count)
 
     # --- chapter loop ---
@@ -1810,19 +1824,29 @@ class Orchestrator:
         from app.jobctl import CONTROL, StopJob
         from app import runlog
 
+        from app.fanqie_rules import coerce_book_target, suggested_chapter_count
+
+        novel0 = self.tools.call("get_novel", novel_id=novel_id)
+        meta0 = dict(novel0.get("meta") or {})
+        target0 = coerce_book_target(meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+        goal0 = max(
+            4,
+            int(meta0.get("target_chapters") or 0) or suggested_chapter_count(target0),
+            suggested_chapter_count(target0),
+        )
         CONTROL.reset(novel_id)
         self._set_run(
             novel_id,
             status="running",
             task="short_story",
-            goal_chapters=1,
+            goal_chapters=goal0,
             done=0,
             step="short_start",
             error="",
-            message="番茄短篇写作启动",
-            event="番茄短篇写作启动（按平台规范）",
+            message=f"番茄短篇写作启动 · 目标约{target0}字/{goal0}章",
+            event=f"番茄短篇写作启动（约{target0}字 · {goal0}章）",
             events=[],
-            live={"phase": "short_start", "detail": "规划番茄短篇"},
+            live={"phase": "short_start", "detail": f"规划番茄短篇 · {goal0}章"},
             outputs=[],
             current_chapter=1,
         )
@@ -1830,13 +1854,19 @@ class Orchestrator:
             novel = self.tools.call("get_novel", novel_id=novel_id)
             meta = dict(novel.get("meta") or {})
             meta["format"] = "short_story"
-            meta["target_words"] = normalize_short_target(
-                meta.get("target_words") or DEFAULT_SHORT_TARGET
+            meta["target_words"] = coerce_book_target(
+                meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET
+            )
+            meta["target_chapters"] = max(
+                4,
+                int(meta.get("target_chapters") or 0) or suggested_chapter_count(meta["target_words"]),
+                suggested_chapter_count(meta["target_words"]),
             )
             novel["meta"] = meta
             self.tools.call("save_novel", novel=novel)
             runlog.log(
-                f"番茄短篇目标约 {meta['target_words']} 字；规范见 fanqie_rules（官方+非官方摘要）",
+                f"番茄短篇目标约 {meta['target_words']} 字 · {meta['target_chapters']} 章；"
+                f"规范见 fanqie_rules（官方+非官方摘要）",
                 kind="system",
             )
 
@@ -1852,7 +1882,19 @@ class Orchestrator:
             self._set_run(novel_id, step="short_plan", event="按番茄规范规划短篇分章")
             self.agents.short_story.plan(novel_id)
             novel = self.tools.call("get_novel", novel_id=novel_id)
-            goal = max(1, len(novel.get("chapters") or []))
+            goal = max(
+                4,
+                len(novel.get("chapters") or []),
+                int((novel.get("meta") or {}).get("target_chapters") or 0),
+                suggested_chapter_count(
+                    coerce_book_target((novel.get("meta") or {}).get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+                ),
+            )
+            if len(novel.get("chapters") or []) < goal:
+                # 规划章数不足时再扩一次
+                self.agents.short_story.expand_outlines(novel_id, count=goal)
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                goal = max(goal, len(novel.get("chapters") or []))
             self._set_run(novel_id, goal_chapters=goal, done=0)
 
             CONTROL.checkpoint(novel_id)

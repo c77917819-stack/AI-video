@@ -1088,44 +1088,61 @@
 
   function renderToolbar() {
     const isShort = (current?.meta?.format || "") === "short_story";
+    // 按当前 tab 给专属主按钮；全局「一键写…」只作次要入口，不独占设定/大纲
     const buttons = {
       status: isShort
         ? [
-            ["一键写短篇", "shortstory"],
             ["分析创意", "idea"],
+            ["刷新设定", "short-plan"],
+            ["刷新分章", "short-plan"],
+            ["一键写短篇", "shortstory"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
           ]
         : [
-            ["一键写完全书", "writebook"],
             ["分析创意", "idea"],
             ["生成架构", "architecture"],
             ["下一卷", "volume"],
             ["下一弧", "arc"],
+            ["续细纲", "outlines"],
+            ["一键写完全书", "writebook"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
           ],
       idea: isShort
-        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"], ["全书审校", "review-book"]]
-        : [["分析创意", "idea"], ["一键写完全书", "writebook"]],
+        ? [["分析创意", "idea"], ["刷新设定", "short-plan"], ["一键写短篇", "shortstory"]]
+        : [["分析创意", "idea"], ["生成架构", "architecture"], ["一键写完全书", "writebook"]],
+      // 设定 tab：专属主按钮必须在前；全局一键写放最后且非主色
       arch: isShort
-        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"], ["全书审校", "review-book"], ["番茄发布包", "fanqie"]]
-        : [["生成架构", "architecture"], ["分析创意", "idea"], ["一键写完全书", "writebook"]],
+        ? [
+            ["生成/刷新框架", "architecture"],
+            ["刷新设定", "short-plan"],
+            ["分析创意", "idea"],
+            ["一键写短篇", "shortstory"],
+          ]
+        : [
+            ["生成/刷新框架", "architecture"],
+            ["刷新设定", "architecture"],
+            ["分析创意", "idea"],
+            ["下一卷", "volume"],
+            ["一键写完全书", "writebook"],
+          ],
       plan: isShort
         ? [
-            ["一键写短篇", "shortstory"],
             ["续细纲", "outlines"],
+            ["刷新短篇大纲", "short-plan"],
+            ["生成本章正文", "draft"],
             ["审查本章", "review"],
-            ["全书审校", "review-book"],
-            ["番茄发布包", "fanqie"],
+            ["一键写短篇", "shortstory"],
             ["导出MD", "export"],
           ]
         : [
+            ["续细纲", "outlines"],
             ["下一卷", "volume"],
             ["下一弧", "arc"],
-            ["续细纲", "outlines"],
+            ["生成本章正文", "draft"],
             ["一键写完全书", "writebook"],
             ["全书审校", "review-book"],
             ["导出MD", "export"],
@@ -1138,6 +1155,7 @@
             ["迭代本章", "iterate"],
             ["定稿", "commit"],
             ["解锁", "unlock"],
+            ["续细纲", "outlines"],
             ["一键写短篇", "shortstory"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
@@ -1150,6 +1168,7 @@
             ["迭代本章", "iterate"],
             ["自动下一章", "auto"],
             ["连写多章", "autorun"],
+            ["续细纲", "outlines"],
             ["一键写完全书", "writebook"],
             ["全书审校", "review-book"],
             ["定稿", "commit"],
@@ -1159,6 +1178,7 @@
           ],
       memory: [
         ["定稿刷新记忆", "commit"],
+        isShort ? ["刷新短篇设定", "short-plan"] : ["生成/刷新框架", "architecture"],
         isShort ? ["一键写短篇", "shortstory"] : ["一键写完全书", "writebook"],
         ["番茄发布包", "fanqie"],
         ["导出MD", "export"],
@@ -1203,21 +1223,40 @@
     if (goal > 0 && committed >= goal && task === "write_book" && (tab === "status" || tab === "text")) {
       (buttons[tab] || buttons.text).splice(0, 0, ["目标已达成·调高后再写", "bump-goal"]);
     }
-    const primary = new Set([
+    // 设定/大纲页：专属动作用主色；全局一键写仅 ghost，避免「只剩一键写短篇」观感
+    const tabPrimary = {
+      arch: new Set(["architecture", "short-plan"]),
+      plan: new Set(["outlines", "short-plan", "volume", "arc"]),
+      idea: new Set(["idea", "short-plan", "architecture"]),
+      text: new Set(["draft", "commit", "auto", "autorun", "resume", "writebook", "writebook-resume"]),
+      status: new Set(["idea", "architecture", "short-plan", "outlines", "writebook", "shortstory"]),
+      memory: new Set(["commit", "architecture", "short-plan"]),
+    };
+    const fallbackPrimary = new Set([
       "commit",
       "architecture",
+      "short-plan",
+      "outlines",
       "auto",
       "autorun",
       "resume",
       "writebook",
       "writebook-resume",
-      "shortstory",
+      "draft",
     ]);
+    const primary = tabPrimary[tab] || fallbackPrimary;
     $("toolbar").innerHTML = (buttons[tab] || [])
-      .map(
-        ([label, act]) =>
-          `<button data-act="${act}" class="${primary.has(act) ? "primary" : "ghost"}">${label}</button>`
-      )
+      .map(([label, act]) => {
+        const isPrimary = primary.has(act) && act !== "shortstory" && !(tab === "arch" && act === "shortstory");
+        // 设定页把「一键写短篇」强制降为次要
+        const cls =
+          tab === "arch" && (act === "shortstory" || act === "writebook")
+            ? "ghost"
+            : isPrimary
+              ? "primary"
+              : "ghost";
+        return `<button data-act="${act}" class="${cls}">${label}</button>`;
+      })
       .join("");
     $("toolbar").querySelectorAll("button").forEach((btn) => {
       btn.onclick = () => runAction(btn.dataset.act);
@@ -1493,36 +1532,49 @@
             `${c.name || "？"}（${c.role || ""}）：${c.identity || c.arc || ""} · 欲 ${c.desire || ""} · 缺 ${c.flaw || ""}`
         )
         .join("\n");
+      const tw =
+        Number(shortStory?.target_words || arch.target_words || current.meta?.target_words || 10000) || 10000;
+      const tc =
+        Number(
+          current.meta?.target_chapters ||
+            shortStory?.chapter_count ||
+            (shortStory?.chapter_plan || []).length ||
+            arch.chapter_count ||
+            0
+        ) || Math.max(4, Math.round(tw / 1000));
       const chapterHint = isShort
-        ? `<div class="section-h">短篇章数 / 字数</div>
+        ? `<div class="section-h">全书目标（可改）</div>
         <p class="muted">${esc(
           (shortStory && shortStory.chapter_note) ||
             arch.chapter_note ||
-            `短篇目标约 ${
-              shortStory?.target_words || arch.target_words || current.meta?.target_words || "10000"
-            } 字，按约千字一章拆分（单章 600–1500），不是一章写完全书。`
+            `短篇按总字数拆多章（约千字一章），不是一章写完全书。`
         )}</p>
-        <pre>${esc(
-          `目标字数：${shortStory?.target_words || arch.target_words || current.meta?.target_words || "—"}\n` +
-            `规划章数：${
-              shortStory?.chapter_count ||
-              (shortStory?.chapter_plan || []).length ||
-              arch.chapter_count ||
-              (current.chapters || []).length ||
-              "—"
-            }\n` +
-            `每章参考：${current.meta?.words_per_chapter || "约 1000"} 字`
-        )}</pre>`
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0">
+          <label style="min-width:120px">全书目标字数
+            <input id="arch-target-words" type="number" min="5000" max="70000" step="1000" value="${tw}" />
+          </label>
+          <label style="min-width:120px">目标章数
+            <input id="arch-target-chapters" type="number" min="4" max="40" step="1" value="${tc}" />
+          </label>
+          <button type="button" class="primary" id="arch-save-targets">保存目标</button>
+          <button type="button" class="ghost" id="arch-apply-plan">按目标刷新分章</button>
+        </div>
+        <p class="muted">每章参考约 ${esc(String(current.meta?.words_per_chapter || Math.round(tw / tc)))} 字 · 现有 ${(current.chapters || []).length} 章</p>`
         : "";
       const shortPlanBlock =
         shortStory
           ? `<div class="section-h">短篇规划（原文）</div><pre>${esc(JSON.stringify(shortStory, null, 2))}</pre>`
           : isShort
-            ? `<div class="section-h">短篇规划</div><p class="muted">点「一键写短篇」后会出现分章计划。</p>`
+            ? `<div class="section-h">短篇规划</div><p class="muted">点上方「刷新设定」或「按目标刷新分章」生成。</p>`
             : "";
       panel.innerHTML = `
         <div class="section-h">设定 / 框架</div>
-        <p class="muted">本页固定展示创意（idea）与架构（architecture）${isShort ? "；短篇另含章数/字数说明" : ""}。</p>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin:0 0 10px">
+          <button type="button" class="primary" id="arch-btn-framework" data-act="architecture">生成/刷新框架</button>
+          <button type="button" class="primary" id="arch-btn-setting" data-act="${isShort ? "short-plan" : "architecture"}">刷新设定</button>
+          <button type="button" class="ghost" id="arch-btn-idea" data-act="idea">分析创意</button>
+        </div>
+        <p class="muted">本页固定展示创意（idea）与架构（architecture）${isShort ? "；短篇另含全书目标字数/章数" : ""}。</p>
         ${chapterHint}
         <div class="section-h">创意 idea</div>
         <p class="muted">${hasIdea ? "已落盘" : "尚未生成 — 点工具栏「分析创意」"}</p>
@@ -1539,6 +1591,51 @@
         )}</pre>
         ${shortPlanBlock}
         <div class="section-h">指南针</div><pre>${esc(JSON.stringify(current.compass || {}, null, 2))}</pre>`;
+      panel.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.onclick = () => runAction(btn.dataset.act);
+      });
+      const saveTargets = $("arch-save-targets");
+      if (saveTargets) {
+        saveTargets.onclick = async () => {
+          try {
+            let tw = Number($("arch-target-words")?.value || 10000);
+            let tc = Number($("arch-target-chapters")?.value || 0);
+            if (!Number.isFinite(tw) || tw < 5000) tw = 10000;
+            if (tw > 70000) tw = 70000;
+            if (!Number.isFinite(tc) || tc < 4) tc = Math.max(4, Math.round(tw / 1000));
+            if (tc > 40) tc = 40;
+            const wpc = Math.max(600, Math.min(1500, Math.round(tw / tc)));
+            current = await api("/api/novels/" + current.id, {
+              method: "PUT",
+              body: JSON.stringify({
+                meta: {
+                  ...current.meta,
+                  target_words: tw,
+                  target_chapters: tc,
+                  words_per_chapter: wpc,
+                  format: "short_story",
+                },
+              }),
+            });
+            status(`已保存全书目标：${tw} 字 / ${tc} 章`, "ok");
+            renderToolbar();
+            renderPanel();
+          } catch (err) {
+            status(err.message, "err");
+          }
+        };
+      }
+      const applyPlan = $("arch-apply-plan");
+      if (applyPlan) {
+        applyPlan.onclick = async () => {
+          try {
+            if ($("arch-save-targets")) await $("arch-save-targets").onclick();
+            await runAction("short-plan");
+          } catch (err) {
+            status(err.message, "err");
+          }
+        };
+      }
       return;
     }
 
@@ -1552,10 +1649,24 @@
       const chapters = (current.chapters || [])
         .map((ch) => `第${ch.number}章 ${ch.title} [${ch.status}]\n${(ch.outline?.beats || []).map((b) => "· " + b).join("\n")}`)
         .join("\n\n");
+      const isShortPlan = (current?.meta?.format || "") === "short_story";
       panel.innerHTML = `
-        <div class="section-h">分卷</div><pre>${esc(volumes || "还没有")}</pre>
-        <div class="section-h">故事弧</div><pre>${esc(arcs || "还没有")}</pre>
-        <div class="section-h">细纲</div><pre>${esc(chapters || "还没有")}</pre>`;
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin:0 0 10px">
+          <button type="button" class="primary" data-act="outlines">续细纲</button>
+          ${
+            isShortPlan
+              ? `<button type="button" class="primary" data-act="short-plan">刷新短篇大纲</button>`
+              : `<button type="button" class="ghost" data-act="volume">下一卷</button>
+                 <button type="button" class="ghost" data-act="arc">下一弧</button>`
+          }
+          <button type="button" class="ghost" data-act="draft">生成本章正文</button>
+        </div>
+        <div class="section-h">分卷</div><pre>${esc(volumes || (isShortPlan ? "短篇不分卷" : "还没有"))}</pre>
+        <div class="section-h">故事弧</div><pre>${esc(arcs || (isShortPlan ? "短篇不走多弧" : "还没有"))}</pre>
+        <div class="section-h">细纲</div><pre>${esc(chapters || "还没有 — 点「续细纲」按全书目标扩章")}</pre>`;
+      panel.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.onclick = () => runAction(btn.dataset.act);
+      });
       return;
     }
 
@@ -1685,7 +1796,8 @@
     const note = $("note").value;
     const map = {
       idea: ["分析创意", `/api/novels/${current.id}/idea`, { method: "POST" }],
-      architecture: ["生成架构", `/api/novels/${current.id}/architecture`, { method: "POST" }],
+      architecture: ["生成/刷新框架", `/api/novels/${current.id}/architecture`, { method: "POST" }],
+      "short-plan": ["刷新短篇设定/大纲", `/api/novels/${current.id}/short-plan`, { method: "POST" }],
       volume: ["生成下一卷", `/api/novels/${current.id}/volume`, { method: "POST" }],
       arc: ["生成下一弧", `/api/novels/${current.id}/arc`, { method: "POST" }],
       outlines: [
@@ -1847,7 +1959,8 @@
       }
       // 创意/架构生成后切到对应页，避免内容已落盘却仍停在书况空白感
       if (act === "idea") tab = "idea";
-      else if (act === "architecture") tab = "arch";
+      else if (act === "architecture" || act === "short-plan") tab = "arch";
+      else if (act === "outlines" || act === "volume" || act === "arc") tab = "plan";
       else if (
         act === "commit" ||
         act === "writebook" ||

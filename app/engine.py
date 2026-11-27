@@ -40,6 +40,9 @@ class NovelEngine:
     def generate_architecture(self, novel_id: str) -> dict:
         return self.orch.generate_architecture(novel_id)
 
+    def plan_short_story(self, novel_id: str) -> dict:
+        return self.orch.plan_short_story(novel_id)
+
     def generate_volume(self, novel_id: str) -> dict:
         return self.orch.generate_volume(novel_id)
 
