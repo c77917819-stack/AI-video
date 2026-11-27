@@ -1230,24 +1230,25 @@ class Orchestrator:
         ]
         CONTROL.reset(novel_id)
         mode = "审校→修补→二次全检" if do_recheck else ("审校并自动修补" if auto_fix else "批量审查")
-        # progress: round1 over targets, then round2 over targets when recheck
-        total_steps = len(targets) * (2 if do_recheck else 1)
+        # Progress denominator = chapter count only (never ×2 for recheck rounds).
+        n_chaps = len(targets)
         self._set_run(
             novel_id,
             status="running",
             task="review_range",
-            goal_chapters=total_steps,
+            goal_chapters=n_chaps,
             done=0,
             step="review_start",
             error="",
-            message=f"{mode}第{start_n}-{end_n}章（{len(targets)}章有正文）",
-            event=f"{mode}启动 · 第{start_n}-{end_n}章",
+            message=f"{mode}第{start_n}-{end_n}章（{n_chaps}章有正文）· 第1轮",
+            event=f"{mode}启动 · 第{start_n}-{end_n}章 · 进度按{n_chaps}章计",
             events=[],
             live={
                 "phase": "review_start",
-                "detail": f"第{start_n}-{end_n}章",
+                "detail": f"第{start_n}-{end_n}章 · 共{n_chaps}章",
                 "auto_fix": bool(auto_fix),
                 "recheck": do_recheck,
+                "round": 1,
             },
             outputs=[],
             current_chapter=None,
@@ -1272,14 +1273,15 @@ class Orchestrator:
                     task="review_range",
                     current_chapter=num,
                     done=idx,
-                    goal_chapters=total_steps,
+                    goal_chapters=n_chaps,
                     step=f"review1_{num}",
                     event=f"第1轮审查第{num}章",
                     live={
                         "phase": "review_round1",
-                        "detail": f"第1轮 · 第{num}章",
+                        "detail": f"第1轮 · 第{num}章（{idx}/{n_chaps}）",
                         "auto_fix": bool(auto_fix),
                         "recheck": do_recheck,
+                        "round": 1,
                     },
                 )
                 try:
@@ -1430,7 +1432,7 @@ class Orchestrator:
                     status="running",
                     task="review_range",
                     done=idx + 1,
-                    goal_chapters=total_steps,
+                    goal_chapters=n_chaps,
                     current_chapter=num,
                 )
 
@@ -1451,10 +1453,16 @@ class Orchestrator:
                     status="running",
                     task="review_range",
                     step="recheck_start",
-                    event="修补完成，开始二次全检",
-                    live={"phase": "review_round2", "detail": "二次全检", "recheck": True},
-                    goal_chapters=total_steps,
-                    done=len(targets),
+                    event="修补完成，开始二次全检（进度仍按章数）",
+                    message=f"第2轮二次全检 · 共{n_chaps}章",
+                    live={
+                        "phase": "review_round2",
+                        "detail": f"二次全检 · 共{n_chaps}章",
+                        "recheck": True,
+                        "round": 2,
+                    },
+                    goal_chapters=n_chaps,
+                    done=0,
                 )
                 # refresh target stubs (titles may have changed)
                 novel = self.tools.call("get_novel", novel_id=novel_id)
@@ -1474,14 +1482,16 @@ class Orchestrator:
                         status="running",
                         task="review_range",
                         current_chapter=num,
-                        done=len(targets) + idx,
-                        goal_chapters=total_steps,
+                        done=idx,
+                        goal_chapters=n_chaps,
                         step=f"review2_{num}",
                         event=f"第2轮复审第{num}章",
+                        message=f"第2轮二次全检 · {idx}/{n_chaps}",
                         live={
                             "phase": "review_round2",
-                            "detail": f"第2轮 · 第{num}章",
+                            "detail": f"第2轮 · 第{num}章（{idx}/{n_chaps}）",
                             "recheck": True,
+                            "round": 2,
                         },
                     )
                     try:
@@ -1531,9 +1541,10 @@ class Orchestrator:
                         novel_id,
                         status="running",
                         task="review_range",
-                        done=len(targets) + idx + 1,
-                        goal_chapters=total_steps,
+                        done=idx + 1,
+                        goal_chapters=n_chaps,
                         current_chapter=num,
+                        message=f"第2轮二次全检 · {idx + 1}/{n_chaps}",
                     )
 
             novel = self.tools.call("get_novel", novel_id=novel_id)
@@ -1605,8 +1616,8 @@ class Orchestrator:
                 status="idle",
                 task="review_range",
                 step="review_done",
-                done=total_steps,
-                goal_chapters=total_steps,
+                done=n_chaps,
+                goal_chapters=n_chaps,
                 error="",
                 message=(
                     f"审校完成（{'两轮' if do_recheck else '一轮'}）："
@@ -1624,6 +1635,7 @@ class Orchestrator:
                         "headline": headline,
                         "auto_fix": bool(auto_fix),
                         "recheck": do_recheck,
+                        "chapters": n_chaps,
                     },
                 },
             )
