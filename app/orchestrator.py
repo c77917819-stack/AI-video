@@ -41,15 +41,21 @@ class Orchestrator:
             "tools": self.tools.catalog(),
             "skills": skills,
             "wired": True,
-            "note": "面板按钮经主编调度到专职 Agent；Agent 只通过工具读写书稿。",
+            "video": {
+                "pipeline": "director→script_review→crew→locks→queue(storyboard/image_review/tts/render/clip_review)→assemble→export",
+                "aspect": "16:9",
+                "eligible": "short_story",
+                "providers": ["placeholder", "comfyui(hook)", "tts(hook)", "i2v(hook)"],
+            },
+            "note": "面板按钮经主编调度到专职 Agent；短篇可进视频工作室（剧组流水线）。",
         }
 
     # --- chat / ideation ---
     def chat_reply(self, chat_id: str, user_text: str) -> dict:
         return self.agents.ideation.reply(chat_id, user_text)
 
-    def create_novel_from_chat(self, chat_id: str) -> dict:
-        return self.agents.ideation.create_novel_from_chat(chat_id)
+    def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
+        return self.agents.ideation.create_novel_from_chat(chat_id, format=format)
 
     def analyze_idea(self, novel_id: str) -> dict:
         return self.agents.ideation.analyze_idea(novel_id)
@@ -123,6 +129,10 @@ class Orchestrator:
             "book_start": "开始一键写书",
             "book_resume": "续写全书",
             "book_done": "全书目标已达成",
+            "review_start": "开始批量审查",
+            "review_done": "批量审查完成",
+            "short_start": "开始写短篇",
+            "short_done": "短篇完成",
         }
         if step.startswith("write_"):
             msg = f"正在写第{step.split('_', 1)[1]}章"
@@ -924,6 +934,316 @@ class Orchestrator:
                 done=committed,
                 goal_chapters=target_chapters,
                 finished_chapters=finished,
+            )
+            raise
+
+    def review_range(
+        self,
+        novel_id: str,
+        *,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> dict:
+        """Review chapters with body text in [start, end]; persist per-chapter + batch report."""
+        from datetime import datetime, timezone
+
+        from app.jobctl import CONTROL, StopJob
+        from app import runlog
+
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        chapters = list(novel.get("chapters") or [])
+        nums = [int(ch.get("number") or 0) for ch in chapters if ch.get("number")]
+        if not nums:
+            raise RuntimeError("还没有章节可审查。")
+        start_n = int(start) if start is not None else min(nums)
+        end_n = int(end) if end is not None else max(nums)
+        if end_n < start_n:
+            start_n, end_n = end_n, start_n
+
+        targets = [
+            ch
+            for ch in chapters
+            if start_n <= int(ch.get("number") or 0) <= end_n
+            and (ch.get("text") or ch.get("draft") or "").strip()
+        ]
+        CONTROL.reset(novel_id)
+        self._set_run(
+            novel_id,
+            status="running",
+            task="review_range",
+            goal_chapters=len(targets),
+            done=0,
+            step="review_start",
+            error="",
+            message=f"批量审查第{start_n}-{end_n}章（{len(targets)}章有正文）",
+            event=f"批量审查启动 · 第{start_n}-{end_n}章",
+            events=[],
+            live={"phase": "review_start", "detail": f"第{start_n}-{end_n}章"},
+            outputs=[],
+            current_chapter=None,
+        )
+        reports: list[dict] = []
+        try:
+            for idx, ch in enumerate(targets):
+                CONTROL.checkpoint(novel_id)
+                num = int(ch.get("number") or 0)
+                runlog.log(f"审查第{num}章《{ch.get('title') or ''}》…", kind="review", chapter=num)
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="review_range",
+                    current_chapter=num,
+                    done=idx,
+                    goal_chapters=len(targets),
+                    step=f"review_{num}",
+                    event=f"正在审查第{num}章",
+                )
+                try:
+                    self.review_chapter(novel_id, num)
+                except Exception as exc:
+                    runlog.log(f"第{num}章审查失败：{exc}", kind="error", chapter=num)
+                    reports.append(
+                        {
+                            "number": num,
+                            "title": ch.get("title") or "",
+                            "pass": False,
+                            "issues": [{"type": "系统", "detail": str(exc), "suggestion": "稍后重试"}],
+                        }
+                    )
+                    continue
+                packed = self.tools.call("get_chapter", novel_id=novel_id, number=num)
+                review = (packed["chapter"].get("review") or {}) if isinstance(packed.get("chapter"), dict) else {}
+                issues = review.get("issues") or []
+                passed = bool(review.get("pass"))
+                reports.append(
+                    {
+                        "number": num,
+                        "title": packed["chapter"].get("title") or ch.get("title") or "",
+                        "pass": passed,
+                        "issues": issues,
+                    }
+                )
+                mark = "通过" if passed else f"有问题×{len(issues)}"
+                runlog.log(f"第{num}章审查{mark}", kind="review", chapter=num)
+                for issue in issues[:5]:
+                    runlog.log(
+                        f"  · {issue.get('type')}: {issue.get('detail')}",
+                        kind="review",
+                        chapter=num,
+                    )
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="review_range",
+                    done=idx + 1,
+                    goal_chapters=len(targets),
+                    current_chapter=num,
+                )
+
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            summary = self.agents.reviewer.summarize_batch(novel, reports)
+            report = {
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "start": start_n,
+                "end": end_n,
+                "reviewed": len(reports),
+                "passed": sum(1 for r in reports if r.get("pass")),
+                "failed": sum(1 for r in reports if not r.get("pass")),
+                "chapters": reports,
+                "summary": summary,
+            }
+            novel["batch_review"] = report
+            # also drop a markdown file for the desk
+            folder = self.store.novel_dir(novel_id)
+            md = summary.get("markdown") or ""
+            (folder / "batch_review.md").write_text(md + "\n", encoding="utf-8")
+            self.tools.call("save_novel", novel=novel)
+            runlog.log(
+                f"■ 批量审查完成：通过{report['passed']} / 问题{report['failed']} — {summary.get('headline') or ''}",
+                kind="review",
+            )
+            for line in (md or "").splitlines()[:40]:
+                if line.strip():
+                    runlog.log(line, kind="review")
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="review_range",
+                step="review_done",
+                done=len(reports),
+                goal_chapters=len(targets),
+                error="",
+                message=f"审查完成：通过{report['passed']}，问题{report['failed']}",
+                event=f"审查完成：{summary.get('headline') or ''}",
+                live={
+                    "phase": "review_done",
+                    "detail": summary.get("headline") or "",
+                    "batch_review": {
+                        "passed": report["passed"],
+                        "failed": report["failed"],
+                        "headline": summary.get("headline") or "",
+                    },
+                },
+            )
+        except StopJob as exc:
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="review_range",
+                step="stopped",
+                error="",
+                message=str(exc),
+                event=str(exc),
+            )
+        except Exception as exc:
+            self._set_run(
+                novel_id,
+                status="error",
+                task="review_range",
+                error=str(exc),
+                event=f"失败：{exc}",
+            )
+            raise
+
+    def write_short_story(self, novel_id: str, *, note: str = "", auto_commit: bool = True) -> dict:
+        """One-shot Fanqie short story: plan → multi-chapter draft → review → revise → commit."""
+        from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target
+        from app.jobctl import CONTROL, StopJob
+        from app import runlog
+
+        CONTROL.reset(novel_id)
+        self._set_run(
+            novel_id,
+            status="running",
+            task="short_story",
+            goal_chapters=1,
+            done=0,
+            step="short_start",
+            error="",
+            message="番茄短篇写作启动",
+            event="番茄短篇写作启动（按平台规范）",
+            events=[],
+            live={"phase": "short_start", "detail": "规划番茄短篇"},
+            outputs=[],
+            current_chapter=1,
+        )
+        try:
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            meta = dict(novel.get("meta") or {})
+            meta["format"] = "short_story"
+            meta["target_words"] = normalize_short_target(
+                meta.get("target_words") or DEFAULT_SHORT_TARGET
+            )
+            novel["meta"] = meta
+            self.tools.call("save_novel", novel=novel)
+            runlog.log(
+                f"番茄短篇目标约 {meta['target_words']} 字；规范见 fanqie_rules（官方+非官方摘要）",
+                kind="system",
+            )
+
+            if not novel.get("idea"):
+                CONTROL.checkpoint(novel_id)
+                self._set_run(novel_id, step="idea", event="分析短篇创意")
+                try:
+                    self.analyze_idea(novel_id)
+                except Exception as exc:
+                    runlog.log(f"创意分析跳过：{exc}", kind="system")
+
+            CONTROL.checkpoint(novel_id)
+            self._set_run(novel_id, step="short_plan", event="按番茄规范规划短篇分章")
+            self.agents.short_story.plan(novel_id)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            goal = max(1, len(novel.get("chapters") or []))
+            self._set_run(novel_id, goal_chapters=goal, done=0)
+
+            CONTROL.checkpoint(novel_id)
+            self._set_run(novel_id, step="short_draft", current_chapter=1, event="分章撰写短篇正文")
+            self.agents.short_story.draft(novel_id)
+
+            CONTROL.checkpoint(novel_id)
+            self._set_run(novel_id, step="short_review", event="按番茄清单审校短篇")
+            self.agents.short_story.review(novel_id)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            story_review = novel.get("short_story_review") or {}
+            passed = bool(story_review.get("pass"))
+            if not passed:
+                # per-chapter fallback if aggregate missing
+                chs = [c for c in novel.get("chapters") or [] if c.get("text")]
+                if chs and all((c.get("review") or {}).get("pass") for c in chs):
+                    passed = True
+            if not passed:
+                CONTROL.checkpoint(novel_id)
+                self._set_run(novel_id, step="short_revise", event="按番茄审校意见整篇重写")
+                # rewrite all chapters via short_story draft again with note baked into guide
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                meta = dict(novel.get("meta") or {})
+                issues = (story_review.get("issues") or [])[:8]
+                import json as _json
+
+                meta["user_guide"] = (
+                    (meta.get("user_guide") or "")
+                    + "\n改写要求："
+                    + (note or "按短篇审校意见收束结构、字数与平台安全")
+                    + "；问题："
+                    + _json.dumps(issues, ensure_ascii=False)
+                )
+                novel["meta"] = meta
+                self.tools.call("save_novel", novel=novel)
+                self.agents.short_story.draft(novel_id)
+                self.agents.short_story.review(novel_id)
+
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            text_chapters = [
+                c for c in novel.get("chapters") or [] if (c.get("text") or "").strip()
+            ]
+            if auto_commit:
+                CONTROL.checkpoint(novel_id)
+                self._set_run(
+                    novel_id,
+                    step="short_commit",
+                    event=f"定稿短篇共{len(text_chapters)}章",
+                    goal_chapters=len(text_chapters) or 1,
+                )
+                for ch in text_chapters:
+                    try:
+                        self.commit_chapter(novel_id, int(ch["number"]))
+                    except Exception as exc:
+                        runlog.log(f"第{ch.get('number')}章定稿跳过：{exc}", kind="system")
+
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            chars = sum(len(c.get("text") or "") for c in novel.get("chapters") or [])
+            n = sum(1 for c in novel.get("chapters") or [] if (c.get("text") or "").strip())
+            title = (novel.get("meta") or {}).get("title") or ""
+            runlog.log(f"■ 番茄短篇完成：《{title}》{n}章约 {chars} 字", kind="system")
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="short_story",
+                step="short_done",
+                done=n,
+                goal_chapters=n or 1,
+                current_chapter=n or 1,
+                error="",
+                message=f"短篇完成 · {n}章 · 约{chars}字",
+                event=f"短篇完成 · 《{title}》",
+            )
+        except StopJob as exc:
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="short_story",
+                step="stopped",
+                error="",
+                message=str(exc),
+                event=str(exc),
+            )
+        except Exception as exc:
+            self._set_run(
+                novel_id,
+                status="error",
+                task="short_story",
+                error=str(exc),
+                event=f"失败：{exc}",
             )
             raise
 

@@ -410,6 +410,152 @@ def commit_user(novel: dict, chapter: dict) -> str:
 }}"""
 
 
+def batch_review_summary_user(novel: dict, chapter_reports: list[dict]) -> str:
+    meta = novel.get("meta") or {}
+    return f"""你是长篇 continuity 审校主编。根据各章审查结果，写一份可读的区间审查报告。
+书名：{meta.get('title') or '未命名'}
+题材：{meta.get('topic') or ''}
+各章审查：
+{json_inline(chapter_reports)}
+
+输出 JSON：
+{{
+  "headline": "一句话总评",
+  "passed": 0,
+  "failed": 0,
+  "top_risks": ["最危险的 3 个问题"],
+  "continuity_notes": ["跨章连贯性观察"],
+  "next_actions": ["建议先改哪几章、怎么改"],
+  "markdown": "给作者看的完整 Markdown 报告（含分章摘要）"
+}}"""
+
+
+def short_story_plan_user(novel: dict) -> str:
+    from app.fanqie_rules import (
+        DEFAULT_SHORT_TARGET,
+        normalize_short_target,
+        rules_for_prompt,
+        suggested_chapter_count,
+    )
+
+    meta = novel["meta"]
+    target = normalize_short_target(
+        meta.get("target_words") or meta.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+    )
+    n_ch = suggested_chapter_count(target)
+    return f"""你在为「番茄小说」平台规划可上传的短篇/短故事（不是长连载）。
+必须遵守下列规范摘要（官方公告 + 标明的非官方摘要）：
+
+{rules_for_prompt()}
+
+本书目标约 {target} 字，建议拆成约 {n_ch} 章（单章约 600–1500 字，非虚构向单章尽量 ≤1200）。
+要求：人物少、单线主冲突、开篇100字内入题、第一章点明人物关系与主矛盾、强冲突与反转、**完结闭环**。
+不要分卷、不要多弧、不要「未完待续/下章预告」。
+章节标题本身 5–30 字、与情节相符；书名宜短。
+标出建议付费/解锁卡点章号（约全文六成至七成，非官方摘要），正文里不要写求票求收藏。
+
+主题：{meta.get('topic') or ''}
+类型：{meta.get('genre') or ''}
+风格：{meta.get('style') or ''}
+作者约束：{meta.get('user_guide') or '无'}
+已有创意：{json_inline(novel.get('idea') or {})}
+
+输出 JSON：
+{{
+  "title": "书名（短、可上架）",
+  "premise": "一句话 premise",
+  "theme": "主题核",
+  "setting": "时空与氛围",
+  "profile": "light|media",
+  "characters": [
+    {{"name": "", "role": "主角/对手/关键配角", "desire": "", "flaw": "", "arc": "短篇内完成的变化"}}
+  ],
+  "beats": ["开场钩子", "加压", "转折", "高潮", "收束"],
+  "chapter_plan": [
+    {{"number": 1, "title": "不含第X章前缀的标题5-30字", "focus": "本章必做之事", "approx_words": 1000}}
+  ],
+  "paywall_hint": {{"chapter": 0, "rationale": "建议卡点（约六成至七成，非官方摘要）"}},
+  "ending": "结局落点（必须闭环）",
+  "tone": "调性",
+  "target_words": {target},
+  "fanqie_notes": ["自觉遵守的规范要点"]
+}}"""
+
+
+def short_story_draft_user(novel: dict, plan: dict) -> str:
+    from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target, rules_for_prompt
+
+    meta = novel["meta"]
+    target = normalize_short_target(
+        plan.get("target_words")
+        or meta.get("target_words")
+        or meta.get("words_per_chapter")
+        or DEFAULT_SHORT_TARGET
+    )
+    chapter_plan = plan.get("chapter_plan") or []
+    return f"""按番茄短篇规范与规划，**分章写出**完整短篇正文（不是一章塞完全书）。
+必须遵守：
+
+{rules_for_prompt()}
+
+硬性：
+- 总字数约 {target}；严格按 chapter_plan 分章，每章正文约 600–1500 字（非虚构向尽量 ≤1200）。
+- 第1章开篇100字内点题；第1章内交代人物关系与主矛盾。
+- 简体中文、自然分段；禁止广告/外链/求票求收藏/作者有话说/未完待续。
+- 每章 title 为不含「第X章」前缀的短标题（5–30字）；text 为该章纯正文（不要在 text 里再写章名）。
+- 最后一章必须收束闭环。不要写作说明。
+
+风格：{meta.get('style') or ''}
+作者约束：{meta.get('user_guide') or '无'}
+短篇规划：{json_inline(plan)}
+章节计划：{json_inline(chapter_plan)}
+
+输出 JSON：
+{{
+  "title": "书名",
+  "chapters": [
+    {{"number": 1, "title": "章标题", "text": "本章正文", "word_estimate": 0}}
+  ],
+  "total_words": 0,
+  "plan_next": ""
+}}"""
+
+
+def short_story_review_user(novel: dict, chapters: list[dict], plan: dict) -> str:
+    from app.fanqie_rules import rules_for_prompt
+
+    bodies = []
+    for ch in chapters:
+        bodies.append(
+            f"### 第{ch.get('number')}章 {ch.get('title') or ''}\n"
+            f"{ch.get('text') or ch.get('draft') or ''}"
+        )
+    return f"""你是番茄小说短篇审校。必须按下列规范硬性检查；任一硬伤则 pass=false。
+
+{rules_for_prompt()}
+
+重点检查：
+1. 总字数是否落在目标附近；单章是否过短/过长（>1200 需警告或否决，视 profile）。
+2. 开篇100字是否入题；第1章是否点出人物与主矛盾。
+3. 是否完结闭环；有无「未完待续」式开放续集。
+4. 标题是否 5–30 字、与内容相符。
+5. 有无广告外链导流、求票、色情低俗、未成年伤害等安全问题。
+6. 人物是否过多、节奏是否注水。
+7. 付费卡点是否仅作规划提示、未写进正文求互动。
+
+短篇规划：{json_inline(plan)}
+分章正文：
+{chr(10).join(bodies)}
+
+输出 JSON：
+{{
+  "pass": true,
+  "issues": [{{"type": "结构/字数/标题/安全/节奏/收束/平台规范", "detail": "", "suggestion": "", "chapter": 0}}],
+  "fanqie_score": {{"hook": 0, "conflict": 0, "pacing": 0, "ending": 0, "safety": 0}},
+  "checklist_notes": ["给作者的番茄上传提醒"]
+}}"""
+
+
 def json_inline(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 

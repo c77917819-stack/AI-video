@@ -10,7 +10,20 @@
   let streamEs = null;
   let streamSeq = 0;
   let streamNovelId = null;
-  const LONG_ACTS = new Set(["autorun", "resume", "writebook", "writebook-resume"]);
+  let videoState = null;
+  let inVideoStudio = false;
+  const LONG_ACTS = new Set([
+    "autorun",
+    "resume",
+    "writebook",
+    "writebook-resume",
+    "shortstory",
+    "review-range",
+    "review-book",
+    "video-director",
+    "video-confirm",
+    "video-queue",
+  ]);
 
   const $ = (id) => document.getElementById(id);
   const status = (text, kind = "") => {
@@ -54,8 +67,14 @@
     stopStream();
     current = null;
     selectedChapter = null;
+    inVideoStudio = false;
+    videoState = null;
     $("home").classList.remove("hidden");
     $("desk").classList.remove("open");
+    if ($("video-studio")) {
+      $("video-studio").hidden = true;
+      $("video-studio").classList.remove("open");
+    }
     $("view-tag").textContent = "对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
@@ -64,12 +83,20 @@
   }
 
   function showDesk() {
+    inVideoStudio = false;
     $("home").classList.add("hidden");
     $("desk").classList.add("open");
+    if ($("video-studio")) {
+      $("video-studio").hidden = true;
+      $("video-studio").classList.remove("open");
+    }
     $("view-tag").textContent = current.meta.title || "写作中";
     $("book-title").textContent = current.meta.title || "未命名";
     const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
-    $("book-meta").textContent = `${current.meta.genre} · 定稿 ${committed}/${(current.chapters || []).length}`;
+    const fmt = (current.meta.format || "serial") === "short_story" ? "短篇" : "连载";
+    $("book-meta").textContent = `${fmt} · ${current.meta.genre} · 定稿 ${committed}/${(current.chapters || []).length}`;
+    renderBookCover();
+    renderVideoEntry();
     renderChapters();
     renderToolbar();
     renderPanel();
@@ -79,8 +106,255 @@
     location.hash = `#/book/${current.id}`;
   }
 
+  function coverUrl(novelId, cover) {
+    if (!cover) return "";
+    return `/api/novels/${novelId}/video/asset/${cover}?t=${Date.now()}`;
+  }
+
+  function renderBookCover() {
+    const wrap = $("book-cover-wrap");
+    const img = $("book-cover");
+    if (!wrap || !img || !current) return;
+    const cover = current.meta?.video?.cover || "";
+    if (cover) {
+      wrap.hidden = false;
+      img.src = coverUrl(current.id, cover);
+    } else {
+      wrap.hidden = true;
+      img.removeAttribute("src");
+    }
+  }
+
+  function renderVideoEntry() {
+    const row = $("video-entry-row");
+    if (!row || !current) return;
+    const isShort = (current.meta?.format || "") === "short_story";
+    if (!isShort) {
+      row.innerHTML = `<button type="button" class="ghost" disabled title="MVP 仅短篇">生成视频</button>
+        <span class="muted" style="font-size:12px">仅短篇可做视频</span>`;
+      return;
+    }
+    const has = !!(current.meta?.video?.has_project);
+    row.innerHTML = `<button type="button" class="primary" id="open-video">${has ? "编辑视频" : "生成视频"}</button>`;
+    const btn = $("open-video");
+    if (btn) btn.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
+  }
+
+  async function openVideoStudio() {
+    if (!current) return;
+    await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
+    inVideoStudio = true;
+    $("home").classList.add("hidden");
+    $("desk").classList.remove("open");
+    $("video-studio").hidden = false;
+    $("video-studio").classList.add("open");
+    $("view-tag").textContent = "视频工作室";
+    $("video-title").textContent = current.meta.title || "未命名";
+    location.hash = `#/book/${current.id}/video`;
+    await refreshVideo();
+    maybeWatchRun();
+  }
+
+  async function refreshVideo() {
+    if (!current) return;
+    videoState = await api(`/api/novels/${current.id}/video`);
+    renderVideoStudio();
+  }
+
+  function renderVideoStudio() {
+    if (!videoState || !current) return;
+    const prog = videoState.progress || {};
+    const proj = videoState.project;
+    const cover = prog.cover || proj?.cover || current.meta?.video?.cover || "";
+    const box = $("video-cover-box");
+    const img = $("video-cover-img");
+    if (cover) {
+      box.hidden = false;
+      img.src = coverUrl(current.id, cover);
+    } else {
+      box.hidden = true;
+    }
+    $("video-meta").textContent = `16:9 · 单片≈10s · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
+    $("video-progress").innerHTML = videoState.exists
+      ? `状态 <strong>${esc(proj?.status || "")}</strong><br/>
+         集 ${esc(prog.episodes || 0)} · 片 ${esc(prog.clips_done || 0)}/${esc(prog.clips_total || 0)}<br/>
+         队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}
+         ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
+         ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
+      : "点「导演提纯」开始";
+
+    const st = proj?.status || "";
+    const actions = [];
+    actions.push(["导演提纯+时长", "director", "primary"]);
+    if (st === "awaiting_script_review") actions.push(["确认提纯/建队列", "confirm", "primary"]);
+    if (["queued", "running_queue", "error", "done"].includes(st)) {
+      actions.push(["跑队列（一片片）", "drain", "primary"]);
+      actions.push(["只跑 1 步", "step", "ghost"]);
+    }
+    if (videoState.exists) actions.push(["导出视频包", "export", "ghost"]);
+    $("video-actions").innerHTML = actions
+      .map(
+        ([label, act, cls]) =>
+          `<button type="button" class="${cls}" data-vact="${act}">${label}</button>`
+      )
+      .join("");
+    $("video-actions").querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
+    });
+
+    const panel = $("video-panel");
+    if (!proj) {
+      panel.innerHTML = `<p class="lede">短篇 → 导演提纯 → 人确认时长 → 剧组定妆（角色参考图+IP-Adapter锁脸）→ 队列一片片生图/TTS/成片（约10秒）→ 变脸不过则本片重跑 → 合集 → 导出。生图/视频当前为占位，可后接 ComfyUI/Flux/I2V。</p>`;
+      return;
+    }
+    const phases = [
+      ["director", "①导演"],
+      ["script_review", "②提纯审"],
+      ["crew_pack", "③剧组"],
+      ["queue", "⑤–⑨队列"],
+      ["done", "⑩导出"],
+    ];
+    const phaseHtml = phases
+      .map(([p, label]) => {
+        const on = proj.phase === p || (p === "queue" && ["queued", "running_queue"].includes(st));
+        return `<span class="video-phase ${on ? "on" : ""}">${label}</span>`;
+      })
+      .join("");
+
+    const dur = proj.duration || {};
+    const review = proj.reviews?.script || {};
+    let confirmBlock = "";
+    if (st === "awaiting_script_review") {
+      confirmBlock = `
+        <div class="section-h">确认提纯与时长</div>
+        <p class="muted">AI审：${review.pass ? "通过" : "需留意"} · ${esc(review.notes || "")}</p>
+        <div class="row">
+          <label>总时长(秒)</label>
+          <input id="v-total-sec" type="number" min="15" max="600" value="${esc(dur.total_sec || 60)}" style="width:100px" />
+          <label>集数</label>
+          <input id="v-ep-count" type="number" min="1" max="8" value="${esc(proj.episode_count || proj.purify?.episode_count_suggest || 1)}" style="width:80px" />
+        </div>
+        <pre>${esc(JSON.stringify(proj.purify || {}, null, 2))}</pre>`;
+    }
+
+    const eps = (proj.episodes || [])
+      .map((ep) => {
+        const clips = (ep.clips || [])
+          .map((cl) => {
+            const sb = cl.assets?.storyboard
+              ? `<img src="${coverUrl(current.id, cl.assets.storyboard)}" alt="" style="width:96px;aspect-ratio:16/9;object-fit:cover;border-radius:6px" />`
+              : "";
+            const sec = cl.shot?.target_sec || 10;
+            const faceFail = cl.face_fail_count ? ` · 变脸失败${cl.face_fail_count}次` : "";
+            const faceIds = (cl.face_binding?.bound || []).map((b) => b.face_id).filter(Boolean).join(",") || "—";
+            const paused = cl.status === "face_paused" ? ` · ⚠ ${esc(cl.paused_reason || "锁脸暂停")}` : "";
+            return `<div class="clip-row">
+              <div>
+                <strong>${esc(cl.id)}</strong> · ${esc(cl.status)}${faceFail}${paused}
+                <div class="muted">≈${esc(sec)}s · face ${esc(faceIds)} · ${esc((cl.shot?.prompt || cl.shot?.camera || "").slice(0, 72))}</div>
+                <div class="row" style="margin-top:6px">
+                  <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:storyboard">重绘画面</button>
+                  <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:tts">重录TTS</button>
+                  <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:render">重跑成片</button>
+                </div>
+              </div>
+              ${sb}
+            </div>`;
+          })
+          .join("");
+        return `<div class="section-h">第${ep.index}集 · ${esc(ep.status)}${ep.assemble ? " · 已合集" : ""}</div>${clips || "<p class='empty'>无片</p>"}`;
+      })
+      .join("");
+
+    panel.innerHTML = `
+      <div>${phaseHtml}</div>
+      ${confirmBlock}
+      <div class="section-h">Lock / 风格</div>
+      <pre>${esc(JSON.stringify(proj.locks?.style || {}, null, 2))}</pre>
+      <div class="section-h">角色 lock</div>
+      <pre>${esc(JSON.stringify(proj.locks?.characters || [], null, 2))}</pre>
+      ${eps || "<p class='muted'>确认提纯后会生成分镜队列</p>"}`;
+
+    panel.querySelectorAll("[data-retry]").forEach((btn) => {
+      btn.onclick = async () => {
+        const [ep, clip, step] = btn.dataset.retry.split(":");
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/video/retry`, {
+            method: "POST",
+            body: JSON.stringify({ ep: Number(ep), clip_id: clip, from_step: step }),
+          });
+          status(`已重跑入队：${clip} ← ${step}`, "ok");
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
+      };
+    });
+  }
+
+  async function runVideoAction(act) {
+    if (!current) return;
+    if (act === "export") {
+      await api(`/api/novels/${current.id}/video/export`, { method: "POST" });
+      window.open(`/api/novels/${current.id}/video/export.zip`, "_blank");
+      status("视频导出包已开始下载", "ok");
+      return;
+    }
+    if (act === "step") {
+      setBusy(true);
+      try {
+        await api(`/api/novels/${current.id}/video/queue`, {
+          method: "POST",
+          body: JSON.stringify({ max_steps: 1, drain: false }),
+        });
+        status("已执行 1 步", "ok");
+        await refreshVideo();
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    let path = "";
+    let body = {};
+    let label = "";
+    if (act === "director") {
+      path = `/api/novels/${current.id}/video/director`;
+      label = "导演提纯";
+    } else if (act === "confirm") {
+      path = `/api/novels/${current.id}/video/confirm`;
+      label = "确认提纯并建队列";
+      body = {
+        accepted: true,
+        total_sec: Number($("v-total-sec")?.value || 60),
+        episode_count: Number($("v-ep-count")?.value || 1),
+      };
+    } else if (act === "drain") {
+      path = `/api/novels/${current.id}/video/queue`;
+      label = "跑视频队列";
+      body = { drain: true, max_steps: 1 };
+    } else return;
+
+    const data = await run(label, path, { method: "POST", body: JSON.stringify(body) });
+    if (data?.run || data?.job_alive !== undefined) {
+      current = { ...current, ...(data.id ? data : {}), run: data.run || current.run };
+      await waitForJob(current.id);
+      current = await api("/api/novels/" + current.id);
+    }
+    await refreshVideo();
+    renderBookCover();
+    status(label + "完成", "ok");
+  }
+
   function taskTitle(run) {
-    if ((run?.task || "") === "write_book") return "一键写完全书";
+    const task = run?.task || "";
+    if (task === "write_book") return "一键写完全书";
+    if (task === "review_range") return "批量审查";
+    if (task === "short_story") return "短篇写作";
+    if (task === "rewrite_range") return "批量重写";
+    if (task === "video_pipeline") return "视频流水线";
     if (run?.goal_chapters) return "连写任务";
     if (run?.status === "running") return "写作任务";
     return "任务进度";
@@ -157,6 +431,13 @@
       done: "完成",
       batch_start: "开始连写",
       book_start: "开始写书",
+      review_start: "批量审查",
+      review_done: "审查完成",
+      short_start: "短篇启动",
+      short_plan: "短篇规划",
+      short_draft: "短篇正文",
+      short_review: "短篇审校",
+      short_done: "短篇完成",
     };
     return map[phase] || phase || "—";
   }
@@ -206,6 +487,32 @@
     $("task-progress-meta").textContent = [msg, goalHint, chapter, live.title ? `《${live.title}》` : ""]
       .filter(Boolean)
       .join(" · ");
+
+    // Offer explicit续写 when worker is dead after interrupt (toolbar may be easy to miss).
+    let resumeBar = document.getElementById("task-resume-bar");
+    if (!resumeBar) {
+      resumeBar = document.createElement("div");
+      resumeBar.id = "task-resume-bar";
+      resumeBar.className = "row";
+      resumeBar.style.cssText = "margin-top:8px;gap:8px;flex-wrap:wrap";
+      const meta = $("task-progress-meta");
+      if (meta && meta.parentNode) meta.parentNode.insertBefore(resumeBar, meta.nextSibling);
+    }
+    const canResumePanel =
+      !busy &&
+      (run.can_resume ||
+        run.interrupted ||
+        (run.status === "error" && /中断|续写继续/.test(String(run.error || ""))));
+    if (canResumePanel) {
+      resumeBar.hidden = false;
+      resumeBar.innerHTML = `<button type="button" class="primary" id="task-resume-job">续写中断的任务</button>
+        <span class="muted" style="font-size:12px">将重新拉起后台写作并刷新任务流</span>`;
+      const btn = $("task-resume-job");
+      if (btn) btn.onclick = () => relaunchInterruptedJob();
+    } else {
+      resumeBar.hidden = true;
+      resumeBar.innerHTML = "";
+    }
 
     const phases = ["outline", "draft", "iterate", "commit", "committed"];
     const phaseNow = live.phase || run.step || "";
@@ -367,15 +674,22 @@
   function renderBooks() {
     $("book-grid").innerHTML =
       novels
-        .map(
-          (item) => `
+        .map((item) => {
+          const cover = item.video?.cover
+            ? `<img class="book-card-cover" src="${coverUrl(item.id, item.video.cover)}" alt="" />`
+            : "";
+          const vpill = item.video?.has_project
+            ? `<span class="pill">视频 ${esc(item.video.status || "已建")}</span>`
+            : "";
+          return `
         <div class="book-card" data-id="${item.id}">
+          ${cover}
           <strong>${esc(item.title)}</strong>
-          <div class="muted">${esc(item.genre)}</div>
+          <div class="muted">${esc(item.format === "short_story" ? "短篇" : "连载")} · ${esc(item.genre)}</div>
           <div class="muted">${esc((item.topic || "").slice(0, 48))}</div>
-          <div><span class="pill">定稿 ${item.committed}/${item.chapters}</span></div>
-        </div>`
-        )
+          <div><span class="pill">定稿 ${item.committed}/${item.chapters}</span>${vpill}</div>
+        </div>`;
+        })
         .join("") || `<p class="empty">还没有书。先在右边对话。</p>`;
     document.querySelectorAll(".book-card").forEach((node) => {
       node.onclick = () => openNovel(node.dataset.id);
@@ -435,56 +749,104 @@
   }
 
   function renderToolbar() {
+    const isShort = (current?.meta?.format || "") === "short_story";
     const buttons = {
-      status: [
-        ["一键写完全书", "writebook"],
-        ["分析创意", "idea"],
-        ["生成架构", "architecture"],
-        ["下一卷", "volume"],
-        ["下一弧", "arc"],
-        ["导出MD", "export"],
-      ],
-      idea: [["分析创意", "idea"], ["一键写完全书", "writebook"]],
-      arch: [["生成架构", "architecture"], ["一键写完全书", "writebook"]],
-      plan: [
-        ["下一卷", "volume"],
-        ["下一弧", "arc"],
-        ["续细纲", "outlines"],
-        ["一键写完全书", "writebook"],
-      ],
-      text: [
-        ["生成", "draft"],
-        ["审查", "review"],
-        ["改写", "revise"],
-        ["迭代本章", "iterate"],
-        ["自动下一章", "auto"],
-        ["连写多章", "autorun"],
-        ["一键写完全书", "writebook"],
-        ["定稿", "commit"],
-        ["解锁", "unlock"],
-        ["导出MD", "export"],
-      ],
+      status: isShort
+        ? [
+            ["一键写短篇", "shortstory"],
+            ["分析创意", "idea"],
+            ["全书审查", "review-book"],
+            ["番茄发布包", "fanqie"],
+            ["导出MD", "export"],
+          ]
+        : [
+            ["一键写完全书", "writebook"],
+            ["分析创意", "idea"],
+            ["生成架构", "architecture"],
+            ["下一卷", "volume"],
+            ["下一弧", "arc"],
+            ["全书审查", "review-book"],
+            ["番茄发布包", "fanqie"],
+            ["导出MD", "export"],
+          ],
+      idea: isShort
+        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"]]
+        : [["分析创意", "idea"], ["一键写完全书", "writebook"]],
+      arch: isShort
+        ? [["一键写短篇", "shortstory"]]
+        : [["生成架构", "architecture"], ["一键写完全书", "writebook"]],
+      plan: isShort
+        ? [["一键写短篇", "shortstory"], ["全书审查", "review-book"]]
+        : [
+            ["下一卷", "volume"],
+            ["下一弧", "arc"],
+            ["续细纲", "outlines"],
+            ["一键写完全书", "writebook"],
+            ["全书审查", "review-book"],
+          ],
+      text: isShort
+        ? [
+            ["一键写短篇", "shortstory"],
+            ["审查", "review"],
+            ["改写", "revise"],
+            ["定稿", "commit"],
+            ["番茄发布包", "fanqie"],
+            ["导出MD", "export"],
+          ]
+        : [
+            ["生成", "draft"],
+            ["审查", "review"],
+            ["改写", "revise"],
+            ["迭代本章", "iterate"],
+            ["自动下一章", "auto"],
+            ["连写多章", "autorun"],
+            ["一键写完全书", "writebook"],
+            ["全书审查", "review-book"],
+            ["定稿", "commit"],
+            ["解锁", "unlock"],
+            ["番茄发布包", "fanqie"],
+            ["导出MD", "export"],
+          ],
       memory: [
         ["定稿刷新记忆", "commit"],
-        ["一键写完全书", "writebook"],
+        isShort ? ["一键写短篇", "shortstory"] : ["一键写完全书", "writebook"],
+        ["番茄发布包", "fanqie"],
         ["导出MD", "export"],
       ],
     };
     const run = current?.run || {};
     const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
     const goal = Number(run.goal_chapters || 0);
+    const done = Number(run.done || 0);
+    const task = run.task || "";
+    // Do NOT compare batch goal to total committed chapters (that hid续写 after interrupt).
     const canResume =
-      (run.status === "error" || run.status === "idle") &&
-      goal > committed;
+      !!run.can_resume ||
+      ((run.status === "error" || run.status === "idle") &&
+        !run.job_alive &&
+        (run.interrupted ||
+          /中断|续写继续/.test(String(run.error || "")) ||
+          (task === "auto_run" && goal > 0 && done < goal) ||
+          task === "write_book" ||
+          task === "short_story"));
     if (canResume && (tab === "text" || tab === "status" || tab === "plan")) {
       const label =
-        (run.task || "") === "write_book"
-          ? `继续写下一章（${committed}/${goal}）`
-          : "从断点继续连写";
-      const act = (run.task || "") === "write_book" ? "writebook-resume" : "resume";
+        task === "write_book"
+          ? `继续写下一章（${committed}/${Math.max(goal, committed + 1)}）`
+          : task === "auto_run"
+            ? `从断点继续连写（${done}/${goal || "?"}）`
+            : "续写中断的任务";
+      const act =
+        task === "write_book"
+          ? "writebook-resume"
+          : task === "auto_run"
+            ? "resume"
+            : task === "short_story"
+              ? "shortstory"
+              : "resume-job";
       (buttons[tab] || buttons.text).splice(tab === "text" ? 7 : 0, 0, [label, act]);
     }
-    if (goal > 0 && committed >= goal && (tab === "status" || tab === "text")) {
+    if (goal > 0 && committed >= goal && task === "write_book" && (tab === "status" || tab === "text")) {
       (buttons[tab] || buttons.text).splice(0, 0, ["目标已达成·调高后再写", "bump-goal"]);
     }
     const primary = new Set([
@@ -495,6 +857,7 @@
       "resume",
       "writebook",
       "writebook-resume",
+      "shortstory",
     ]);
     $("toolbar").innerHTML = (buttons[tab] || [])
       .map(
@@ -600,9 +963,35 @@
       const arc =
         (current.arcs || []).filter((a) => a.status === "active").slice(-1)[0] ||
         (current.arcs || []).slice(-1)[0];
+      const br = current.batch_review;
+      const brBlock = br
+        ? `<div class="section-h">最近批量审查</div>
+        <p class="muted">第${br.start}-${br.end}章 · 通过 ${br.passed} / 问题 ${br.failed} · ${esc(br.at || "")}</p>
+        <pre>${esc(br.summary?.markdown || br.summary?.headline || JSON.stringify(br.summary || {}, null, 2))}</pre>`
+        : "";
+      const fq = current.fanqie?.checklist;
+      const fqBlock = fq
+        ? `<div class="section-h">番茄发布准备</div>
+        <p class="muted">${fq.ready ? "检查清单：可准备上传" : "检查清单：还有待处理项"} · 暂无官方 API</p>
+        <pre>${esc(fq.markdown || "")}</pre>`
+        : `<div class="section-h">番茄发布准备</div><p class="muted">点工具栏「番茄发布包」导出分章纯文本 + 检查清单（手动上传作者后台）</p>`;
+      const shortPlan = current.short_story
+        ? `<div class="section-h">短篇规划</div><pre>${esc(JSON.stringify(current.short_story, null, 2))}</pre>`
+        : "";
+      const vmeta = current.meta?.video;
+      const videoBlock =
+        (current.meta.format || "") === "short_story"
+          ? `<div class="section-h">视频</div>
+             <p class="muted">${vmeta?.has_project ? `项目状态：${esc(vmeta.status || "")}` : "尚未生成视频项目"} · 16:9</p>
+             <div class="row"><button type="button" class="primary" id="status-open-video">${vmeta?.has_project ? "编辑视频" : "生成视频"}</button></div>`
+          : `<div class="section-h">视频</div><p class="muted">MVP 仅短篇可生成视频</p>`;
       panel.innerHTML = `
         <div class="section-h">${esc(current.meta.title || "未命名")}</div>
-        <p class="muted">${esc(current.meta.genre)} · ${esc(current.meta.topic)}</p>
+        <p class="muted">${(current.meta.format || "") === "short_story" ? "短篇" : "连载"} · ${esc(current.meta.genre)} · ${esc(current.meta.topic)}</p>
+        ${videoBlock}
+        ${shortPlan}
+        ${brBlock}
+        ${fqBlock}
         <div class="section-h">指南针</div>
         <pre>${esc(current.compass?.ending || JSON.stringify(current.compass || {}, null, 2) || "尚未生成")}</pre>
         <div class="section-h">进度</div>
@@ -633,6 +1022,8 @@
         <pre>${esc(facts.map((f) => `${f.id} · 第${f.chapter}章 · ${f.content}`).join("\n") || "暂无")}</pre>
         <div class="section-h">伏笔</div>
         <pre>${esc(hooks.map((h) => `${h.id} [${h.status}] ${h.content}`).join("\n") || "暂无")}</pre>`;
+      const openV = $("status-open-video");
+      if (openV) openV.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
       return;
     }
 
@@ -782,6 +1173,25 @@
       status(`全书目标已设为 ${next}，可再点一键写书`, "ok");
       return;
     }
+    if (act === "resume-job") {
+      return relaunchInterruptedJob();
+    }
+    if (act === "fanqie") {
+      try {
+        setBusy(true);
+        const data = await api(`/api/novels/${current.id}/fanqie/export`, { method: "POST" });
+        window.open(`/api/novels/${current.id}/fanqie/export.zip`, "_blank");
+        current = await api("/api/novels/" + current.id);
+        showDesk();
+        const ready = data.checklist?.ready ? "检查清单通过" : "检查清单有待处理项";
+        status(`番茄发布包已导出（${ready}，暂无官方 API）`, "ok");
+      } catch (err) {
+        status(err.message, "err");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     const ch = chapter();
     const note = $("note").value;
     const map = {
@@ -883,6 +1293,30 @@
           }),
         },
       ],
+      shortstory: [
+        "一键写短篇",
+        `/api/novels/${current.id}/short-story`,
+        {
+          method: "POST",
+          body: JSON.stringify({ note, auto_commit: true }),
+        },
+      ],
+      "review-book": [
+        "全书审查",
+        `/api/novels/${current.id}/review-range`,
+        { method: "POST", body: JSON.stringify({}) },
+      ],
+      "review-range": [
+        "区间审查",
+        `/api/novels/${current.id}/review-range`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            start: Number($("review-from")?.value) || 1,
+            end: Number($("review-to")?.value) || 1,
+          }),
+        },
+      ],
     };
     const spec = map[act];
     if (!spec) return status("先选一章", "err");
@@ -911,6 +1345,7 @@
           "resume",
           "writebook",
           "writebook-resume",
+          "shortstory",
           "commit",
           "unlock",
         ].includes(act)
@@ -918,7 +1353,15 @@
         selectedChapter = drafted.number;
         if (act !== "commit") tab = "text";
       }
-      if (act === "architecture" || act === "commit" || act === "writebook" || act === "writebook-resume") {
+      if (
+        act === "architecture" ||
+        act === "commit" ||
+        act === "writebook" ||
+        act === "writebook-resume" ||
+        act === "shortstory" ||
+        act === "review-book" ||
+        act === "review-range"
+      ) {
         tab = "status";
       }
       syncTabs();
@@ -999,11 +1442,29 @@
 
   $("create-from-chat").onclick = async () => {
     try {
-      const novel = await run("根据对话创建书", "/api/chat/create-novel", { method: "POST" });
+      const novel = await run("根据对话创建书", "/api/chat/create-novel", {
+        method: "POST",
+        body: JSON.stringify({ format: "serial" }),
+      });
       await refreshBooks();
       await refreshChat();
       await openNovel(novel.id);
       status("书已创建，可生成架构", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    }
+  };
+
+  $("create-short-from-chat").onclick = async () => {
+    try {
+      const novel = await run("根据对话创建短篇", "/api/chat/create-novel", {
+        method: "POST",
+        body: JSON.stringify({ format: "short_story" }),
+      });
+      await refreshBooks();
+      await refreshChat();
+      await openNovel(novel.id);
+      status("短篇已创建，可点「一键写短篇」", "ok");
     } catch (err) {
       status(err.message, "err");
     }
@@ -1079,21 +1540,135 @@
     }
   };
 
+  async function relaunchInterruptedJob() {
+    if (!current) return status("先打开一本书", "err");
+    const run = current.run || {};
+    const task = run.task || "";
+    // Prefer dedicated writing endpoints when we know the task; job-control resume also relaunches.
+    if (task === "write_book") return runAction("writebook-resume");
+    if (task === "auto_run") return runAction("resume");
+    if (task === "short_story") return runAction("shortstory");
+    try {
+      progressLog = [];
+      connectStream(current.id, { reset: true });
+      setBusy(true);
+      const data = await api(`/api/novels/${current.id}/job-control`, {
+        method: "POST",
+        body: JSON.stringify({ action: "resume" }),
+      });
+      if (data.run) current.run = data.run;
+      if (!data.relaunched && !data.job_alive) {
+        status(data.detail || "没有可续写的任务", "err");
+        return;
+      }
+      renderProgress(current.run, null, data);
+      status("续写已启动，任务流刷新中…", "ok");
+      maybeWatchRun();
+      await waitForJob(current.id);
+      current = await api("/api/novels/" + current.id);
+      showDesk();
+      status("续写结束", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   document.querySelectorAll("#task-controls [data-job]").forEach((btn) => {
     btn.onclick = async () => {
       if (!current) return status("先打开一本书", "err");
+      const action = btn.dataset.job;
+      // Dead worker: 「继续」= 真正续写拉起，而不是只清 pause 标志
+      if (action === "resume" && !(current.run && current.run.job_alive)) {
+        return relaunchInterruptedJob();
+      }
       try {
         const data = await api(`/api/novels/${current.id}/job-control`, {
           method: "POST",
-          body: JSON.stringify({ action: btn.dataset.job }),
+          body: JSON.stringify({ action }),
         });
-        status(`已发送：${btn.dataset.job}`, data.job_alive ? "ok" : "");
-        connectStream(current.id);
+        status(`已发送：${action}`, data.job_alive ? "ok" : "");
+        if (data.relaunched) {
+          if (data.run) current.run = data.run;
+          maybeWatchRun();
+          await waitForJob(current.id);
+          current = await api("/api/novels/" + current.id);
+          showDesk();
+        } else {
+          connectStream(current.id);
+        }
       } catch (err) {
         status(err.message, "err");
       }
     };
   });
+
+  async function startReviewJob(label, body) {
+    if (!current) return status("先打开一本书", "err");
+    try {
+      progressLog = [];
+      connectStream(current.id, { reset: true });
+      setBusy(true);
+      const started = await api(`/api/novels/${current.id}/review-range`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      current = { ...current, run: started.run || started };
+      renderProgress(current.run, null, started);
+      status(label + "已开始", "ok");
+      await waitForJob(current.id);
+      current = await api("/api/novels/" + current.id);
+      tab = "status";
+      syncTabs();
+      showDesk();
+      status(label + "结束", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $("review-range").onclick = () =>
+    startReviewJob("区间审查", {
+      start: Number($("review-from").value) || 1,
+      end: Number($("review-to").value) || 1,
+    });
+
+  $("review-book").onclick = () => startReviewJob("全书审查", {});
+
+  $("fanqie-checklist").onclick = async () => {
+    if (!current) return status("先打开一本书", "err");
+    try {
+      const data = await api(`/api/novels/${current.id}/fanqie/checklist`);
+      current.fanqie = { ...(current.fanqie || {}), checklist: data };
+      tab = "status";
+      syncTabs();
+      renderPanel();
+      status(data.ready ? "检查清单：可准备上传" : "检查清单：还有待处理项", data.ready ? "ok" : "");
+    } catch (err) {
+      status(err.message, "err");
+    }
+  };
+
+  $("fanqie-export").onclick = async () => {
+    if (!current) return status("先打开一本书", "err");
+    try {
+      setBusy(true);
+      const data = await api(`/api/novels/${current.id}/fanqie/export`, { method: "POST" });
+      window.open(`/api/novels/${current.id}/fanqie/export.zip`, "_blank");
+      current = await api("/api/novels/" + current.id);
+      tab = "status";
+      syncTabs();
+      showDesk();
+      status(`番茄发布包已就绪（${data.checklist?.ready ? "清单通过" : "清单有提醒"}）`, "ok");
+    } catch (err) {
+      status(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   $("rewrite-range").onclick = async () => {
     if (!current) return status("先打开一本书", "err");
@@ -1164,12 +1739,25 @@
   };
 
   async function routeFromHash() {
+    const videoMatch = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/video$/);
+    if (videoMatch) {
+      await openNovel(videoMatch[1]);
+      await openVideoStudio();
+      return;
+    }
     const match = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)/);
     if (match) {
       await openNovel(match[1]);
       return;
     }
     showHome();
+  }
+
+  if ($("video-back")) {
+    $("video-back").onclick = () => {
+      if (current) showDesk();
+      else showHome();
+    };
   }
 
   window.addEventListener("hashchange", () => {

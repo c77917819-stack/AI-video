@@ -88,6 +88,237 @@ class QualityAndStorageTests(unittest.TestCase):
             CONTROL.checkpoint("n1")
         CONTROL.clear("n1")
 
+    def test_run_can_resume_flag_after_interrupt(self):
+        """Interrupted auto_run must advertise can_resume even if batch goal < total commits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel({"title": "续", "topic": "t", "genre": "奇幻"})
+            novel["chapters"] = [
+                {
+                    "number": i,
+                    "title": f"c{i}",
+                    "text": "正文",
+                    "status": "committed",
+                    "outline": {},
+                }
+                for i in range(1, 6)
+            ]
+            novel["run"] = {
+                "status": "error",
+                "task": "auto_run",
+                "goal_chapters": 3,
+                "done": 1,
+                "error": "写作任务已中断（服务重启或进程退出），可点续写继续。",
+                "message": "失败：写作任务已中断",
+                "interrupted": True,
+            }
+            store.save_novel(novel)
+            from fastapi.testclient import TestClient
+            from app.main import app
+
+            # Point the app store at temp — main.store is module global; patch.
+            import app.main as main_mod
+
+            old_store, old_engine = main_mod.store, main_mod.engine
+            main_mod.store = store
+            from app.engine import NovelEngine
+
+            main_mod.engine = NovelEngine(store)
+            try:
+                client = TestClient(app)
+                res = client.get(f"/api/novels/{novel['id']}/run")
+                self.assertEqual(res.status_code, 200)
+                body = res.json()
+                self.assertTrue(body["can_resume"])
+                self.assertTrue(body["run"]["can_resume"])
+                self.assertFalse(body["run"]["job_alive"])
+            finally:
+                main_mod.store = old_store
+                main_mod.engine = old_engine
+
+    def test_fanqie_export_package_and_checklist(self):
+        from app.fanqie import build_checklist, export_fanqie_package
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel(
+                {
+                    "title": "骨中火",
+                    "topic": "废土邮差送信",
+                    "genre": "玄幻",
+                    "format": "serial",
+                }
+            )
+            novel["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "启程",
+                    "status": "committed",
+                    "text": "林洄上船。" * 120,
+                    "outline": {},
+                },
+                {
+                    "number": 2,
+                    "title": "盘问",
+                    "status": "drafted",
+                    "text": "关吏拦住他。" * 120,
+                    "outline": {},
+                },
+            ]
+            store.save_novel(novel)
+            checklist = build_checklist(store.load_novel(novel["id"]))
+            self.assertEqual(checklist["platform"], "fanqie")
+            self.assertTrue(checklist["ready"])
+            self.assertIn("暂无", checklist["note"])
+            result = export_fanqie_package(store, novel["id"])
+            self.assertTrue(Path(result["zip"]).exists())
+            self.assertTrue((Path(result["folder"]) / "CHECKLIST.md").exists())
+            self.assertTrue((Path(result["folder"]) / "chapters").exists())
+            ch_files = list((Path(result["folder"]) / "chapters").glob("*.txt"))
+            self.assertEqual(len(ch_files), 2)
+            loaded = store.load_novel(novel["id"])
+            self.assertEqual(loaded["fanqie"]["zip_name"], result["zip_name"])
+
+    def test_review_range_persists_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel({"title": "审", "topic": "t", "genre": "奇幻"})
+            novel["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "一",
+                    "text": "正文一" * 50,
+                    "status": "drafted",
+                    "outline": {},
+                },
+                {
+                    "number": 2,
+                    "title": "二",
+                    "text": "正文二" * 50,
+                    "status": "drafted",
+                    "outline": {},
+                },
+                {
+                    "number": 3,
+                    "title": "空",
+                    "text": "",
+                    "status": "planned",
+                    "outline": {},
+                },
+            ]
+            store.save_novel(novel)
+            engine = NovelEngine(store)
+
+            def fake_review(novel_id, number):
+                packed = engine.orch.tools.call("get_chapter", novel_id=novel_id, number=number)
+                return engine.orch.tools.call(
+                    "save_review",
+                    novel_id=novel_id,
+                    number=number,
+                    data={
+                        "pass": number == 1,
+                        "issues": []
+                        if number == 1
+                        else [{"type": "节奏", "detail": "重复", "suggestion": "换冲突"}],
+                    },
+                )
+
+            engine.orch.review_chapter = fake_review  # type: ignore
+            engine.orch.agents.reviewer.summarize_batch = (  # type: ignore
+                lambda novel, reports: {
+                    "headline": "测",
+                    "passed": 1,
+                    "failed": 1,
+                    "top_risks": [],
+                    "continuity_notes": [],
+                    "next_actions": [],
+                    "markdown": "# 测\n通过1问题1",
+                }
+            )
+            out = engine.review_range(novel["id"], start=1, end=3)
+            self.assertEqual(out["run"]["step"], "review_done")
+            saved = store.load_novel(novel["id"])
+            self.assertEqual(saved["batch_review"]["reviewed"], 2)
+            self.assertEqual(saved["batch_review"]["passed"], 1)
+            self.assertEqual(saved["batch_review"]["failed"], 1)
+            self.assertTrue((store.novels / novel["id"] / "batch_review.md").exists())
+            self.assertEqual(saved["chapters"][0]["review"]["pass"], True)
+            self.assertEqual(saved["chapters"][1]["review"]["pass"], False)
+
+    def test_short_story_format_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel(
+                {
+                    "title": "一夜雨",
+                    "topic": "雨夜驿站",
+                    "genre": "短篇",
+                    "format": "short_story",
+                    "words_per_chapter": 1000,
+                    "target_words": 10000,
+                }
+            )
+            self.assertEqual(novel["meta"]["format"], "short_story")
+            self.assertEqual(novel["meta"]["target_words"], 10000)
+
+    def test_fanqie_short_story_rules_in_prompts_and_checklist(self):
+        from app.fanqie_rules import RULES_MARKDOWN, normalize_short_target
+        from app.prompts import short_story_plan_user, short_story_review_user
+
+        self.assertIn("非官方摘要", RULES_MARKDOWN)
+        self.assertIn("5000", RULES_MARKDOWN)
+        self.assertEqual(normalize_short_target(100), 10000)
+        novel = {
+            "meta": {
+                "title": "试",
+                "topic": "题",
+                "genre": "短篇",
+                "style": "紧凑",
+                "user_guide": "",
+                "format": "short_story",
+                "target_words": 10000,
+                "words_per_chapter": 1000,
+            },
+            "idea": {},
+        }
+        plan_prompt = short_story_plan_user(novel)
+        self.assertIn("番茄", plan_prompt)
+        self.assertIn("内容安全", plan_prompt)
+        review_prompt = short_story_review_user(
+            novel,
+            [{"number": 1, "title": "开端出事", "text": "开头就出事了。" * 40}],
+            {"title": "试", "target_words": 10000},
+        )
+        self.assertIn("pass=false", review_prompt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            n = store.create_novel(
+                {
+                    "title": "短篇试",
+                    "topic": "冲突",
+                    "genre": "短篇",
+                    "format": "short_story",
+                    "target_words": 10000,
+                }
+            )
+            # too short overall → not ready for short floors as hard/warn
+            n["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "开端出事了啊",
+                    "text": "冲突爆发。" * 30,
+                    "status": "drafted",
+                }
+            ]
+            store.save_novel(n)
+            from app.fanqie import build_checklist
+
+            cl = build_checklist(store.load_novel(n["id"]))
+            codes = {i["code"]: i for i in cl["items"]}
+            self.assertIn("short_total", codes)
+            self.assertFalse(codes["short_total"]["ok"])
+
 
 class StoreEngineTests(unittest.TestCase):
     def test_create_book_portal_fields(self):
@@ -121,9 +352,10 @@ class StoreEngineTests(unittest.TestCase):
             engine = NovelEngine(store)
             catalog = engine.system_catalog()
             self.assertTrue(catalog["wired"])
-            self.assertGreaterEqual(len(catalog["agents"]), 6)
+            self.assertGreaterEqual(len(catalog["agents"]), 7)
             self.assertGreaterEqual(len(catalog["tools"]), 10)
             self.assertIn("ideation.md", catalog["skills"])
+            self.assertIn("short_story.md", catalog["skills"])
             tools = ToolKit(store)
             novel = tools.call("create_novel", meta={"topic": "工具层建书", "genre": "奇幻"})
             loaded = tools.call("get_novel", novel_id=novel["id"])
@@ -131,12 +363,34 @@ class StoreEngineTests(unittest.TestCase):
             names = {a["name"] for a in catalog["agents"]}
             self.assertEqual(
                 names,
-                {"ideation", "architect", "planner", "writer", "reviewer", "memory"},
+                {
+                    "ideation",
+                    "architect",
+                    "planner",
+                    "writer",
+                    "reviewer",
+                    "short_story",
+                    "memory",
+                },
             )
             roles = {a["name"]: a.get("model_role") for a in catalog["agents"]}
             self.assertEqual(roles["writer"], "write")
             self.assertEqual(roles["reviewer"], "review")
             self.assertEqual(roles["memory"], "review")
+            ideation = next(a for a in catalog["agents"] if a["name"] == "ideation")
+            self.assertIn("get_novel", ideation["tools"])
+
+    def test_ideation_can_get_novel_for_analyze_idea(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            engine = NovelEngine(store)
+            novel = store.create_novel({"topic": "邮差送信", "genre": "奇幻", "title": "信"})
+            agent = engine.orch.agents.ideation
+            agent.ask_json = lambda *a, **k: {"core_conflict": "信不能拆", "hooks": []}  # type: ignore
+            out = agent.analyze_idea(novel["id"])
+            self.assertEqual(out["idea"]["core_conflict"], "信不能拆")
+            loaded = store.load_novel(novel["id"])
+            self.assertEqual(loaded["idea"]["core_conflict"], "信不能拆")
 
     def test_handoff_and_related_chapters(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -482,6 +736,133 @@ class StoreEngineTests(unittest.TestCase):
                 sum(1 for ch in done["chapters"] if ch["status"] == "committed"),
                 3,
             )
+
+
+class VideoPipelineTests(unittest.TestCase):
+    def test_short_story_only_and_queue_steps(self):
+        from app.video.pipeline import VideoPipeline
+        from app.video.providers import write_placeholder_png, write_silent_wav, write_placeholder_clip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root)
+            serial = store.create_novel({"topic": "长篇", "genre": "玄幻", "format": "serial"})
+            short = store.create_novel({"topic": "短冲突", "genre": "都市", "format": "short_story", "title": "雨夜"})
+            short["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "终章",
+                    "status": "committed",
+                    "text": "主角在雨夜对峙，最终揭开真相。" * 8,
+                    "outline": {"beats": ["对峙", "揭秘"]},
+                }
+            ]
+            short["memory"] = {"characters": [{"name": "林澈", "role": "主角", "state": "决意"}]}
+            store.save_novel(short)
+
+            pipe = VideoPipeline(store, llm_factory=lambda role: None)
+
+            with self.assertRaises(RuntimeError):
+                pipe.create_or_open(serial["id"])
+
+            proj = pipe.create_or_open(short["id"])
+            self.assertEqual(proj["aspect"], "16:9")
+            self.assertTrue((root / "novels" / short["id"] / "video" / "project.json").exists())
+
+            # Force deterministic crew without LLM
+            from app.video import crew as crew_mod
+
+            purify = crew_mod.director_purify(crew_mod.CrewLLM(lambda r: None), store.load_novel(short["id"]))
+            self.assertTrue(purify.get("beats"))
+            for beat in purify["beats"]:
+                self.assertAlmostEqual(float(beat["approx_sec"]), 10.0, delta=2.1)
+            pack = crew_mod.write_crew_pack(crew_mod.CrewLLM(lambda r: None), store.load_novel(short["id"]), purify)
+            self.assertTrue(pack.get("shots"))
+            for sh in pack["shots"]:
+                self.assertAlmostEqual(float(sh["target_sec"]), 10.0, delta=2.1)
+
+            # Seed project as if confirm done
+            proj["purify"] = purify
+            proj["duration"] = {"status": "confirmed", "total_sec": 45, "confirmed": True, "suggest": {}}
+            proj["reviews"] = {"script": {"pass": True, "notes": "ok"}}
+            proj["episode_count"] = 1
+            from app.video.project import save_project
+
+            save_project(root, proj)
+
+            class FakeCrew:
+                def ask_json(self, *a, **k):
+                    return {}
+
+            pipe._crew = lambda: FakeCrew()  # type: ignore
+            proj2 = pipe._run_crew_and_queue(short["id"])
+            self.assertEqual(proj2["status"], "queued")
+            self.assertGreater(len(proj2["queue"]), 3)
+            self.assertTrue(proj2.get("cover"))
+            chars = proj2["locks"]["characters"]
+            self.assertTrue(chars[0].get("face_id"))
+            self.assertTrue(chars[0].get("ip_adapter", {}).get("enabled"))
+            self.assertTrue(chars[0].get("ref_images"))
+            cover = root / "novels" / short["id"] / "video" / "cover.png"
+            self.assertTrue(cover.exists())
+            self.assertGreater(cover.stat().st_size, 50)
+
+            # process storyboard + image_review + tts (face lock must pass)
+            before = proj2["queue_cursor"]
+            proj3 = pipe.process_queue(short["id"], max_steps=3)
+            self.assertEqual(proj3["queue_cursor"], before + 3)
+            cl0 = proj3["episodes"][0]["clips"][0]
+            self.assertIn(cl0["status"], {"voiced", "image_approved", "storyboarded", "requeued_face"})
+            meta = (cl0.get("assets") or {}).get("storyboard_meta") or {}
+            self.assertTrue(meta.get("ip_adapter_applied"))
+            self.assertTrue(meta.get("face_ids"))
+
+            # retry append
+            clip_id = cl0["id"]
+            qlen = len(proj3["queue"])
+            pipe.retry_clip(short["id"], ep=1, clip_id=clip_id, from_step="storyboard")
+            proj4 = pipe.status(short["id"])["project"]
+            self.assertGreater(len(proj4["queue"]), qlen)
+
+            # provider helpers
+            p = root / "t.png"
+            write_placeholder_png(p, title="t")
+            w = root / "a.wav"
+            write_silent_wav(w, seconds=0.5)
+            c = root / "c.mp4"
+            meta = write_placeholder_clip(c, image=p, audio=w, seconds=0.5, title="c")
+            self.assertIn("provider", meta)
+
+            z = pipe.export(short["id"])
+            self.assertTrue(Path(z["zip"]).exists())
+
+    def test_face_gate_rejects_without_ip_adapter(self):
+        from app.video.face_lock import face_gate, normalize_clip_sec
+
+        self.assertEqual(normalize_clip_sec(3), 10.0)
+        self.assertEqual(normalize_clip_sec(10), 10.0)
+        self.assertEqual(normalize_clip_sec(11), 11.0)
+        bad = face_gate(
+            binding={"bound": [{"face_id": "f1", "name": "A", "ref_images": ["a.png"], "ip_adapter": {"enabled": True}}], "missing": []},
+            asset_meta={"face_ids": [], "ip_adapter_applied": False},
+        )
+        self.assertFalse(bad["pass"])
+        ok = face_gate(
+            binding={"bound": [{"face_id": "f1", "name": "A", "ref_images": ["a.png"], "ip_adapter": {"enabled": True}}], "missing": []},
+            asset_meta={"face_ids": ["f1"], "ip_adapter_applied": True, "face_match": 0.9},
+        )
+        self.assertTrue(ok["pass"])
+
+    def test_list_novels_includes_video_pointer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel({"topic": "短", "format": "short_story", "title": "A"})
+            novel["meta"]["video"] = {"has_project": True, "cover": "cover.png", "status": "queued"}
+            store.save_novel(novel)
+            items = store.list_novels()
+            hit = next(x for x in items if x["id"] == novel["id"])
+            self.assertTrue(hit["video"]["has_project"])
+            self.assertEqual(hit["video"]["cover"], "cover.png")
 
 
 if __name__ == "__main__":

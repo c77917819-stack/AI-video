@@ -6,12 +6,16 @@ from app.prompts import (
     CHAT_SYSTEM,
     arc_user,
     architecture_user,
+    batch_review_summary_user,
     commit_user,
     draft_user,
     idea_user,
     outlines_user,
     review_user,
     revise_user,
+    short_story_draft_user,
+    short_story_plan_user,
+    short_story_review_user,
     summarize_chat_user,
     volume_user,
 )
@@ -22,7 +26,15 @@ class IdeationAgent(Agent):
     name = "ideation"
     skill_file = "ideation.md"
     model_role = "write"
-    allowed_tools = ("get_chat", "load_chat", "save_chat", "new_chat", "create_novel", "save_novel")
+    allowed_tools = (
+        "get_chat",
+        "load_chat",
+        "save_chat",
+        "new_chat",
+        "create_novel",
+        "get_novel",
+        "save_novel",
+    )
 
     def reply(self, chat_id: str, user_text: str) -> dict:
         text = (user_text or "").strip()
@@ -44,7 +56,7 @@ class IdeationAgent(Agent):
         chat["messages"].append({"role": "assistant", "content": reply.strip()})
         return self.use("save_chat", chat=chat)
 
-    def create_novel_from_chat(self, chat_id: str) -> dict:
+    def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
         chat = self.use("load_chat", chat_id=chat_id)
         user_bits = [
             item.get("content", "").strip()
@@ -53,13 +65,14 @@ class IdeationAgent(Agent):
         ]
         if not user_bits:
             raise RuntimeError("先聊几句创意，再创建书。")
+        is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
         fallback = {
             "title": "",
             "topic": "\n".join(user_bits[-5:]),
-            "genre": "玄幻",
-            "style": "网文，节奏明快，对话自然",
-            "user_guide": "",
-            "words_per_chapter": 1800,
+            "genre": "短篇" if is_short else "玄幻",
+            "style": "番茄短篇，开篇入题，冲突强，完结干净" if is_short else "网文，节奏明快，对话自然",
+            "user_guide": "遵守番茄短篇规范：分章上传、无导流套话、完结闭环" if is_short else "",
+            "words_per_chapter": 1000 if is_short else 1800,
             "idea": {},
             "missing": ["模型未整理，已用对话原文作为主题"],
             "ready": True,
@@ -69,13 +82,25 @@ class IdeationAgent(Agent):
         except (LLMError, RuntimeError):
             data = fallback
         topic = (data.get("topic") or "").strip() or fallback["topic"]
+        if is_short:
+            from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target
+
+            target = normalize_short_target(
+                data.get("target_words") or data.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+            )
+            words = 1000
+        else:
+            target = 0
+            words = int(data.get("words_per_chapter") or fallback["words_per_chapter"])
         meta = {
             "title": (data.get("title") or "").strip(),
             "topic": topic,
-            "genre": (data.get("genre") or "玄幻").strip() or "玄幻",
+            "genre": (data.get("genre") or fallback["genre"]).strip() or fallback["genre"],
             "style": (data.get("style") or fallback["style"]).strip(),
-            "user_guide": (data.get("user_guide") or "").strip(),
-            "words_per_chapter": int(data.get("words_per_chapter") or 1800),
+            "user_guide": (data.get("user_guide") or fallback["user_guide"] or "").strip(),
+            "words_per_chapter": words,
+            "target_words": target if is_short else 0,
+            "format": "short_story" if is_short else "serial",
             "idea": data.get("idea") if isinstance(data.get("idea"), dict) else {},
             "chat_id": chat_id,
         }
@@ -208,7 +233,7 @@ class ReviewerAgent(Agent):
     name = "reviewer"
     skill_file = "review.md"
     model_role = "review"
-    allowed_tools = ("get_chapter", "save_review")
+    allowed_tools = ("get_chapter", "get_novel", "save_review", "save_novel")
 
     def review(self, novel_id: str, number: int) -> dict:
         packed = self.use("get_chapter", novel_id=novel_id, number=number)
@@ -217,6 +242,230 @@ class ReviewerAgent(Agent):
             raise RuntimeError("这一章还没有正文。")
         data = self.ask_json(review_user(packed["novel"], chapter), temperature=0.2)
         return self.use("save_review", novel_id=novel_id, number=number, data=data)
+
+    def summarize_batch(self, novel: dict, chapter_reports: list[dict]) -> dict:
+        if not chapter_reports:
+            return {
+                "headline": "没有可审查的正文",
+                "passed": 0,
+                "failed": 0,
+                "top_risks": [],
+                "continuity_notes": [],
+                "next_actions": [],
+                "markdown": "区间内没有带正文的章节。",
+            }
+        try:
+            return self.ask_json(
+                batch_review_summary_user(novel, chapter_reports),
+                temperature=0.2,
+            )
+        except (LLMError, RuntimeError):
+            failed = [c for c in chapter_reports if not c.get("pass")]
+            lines = [f"# 区间审查（共{len(chapter_reports)}章）", ""]
+            for item in chapter_reports:
+                mark = "通过" if item.get("pass") else "有问题"
+                lines.append(f"- 第{item.get('number')}章《{item.get('title') or ''}》：{mark}")
+                for issue in (item.get("issues") or [])[:3]:
+                    lines.append(f"  - {issue.get('type')}: {issue.get('detail')}")
+            return {
+                "headline": f"通过{len(chapter_reports) - len(failed)} / 问题{len(failed)}",
+                "passed": len(chapter_reports) - len(failed),
+                "failed": len(failed),
+                "top_risks": [
+                    (i.get("detail") or "")
+                    for c in failed[:3]
+                    for i in (c.get("issues") or [])[:1]
+                ],
+                "continuity_notes": [],
+                "next_actions": [f"优先处理第{c.get('number')}章" for c in failed[:5]],
+                "markdown": "\n".join(lines),
+            }
+
+
+class ShortStoryAgent(Agent):
+    name = "short_story"
+    skill_file = "short_story.md"
+    model_role = "write"
+    allowed_tools = (
+        "get_novel",
+        "save_novel",
+        "get_chapter",
+        "save_draft",
+        "save_revision",
+        "save_review",
+        "apply_commit",
+    )
+
+    def plan(self, novel_id: str) -> dict:
+        from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target, suggested_chapter_count
+
+        novel = self.use("get_novel", novel_id=novel_id)
+        meta0 = dict(novel.get("meta") or {})
+        meta0["target_words"] = normalize_short_target(
+            meta0.get("target_words") or meta0.get("words_per_chapter") or DEFAULT_SHORT_TARGET
+        )
+        novel["meta"] = meta0
+        data = self.ask_json(short_story_plan_user(novel), temperature=0.75)
+        novel["short_story"] = data
+        novel["architecture"] = {
+            "core_seed": data.get("premise") or "",
+            "world": {"setting": data.get("setting") or ""},
+            "characters": data.get("characters") or [],
+            "tone": data.get("tone") or "",
+            "ending": data.get("ending") or "",
+            "platform": "fanqie",
+        }
+        meta = dict(novel.get("meta") or {})
+        if data.get("title"):
+            meta["title"] = data["title"]
+        target = normalize_short_target(data.get("target_words") or meta.get("target_words"))
+        meta["target_words"] = target
+        meta["words_per_chapter"] = max(800, min(1500, target // max(1, suggested_chapter_count(target))))
+        meta["format"] = "short_story"
+        novel["meta"] = meta
+
+        chapter_plan = data.get("chapter_plan") or []
+        if not chapter_plan:
+            n = suggested_chapter_count(target)
+            beats = data.get("beats") or ["开端", "加压", "转折", "高潮", "收束"]
+            chapter_plan = [
+                {
+                    "number": i + 1,
+                    "title": (beats[i] if i < len(beats) else f"节点{i+1}")[:20],
+                    "focus": beats[i] if i < len(beats) else "",
+                    "approx_words": max(600, target // n),
+                }
+                for i in range(n)
+            ]
+            data["chapter_plan"] = chapter_plan
+            novel["short_story"] = data
+
+        char_names = [c.get("name") for c in (data.get("characters") or []) if c.get("name")]
+        chapters = []
+        for item in chapter_plan:
+            num = int(item.get("number") or (len(chapters) + 1))
+            title = (item.get("title") or f"节点{num}").strip()
+            chapters.append(
+                {
+                    "number": num,
+                    "title": title,
+                    "outline": {
+                        "title": title,
+                        "summary": item.get("focus") or "",
+                        "beats": [item.get("focus") or title],
+                        "characters": char_names,
+                        "foreshadow_plant": [],
+                        "foreshadow_payoff": [],
+                        "approx_words": item.get("approx_words") or 1000,
+                    },
+                    "draft": "",
+                    "text": "",
+                    "summary": "",
+                    "plan_next": "",
+                    "review": None,
+                    "handoff": {},
+                    "status": "planned",
+                }
+            )
+        chapters.sort(key=lambda c: c["number"])
+        novel["chapters"] = chapters
+        return self.use("save_novel", novel=novel)
+
+    def draft(self, novel_id: str) -> dict:
+        novel = self.use("get_novel", novel_id=novel_id)
+        plan = novel.get("short_story") if isinstance(novel.get("short_story"), dict) else {}
+        if not plan or not plan.get("chapter_plan"):
+            novel = self.plan(novel_id)
+            plan = novel.get("short_story") or {}
+        data = self.ask_json(short_story_draft_user(novel, plan), temperature=0.85)
+        chapters_data = data.get("chapters") or []
+        if not chapters_data and data.get("text"):
+            # fallback: single blob → chapter 1
+            chapters_data = [
+                {
+                    "number": 1,
+                    "title": data.get("title") or (plan.get("title") or "短篇"),
+                    "text": data.get("text") or "",
+                }
+            ]
+        if data.get("title"):
+            novel = self.use("get_novel", novel_id=novel_id)
+            meta = dict(novel.get("meta") or {})
+            meta["title"] = data["title"]
+            novel["meta"] = meta
+            self.use("save_novel", novel=novel)
+        novel = self.use("get_novel", novel_id=novel_id)
+        have = {int(c.get("number") or 0) for c in novel.get("chapters") or []}
+        for item in chapters_data:
+            num = int(item.get("number") or 0)
+            if num and num not in have:
+                novel.setdefault("chapters", []).append(
+                    {
+                        "number": num,
+                        "title": item.get("title") or f"第{num}章",
+                        "outline": {},
+                        "draft": "",
+                        "text": "",
+                        "summary": "",
+                        "plan_next": "",
+                        "review": None,
+                        "handoff": {},
+                        "status": "planned",
+                    }
+                )
+                have.add(num)
+        novel["chapters"] = sorted(novel.get("chapters") or [], key=lambda c: int(c.get("number") or 0))
+        self.use("save_novel", novel=novel)
+
+        last = None
+        for item in sorted(chapters_data, key=lambda x: int(x.get("number") or 0)):
+            num = int(item.get("number") or 0)
+            if not num:
+                continue
+            last = self.use(
+                "save_draft",
+                novel_id=novel_id,
+                number=num,
+                data={
+                    "title": item.get("title") or "",
+                    "text": item.get("text") or "",
+                    "plan_next": "",
+                },
+            )
+        if last is None:
+            raise RuntimeError("短篇正文生成失败：没有章节。")
+        return last
+
+    def review(self, novel_id: str) -> dict:
+        novel = self.use("get_novel", novel_id=novel_id)
+        chapters = [
+            ch
+            for ch in (novel.get("chapters") or [])
+            if (ch.get("text") or ch.get("draft") or "").strip()
+        ]
+        if not chapters:
+            raise RuntimeError("短篇还没有正文。")
+        plan = novel.get("short_story") if isinstance(novel.get("short_story"), dict) else {}
+        data = self.ask_json(short_story_review_user(novel, chapters, plan), temperature=0.2)
+        # attach same review onto every chapter; detail issues stay in batch field
+        novel = self.use("get_novel", novel_id=novel_id)
+        for ch in novel.get("chapters") or []:
+            if not (ch.get("text") or ch.get("draft") or "").strip():
+                continue
+            ch_issues = [
+                i
+                for i in (data.get("issues") or [])
+                if not i.get("chapter") or int(i.get("chapter") or 0) in {0, int(ch.get("number") or 0)}
+            ]
+            self.use(
+                "save_review",
+                novel_id=novel_id,
+                number=int(ch["number"]),
+                data={"pass": bool(data.get("pass")), "issues": ch_issues or data.get("issues") or []},
+            )
+        novel = self.use("get_novel", novel_id=novel_id)
+        novel["short_story_review"] = data
+        return self.use("save_novel", novel=novel)
 
 
 class MemoryAgent(Agent):
@@ -244,6 +493,7 @@ class AgentRoster:
         self.planner = PlannerAgent(llm_factory, tools)
         self.writer = WriterAgent(llm_factory, tools)
         self.reviewer = ReviewerAgent(llm_factory, tools)
+        self.short_story = ShortStoryAgent(llm_factory, tools)
         self.memory = MemoryAgent(llm_factory, tools)
 
     def list_agents(self) -> list[dict]:
@@ -255,6 +505,7 @@ class AgentRoster:
                 self.planner,
                 self.writer,
                 self.reviewer,
+                self.short_story,
                 self.memory,
             )
         ]

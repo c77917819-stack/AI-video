@@ -14,14 +14,16 @@ from pydantic import BaseModel, Field
 
 from app import runlog
 from app.engine import NovelEngine
-from app.jobctl import CONTROL
+from app.jobctl import CONTROL, StopJob
 from app.llm import LLMError
 from app.store import Store
+from app.video import VideoPipeline
 
 ROOT = Path(__file__).resolve().parent.parent
 store = Store(ROOT / "data")
 runlog.configure(ROOT / "data")
 engine = NovelEngine(store)
+video_pipe = VideoPipeline(store, llm_factory=engine.orch.llm)
 app = FastAPI(title="本地小说工坊")
 app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="static")
 
@@ -103,6 +105,7 @@ class NovelIn(BaseModel):
     style: str = "网文，节奏明快，对话自然"
     words_per_chapter: int = 1800
     user_guide: str = ""
+    format: str = "serial"  # serial | short_story
 
 
 class NovelPatch(BaseModel):
@@ -157,12 +160,44 @@ class RewriteRangeIn(BaseModel):
     auto_commit: bool = True
 
 
+class ReviewRangeIn(BaseModel):
+    start: int | None = Field(default=None, ge=1, le=5000)
+    end: int | None = Field(default=None, ge=1, le=5000)
+
+
+class ShortStoryIn(BaseModel):
+    note: str = ""
+    auto_commit: bool = True
+
+
 class JobControlIn(BaseModel):
     action: str  # pause | resume | stop | skip
 
 
 class ChatMessageIn(BaseModel):
     message: str
+
+
+class CreateFromChatIn(BaseModel):
+    format: str = "serial"  # serial | short_story
+
+
+class VideoConfirmIn(BaseModel):
+    accepted: bool = True
+    total_sec: int | None = Field(default=None, ge=15, le=600)
+    episode_count: int | None = Field(default=None, ge=1, le=8)
+    notes: str = ""
+
+
+class VideoQueueIn(BaseModel):
+    max_steps: int = Field(default=1, ge=1, le=200)
+    drain: bool = False
+
+
+class VideoRetryIn(BaseModel):
+    ep: int = Field(ge=1, le=32)
+    clip_id: str
+    from_step: str = "storyboard"
 
 
 def _fail(exc: Exception) -> HTTPException:
@@ -222,10 +257,10 @@ def chat_message(body: ChatMessageIn) -> dict:
 
 
 @app.post("/api/chat/create-novel")
-def create_novel_from_chat() -> dict:
+def create_novel_from_chat(body: CreateFromChatIn = CreateFromChatIn()) -> dict:
     chat = store.get_or_create_active_chat()
     try:
-        return engine.create_novel_from_chat(chat["id"])
+        return engine.create_novel_from_chat(chat["id"], format=body.format or "serial")
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
@@ -463,6 +498,7 @@ def get_run(novel_id: str) -> dict:
         run["status"] = "error"
         run["error"] = run.get("error") or "写作任务已中断（服务重启或进程退出），可点续写继续。"
         run["message"] = f"失败：{run['error']}"
+        run["interrupted"] = True
         novel["run"] = run
         try:
             store.save_novel(novel)
@@ -471,6 +507,20 @@ def get_run(novel_id: str) -> dict:
     run["job_alive"] = alive
     committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
     drafted = sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft"))
+    task = str(run.get("task") or "")
+    goal = int(run.get("goal_chapters") or 0)
+    done = int(run.get("done") or 0)
+    err = str(run.get("error") or "")
+    interrupted = bool(run.get("interrupted")) or ("中断" in err) or ("续写继续" in err)
+    # Frontend used to compare goal vs committed (wrong for auto_run batch goals).
+    can_resume = (not alive) and run.get("status") in {"error", "idle"} and (
+        interrupted
+        or (task == "auto_run" and goal > 0 and done < goal)
+        or (task == "write_book")
+        or task in {"rewrite_range", "short_story", "review_range"}
+    )
+    run["interrupted"] = interrupted and not alive
+    run["can_resume"] = can_resume
     payload = _chapter_live_payload(novel, run)
     stream_tail = runlog.read_from(novel_id, max(0, runlog.latest_seq(novel_id) - 120))
     control = CONTROL.snapshot(novel_id)
@@ -486,6 +536,7 @@ def get_run(novel_id: str) -> dict:
         "stream": stream_tail,
         "stream_seq": runlog.latest_seq(novel_id),
         "control": control,
+        "can_resume": can_resume,
         "stats": {
             "chapters": len(novel.get("chapters") or []),
             "committed": committed,
@@ -499,7 +550,7 @@ def get_run(novel_id: str) -> dict:
 @app.post("/api/novels/{novel_id}/job-control")
 def job_control(novel_id: str, body: JobControlIn) -> dict:
     try:
-        store.load_novel(novel_id)
+        novel = store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     action = (body.action or "").strip().lower()
@@ -507,6 +558,104 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
         state = CONTROL.set_pause(novel_id, True)
         runlog.log("收到暂停指令", kind="system")
     elif action == "resume":
+        # If worker is dead, "继续/续写" must re-launch the last writing job — not only clear pause.
+        if not _job_alive(novel_id):
+            run = dict(novel.get("run") or {})
+            task = str(run.get("task") or "")
+            note = str(run.get("note") or "")
+            auto_commit = bool(run.get("auto_commit", True))
+            err = str(run.get("error") or "")
+            interrupted = bool(run.get("interrupted")) or ("中断" in err) or ("续写继续" in err)
+            status = str(run.get("status") or "")
+            should_relaunch = interrupted or status in {"error", "idle"}
+
+            def _relaunch(worker) -> dict:
+                runlog.log(f"续写：重新拉起任务 task={task or 'write_book'}", kind="system")
+                # clear interrupt mark before start
+                run["error"] = ""
+                run["interrupted"] = False
+                run["can_resume"] = False
+                run["status"] = "running"
+                run["message"] = "续写启动中…"
+                novel["run"] = run
+                try:
+                    store.save_novel(novel)
+                except Exception:
+                    pass
+                _start_background(novel_id, worker)
+                started = _wait_run_started(novel_id)
+                return {
+                    "id": novel_id,
+                    "control": CONTROL.snapshot(novel_id),
+                    "job_alive": _job_alive(novel_id),
+                    "relaunched": True,
+                    "run": started.get("run") or started,
+                    "message": (started.get("run") or started).get("message") or "续写已启动",
+                }
+
+            if should_relaunch and task == "auto_run":
+                return _relaunch(
+                    lambda: engine.auto_run(
+                        novel_id,
+                        count=int(run.get("goal_chapters") or 3),
+                        note=note,
+                        auto_commit=auto_commit,
+                        outline_count=1,
+                        resume=True,
+                    )
+                )
+            if should_relaunch and task == "write_book":
+                committed = sum(
+                    1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+                )
+                target = max(int(run.get("goal_chapters") or 0), committed + 1)
+
+                def worker() -> None:
+                    engine.write_book(
+                        novel_id,
+                        target_chapters=target,
+                        note=note,
+                        auto_commit=True,
+                        outline_count=1,
+                        resume=True,
+                    )
+
+                return _relaunch(worker)
+            if should_relaunch and task == "short_story":
+                return _relaunch(
+                    lambda: engine.write_short_story(novel_id, note=note, auto_commit=True)
+                )
+            if should_relaunch and task == "review_range":
+                start = run.get("review_start")
+                end = run.get("review_end")
+                return _relaunch(lambda: engine.review_range(novel_id, start=start, end=end))
+            if should_relaunch and not task:
+                # Unknown interrupted job → continue as write_book one chapter ahead
+                committed = sum(
+                    1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+                )
+
+                def worker() -> None:
+                    engine.write_book(
+                        novel_id,
+                        target_chapters=committed + 1,
+                        note=note,
+                        auto_commit=True,
+                        outline_count=1,
+                        resume=True,
+                    )
+
+                return _relaunch(worker)
+            # No relaunch path: just clear pause flag for a live/paused job that isn't dead
+            state = CONTROL.set_pause(novel_id, False)
+            runlog.log("收到继续指令（无后台任务可拉起，仅清除暂停）", kind="system")
+            return {
+                "id": novel_id,
+                "control": state,
+                "job_alive": False,
+                "relaunched": False,
+                "detail": "没有可续写的中断任务，请用工具栏「一键写书/连写」重新开始。",
+            }
         state = CONTROL.set_pause(novel_id, False)
         runlog.log("收到继续指令", kind="system")
     elif action == "stop":
@@ -517,7 +666,7 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
         runlog.log("收到跳过当前章指令", kind="system")
     else:
         raise HTTPException(status_code=400, detail="action 只能是 pause/resume/stop/skip")
-    return {"id": novel_id, "control": state, "job_alive": _job_alive(novel_id)}
+    return {"id": novel_id, "control": state, "job_alive": _job_alive(novel_id), "relaunched": False}
 
 
 @app.post("/api/novels/{novel_id}/rewrite-range")
@@ -538,6 +687,64 @@ def rewrite_range(novel_id: str, body: RewriteRangeIn) -> dict:
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/review-range")
+def review_range(novel_id: str, body: ReviewRangeIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        engine.review_range(novel_id, start=body.start, end=body.end)
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/short-story")
+def write_short_story(novel_id: str, body: ShortStoryIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        engine.write_short_story(novel_id, note=body.note, auto_commit=body.auto_commit)
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.get("/api/novels/{novel_id}/fanqie/checklist")
+def fanqie_checklist(novel_id: str) -> dict:
+    try:
+        return engine.fanqie_checklist(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+
+@app.post("/api/novels/{novel_id}/fanqie/export")
+def fanqie_export(novel_id: str) -> dict:
+    try:
+        return engine.export_fanqie(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+
+@app.get("/api/novels/{novel_id}/fanqie/export.zip")
+def fanqie_export_zip(novel_id: str) -> FileResponse:
+    try:
+        result = engine.export_fanqie(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    path = Path(result["zip"])
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=path.name,
+    )
 
 
 @app.post("/api/novels/{novel_id}/snapshot")
@@ -628,6 +835,137 @@ def export_novel(novel_id: str) -> FileResponse:
         media_type="text/markdown; charset=utf-8",
         filename=f"{title}.md",
     )
+
+
+# --- video studio (short_story only) ---
+
+
+@app.get("/api/novels/{novel_id}/video")
+def video_status(novel_id: str) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    data = video_pipe.status(novel_id)
+    data["job_alive"] = _job_alive(novel_id)
+    return data
+
+
+@app.post("/api/novels/{novel_id}/video/open")
+def video_open(novel_id: str) -> dict:
+    try:
+        return video_pipe.create_or_open(novel_id)
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/director")
+def video_director(novel_id: str) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        video_pipe.run_director(novel_id)
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/confirm")
+def video_confirm(novel_id: str, body: VideoConfirmIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    if not body.accepted:
+        try:
+            return video_pipe.confirm_script(
+                novel_id,
+                accepted=False,
+                notes=body.notes,
+            )
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise _fail(exc) from exc
+
+    def worker() -> None:
+        video_pipe.confirm_script(
+            novel_id,
+            accepted=True,
+            total_sec=body.total_sec,
+            episode_count=body.episode_count,
+            notes=body.notes,
+        )
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/queue")
+def video_queue(novel_id: str, body: VideoQueueIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    if body.drain:
+
+        def worker() -> None:
+            try:
+                video_pipe.drain_queue(novel_id)
+            except StopJob:
+                runlog.log("视频队列已停止", kind="system")
+
+        _start_background(novel_id, worker)
+        return _wait_run_started(novel_id)
+
+    try:
+        proj = video_pipe.process_queue(novel_id, max_steps=body.max_steps)
+        return {"project": proj, "progress": proj and video_pipe.status(novel_id).get("progress")}
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/retry")
+def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
+    try:
+        return video_pipe.retry_clip(
+            novel_id,
+            ep=body.ep,
+            clip_id=body.clip_id,
+            from_step=body.from_step,
+        )
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/export")
+def video_export(novel_id: str) -> dict:
+    try:
+        return video_pipe.export(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到视频项目") from exc
+
+
+@app.get("/api/novels/{novel_id}/video/export.zip")
+def video_export_zip(novel_id: str) -> FileResponse:
+    try:
+        result = video_pipe.export(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到视频项目") from exc
+    path = Path(result["zip"])
+    return FileResponse(path, media_type="application/zip", filename=path.name)
+
+
+@app.get("/api/novels/{novel_id}/video/asset/{asset_path:path}")
+def video_asset(novel_id: str, asset_path: str) -> FileResponse:
+    root = (store.root / "novels" / novel_id / "video").resolve()
+    target = (root / asset_path).resolve()
+    if not str(target).startswith(str(root)) or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="找不到资源")
+    return FileResponse(target)
 
 
 def serve() -> None:

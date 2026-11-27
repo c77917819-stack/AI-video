@@ -22,8 +22,8 @@ class NovelEngine:
     def chat_reply(self, chat_id: str, user_text: str) -> dict:
         return self.orch.chat_reply(chat_id, user_text)
 
-    def create_novel_from_chat(self, chat_id: str) -> dict:
-        return self.orch.create_novel_from_chat(chat_id)
+    def create_novel_from_chat(self, chat_id: str, **kwargs) -> dict:
+        return self.orch.create_novel_from_chat(chat_id, **kwargs)
 
     def analyze_idea(self, novel_id: str) -> dict:
         return self.orch.analyze_idea(novel_id)
@@ -69,6 +69,23 @@ class NovelEngine:
 
     def rewrite_range(self, novel_id: str, **kwargs) -> dict:
         return self.orch.rewrite_range(novel_id, **kwargs)
+
+    def review_range(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.review_range(novel_id, **kwargs)
+
+    def write_short_story(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.write_short_story(novel_id, **kwargs)
+
+    def export_fanqie(self, novel_id: str) -> dict:
+        from app.fanqie import export_fanqie_package
+
+        return export_fanqie_package(self.store, novel_id)
+
+    def fanqie_checklist(self, novel_id: str) -> dict:
+        from app.fanqie import build_checklist
+
+        novel = self.store.load_novel(novel_id)
+        return build_checklist(novel)
 
     def chapter_bundle(self, novel_id: str, number: int) -> dict:
         return self.orch.tools.call("get_chapter_bundle", novel_id=novel_id, number=number)

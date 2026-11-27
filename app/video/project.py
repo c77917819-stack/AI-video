@@ -1,0 +1,144 @@
+"""Video project persistence under data/novels/{id}/video/."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def video_dir(store_root: Path, novel_id: str) -> Path:
+    path = store_root / "novels" / novel_id / "video"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def project_path(store_root: Path, novel_id: str) -> Path:
+    return video_dir(store_root, novel_id) / "project.json"
+
+
+def project_exists(store_root: Path, novel_id: str) -> bool:
+    return project_path(store_root, novel_id).exists()
+
+
+def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
+    return {
+        "novel_id": novel_id,
+        "title": title,
+        "aspect": "16:9",
+        "status": "new",  # new|purifying|awaiting_script_review|crew|queued|done|error
+        "phase": "",
+        "created_at": _now(),
+        "updated_at": _now(),
+        "cover": "",
+        "purify": {},
+        "duration": {
+            "status": "pending",
+            "total_sec": 0,
+            "clip_sec_default": 10,
+            "suggest": {},
+            "confirmed": False,
+        },
+        "reviews": {
+            "script": {"pass": None, "notes": "", "by": ""},
+            "look": {"pass": None, "notes": ""},
+        },
+        "locks": {
+            "style": {"seed": "", "palette": "", "lens": "", "medium": "", "aspect": "16:9"},
+            "characters": [],
+            "locations": [],
+        },
+        "episodes": [],
+        "queue": [],
+        "queue_cursor": 0,
+        "error": "",
+        "providers": {
+            "image": "placeholder",
+            "tts": "placeholder",
+            "video": "placeholder",
+        },
+    }
+
+
+def load_project(store_root: Path, novel_id: str) -> dict[str, Any]:
+    path = project_path(store_root, novel_id)
+    if not path.exists():
+        raise FileNotFoundError(novel_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.setdefault("episodes", [])
+    data.setdefault("queue", [])
+    data.setdefault("reviews", {})
+    data.setdefault("locks", empty_project(novel_id)["locks"])
+    data.setdefault("duration", empty_project(novel_id)["duration"])
+    data.setdefault("providers", empty_project(novel_id)["providers"])
+    return data
+
+
+def save_project(store_root: Path, project: dict[str, Any]) -> dict[str, Any]:
+    novel_id = project["novel_id"]
+    project["updated_at"] = _now()
+    folder = video_dir(store_root, novel_id)
+    path = folder / "project.json"
+    tmp = folder / "project.json.tmp"
+    tmp.write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return project
+
+
+def ensure_project(store_root: Path, novel_id: str, title: str = "") -> dict[str, Any]:
+    if project_exists(store_root, novel_id):
+        return load_project(store_root, novel_id)
+    proj = empty_project(novel_id, title=title)
+    return save_project(store_root, proj)
+
+
+def clip_dir(store_root: Path, novel_id: str, ep: int, clip_id: str) -> Path:
+    path = video_dir(store_root, novel_id) / "episodes" / f"E{ep:02d}" / "clips" / clip_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def export_video_zip(store_root: Path, novel_id: str) -> Path:
+    folder = video_dir(store_root, novel_id)
+    proj = load_project(store_root, novel_id)
+    title = proj.get("title") or novel_id
+    safe = "".join(ch for ch in title if ch.isalnum() or ch in "._-（）()《》") or novel_id
+    out = folder / f"{safe}-video.zip"
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fp in sorted(folder.rglob("*")):
+            if fp.is_file() and fp.name != out.name and "tmp" not in fp.name:
+                zf.write(fp, arcname=f"{safe}-video/{fp.relative_to(folder).as_posix()}")
+    return out
+
+
+def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
+    queue = project.get("queue") or []
+    cursor = int(project.get("queue_cursor") or 0)
+    remaining = max(0, len(queue) - cursor)
+    current = queue[cursor] if 0 <= cursor < len(queue) else None
+    episodes = project.get("episodes") or []
+    total_clips = sum(len(ep.get("clips") or []) for ep in episodes)
+    done_clips = 0
+    for ep in episodes:
+        for cl in ep.get("clips") or []:
+            if cl.get("status") in {"approved", "assembled", "done"}:
+                done_clips += 1
+    return {
+        "status": project.get("status"),
+        "phase": project.get("phase"),
+        "episodes": len(episodes),
+        "clips_total": total_clips,
+        "clips_done": done_clips,
+        "queue_remaining": remaining,
+        "queue_cursor": cursor,
+        "current": current,
+        "duration": project.get("duration"),
+        "error": project.get("error") or "",
+        "cover": project.get("cover") or "",
+    }

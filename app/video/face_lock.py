@@ -1,0 +1,223 @@
+"""Character face lock: refs + IP-Adapter binding + hard consistency gate."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+DEFAULT_CLIP_SEC = 10.0
+CLIP_SEC_MIN = 8.0
+CLIP_SEC_MAX = 12.0
+FACE_FAIL_LIMIT = 2  # consecutive face fails → pause that clip (red)
+
+
+def normalize_clip_sec(value: Any, default: float = DEFAULT_CLIP_SEC) -> float:
+    try:
+        sec = float(value)
+    except (TypeError, ValueError):
+        sec = default
+    if sec <= 0:
+        sec = default
+    # MVP：单片约 10 秒；允许小幅浮动
+    return max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, sec if abs(sec - default) <= 4 else default))
+
+
+def ensure_character_face_lock(ch: dict) -> dict:
+    """Force face-lock fields on a character lock entry."""
+    name = (ch.get("name") or "主角").strip() or "主角"
+    face_id = ch.get("face_id") or f"face_{name}"
+    refs = list(ch.get("ref_images") or [])
+    do_not = list(ch.get("do_not") or [])
+    for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换种族外貌"):
+        if rule not in do_not:
+            do_not.append(rule)
+    ip = dict(ch.get("ip_adapter") or {})
+    ip.setdefault("enabled", True)
+    ip.setdefault("weight", 0.85)
+    ip.setdefault("start_at", 0.0)
+    ip.setdefault("end_at", 1.0)
+    ip.setdefault("model", "ip-adapter-faceid")  # ComfyUI / Flux hook name
+    ch.update(
+        {
+            "name": name,
+            "face_id": face_id,
+            "ref_images": refs,
+            "do_not": do_not,
+            "ip_adapter": ip,
+            "face_lock": True,
+        }
+    )
+    return ch
+
+
+def harden_locks(locks: dict) -> dict:
+    style = dict(locks.get("style") or {})
+    style["aspect"] = "16:9"
+    style.setdefault("face_lock_policy", "strict")
+    style.setdefault("ip_adapter_required", True)
+    chars = [ensure_character_face_lock(dict(c)) for c in (locks.get("characters") or [])]
+    if not chars:
+        chars = [ensure_character_face_lock({"name": "主角", "ref_prompt": "protagonist face sheet"})]
+    locks["style"] = style
+    locks["characters"] = chars
+    locks.setdefault("locations", locks.get("locations") or [])
+    return locks
+
+
+def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
+    """Map shot.cast names → character lock + ref paths. Missing ref = hard fail later."""
+    chars = {c.get("name"): c for c in (locks.get("characters") or []) if c.get("name")}
+    # also index aliases
+    for c in locks.get("characters") or []:
+        for a in c.get("aliases") or []:
+            if a:
+                chars[str(a)] = c
+    cast = list(shot.get("cast") or [])
+    if not cast and chars:
+        # unnamed shot still binds primary face to avoid drift
+        cast = [next(iter({c.get("name") for c in (locks.get("characters") or []) if c.get("name")}))]
+    bound = []
+    missing = []
+    for name in cast:
+        ch = chars.get(name)
+        if not ch:
+            # fuzzy: substring
+            ch = next((c for n, c in chars.items() if name in n or n in name), None)
+        if not ch:
+            missing.append({"name": name, "reason": "no_character_lock"})
+            continue
+        refs = list(ch.get("ref_images") or [])
+        if not refs:
+            missing.append({"name": name, "reason": "no_ref_image", "face_id": ch.get("face_id")})
+            continue
+        ip = ch.get("ip_adapter") or {}
+        if not ip.get("enabled", True):
+            missing.append({"name": name, "reason": "ip_adapter_disabled", "face_id": ch.get("face_id")})
+            continue
+        bound.append(
+            {
+                "name": ch.get("name") or name,
+                "face_id": ch.get("face_id"),
+                "ref_images": refs,
+                "ip_adapter": ip,
+            }
+        )
+    return {
+        "cast": cast,
+        "bound": bound,
+        "missing": missing,
+        "style_seed": (locks.get("style") or {}).get("seed") or "",
+        "face_lock_policy": (locks.get("style") or {}).get("face_lock_policy") or "strict",
+    }
+
+
+def ensure_all_cast_locked(locks: dict, cast_names: list[str]) -> dict:
+    """Guarantee every cast name has a face-locked character entry (before refs are generated)."""
+    locks = harden_locks(locks)
+    existing = {c.get("name"): c for c in locks.get("characters") or [] if c.get("name")}
+    for a in list(existing.values()):
+        for al in a.get("aliases") or []:
+            existing[str(al)] = a
+    added = []
+    for name in cast_names:
+        if not name or name in existing:
+            continue
+        # fuzzy already covered via existing aliases
+        if any(name in n or n in name for n in existing):
+            continue
+        ch = ensure_character_face_lock(
+            {
+                "name": name,
+                "face_id": f"face_{name}",
+                "ref_prompt": f"character face reference sheet, {name}, consistent face, no identity drift",
+                "do_not": ["随意改脸", "换脸"],
+                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-faceid"},
+            }
+        )
+        locks.setdefault("characters", []).append(ch)
+        existing[name] = ch
+        added.append(name)
+    locks["_auto_cast_added"] = added
+    return locks
+
+
+def face_gate(
+    *,
+    binding: dict,
+    asset_meta: dict | None = None,
+    provider: str = "placeholder",
+    kind: str = "image",
+) -> dict:
+    """
+    Hard face-consistency gate.
+    - Always fail if cast refs / IP-Adapter binding missing.
+    - Placeholder: pass only when binding complete and meta records face_ids.
+    - Real providers: also require face_match >= threshold when present.
+    """
+    missing = list(binding.get("missing") or [])
+    bound = list(binding.get("bound") or [])
+    notes = []
+    if not bound:
+        return {
+            "pass": False,
+            "face_ok": False,
+            "reason": "no_face_binding",
+            "notes": "无人脸参考绑定，禁止出片（防变脸）",
+            "missing": missing,
+        }
+    if missing:
+        return {
+            "pass": False,
+            "face_ok": False,
+            "reason": "incomplete_face_refs",
+            "notes": "角色缺少参考图或 IP-Adapter：" + ", ".join(
+                f"{m.get('name')}({m.get('reason')})" for m in missing
+            ),
+            "missing": missing,
+        }
+
+    meta = asset_meta or {}
+    used_ids = set(meta.get("face_ids") or [])
+    required = {b["face_id"] for b in bound if b.get("face_id")}
+    if required and not required.issubset(used_ids):
+        return {
+            "pass": False,
+            "face_ok": False,
+            "reason": "face_ids_not_applied",
+            "notes": f"生图未强制使用角色 face_id：需要 {sorted(required)}，实际 {sorted(used_ids)}",
+            "missing": [],
+        }
+    if not meta.get("ip_adapter_applied"):
+        return {
+            "pass": False,
+            "face_ok": False,
+            "reason": "ip_adapter_not_applied",
+            "notes": "未启用 IP-Adapter/FaceID 锁脸，禁止通过",
+            "missing": [],
+        }
+
+    # Real vision / face-match score when provider supplies it
+    score = meta.get("face_match")
+    if score is not None:
+        try:
+            if float(score) < 0.72:
+                return {
+                    "pass": False,
+                    "face_ok": False,
+                    "reason": "face_match_low",
+                    "notes": f"脸相似度 {score} < 0.72，判定变脸，本片重跑",
+                    "missing": [],
+                    "face_match": float(score),
+                }
+        except (TypeError, ValueError):
+            notes.append("face_match 无效")
+
+    notes.append(f"{kind} 锁脸通过 · {len(bound)} 角色 · provider={provider}")
+    return {
+        "pass": True,
+        "face_ok": True,
+        "reason": "ok",
+        "notes": "；".join(notes),
+        "missing": [],
+        "face_ids": sorted(required),
+    }

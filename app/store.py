@@ -55,6 +55,9 @@ def empty_memory() -> dict:
 
 def normalize_novel(novel: dict) -> dict:
     """Upgrade older novel.json shapes in memory."""
+    meta = novel.setdefault("meta", {})
+    meta.setdefault("format", "serial")
+    meta.setdefault("target_words", 0)
     novel.setdefault("compass", {"ending": "", "active_threads": [], "scale": ""})
     novel.setdefault("architecture", {})
     novel.setdefault("volumes", [])
@@ -167,17 +170,24 @@ class Store:
                 chapters_n = len(chapters)
                 committed = sum(1 for ch in chapters if ch.get("status") == "committed")
             chars = novel["memory"].get("characters") or []
+            video = novel["meta"].get("video") or {}
             items.append(
                 {
                     "id": novel["id"],
                     "title": novel["meta"].get("title") or "未命名",
                     "genre": novel["meta"].get("genre", ""),
                     "topic": novel["meta"].get("topic", ""),
+                    "format": novel["meta"].get("format") or "serial",
                     "updated_at": novel.get("updated_at", ""),
                     "chapters": chapters_n,
                     "committed": committed,
                     "characters": len(chars),
                     "has_architecture": bool(novel.get("architecture")),
+                    "video": {
+                        "has_project": bool(video.get("has_project")),
+                        "cover": video.get("cover") or "",
+                        "status": video.get("status") or "",
+                    },
                 }
             )
         items.sort(key=lambda x: x["updated_at"], reverse=True)
@@ -195,6 +205,8 @@ class Store:
                 "genre": meta.get("genre", "玄幻").strip() or "玄幻",
                 "style": meta.get("style", "网文，节奏明快，对话自然").strip(),
                 "words_per_chapter": int(meta.get("words_per_chapter") or 1800),
+                "target_words": int(meta.get("target_words") or 0),
+                "format": (meta.get("format") or "serial").strip() or "serial",
                 "user_guide": meta.get("user_guide", "").strip(),
             },
             "idea": meta.get("idea") if isinstance(meta.get("idea"), dict) else {},

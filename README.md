@@ -64,3 +64,23 @@ python3 scripts/use-local-qwen.py
 - 模型 / 审校模型：`novel-qwen` 或 `qwen2.5:14b`
 
 云端 DeepSeek 与本地可随时在设置里切换。
+
+## 短篇 → 视频工作室（MVP）
+
+仅 `format=short_story`。书桌侧栏/书况点「生成视频」或「编辑」→ `#/book/{id}/video`。
+
+流程：导演提纯+时长 → 提纯审（人确认）→ 描述/表演/摄影 → 定妆 lock（**角色参考图 + IP-Adapter 锁脸**）→ 队列一片片（生图→生图审→TTS→成片≈**10s**→片审）→ 合集 → 导出 zip。
+
+- 变脸硬闸不过：该片自动重跑；连续 2 次标红暂停，可手动「重绘/重跑」。
+- 生图/视频默认占位，可在 `project.providers` 切 `comfyui`（钩子已留）；TTS/口型接口预留。
+- 不做番茄上传 API；视频包与番茄书稿发布包分开导出。
+
+```bash
+# API 要点
+POST /api/novels/{id}/video/open
+POST /api/novels/{id}/video/director
+POST /api/novels/{id}/video/confirm   # {accepted, total_sec, episode_count}
+POST /api/novels/{id}/video/queue     # {drain:true} 一片片跑完
+POST /api/novels/{id}/video/retry     # {ep, clip_id, from_step}
+GET  /api/novels/{id}/video/export.zip
+```

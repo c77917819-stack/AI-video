@@ -40,6 +40,20 @@ class LocalLLM:
             temperature=temperature,
         )
 
+    def chat_json(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float | None = None,
+    ) -> dict:
+        from app.jsonutil import extract_json
+
+        text = self.chat_messages(messages, temperature=temperature)
+        try:
+            return extract_json(text)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise LLMError(f"模型未返回可用 JSON：{text[:400]}") from exc
+
     def chat_messages(
         self,
         messages: list[dict],
