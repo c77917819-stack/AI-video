@@ -1140,8 +1140,8 @@
         syncTabs();
         renderChapters();
         renderToolbar();
-        renderPanel();
         await loadBundle(selectedChapter);
+        renderPanel();
         renderContext();
       };
     });
@@ -1346,6 +1346,14 @@
       window.__lastBundle = await api(
         `/api/novels/${current.id}/chapters/${number}/bundle`
       );
+      const full = window.__lastBundle?.chapter;
+      if (full && Number(full.number) > 0) {
+        const n = Number(full.number);
+        const list = current.chapters || [];
+        const idx = list.findIndex((c) => Number(c.number) === n);
+        if (idx >= 0) current.chapters[idx] = { ...list[idx], ...full };
+        else current.chapters = [...list, full].sort((a, b) => a.number - b.number);
+      }
     } catch (_) {
       window.__lastBundle = null;
     }
@@ -1796,7 +1804,6 @@
         .map((i) => `${i.type}：${i.detail} → ${i.suggestion}`)
         .join("\n");
       const lenInfo = chapterLengthInfo(ch);
-      const hasBody = !!(ch.text || ch.draft || "").trim();
       const sideNote = ($("note") && $("note").value) || "";
       panel.innerHTML = `
         <div class="editor-title">
@@ -1808,20 +1815,16 @@
         <pre>${esc((ch.outline?.beats || []).join("\n") || "无")}</pre>
         <label>正文（可改）</label>
         <textarea id="edit-text">${esc(ch.text || ch.draft || "")}</textarea>
-        ${
-          hasBody
-            ? `<div class="rewrite-inline" id="chapter-rewrite-box">
+        <div class="rewrite-inline" id="chapter-rewrite-box">
           <div class="section-h">带建议重写</div>
-          <p class="muted">写完可填建议，点「重写」会按意见审查→补写→再审（也同步到右侧改写说明）。</p>
+          <p class="muted">填写建议后点「重写」：审查→按意见补写→再审（同步到右侧「改写/重写建议」）。</p>
           <textarea id="rewrite-note" rows="3" placeholder="例如：开场再紧一点；对话再冲一点；把反转藏到段末">${esc(sideNote)}</textarea>
           <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
             <button type="button" class="primary" id="btn-rewrite-suggest">重写</button>
             <button type="button" class="ghost" id="btn-revise-suggest">只改写一轮</button>
             <button type="button" class="ghost" id="save-text">保存手改</button>
           </div>
-        </div>`
-            : `<div class="row" style="margin-top:8px"><button id="save-text" class="ghost">保存手改</button></div>`
-        }
+        </div>
         <div class="section-h">下一章走向</div>
         <pre>${esc(ch.plan_next || "生成/定稿后出现")}</pre>
         <div class="section-h">审查</div>
@@ -1983,7 +1986,7 @@
         {
           method: "POST",
           body: JSON.stringify({
-            note: ($("rewrite-note")?.value ?? note) || "",
+            note: (($("rewrite-note") && $("rewrite-note").value) || note || "").trim(),
           }),
         },
       ],
@@ -1993,7 +1996,7 @@
         {
           method: "POST",
           body: JSON.stringify({
-            note: ($("rewrite-note")?.value ?? note) || "",
+            note: (($("rewrite-note") && $("rewrite-note").value) || note || "").trim(),
             rounds: 4,
           }),
         },
