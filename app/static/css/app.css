@@ -921,6 +921,27 @@ pre {
   padding-left: 0;
 }
 
+.rewrite-inline {
+  margin: 12px 0 4px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(232, 244, 245, 0.45);
+}
+
+.rewrite-inline #rewrite-note {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  resize: vertical;
+  font: inherit;
+  background: rgba(255, 255, 255, 0.9);
+}
+
 #edit-text {
   min-height: calc(100vh - 360px);
   line-height: 1.8;
@@ -1115,6 +1136,35 @@ pre {
 }
 
 .clip-row .muted { font-size: 12px; }
+
+.clip-row .clip-main { flex: 1; min-width: 0; }
+
+.clip-row .clip-thumbs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.clip-note-label {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.clip-note {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  resize: vertical;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.85);
+  font: inherit;
+  color: inherit;
+}
 
 .video-phase {
   display: inline-block;

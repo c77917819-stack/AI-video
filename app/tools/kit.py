@@ -648,8 +648,11 @@ class ToolKit:
         ep: int,
         clip_id: str,
         from_step: str = "storyboard",
+        note: str = "",
     ) -> dict:
-        return self._require_video().retry_clip(novel_id, ep=ep, clip_id=clip_id, from_step=from_step)
+        return self._require_video().retry_clip(
+            novel_id, ep=ep, clip_id=clip_id, from_step=from_step, note=note or ""
+        )
 
     def video_export(self, novel_id: str) -> dict:
         return self._require_video().export(novel_id)

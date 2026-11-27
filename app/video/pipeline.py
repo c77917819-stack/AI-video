@@ -733,7 +733,16 @@ class VideoPipeline:
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             path = folder / "clip.mp4"
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
-            cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else None
+            cam = dict(shot.get("camera") or {}) if isinstance(shot.get("camera"), dict) else {}
+            # 人工建议 / 审查反馈 → Wan I2V prompt
+            i2v_bits = [
+                str(shot.get("prompt") or shot.get("framing") or "").strip(),
+                str(cam.get("note") or "").strip(),
+                feedback,
+            ]
+            i2v_prompt = "。".join(b for b in i2v_bits if b)
+            if i2v_prompt:
+                cam["note"] = i2v_prompt
             meta = vid.render_clip(
                 path,
                 image=sb if sb.exists() else None,
@@ -741,7 +750,7 @@ class VideoPipeline:
                 seconds=sec,
                 title=clip_id,
                 seed=(cl.get("face_binding") or {}).get("bound", [{}])[0].get("face_id") or "",
-                camera=cam,
+                camera=cam or None,
             )
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
             meta["lip_sync"] = "reserved"
@@ -947,6 +956,7 @@ class VideoPipeline:
         ep: int,
         clip_id: str,
         from_step: str = "storyboard",
+        note: str = "",
     ) -> dict:
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
@@ -955,6 +965,14 @@ class VideoPipeline:
                 raise RuntimeError("找不到该片")
             if from_step not in CLIP_STEPS:
                 raise RuntimeError("from_step 无效")
+            suggestion = (note or "").strip()
+            if suggestion:
+                # 人工建议优先；写入 clip，storyboard/tts 步骤会拼进 prompt/台词
+                prev = (cl.get("rework_feedback") or "").strip()
+                cl["rework_feedback"] = suggestion
+                cl["manual_rework_note"] = suggestion
+                if prev and prev != suggestion:
+                    cl["rework_feedback_prev"] = prev
             extra = [{"ep": ep, "clip": clip_id, "step": s} for s in CLIP_STEPS[CLIP_STEPS.index(from_step) :]]
             # 保证该集末尾仍有合集
             extra.append({"ep": ep, "clip": "*", "step": "assemble"})
@@ -963,7 +981,8 @@ class VideoPipeline:
             cl["status"] = "requeued"
             proj["status"] = "queued"
             save_project(self._root(), proj)
-            runlog.log(f"重跑入队：集{ep} 片{clip_id} 从 {from_step}", kind="video")
+            tip = f" · 建议：{suggestion[:80]}" if suggestion else ""
+            runlog.log(f"重跑入队：集{ep} 片{clip_id} 从 {from_step}{tip}", kind="video")
             return proj
 
     def export(self, novel_id: str) -> dict:

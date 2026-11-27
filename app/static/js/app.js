@@ -480,17 +480,24 @@
             const faceFail = cl.face_fail_count ? ` · 变脸失败${cl.face_fail_count}次` : "";
             const faceIds = (cl.face_binding?.bound || []).map((b) => b.face_id).filter(Boolean).join(",") || "—";
             const paused = cl.status === "face_paused" ? ` · ⚠ ${esc(cl.paused_reason || "锁脸暂停")}` : "";
-            return `<div class="clip-row">
-              <div>
+            const notePrev = esc(cl.manual_rework_note || cl.rework_feedback || "");
+            const clipMp4 = cl.assets?.clip
+              ? `<video src="${coverUrl(current.id, cl.assets.clip)}" controls muted playsinline style="width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:#111"></video>`
+              : "";
+            return `<div class="clip-row" data-ep="${ep.index}" data-clip="${esc(cl.id)}">
+              <div class="clip-main">
                 <strong>${esc(cl.id)}</strong> · ${esc(cl.status)}${faceFail}${paused}
                 <div class="muted">≈${esc(sec)}s · face ${esc(faceIds)} · ${esc((cl.shot?.prompt || cl.shot?.camera || "").slice(0, 72))}</div>
-                <div class="row" style="margin-top:6px">
-                  <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:storyboard">重绘画面</button>
+                <label class="clip-note-label muted">重绘建议
+                  <textarea class="clip-note" rows="2" placeholder="可选：构图/光线/动作/表情等，再点重绘">${notePrev}</textarea>
+                </label>
+                <div class="row clip-actions" style="margin-top:6px;flex-wrap:wrap;gap:6px">
+                  <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:storyboard">建议再重绘</button>
                   <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:tts">重录TTS</button>
                   <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:render">重跑成片</button>
                 </div>
               </div>
-              ${sb}
+              <div class="clip-thumbs">${sb}${clipMp4}</div>
             </div>`;
           })
           .join("");
@@ -510,13 +517,25 @@
     panel.querySelectorAll("[data-retry]").forEach((btn) => {
       btn.onclick = async () => {
         const [ep, clip, step] = btn.dataset.retry.split(":");
+        const row = btn.closest(".clip-row");
+        const note = (row?.querySelector(".clip-note")?.value || "").trim();
         try {
           setBusy(true);
           await api(`/api/novels/${current.id}/video/retry`, {
             method: "POST",
-            body: JSON.stringify({ ep: Number(ep), clip_id: clip, from_step: step }),
+            body: JSON.stringify({
+              ep: Number(ep),
+              clip_id: clip,
+              from_step: step,
+              note,
+            }),
           });
-          status(`已重跑入队：${clip} ← ${step}`, "ok");
+          status(
+            note
+              ? `已按建议重跑：${clip} ← ${step}`
+              : `已重跑入队：${clip} ← ${step}`,
+            "ok"
+          );
           await refreshVideo();
         } catch (err) {
           status(err.message, "err");
@@ -1204,9 +1223,9 @@
       text: isShort
         ? [
             ["生成", "draft"],
+            ["重写", "iterate"],
             ["审查", "review"],
             ["改写", "revise"],
-            ["迭代本章", "iterate"],
             ["定稿", "commit"],
             ["解锁", "unlock"],
             ["续细纲", "outlines"],
@@ -1217,9 +1236,9 @@
           ]
         : [
             ["生成", "draft"],
+            ["重写", "iterate"],
             ["审查", "review"],
             ["改写", "revise"],
-            ["迭代本章", "iterate"],
             ["自动下一章", "auto"],
             ["连写多章", "autorun"],
             ["续细纲", "outlines"],
@@ -1282,7 +1301,7 @@
       arch: new Set(["architecture", "short-plan", "short-expand"]),
       plan: new Set(["outlines", "short-plan", "short-expand", "volume", "arc"]),
       idea: new Set(["idea", "short-plan", "architecture"]),
-      text: new Set(["draft", "commit", "auto", "autorun", "resume", "writebook", "writebook-resume"]),
+      text: new Set(["draft", "iterate", "commit", "auto", "autorun", "resume", "writebook", "writebook-resume"]),
       status: new Set(["idea", "architecture", "short-plan", "short-expand", "outlines", "writebook", "shortstory"]),
       memory: new Set(["commit", "architecture", "short-plan"]),
     };
@@ -1777,6 +1796,8 @@
         .map((i) => `${i.type}：${i.detail} → ${i.suggestion}`)
         .join("\n");
       const lenInfo = chapterLengthInfo(ch);
+      const hasBody = !!(ch.text || ch.draft || "").trim();
+      const sideNote = ($("note") && $("note").value) || "";
       panel.innerHTML = `
         <div class="editor-title">
           <span>第${ch.number}章</span>
@@ -1787,12 +1808,44 @@
         <pre>${esc((ch.outline?.beats || []).join("\n") || "无")}</pre>
         <label>正文（可改）</label>
         <textarea id="edit-text">${esc(ch.text || ch.draft || "")}</textarea>
+        ${
+          hasBody
+            ? `<div class="rewrite-inline" id="chapter-rewrite-box">
+          <div class="section-h">带建议重写</div>
+          <p class="muted">写完可填建议，点「重写」会按意见审查→补写→再审（也同步到右侧改写说明）。</p>
+          <textarea id="rewrite-note" rows="3" placeholder="例如：开场再紧一点；对话再冲一点；把反转藏到段末">${esc(sideNote)}</textarea>
+          <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+            <button type="button" class="primary" id="btn-rewrite-suggest">重写</button>
+            <button type="button" class="ghost" id="btn-revise-suggest">只改写一轮</button>
+            <button type="button" class="ghost" id="save-text">保存手改</button>
+          </div>
+        </div>`
+            : `<div class="row" style="margin-top:8px"><button id="save-text" class="ghost">保存手改</button></div>`
+        }
         <div class="section-h">下一章走向</div>
         <pre>${esc(ch.plan_next || "生成/定稿后出现")}</pre>
         <div class="section-h">审查</div>
-        <pre>${esc((ch.review?.length?.summary ? ch.review.length.summary + "\n" : "") + (issues || "还没有审查"))}</pre>
-        <div class="row"><button id="save-text" class="ghost">保存手改</button></div>`;
-      $("save-text").onclick = saveText;
+        <pre>${esc((ch.review?.length?.summary ? ch.review.length.summary + "\n" : "") + (issues || "还没有审查"))}</pre>`;
+      if ($("save-text")) $("save-text").onclick = saveText;
+      const syncNote = () => {
+        const box = $("rewrite-note");
+        if (box && $("note")) $("note").value = box.value;
+      };
+      if ($("rewrite-note")) {
+        $("rewrite-note").addEventListener("input", syncNote);
+      }
+      if ($("btn-rewrite-suggest")) {
+        $("btn-rewrite-suggest").onclick = () => {
+          syncNote();
+          runAction("iterate");
+        };
+      }
+      if ($("btn-revise-suggest")) {
+        $("btn-revise-suggest").onclick = () => {
+          syncNote();
+          runAction("revise");
+        };
+      }
       const ta = $("edit-text");
       const live = $("text-length-live");
       if (ta && live) {
@@ -1927,12 +1980,23 @@
       revise: ch && [
         "改写",
         `/api/novels/${current.id}/chapters/${ch.number}/revise`,
-        { method: "POST", body: JSON.stringify({ note }) },
+        {
+          method: "POST",
+          body: JSON.stringify({
+            note: ($("rewrite-note")?.value ?? note) || "",
+          }),
+        },
       ],
       iterate: ch && [
-        "迭代本章",
+        "重写",
         `/api/novels/${current.id}/chapters/${ch.number}/iterate`,
-        { method: "POST", body: JSON.stringify({ note, rounds: 4 }) },
+        {
+          method: "POST",
+          body: JSON.stringify({
+            note: ($("rewrite-note")?.value ?? note) || "",
+            rounds: 4,
+          }),
+        },
       ],
       commit: ch && ["定稿", `/api/novels/${current.id}/chapters/${ch.number}/commit`, { method: "POST" }],
       unlock: ch && ["解锁", `/api/novels/${current.id}/chapters/${ch.number}/unlock`, { method: "POST" }],

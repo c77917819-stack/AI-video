@@ -1,4 +1,4 @@
-"""Wan2.1-I2V-14B worker — resolves weights on /mnt/models-extra; runs when ready."""
+"""Wan2.1-I2V-14B worker — uses vendor/Wan2.1 + local weights when ready."""
 
 from __future__ import annotations
 
@@ -12,6 +12,9 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VENDOR_WAN = REPO_ROOT / "vendor" / "Wan2.1"
+
 
 def resolve_wan_root() -> Path | None:
     candidates = [
@@ -23,12 +26,10 @@ def resolve_wan_root() -> Path | None:
     for root in candidates:
         if not root or not root.is_dir():
             continue
-        # complete download: no .incomplete shards + has config
         incompletes = list(root.glob("*.incomplete")) + list(root.glob("**/*.incomplete"))
         if incompletes:
             continue
         if (root / "config.json").exists() or (root / "configuration.json").exists():
-            # need at least one diffusion shard
             shards = list(root.glob("diffusion_pytorch_model*.safetensors")) + list(
                 root.glob("**/diffusion_pytorch_model*.safetensors")
             )
@@ -37,26 +38,49 @@ def resolve_wan_root() -> Path | None:
     return None
 
 
+def resolve_wan_code() -> Path | None:
+    env = Path(os.environ.get("AI_VIDEO_WAN_CODE") or "")
+    for root in (env, VENDOR_WAN, Path.home() / "Projects" / "Wan2.1"):
+        if root and (root / "wan" / "image2video.py").exists():
+            return root
+    return None
+
+
 def wan_ready() -> bool:
-    return resolve_wan_root() is not None
+    """Weights complete AND official inference code present."""
+    return resolve_wan_root() is not None and resolve_wan_code() is not None
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--prompt", default="cinematic motion, natural camera move")
-    ap.add_argument("--frames", type=int, default=33)
+    ap.add_argument("--prompt", default="cinematic natural motion, subtle camera move")
+    ap.add_argument("--frames", type=int, default=33)  # 4n+1; keep short for A800 40GB
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--motion", type=float, default=0.5)
+    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--size", default="832*480", choices=["832*480", "480*832", "1280*720", "720*1280"])
     args = ap.parse_args()
 
     root = resolve_wan_root()
+    code = resolve_wan_code()
     if root is None:
         print(json.dumps({"ok": False, "error": "wan_weights_missing_or_incomplete"}))
         return 2
+    if code is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "wan_code_missing",
+                    "hint": "clone Wan-Video/Wan2.1 into vendor/Wan2.1",
+                    "model": str(root),
+                }
+            )
+        )
+        return 4
 
-    # Best-effort: try DiffSynth/Wan pipeline if installed; else report ready-but-unwired
     try:
         import torch
         from PIL import Image
@@ -64,46 +88,124 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": f"deps: {exc}", "model": str(root)}))
         return 3
 
-    # Prefer official wan pipeline if importable
+    if not torch.cuda.is_available():
+        print(json.dumps({"ok": False, "error": "cuda_required_for_wan", "model": str(root)}))
+        return 3
+
+    # Prefer official Wan package from vendor
+    sys.path.insert(0, str(code))
     try:
-        # Placeholder path: many installs use `wan` package; keep graceful
-        import importlib
+        import wan  # noqa: F401
+        from wan.configs import MAX_AREA_CONFIGS, WAN_CONFIGS
+        from wan.utils.utils import cache_video
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"wan_import: {exc}", "code": str(code)}))
+        return 4
 
-        wan_mod = None
-        for name in ("wan", "wanx", "diffsynth"):
-            try:
-                wan_mod = importlib.import_module(name)
-                break
-            except Exception:
-                continue
-        if wan_mod is None:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "error": "wan_runtime_not_installed",
-                        "model": str(root),
-                        "hint": "weights ready; install Wan/DiffSynth runtime to enable I2V",
-                    }
-                )
-            )
-            return 4
+    # A800: math SDP more stable than flash when flash_attn missing
+    try:
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+    except Exception:
+        pass
 
+    cfg = WAN_CONFIGS["i2v-14B"]
+    size = args.size if args.size in MAX_AREA_CONFIGS else "832*480"
+    # frames must be 4n+1
+    frames = max(5, int(args.frames))
+    if (frames - 1) % 4 != 0:
+        frames = ((frames - 1) // 4) * 4 + 1
+    shift = 3.0 if size in {"832*480", "480*832"} else 5.0
+    # motion hint → slightly nudge guide/shift
+    motion = max(0.0, min(1.0, float(args.motion)))
+    guide = 5.0 + (motion - 0.5) * 1.5
+
+    img = Image.open(args.image).convert("RGB")
+    prompt = (args.prompt or "").strip() or "cinematic natural motion"
+
+    try:
+        pipe = wan.WanI2V(
+            config=cfg,
+            checkpoint_dir=str(root),
+            device_id=0,
+            rank=0,
+            t5_fsdp=False,
+            dit_fsdp=False,
+            use_usp=False,
+            t5_cpu=True,
+            init_on_cpu=True,
+        )
+        video = pipe.generate(
+            prompt,
+            img,
+            max_area=MAX_AREA_CONFIGS[size],
+            frame_num=frames,
+            shift=shift,
+            sample_solver="unipc",
+            sampling_steps=max(20, min(40, int(args.steps))),
+            guide_scale=guide,
+            seed=int(args.seed or 0),
+            offload_model=True,
+        )
+    except Exception as exc:
         print(
             json.dumps(
                 {
                     "ok": False,
-                    "error": "wan_pipeline_stub",
+                    "error": f"wan_generate: {exc}",
                     "model": str(root),
-                    "device": "cuda" if torch.cuda.is_available() else "cpu",
-                    "hint": "runtime detected but full I2V call not yet bound; falling back to SVD",
+                    "device": "cuda",
                 }
             )
         )
-        return 5
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc), "model": str(root)}))
         return 1
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fps = int(getattr(cfg, "sample_fps", None) or 16)
+    # generate() returns (C, N, H, W); cache_video expects a batch dim
+    tensor = video[None]
+    saved = cache_video(
+        tensor=tensor,
+        save_file=str(out),
+        fps=fps,
+        nrow=1,
+        normalize=True,
+        value_range=(-1, 1),
+    )
+    if not out.exists() and saved and Path(saved).exists():
+        Path(saved).replace(out)
+
+    if not out.exists():
+        print(json.dumps({"ok": False, "error": "wan_export_failed", "model": str(root)}))
+        return 1
+
+    # free VRAM for next steps
+    try:
+        del pipe
+        del video
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "provider": "wan2.1-i2v",
+                "model": str(root),
+                "frames": frames,
+                "fps": fps,
+                "size": size,
+                "out": str(out),
+                "device": "cuda",
+                "prompt": prompt[:200],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 if __name__ == "__main__":

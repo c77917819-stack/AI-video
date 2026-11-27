@@ -72,7 +72,7 @@ def _run_wan_raw(
         "--prompt",
         prompt or "cinematic natural motion",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env, cwd=str(REPO_ROOT))
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env, cwd=str(REPO_ROOT))
     line = (proc.stdout or "").strip().splitlines()
     meta: dict = {}
     if line:

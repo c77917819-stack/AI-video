@@ -269,6 +269,7 @@ class VideoRetryIn(BaseModel):
     ep: int = Field(ge=1, le=32)
     clip_id: str
     from_step: str = "storyboard"
+    note: str = ""  # 人工建议，写入 rework_feedback 再重绘/重录
 
 
 def _fail(exc: Exception) -> HTTPException:
@@ -1217,6 +1218,7 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
             ep=body.ep,
             clip_id=body.clip_id,
             from_step=body.from_step,
+            note=body.note or "",
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
