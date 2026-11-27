@@ -96,8 +96,19 @@ class IdeationAgent(Agent):
     def _research_context(self, user_text: str) -> dict:
         from app.searchkit import research_for_chat
 
-        store = getattr(self.tools, "store", None)
-        return research_for_chat(store, user_text)
+        store = getattr(self.toolkit, "store", None)
+        try:
+            return research_for_chat(store, user_text)
+        except Exception as exc:
+            # Never break chat on search failures
+            return {
+                "used": False,
+                "query": "",
+                "hits": [],
+                "brief": "",
+                "skills": [],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     def _messages_with_research(self, chat: dict, *, system: str, research: dict) -> list[dict]:
         messages = self._chat_messages(chat, system=system)
@@ -208,7 +219,7 @@ class IdeationAgent(Agent):
             raise RuntimeError("先聊几句创意，再创建书。")
         is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
         try:
-            cfg_wpc = int((self.tools.store.load_settings() or {}).get("words_per_chapter") or 1800)
+            cfg_wpc = int((self.toolkit.store.load_settings() or {}).get("words_per_chapter") or 1800)
         except Exception:
             cfg_wpc = 1800
         fallback = {
