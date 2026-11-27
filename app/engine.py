@@ -31,6 +31,12 @@ class NovelEngine:
     def analyze_idea(self, novel_id: str) -> dict:
         return self.orch.analyze_idea(novel_id)
 
+    def set_title(self, novel_id: str, title: str) -> dict:
+        return self.orch.set_title(novel_id, title)
+
+    def rename_title_ai(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.rename_title_ai(novel_id, **kwargs)
+
     def generate_architecture(self, novel_id: str) -> dict:
         return self.orch.generate_architecture(novel_id)
 

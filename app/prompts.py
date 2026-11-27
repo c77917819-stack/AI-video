@@ -11,6 +11,42 @@ SYSTEM = (
     "不要复述提示词。"
 )
 
+
+def rename_title_user(novel: dict, *, note: str = "") -> str:
+    meta = novel.get("meta") or {}
+    idea = novel.get("idea") or {}
+    arch = novel.get("architecture") or {}
+    short = novel.get("short_story") or {}
+    is_short = str(meta.get("format") or "").lower() in {"short", "short_story", "短篇"}
+    fmt_hint = (
+        "番茄短篇书名：宜短、好记、带冲突或反差，避免空泛大词；一般 4–12 字。"
+        if is_short
+        else "网文连载书名：可略长一点，突出人设/金手指/反差，避免违规与导流套话。"
+    )
+    return f"""为这部已有设定的作品重拟书名（快捷改名，不是重写全书）。
+
+当前书名：{meta.get('title') or '未命名'}
+类型：{meta.get('genre') or ''}
+体裁：{'短篇' if is_short else '连载'}
+主题：{meta.get('topic') or ''}
+风格：{meta.get('style') or ''}
+作者备注：{note or '无'}
+创意摘要：{json_inline(idea)}
+架构种子：{arch.get('core_seed') or short.get('premise') or ''}
+短篇设定：{json_inline({k: short.get(k) for k in ('premise', 'theme', 'tone', 'ending') if short.get(k)})}
+
+要求：
+- {fmt_hint}
+- 给出 1 个主推书名 + 3～5 个备选；主推写入 title。
+- 不要书名号、不要「第X部」、不要敏感/导流词。
+
+输出 JSON：
+{{
+  "title": "主推书名",
+  "alternatives": ["备选1", "备选2", "备选3"],
+  "rationale": "一句话为什么主推这个名字"
+}}"""
+
 CHAT_SYSTEM = (
     "你是「妙笔生影」创作顾问，在写作与生影工作台里和作者对话（创意 Skill：立意/人设/世界观/检索等会按需挂载）。"
     "用简体中文，短段落，一次只推进一小步。"
@@ -493,7 +529,8 @@ def short_story_plan_user(novel: dict) -> str:
 
 {rules_for_prompt()}
 
-本书目标约 {target} 字，建议拆成约 {n_ch} 章（单章约 600–1500 字，非虚构向单章尽量 ≤1200）。
+本书目标约 {target} 字，**必须**拆成约 {n_ch} 章（单章约 600–1500 字，非虚构向单章尽量 ≤1200）。
+硬性：chapter_plan 长度必须 ≥ {n_ch}，禁止把全书塞进 1 章；chapter_count 填实际章数。
 要求：人物少、单线主冲突、开篇100字内入题、第一章点明人物关系与主矛盾、强冲突与反转、**完结闭环**。
 不要分卷、不要多弧、不要「未完待续/下章预告」。
 章节标题本身 5–30 字、与情节相符；书名宜短。
@@ -516,8 +553,13 @@ def short_story_plan_user(novel: dict) -> str:
     {{"name": "", "role": "主角/对手/关键配角", "desire": "", "flaw": "", "arc": "短篇内完成的变化"}}
   ],
   "beats": ["开场钩子", "加压", "转折", "高潮", "收束"],
+  "chapter_count": {n_ch},
+  "chapter_note": "约{target}字拆{n_ch}章，每章600-1500字",
   "chapter_plan": [
-    {{"number": 1, "title": "不含第X章前缀的标题5-30字", "focus": "本章必做之事", "approx_words": 1000}}
+    {{"number": 1, "title": "开篇入题标题", "focus": "点明人物与主矛盾", "approx_words": 1000}},
+    {{"number": 2, "title": "加压标题", "focus": "冲突升级", "approx_words": 1000}},
+    {{"number": 3, "title": "转折标题", "focus": "反转", "approx_words": 1000}},
+    {{"number": 4, "title": "收束标题", "focus": "闭环结局", "approx_words": 1000}}
   ],
   "paywall_hint": {{"chapter": 0, "rationale": "建议卡点（约六成至七成，非官方摘要）"}},
   "ending": "结局落点（必须闭环）",

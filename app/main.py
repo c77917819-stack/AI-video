@@ -229,6 +229,13 @@ class ShortStoryIn(BaseModel):
     auto_commit: bool = True
 
 
+class TitleIn(BaseModel):
+    title: str | None = None
+    ai: bool = False
+    note: str = ""
+    apply: bool = True
+
+
 class JobControlIn(BaseModel):
     action: str  # pause | resume | stop | skip
 
@@ -393,6 +400,30 @@ def patch_novel(novel_id: str, body: NovelPatch) -> dict:
         return engine.orch.tools.call("patch_novel_fields", novel_id=novel_id, patch=body.model_dump())
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+
+@app.post("/api/novels/{novel_id}/title")
+def set_or_rename_title(novel_id: str, body: TitleIn) -> dict:
+    """手动改书名，或 AI 快捷改名（ai=true）。"""
+    try:
+        if body.ai:
+            return engine.rename_title_ai(novel_id, note=body.note or "", apply=body.apply)
+        title = (body.title or "").strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="请填写书名，或设 ai=true 让模型起名")
+        novel = engine.set_title(novel_id, title)
+        return {
+            "id": novel_id,
+            "title": (novel.get("meta") or {}).get("title") or title,
+            "applied": True,
+            "alternatives": [],
+            "rationale": "",
+            "novel": novel,
+        }
+    except HTTPException:
+        raise
+    except (LLMError, RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.post("/api/novels/{novel_id}/idea")
@@ -600,36 +631,75 @@ def get_run(novel_id: str) -> dict:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     run = dict(novel.get("run") or {})
     alive = _job_alive(novel_id)
+    committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
+    drafted = sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft"))
+    task = str(run.get("task") or "")
+    goal = int(run.get("goal_chapters") or 0)
+    done = int(run.get("done") or 0)
+    step = str(run.get("step") or "")
     # Heal stale "running" left by process restart / crashed worker.
+    # 若进度已达目标或已是完成态步骤，收成 idle，不要误报「进程退出」。
+    done_steps = {
+        "done",
+        "book_done",
+        "short_done",
+        "idle",
+        "review_done",
+        "rewrite_done",
+    }
     if run.get("status") == "running" and not alive:
-        run["status"] = "error"
-        run["error"] = run.get("error") or "写作任务已中断（服务重启或进程退出），可点续写继续。"
-        run["message"] = f"失败：{run['error']}"
-        run["interrupted"] = True
+        finished = (
+            (goal > 0 and done >= goal)
+            or step in done_steps
+            or (task == "write_book" and goal > 0 and committed >= goal)
+            or (task == "short_story" and goal > 0 and done >= goal and committed >= goal)
+        )
+        if finished:
+            run["status"] = "idle"
+            run["error"] = ""
+            run["interrupted"] = False
+            run["message"] = run.get("message") or "已完成"
+        else:
+            run["status"] = "error"
+            run["error"] = (
+                run.get("error")
+                or "写作进程不在运行（多半是面板刚重启）。进度已保留，请点「续写」接着写，不要从头开。"
+            )
+            run["message"] = run["error"]
+            run["interrupted"] = True
         novel["run"] = run
         try:
             store.save_novel(novel)
         except Exception:
             pass
     run["job_alive"] = alive
-    committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
-    drafted = sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft"))
-    task = str(run.get("task") or "")
-    goal = int(run.get("goal_chapters") or 0)
-    done = int(run.get("done") or 0)
     err = str(run.get("error") or "")
     # Only mark interrupted for real worker death / restart — not review soft-fails.
     interrupted = bool(run.get("interrupted")) or (
-        ("中断" in err or "服务重启" in err or "进程退出" in err or "续写继续" in err)
+        (
+            "中断" in err
+            or "服务重启" in err
+            or "进程退出" in err
+            or "进程不在运行" in err
+            or "续写继续" in err
+            or "点「续写」" in err
+        )
         and "审校" not in err
         and "章长" not in err
+        and run.get("status") == "error"
     )
     # Frontend used to compare goal vs committed (wrong for auto_run batch goals).
+    # 已完成的短篇/审查不要一直挂「可续写」；仅未完成或真中断才提示。
+    unfinished_short = task == "short_story" and step not in done_steps and (
+        goal == 0 or done < goal or committed < max(goal, 1)
+    )
+    unfinished_review = task in {"rewrite_range", "review_range"} and step not in done_steps
     can_resume = (not alive) and run.get("status") in {"error", "idle"} and (
         interrupted
         or (task == "auto_run" and goal > 0 and done < goal)
         or (task == "write_book" and goal > 0 and committed < max(goal, committed + 1))
-        or task in {"rewrite_range", "short_story", "review_range"}
+        or unfinished_short
+        or unfinished_review
     )
     run["interrupted"] = interrupted and not alive
     run["can_resume"] = bool(can_resume)

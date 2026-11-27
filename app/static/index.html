@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261128-prog101" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261128-taskbar2" />
 </head>
 <body>
   <header class="topbar">
@@ -63,6 +63,14 @@
             <img id="book-cover" alt="封面" />
           </div>
           <strong id="book-title">未命名</strong>
+          <div class="book-title-edit" id="book-title-edit">
+            <input id="book-title-input" type="text" maxlength="40" placeholder="书名" autocomplete="off" aria-label="书名" />
+            <div class="row book-title-actions">
+              <button type="button" id="book-title-save" class="ghost">保存书名</button>
+              <button type="button" id="book-title-ai" class="ghost">AI改名</button>
+            </div>
+            <p class="muted book-title-hint" id="book-title-hint">可手改，或点 AI 按设定重起名</p>
+          </div>
           <p class="muted" id="book-meta"></p>
           <div class="row" id="video-entry-row" style="margin-top:8px"></div>
         </div>
@@ -81,25 +89,29 @@
             <button data-tab="memory">记忆</button>
           </div>
           <div class="toolbar" id="toolbar"></div>
-          <div id="task-progress" class="task-progress" hidden>
-            <div class="task-progress-head">
-              <strong id="task-progress-title">任务进度</strong>
-              <span id="task-progress-pct">0%</span>
-            </div>
+          <!-- 紧凑折叠条：绝不占满设定/大纲/写作正文区 -->
+          <div id="task-progress" class="task-progress task-progress-compact collapsed" hidden>
+            <button type="button" class="task-progress-toggle" id="task-progress-toggle" aria-expanded="false">
+              <span class="task-progress-toggle-main">
+                <strong id="task-progress-title">任务进度</strong>
+                <span id="task-progress-pct">0%</span>
+              </span>
+              <span class="task-progress-toggle-hint" id="task-progress-toggle-hint">展开详情 → 右侧栏</span>
+            </button>
             <div class="task-progress-bar" aria-hidden="true">
               <i id="task-progress-fill"></i>
             </div>
             <div id="task-progress-meta" class="task-progress-meta">待命</div>
-            <div class="task-controls" id="task-controls">
-              <button type="button" class="ghost" data-job="pause">暂停</button>
-              <button type="button" class="ghost" data-job="resume">继续</button>
-              <button type="button" class="ghost" data-job="skip">跳过当前章</button>
-              <button type="button" class="ghost" data-job="stop">停止</button>
+            <div class="task-progress-body" id="task-progress-body" hidden>
+              <div class="task-controls" id="task-controls">
+                <button type="button" class="ghost" data-job="pause">暂停</button>
+                <button type="button" class="ghost" data-job="resume">继续</button>
+                <button type="button" class="ghost" data-job="skip">跳过当前章</button>
+                <button type="button" class="ghost" data-job="stop">停止</button>
+              </div>
+              <div id="task-progress-phases" class="phase-row"></div>
+              <div id="task-progress-extra" class="task-progress-extra"></div>
             </div>
-            <div id="task-progress-phases" class="phase-row"></div>
-            <div id="task-progress-extra" class="task-progress-extra"></div>
-            <div class="live-text-h">任务输出流（自动刷新）</div>
-            <pre id="task-stream" class="task-stream" aria-live="polite"></pre>
           </div>
         </div>
         <div id="panel" class="panel-scroll"></div>
@@ -107,8 +119,9 @@
 
       <aside id="context">
         <div class="context-block" id="task-progress-side">
-          <div class="panel-title">任务进度</div>
+          <div class="panel-title">任务进度 / 输出流</div>
           <div id="task-progress-side-body" class="task-progress-side-body muted">当前没有进行中的写作任务。</div>
+          <pre id="task-stream" class="task-stream task-stream-side" aria-live="polite"></pre>
         </div>
         <div class="context-block controls write-prefs-block">
           <div class="panel-title">写作控制</div>
@@ -252,6 +265,6 @@
     </div>
   </div>
 
-  <script src="/static/js/app.js?v=20261128-prog101"></script>
+  <script src="/static/js/app.js?v=20261128-taskbar2"></script>
 </body>
 </html>

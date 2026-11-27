@@ -106,6 +106,12 @@ class Orchestrator:
     def analyze_idea(self, novel_id: str) -> dict:
         return self.agents.ideation.analyze_idea(novel_id)
 
+    def set_title(self, novel_id: str, title: str) -> dict:
+        return self.agents.ideation.set_title(novel_id, title)
+
+    def rename_title_ai(self, novel_id: str, *, note: str = "", apply: bool = True) -> dict:
+        return self.agents.ideation.rename_title_ai(novel_id, note=note, apply=apply)
+
     # --- planning stack ---
     def generate_architecture(self, novel_id: str) -> dict:
         return self.agents.architect.generate(novel_id)

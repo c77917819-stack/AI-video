@@ -55,10 +55,47 @@
 
   function architectureHasContent(arch) {
     if (!arch || typeof arch !== "object") return false;
-    if (arch.core_seed || arch.style_notes) return true;
+    if (arch.core_seed || arch.style_notes || arch.tone || arch.ending || arch.theme) return true;
     if (arch.world && (arch.world.setting || (arch.world.rules || []).length)) return true;
     if (Array.isArray(arch.characters) && arch.characters.length) return true;
-    return false;
+    return Object.keys(arch).some((k) => {
+      const v = arch[k];
+      if (v == null || v === "") return false;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === "object") return Object.keys(v).length > 0;
+      return true;
+    });
+  }
+
+  /** 设定页始终拼出 idea + architecture（短篇可回落 short_story） */
+  function resolveIdeaArch(novel) {
+    const n = novel || {};
+    let idea = n.idea && typeof n.idea === "object" ? { ...n.idea } : {};
+    let arch = n.architecture && typeof n.architecture === "object" ? { ...n.architecture } : {};
+    const ss = n.short_story && typeof n.short_story === "object" ? n.short_story : null;
+    if (ss) {
+      if (!idea.core_conflict && ss.premise) idea.core_conflict = ss.premise;
+      if (!idea.theme && ss.theme) idea.theme = ss.theme;
+      if ((!idea.hooks || !idea.hooks.length) && Array.isArray(ss.beats) && ss.beats.length) {
+        idea.hooks = ss.beats.slice(0, 6);
+      }
+      if (!arch.core_seed) arch.core_seed = ss.premise || "";
+      if (!arch.style_notes && ss.tone) arch.style_notes = ss.tone;
+      if (!arch.tone && ss.tone) arch.tone = ss.tone;
+      if (!arch.ending && ss.ending) arch.ending = ss.ending;
+      if (!arch.theme && ss.theme) arch.theme = ss.theme;
+      if (!arch.world) arch.world = {};
+      if (!arch.world.setting && ss.setting) arch.world.setting = ss.setting;
+      if ((!arch.characters || !arch.characters.length) && Array.isArray(ss.characters)) {
+        arch.characters = ss.characters;
+      }
+      if (ss.target_words) arch.target_words = ss.target_words;
+      if (ss.chapter_count || (ss.chapter_plan || []).length) {
+        arch.chapter_count = ss.chapter_count || ss.chapter_plan.length;
+      }
+      if (ss.chapter_note) arch.chapter_note = ss.chapter_note;
+    }
+    return { idea, arch, shortStory: ss };
   }
 
   function formatIdeaPreview(idea) {
@@ -192,7 +229,7 @@
       $("video-studio").classList.remove("open");
     }
     $("view-tag").textContent = current.meta.title || "写作中";
-    $("book-title").textContent = current.meta.title || "未命名";
+    syncBookTitleUI();
     const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
     const fmt = (current.meta.format || "serial") === "short_story" ? "短篇" : "连载";
     $("book-meta").textContent = `${fmt} · ${current.meta.genre} · 定稿 ${committed}/${(current.chapters || []).length}`;
@@ -205,6 +242,61 @@
     renderProgress(current.run);
     maybeWatchRun();
     location.hash = `#/book/${current.id}`;
+  }
+
+  function syncBookTitleUI(title) {
+    if (!current) return;
+    const t = (title != null ? title : current.meta?.title) || "";
+    const display = t || "未命名";
+    if ($("book-title")) $("book-title").textContent = display;
+    if ($("view-tag") && $("desk")?.classList.contains("open") && !inVideoStudio) {
+      $("view-tag").textContent = t || "写作中";
+    }
+    const input = $("book-title-input");
+    if (input && document.activeElement !== input) input.value = t;
+  }
+
+  async function saveBookTitleManual() {
+    if (!current) return;
+    const title = ($("book-title-input")?.value || "").trim();
+    if (!title) {
+      status("请先填写书名", "err");
+      return;
+    }
+    status("正在保存书名…");
+    const res = await api(`/api/novels/${current.id}/title`, {
+      method: "POST",
+      body: JSON.stringify({ title, ai: false }),
+    });
+    current = res.novel || current;
+    if (res.title && current.meta) current.meta.title = res.title;
+    syncBookTitleUI(res.title);
+    renderPanel();
+    status(`书名已改为《${res.title}》`, "ok");
+    refreshBooks().catch(() => {});
+  }
+
+  async function saveBookTitleAi() {
+    if (!current) return;
+    const note = window.prompt("AI 改名偏好（可留空）", "") ?? "";
+    status("AI 正在起名…");
+    const res = await api(`/api/novels/${current.id}/title`, {
+      method: "POST",
+      body: JSON.stringify({ ai: true, apply: true, note: note.trim() }),
+    });
+    current = res.novel || current;
+    if (res.title && current.meta) current.meta.title = res.title;
+    syncBookTitleUI(res.title);
+    renderPanel();
+    const alts = (res.alternatives || []).filter(Boolean).slice(0, 4);
+    const hint = $("book-title-hint");
+    if (hint) {
+      hint.textContent = alts.length
+        ? `已采用《${res.title}》 · 备选：${alts.join(" / ")}`
+        : res.rationale || `已采用《${res.title}》`;
+    }
+    status(`AI 书名：《${res.title}》`, "ok");
+    refreshBooks().catch(() => {});
   }
 
   function coverUrl(novelId, cover) {
@@ -586,6 +678,18 @@
     return map[phase] || phase || "—";
   }
 
+  function setTaskBarExpanded(expanded) {
+    const panel = $("task-progress");
+    const body = $("task-progress-body");
+    const toggle = $("task-progress-toggle");
+    const hint = $("task-progress-toggle-hint");
+    if (!panel) return;
+    panel.classList.toggle("collapsed", !expanded);
+    if (body) body.hidden = !expanded;
+    if (toggle) toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    if (hint) hint.textContent = expanded ? "收起（正文在下方）" : "展开控制 · 详情在右侧栏";
+  }
+
   function renderProgress(run, stats, snap) {
     const panel = $("task-progress");
     const side = $("task-progress-side-body");
@@ -601,23 +705,32 @@
     const pct =
       goal > 0
         ? Math.min(100, Math.round((Math.min(done, goal) / goal) * 100))
-        : run.status === "idle" && run.step === "book_done"
+        : run.status === "idle" && (run.step === "book_done" || run.step === "short_done")
           ? 100
           : 0;
     const goalHint =
       goal > 0 && done >= goal && !busy
         ? `目标${goal}已达成（现有${done}章）。把「全书目标」调高后再写。`
         : "";
+    // 已完成的 100% 任务默认只留细条/侧栏，不霸屏
+    const finishedQuiet =
+      !busy &&
+      run.status !== "error" &&
+      !run.interrupted &&
+      ((goal > 0 && done >= goal) || ["short_done", "book_done", "done", "idle"].includes(String(run.step || "")));
     const show =
       busy ||
       run.status === "error" ||
-      (goal > 0 && !!(run.step || run.message)) ||
-      !!live.text_preview ||
-      (outputs && outputs.length) ||
-      !!($("task-stream") && $("task-stream").childNodes.length);
-    panel.hidden = !show;
+      (!finishedQuiet && goal > 0 && !!(run.step || run.message)) ||
+      (!finishedQuiet && !!live.text_preview) ||
+      (!finishedQuiet && outputs && outputs.length) ||
+      (busy && !!($("task-stream") && $("task-stream").childNodes.length));
+    // 完成态仍显示一条 100% 摘要，方便知道任务结束，但不展开
+    const showStrip = show || (finishedQuiet && (goal > 0 || run.message || run.step));
+    panel.hidden = !showStrip;
     panel.classList.toggle("is-running", busy);
     panel.classList.toggle("is-error", run.status === "error");
+    if (!busy || finishedQuiet) setTaskBarExpanded(false);
     $("task-progress-title").textContent = taskTitle(run);
     $("task-progress-pct").textContent = goal > 0 ? `${pct}% · ${done}/${goal}` : busy ? "进行中" : "—";
     $("task-progress-fill").style.width = `${pct}%`;
@@ -648,36 +761,38 @@
       wordsLine,
       chapter,
       live.title ? `《${live.title}》` : "",
-      statsLine,
     ]
       .filter(Boolean)
       .join(" · ");
 
     // Offer explicit续写 when worker is dead after interrupt (toolbar may be easy to miss).
     let resumeBar = document.getElementById("task-resume-bar");
-    if (!resumeBar) {
+    const body = $("task-progress-body");
+    if (!resumeBar && body) {
       resumeBar = document.createElement("div");
       resumeBar.id = "task-resume-bar";
       resumeBar.className = "row";
       resumeBar.style.cssText = "margin-top:8px;gap:8px;flex-wrap:wrap";
-      const meta = $("task-progress-meta");
-      if (meta && meta.parentNode) meta.parentNode.insertBefore(resumeBar, meta.nextSibling);
+      body.insertBefore(resumeBar, body.firstChild);
     }
     // Only show「续写中断」for real worker death / service restart — not review/length soft fails.
     const errText = String(run.error || "");
     const reallyInterrupted =
       !!run.interrupted ||
-      (run.status === "error" && /中断|服务重启|进程退出|续写继续/.test(errText));
+      (run.status === "error" && /中断|服务重启|进程退出|进程不在运行|续写继续|点「续写」/.test(errText));
     const canResumePanel = !busy && reallyInterrupted && !run.job_alive;
-    if (canResumePanel) {
-      resumeBar.hidden = false;
-      resumeBar.innerHTML = `<button type="button" class="primary" id="task-resume-job">续写中断的任务</button>
-        <span class="muted" style="font-size:12px">将重新拉起后台写作并刷新任务流</span>`;
-      const btn = $("task-resume-job");
-      if (btn) btn.onclick = () => relaunchInterruptedJob();
-    } else {
-      resumeBar.hidden = true;
-      resumeBar.innerHTML = "";
+    if (resumeBar) {
+      if (canResumePanel) {
+        resumeBar.hidden = false;
+        resumeBar.innerHTML = `<button type="button" class="primary" id="task-resume-job">续写中断的任务</button>
+          <span class="muted" style="font-size:12px">进度保留，点此继续</span>`;
+        const btn = $("task-resume-job");
+        if (btn) btn.onclick = () => relaunchInterruptedJob();
+        setTaskBarExpanded(true);
+      } else {
+        resumeBar.hidden = true;
+        resumeBar.innerHTML = "";
+      }
     }
 
     const phases = ["outline", "draft", "iterate", "commit", "committed"];
@@ -706,15 +821,15 @@
         ${beats ? `<div class="live-beats"><div class="live-text-h">本章细纲</div><ul>${beats}</ul></div>` : ""}
         ${
           textPreview
-            ? `<div class="live-text"><div class="live-text-h">正在写的内容${live.text_chars ? `（${live.text_chars}字）` : ""}</div><pre>${esc(textPreview)}</pre></div>`
+            ? `<div class="live-text"><div class="live-text-h">正在写的内容${live.text_chars ? `（${live.text_chars}字）` : ""}</div><pre>${esc(String(textPreview).slice(0, 600))}</pre></div>`
             : busy
-              ? `<div class="live-text muted">正文生成中，输出流会逐行出现…</div>`
+              ? `<div class="live-text muted">正文生成中；完整输出流在右侧栏。</div>`
               : ""
         }
       `;
     }
 
-    if (!show) {
+    if (!showStrip) {
       side.innerHTML = `<span class="muted">当前没有进行中的写作任务。</span>`;
       return;
     }
@@ -724,9 +839,9 @@
       ${chapter ? `<div class="muted">${esc(chapter)}${live.title ? " · " + esc(live.title) : ""}</div>` : ""}
       <div class="muted">阶段：${esc(phaseLabel(phaseNow))}</div>
       ${statsLine ? `<div class="muted">${esc(statsLine)}</div>` : ""}
-      ${textPreview ? `<div class="side-preview"><strong>正文摘录</strong><pre>${esc(textPreview.slice(0, 900))}</pre></div>` : ""}
+      ${textPreview ? `<div class="side-preview"><strong>正文摘录</strong><pre>${esc(String(textPreview).slice(0, 900))}</pre></div>` : ""}
       ${run.error ? `<div class="muted">错误：${esc(run.error)}</div>` : ""}
-      <div class="muted">下方「任务输出流」会逐行显示后台过程。</div>
+      <div class="muted">下方为任务输出流；中间「设定/大纲/写作」正文始终可看。</div>
     `;
   }
 
@@ -759,24 +874,16 @@
       selectedChapter = liveNo;
     }
     renderChapters();
-    // Live-update writing tab with full text while a chapter is being produced.
+    // Live-update writing tab only — 绝不强制跳离设定/大纲等页
     if (snap.current_chapter && snap.current_chapter.text) {
       const liveText = snap.current_chapter.text || "";
-      if (tab !== "text") {
-        // keep user on writing tab during auto jobs so they can follow along
-        if (run.job_alive) {
-          tab = "text";
-          selectedChapter = snap.current_chapter.number;
-          syncTabs();
-          renderToolbar();
-          renderPanel();
-        }
-      }
       if (tab === "text" && $("edit-text")) {
         if ($("edit-text").value !== liveText) $("edit-text").value = liveText;
-        const titleNode = document.querySelector("#panel .section-h");
+        const titleNode = document.querySelector("#panel .editor-title span, #panel .section-h");
         if (titleNode && snap.current_chapter.title) {
-          titleNode.textContent = `第${snap.current_chapter.number}章 ${snap.current_chapter.title}`;
+          if (titleNode.tagName === "SPAN") {
+            titleNode.textContent = `第${snap.current_chapter.number}章`;
+          }
         }
       } else if (tab === "text" && !$("edit-text")) {
         selectedChapter = snap.current_chapter.number;
@@ -1001,26 +1108,38 @@
             ["导出MD", "export"],
           ],
       idea: isShort
-        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"]]
+        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"], ["全书审校", "review-book"]]
         : [["分析创意", "idea"], ["一键写完全书", "writebook"]],
       arch: isShort
-        ? [["一键写短篇", "shortstory"]]
-        : [["生成架构", "architecture"], ["一键写完全书", "writebook"]],
+        ? [["分析创意", "idea"], ["一键写短篇", "shortstory"], ["全书审校", "review-book"], ["番茄发布包", "fanqie"]]
+        : [["生成架构", "architecture"], ["分析创意", "idea"], ["一键写完全书", "writebook"]],
       plan: isShort
-        ? [["一键写短篇", "shortstory"], ["全书审校", "review-book"]]
+        ? [
+            ["一键写短篇", "shortstory"],
+            ["续细纲", "outlines"],
+            ["审查本章", "review"],
+            ["全书审校", "review-book"],
+            ["番茄发布包", "fanqie"],
+            ["导出MD", "export"],
+          ]
         : [
             ["下一卷", "volume"],
             ["下一弧", "arc"],
             ["续细纲", "outlines"],
             ["一键写完全书", "writebook"],
             ["全书审校", "review-book"],
+            ["导出MD", "export"],
           ],
       text: isShort
         ? [
-            ["一键写短篇", "shortstory"],
+            ["生成", "draft"],
             ["审查", "review"],
             ["改写", "revise"],
+            ["迭代本章", "iterate"],
             ["定稿", "commit"],
+            ["解锁", "unlock"],
+            ["一键写短篇", "shortstory"],
+            ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
           ]
@@ -1053,15 +1172,15 @@
     // Do NOT compare batch goal to total committed chapters (that hid续写 after interrupt).
     const errStr = String(run.error || "");
     const hardInterrupt =
-      !!run.interrupted || /中断|服务重启|进程退出|续写继续/.test(errStr);
+      !!run.interrupted || /中断|服务重启|进程退出|进程不在运行|续写继续|点「续写」/.test(errStr);
     const canResume =
       ((run.status === "error" || run.status === "idle") &&
         !run.job_alive &&
         (hardInterrupt ||
           (task === "auto_run" && goal > 0 && done < goal) ||
           (task === "write_book" && goal > 0 && committed < Math.max(goal, committed + 1)) ||
-          task === "short_story")) ||
-      (!!run.can_resume && hardInterrupt);
+          (task === "short_story" && goal > 0 && done < goal))) ||
+      (!!run.can_resume && (hardInterrupt || (task === "short_story" && goal > 0 && done < goal)));
     if (canResume && (tab === "text" || tab === "status" || tab === "plan")) {
       const label =
         task === "write_book"
@@ -1238,20 +1357,33 @@
              <p class="muted">${vmeta?.has_project ? `项目状态：${esc(vmeta.status || "")}` : "尚未生成视频项目"} · 16:9</p>
              <div class="row"><button type="button" class="primary" id="status-open-video">${vmeta?.has_project ? "编辑视频" : "生成视频"}</button></div>`
           : `<div class="section-h">视频</div><p class="muted">MVP 仅短篇可生成视频</p>`;
-      const idea = current.idea || {};
+      const { idea, arch, shortStory } = resolveIdeaArch(current);
       const hasIdea = ideaHasContent(idea);
-      const arch = current.architecture || {};
       const hasArch = architectureHasContent(arch);
-      const ideaBlock = hasIdea
-        ? `<div class="section-h">创意分析 <button type="button" class="ghost" id="goto-idea" style="margin-left:8px;padding:2px 8px;font-size:12px">打开创意页</button></div>
-           <p><strong>核心冲突</strong>：${esc(idea.core_conflict || "（见详情）")}</p>
+      const ideaBlock = `<div class="section-h">创意分析 <button type="button" class="ghost" id="goto-idea" style="margin-left:8px;padding:2px 8px;font-size:12px">打开创意页</button></div>
+           ${
+             hasIdea
+               ? `<p><strong>核心冲突</strong>：${esc(idea.core_conflict || "（见详情）")}</p>
            <pre>${esc(formatIdeaPreview(idea))}</pre>`
-        : `<div class="section-h">创意分析</div><p class="muted">还没有。点工具栏「分析创意」，结果在本页与「创意」页签可见。</p>`;
-      const archBlock = hasArch
-        ? `<div class="section-h">框架 / 设定 <button type="button" class="ghost" id="goto-arch" style="margin-left:8px;padding:2px 8px;font-size:12px">打开设定页</button></div>
-           <p><strong>核心种子</strong>：${esc(arch.core_seed || "（见详情）")}</p>
+               : `<p class="muted">还没有。点工具栏「分析创意」；一键写短篇/写书也会自动分析。</p>`
+           }`;
+      const shortNote =
+        shortStory && (shortStory.chapter_note || shortStory.chapter_count || (shortStory.chapter_plan || []).length)
+          ? `<p class="muted">${esc(
+              shortStory.chapter_note ||
+                `短篇约 ${shortStory.target_words || "?"} 字 · ${
+                  shortStory.chapter_count || (shortStory.chapter_plan || []).length
+                } 章（约千字一章，不是一章写完全书）`
+            )}</p>`
+          : "";
+      const archBlock = `<div class="section-h">框架 / 设定 <button type="button" class="ghost" id="goto-arch" style="margin-left:8px;padding:2px 8px;font-size:12px">打开设定页</button></div>
+           ${shortNote}
+           ${
+             hasArch
+               ? `<p><strong>核心种子</strong>：${esc(arch.core_seed || "（见详情）")}</p>
            <pre>${esc(formatArchPreview(arch, current.compass))}</pre>`
-        : `<div class="section-h">框架 / 设定</div><p class="muted">还没有。点工具栏「生成架构」，结果在本页与「设定」页签可见。</p>`;
+               : `<p class="muted">还没有。点工具栏「生成架构」；短篇一键写作会写入设定。</p>`
+           }`;
       panel.innerHTML = `
         <div class="section-h">${esc(current.meta.title || "未命名")}</div>
         <p class="muted">${(current.meta.format || "") === "short_story" ? "短篇" : "连载"} · ${esc(current.meta.genre)} · ${esc(current.meta.topic)}</p>
@@ -1330,12 +1462,12 @@
     }
 
     if (tab === "idea") {
-      const idea = current.idea || {};
+      const { idea } = resolveIdeaArch(current);
       const hasIdea = ideaHasContent(idea);
       panel.innerHTML = `
         <div class="section-h">创意分析</div>
-        <p class="muted">${hasIdea ? "已生成并落盘。也可在「书况」页看摘要。" : "还没有创意分析。"}</p>
-        <pre>${hasIdea ? esc(JSON.stringify(idea, null, 2)) : "点工具栏「分析创意」生成；一键写书也会自动分析。"}</pre>
+        <p class="muted">${hasIdea ? "已生成并落盘（含短篇 premise 回落）。也可在「书况 / 设定」页看。" : "还没有创意分析。"}</p>
+        <pre>${hasIdea ? esc(JSON.stringify(idea, null, 2)) : "点工具栏「分析创意」生成；一键写书 / 写短篇也会自动分析。"}</pre>
         <label>作者指导</label>
         <textarea id="edit-guide">${esc(current.meta.user_guide || "")}</textarea>
         <div class="row"><button id="save-guide" class="ghost">保存指导</button></div>`;
@@ -1350,18 +1482,62 @@
     }
 
     if (tab === "arch") {
-      const arch = current.architecture || {};
+      // 设定页始终同时展示 idea + architecture（短篇从 short_story 回落）
+      const { idea, arch, shortStory } = resolveIdeaArch(current);
+      const hasIdea = ideaHasContent(idea);
       const hasArch = architectureHasContent(arch);
+      const isShort = (current?.meta?.format || "") === "short_story";
       const archChars = (arch.characters || [])
-        .map((c) => `${c.name || "？"}（${c.role || ""}）：${c.identity || ""} · 欲 ${c.desire || ""} · 缺 ${c.flaw || ""}`)
+        .map(
+          (c) =>
+            `${c.name || "？"}（${c.role || ""}）：${c.identity || c.arc || ""} · 欲 ${c.desire || ""} · 缺 ${c.flaw || ""}`
+        )
         .join("\n");
+      const chapterHint = isShort
+        ? `<div class="section-h">短篇章数 / 字数</div>
+        <p class="muted">${esc(
+          (shortStory && shortStory.chapter_note) ||
+            arch.chapter_note ||
+            `短篇目标约 ${
+              shortStory?.target_words || arch.target_words || current.meta?.target_words || "10000"
+            } 字，按约千字一章拆分（单章 600–1500），不是一章写完全书。`
+        )}</p>
+        <pre>${esc(
+          `目标字数：${shortStory?.target_words || arch.target_words || current.meta?.target_words || "—"}\n` +
+            `规划章数：${
+              shortStory?.chapter_count ||
+              (shortStory?.chapter_plan || []).length ||
+              arch.chapter_count ||
+              (current.chapters || []).length ||
+              "—"
+            }\n` +
+            `每章参考：${current.meta?.words_per_chapter || "约 1000"} 字`
+        )}</pre>`
+        : "";
+      const shortPlanBlock =
+        shortStory
+          ? `<div class="section-h">短篇规划（原文）</div><pre>${esc(JSON.stringify(shortStory, null, 2))}</pre>`
+          : isShort
+            ? `<div class="section-h">短篇规划</div><p class="muted">点「一键写短篇」后会出现分章计划。</p>`
+            : "";
       panel.innerHTML = `
-        <div class="section-h">框架 / 设定</div>
-        <p class="muted">${hasArch ? "已生成并落盘。书况页有摘要；人物卡也在书况与记忆里。" : "还没有架构。"}</p>
-        <div class="section-h">核心种子</div><pre>${esc(arch.core_seed || (hasArch ? "（空）" : "点工具栏「生成架构」；一键写书也会自动生成"))}</pre>
-        <div class="section-h">风格备注</div><pre>${esc(arch.style_notes || "无")}</pre>
+        <div class="section-h">设定 / 框架</div>
+        <p class="muted">本页固定展示创意（idea）与架构（architecture）${isShort ? "；短篇另含章数/字数说明" : ""}。</p>
+        ${chapterHint}
+        <div class="section-h">创意 idea</div>
+        <p class="muted">${hasIdea ? "已落盘" : "尚未生成 — 点工具栏「分析创意」"}</p>
+        <pre>${esc(hasIdea ? JSON.stringify(idea, null, 2) : "（空）")}</pre>
+        <div class="section-h">核心种子</div><pre>${esc(arch.core_seed || (hasArch ? "（空）" : "点「生成架构」或「一键写短篇」"))}</pre>
+        <div class="section-h">风格备注</div><pre>${esc(arch.style_notes || arch.tone || "无")}</pre>
         <div class="section-h">世界</div><pre>${esc(JSON.stringify(arch.world || {}, null, 2))}</pre>
+        <div class="section-h">结局 / 主题</div><pre>${esc(
+          `结局：${arch.ending || "—"}\n主题：${arch.theme || "—"}`
+        )}</pre>
         <div class="section-h">架构人物</div><pre>${esc(archChars || "无")}</pre>
+        <div class="section-h">architecture 全文</div><pre>${esc(
+          hasArch ? JSON.stringify(arch, null, 2) : "（空）"
+        )}</pre>
+        ${shortPlanBlock}
         <div class="section-h">指南针</div><pre>${esc(JSON.stringify(current.compass || {}, null, 2))}</pre>`;
       return;
     }
@@ -1905,6 +2081,30 @@
     showHome();
     status("回到对话开书");
   };
+
+  if ($("book-title-save")) {
+    $("book-title-save").onclick = () => saveBookTitleManual().catch((e) => status(e.message, "err"));
+  }
+  if ($("book-title-ai")) {
+    $("book-title-ai").onclick = () => saveBookTitleAi().catch((e) => status(e.message, "err"));
+  }
+  if ($("book-title-input")) {
+    $("book-title-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveBookTitleManual().catch((err) => status(err.message, "err"));
+      }
+    });
+  }
+  if ($("task-progress-toggle")) {
+    $("task-progress-toggle").onclick = () => {
+      const panel = $("task-progress");
+      if (!panel || panel.hidden) return;
+      setTaskBarExpanded(panel.classList.contains("collapsed"));
+    };
+  }
+  // 默认折叠，避免任务卡占满设定/大纲
+  setTaskBarExpanded(false);
 
   document.querySelectorAll(".tabs button").forEach((btn) => {
     btn.onclick = () => {

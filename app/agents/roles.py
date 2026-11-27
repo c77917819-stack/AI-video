@@ -13,6 +13,7 @@ from app.prompts import (
     draft_user,
     idea_user,
     outlines_user,
+    rename_title_user,
     review_user,
     revise_user,
     short_story_draft_user,
@@ -302,6 +303,53 @@ class IdeationAgent(Agent):
         novel["idea"] = data
         return self.use("save_novel", novel=novel)
 
+    def set_title(self, novel_id: str, title: str) -> dict:
+        title = (title or "").strip().strip("《》\"'“”")
+        if not title:
+            raise RuntimeError("书名不能为空")
+        if len(title) > 40:
+            raise RuntimeError("书名过长（最多 40 字）")
+        novel = self.use("get_novel", novel_id=novel_id)
+        meta = dict(novel.get("meta") or {})
+        meta["title"] = title
+        novel["meta"] = meta
+        ss = novel.get("short_story")
+        if isinstance(ss, dict):
+            ss = dict(ss)
+            ss["title"] = title
+            novel["short_story"] = ss
+        return self.use("save_novel", novel=novel)
+
+    def rename_title_ai(self, novel_id: str, *, note: str = "", apply: bool = True) -> dict:
+        novel = self.use("get_novel", novel_id=novel_id)
+        data = self.ask_json(rename_title_user(novel, note=note), temperature=0.85)
+        if not isinstance(data, dict):
+            data = {}
+        title = str(data.get("title") or "").strip().strip("《》\"'“”")
+        alts = [
+            str(a).strip().strip("《》\"'“”")
+            for a in (data.get("alternatives") or [])
+            if str(a).strip()
+        ]
+        if not title and alts:
+            title = alts[0]
+        if not title:
+            raise RuntimeError("模型未给出可用书名")
+        result = {
+            "id": novel_id,
+            "title": title,
+            "alternatives": alts[:6],
+            "rationale": str(data.get("rationale") or ""),
+            "applied": False,
+            "novel": novel,
+        }
+        if apply:
+            saved = self.set_title(novel_id, title)
+            result["applied"] = True
+            result["novel"] = saved
+            result["title"] = (saved.get("meta") or {}).get("title") or title
+        return result
+
 
 class ArchitectAgent(Agent):
     name = "architect"
@@ -531,39 +579,85 @@ class ShortStoryAgent(Agent):
         )
         novel["meta"] = meta0
         data = self.ask_json(short_story_plan_user(novel), temperature=0.75)
-        novel["short_story"] = data
-        novel["architecture"] = {
-            "core_seed": data.get("premise") or "",
-            "world": {"setting": data.get("setting") or ""},
-            "characters": data.get("characters") or [],
-            "tone": data.get("tone") or "",
-            "ending": data.get("ending") or "",
-            "platform": "fanqie",
-        }
+        if not isinstance(data, dict):
+            data = {}
         meta = dict(novel.get("meta") or {})
         if data.get("title"):
             meta["title"] = data["title"]
         target = normalize_short_target(data.get("target_words") or meta.get("target_words"))
         meta["target_words"] = target
-        meta["words_per_chapter"] = max(800, min(1500, target // max(1, suggested_chapter_count(target))))
+        need = suggested_chapter_count(target)
+        per = max(600, min(1500, target // max(1, need)))
+        meta["words_per_chapter"] = max(800, min(1500, per))
         meta["format"] = "short_story"
         novel["meta"] = meta
 
-        chapter_plan = data.get("chapter_plan") or []
-        if not chapter_plan:
-            n = suggested_chapter_count(target)
-            beats = data.get("beats") or ["开端", "加压", "转折", "高潮", "收束"]
+        # 设定页始终有可展示的 architecture / idea（短篇规划同步写入）
+        premise = str(data.get("premise") or meta.get("topic") or "").strip()
+        novel["architecture"] = {
+            "core_seed": premise,
+            "style_notes": str(data.get("tone") or meta.get("style") or ""),
+            "world": {"setting": str(data.get("setting") or "")},
+            "characters": data.get("characters") if isinstance(data.get("characters"), list) else [],
+            "tone": str(data.get("tone") or ""),
+            "ending": str(data.get("ending") or ""),
+            "theme": str(data.get("theme") or ""),
+            "platform": "fanqie",
+            "format": "short_story",
+            "target_words": target,
+            "chapter_count": need,
+        }
+        idea = novel.get("idea") if isinstance(novel.get("idea"), dict) else {}
+        if not idea:
+            idea = {}
+        if premise and not idea.get("core_conflict"):
+            idea = {
+                **idea,
+                "core_conflict": premise,
+                "theme": data.get("theme") or idea.get("theme") or "",
+                "hooks": list(data.get("beats") or idea.get("hooks") or [])[:5],
+                "audience": "番茄短篇读者",
+            }
+            novel["idea"] = idea
+
+        chapter_plan = list(data.get("chapter_plan") or [])
+        # 短篇禁止「全书塞一章」：不足建议章数时强制按 ~千字/章 拆开
+        min_chapters = max(4, min(need, 8))
+        if len(chapter_plan) < min_chapters:
+            beats = list(data.get("beats") or [])
+            if len(beats) < need:
+                defaults = ["开端入题", "人物加压", "冲突升级", "反转", "高潮", "收束闭环"]
+                while len(beats) < need:
+                    beats.append(defaults[len(beats) % len(defaults)] + f"·{len(beats)+1}")
             chapter_plan = [
                 {
                     "number": i + 1,
-                    "title": (beats[i] if i < len(beats) else f"节点{i+1}")[:20],
-                    "focus": beats[i] if i < len(beats) else "",
-                    "approx_words": max(600, target // n),
+                    "title": str(
+                        (chapter_plan[i].get("title") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
+                        or beats[i]
+                        or f"节点{i+1}"
+                    )[:20],
+                    "focus": str(
+                        (chapter_plan[i].get("focus") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
+                        or beats[i]
+                        or ""
+                    ),
+                    "approx_words": int(
+                        (chapter_plan[i].get("approx_words") if i < len(chapter_plan) and isinstance(chapter_plan[i], dict) else None)
+                        or per
+                    ),
                 }
-                for i in range(n)
+                for i in range(need)
             ]
-            data["chapter_plan"] = chapter_plan
-            novel["short_story"] = data
+        data["chapter_plan"] = chapter_plan
+        data["target_words"] = target
+        data["chapter_count"] = len(chapter_plan)
+        data["chapter_note"] = (
+            f"短篇目标约 {target} 字，拆为 {len(chapter_plan)} 章"
+            f"（约 {per} 字/章，单章建议 600–1500）；不是一章写完全书。"
+        )
+        novel["architecture"]["chapter_count"] = len(chapter_plan)
+        novel["short_story"] = data
 
         char_names = [c.get("name") for c in (data.get("characters") or []) if c.get("name")]
         chapters = []

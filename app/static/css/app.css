@@ -456,14 +456,45 @@ label {
   line-height: 1.25;
 }
 
+.book-title-edit {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.book-title-edit input {
+  font-family: var(--font-display);
+  font-size: 0.98rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.book-title-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.book-title-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.book-title-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .workspace-chrome {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: rgba(251, 252, 253, 0.92);
+  background: rgba(251, 252, 253, 0.96);
   backdrop-filter: blur(8px);
-  padding-bottom: 8px;
+  padding-bottom: 6px;
   margin: -4px 0 8px;
+  /* 只钉住 tabs/toolbar/折叠条，绝不把正文顶出视口 */
+  max-height: none;
 }
 
 .tabs {
@@ -503,12 +534,23 @@ label {
 }
 
 .task-progress {
-  margin: 0 0 10px;
-  padding: 12px 14px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.9), rgba(241, 245, 248, 0.88));
+    linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(241, 245, 248, 0.88));
+}
+
+.task-progress-compact {
+  /* 折叠条：最多占一小条，不挤掉 panel */
+  max-height: 7.5rem;
+  overflow: hidden;
+}
+
+.task-progress-compact:not(.collapsed) {
+  max-height: min(28vh, 260px);
+  overflow: auto;
 }
 
 .task-progress[hidden] {
@@ -523,28 +565,43 @@ label {
   border-color: rgba(176, 72, 58, 0.4);
 }
 
-.task-progress-head {
+.task-progress-toggle {
   display: flex;
-  align-items: baseline;
+  width: 100%;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin: 0 0 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
 }
 
-.task-progress-head strong {
+.task-progress-toggle-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.task-progress-toggle-main strong {
   font-family: var(--font-display);
-  font-size: 1rem;
+  font-size: 0.95rem;
   letter-spacing: -0.02em;
 }
 
-.task-progress-head span {
-  font-size: 13px;
+.task-progress-toggle-main span,
+.task-progress-toggle-hint {
+  font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .task-progress-bar {
-  height: 8px;
+  height: 6px;
   border-radius: 999px;
   background: rgba(20, 32, 40, 0.08);
   overflow: hidden;
@@ -564,10 +621,18 @@ label {
 }
 
 .task-progress-meta {
-  margin-top: 8px;
-  font-size: 13px;
-  line-height: 1.45;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.task-progress.collapsed .task-progress-body {
+  display: none !important;
 }
 
 .task-progress-extra {
@@ -575,9 +640,9 @@ label {
 }
 
 .task-stream {
-  margin: 0;
+  margin: 8px 0 0;
   padding: 10px 12px;
-  max-height: min(48vh, 520px);
+  max-height: min(36vh, 360px);
   overflow: auto;
   background: #152028;
   color: #d7e0e6;
@@ -588,6 +653,10 @@ label {
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.task-stream-side {
+  max-height: min(42vh, 420px);
 }
 
 .task-stream .stream-line {
