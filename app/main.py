@@ -25,7 +25,7 @@ runlog.configure(ROOT / "data")
 engine = NovelEngine(store)
 video_pipe = VideoPipeline(store, llm_factory=engine.orch.llm)
 engine.orch.tools.bind_video(video_pipe)
-app = FastAPI(title="本地小说工坊")
+app = FastAPI(title="妙笔生影")
 app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="static")
 
 _jobs: dict[str, threading.Thread] = {}
@@ -165,6 +165,8 @@ class RewriteRangeIn(BaseModel):
 class ReviewRangeIn(BaseModel):
     start: int | None = Field(default=None, ge=1, le=5000)
     end: int | None = Field(default=None, ge=1, le=5000)
+    auto_fix: bool = True
+    fix_rounds: int = Field(default=2, ge=1, le=4)
 
 
 class ShortStoryIn(BaseModel):
@@ -188,6 +190,10 @@ class VideoConfirmIn(BaseModel):
     accepted: bool = True
     total_sec: int | None = Field(default=None, ge=15, le=600)
     episode_count: int | None = Field(default=None, ge=1, le=8)
+    aspect: str | None = None  # 16:9 | 9:16 | 1:1 | 4:3
+    resolution: str | None = None  # 720p | 1080p
+    style: str | None = None  # live | 3d | anime | comic | ink
+    video_kind: str | None = None  # short_drama | trailer | recap | highlight
     notes: str = ""
 
 
@@ -690,7 +696,12 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
             if should_relaunch and task == "review_range":
                 start = run.get("review_start")
                 end = run.get("review_end")
-                return _relaunch(lambda: engine.review_range(novel_id, start=start, end=end))
+                auto_fix = run.get("review_auto_fix", True)
+                return _relaunch(
+                    lambda: engine.review_range(
+                        novel_id, start=start, end=end, auto_fix=bool(auto_fix)
+                    )
+                )
             if should_relaunch and not task:
                 # Unknown interrupted job → continue as write_book one chapter ahead
                 committed = sum(
@@ -759,7 +770,13 @@ def review_range(novel_id: str, body: ReviewRangeIn) -> dict:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
     def worker() -> None:
-        engine.review_range(novel_id, start=body.start, end=body.end)
+        engine.review_range(
+            novel_id,
+            start=body.start,
+            end=body.end,
+            auto_fix=body.auto_fix,
+            fix_rounds=body.fix_rounds,
+        )
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)
@@ -958,6 +975,10 @@ def video_confirm(novel_id: str, body: VideoConfirmIn) -> dict:
             accepted=True,
             total_sec=body.total_sec,
             episode_count=body.episode_count,
+            aspect=body.aspect,
+            resolution=body.resolution,
+            style=body.style,
+            video_kind=body.video_kind,
             notes=body.notes,
         )
 

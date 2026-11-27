@@ -412,8 +412,25 @@ def provider_status() -> dict:
         except Exception:
             st["comfyui"] = False
             st["comfyui_url"] = comfy
-        st["flux"] = False  # workflow not wired
-        st["i2v"] = False  # Ken Burns only for now
+        st["flux"] = False  # weights may download; ComfyUI/workflow not wired yet
+        try:
+            from app.video.local_video import svd_ready
+
+            st["svd"] = svd_ready()
+            st["i2v"] = bool(st["svd"])
+        except Exception:
+            st["svd"] = False
+            st["i2v"] = False
+        # expose download brief if present
+        try:
+            from pathlib import Path
+            import json as _json
+
+            brief = Path(__file__).resolve().parents[2] / "artifacts" / "model_download_brief.json"
+            if brief.exists():
+                st["model_download"] = _json.loads(brief.read_text(encoding="utf-8"))
+        except Exception:
+            pass
     except Exception as exc:
         st["sdxl_error"] = str(exc)
     try:
@@ -436,7 +453,11 @@ def provider_status() -> dict:
         except Exception:
             pass
     if st["ffmpeg"]:
-        st["video"] = "ffmpeg_kenburns (still+audio; I2V not wired)"
+        st["video"] = (
+            "svd-xt I2V (+Ken Burns fallback)"
+            if st.get("i2v")
+            else "ffmpeg_kenburns (still+audio; SVD weights downloading/missing)"
+        )
     st["env"] = {
         "AI_VIDEO_IMAGE": os.environ.get("AI_VIDEO_IMAGE", "auto"),
         "AI_VIDEO_TTS": os.environ.get("AI_VIDEO_TTS", "auto"),

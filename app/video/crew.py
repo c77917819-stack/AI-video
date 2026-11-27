@@ -9,6 +9,8 @@ from app.llm import LLMError, LocalLLM
 
 
 def _clip_text(novel: dict, limit: int = 12000) -> str:
+    from app.video.novel_cast import novel_bible_text
+
     parts = []
     for ch in novel.get("chapters") or []:
         body = (ch.get("text") or ch.get("draft") or "").strip()
@@ -17,7 +19,10 @@ def _clip_text(novel: dict, limit: int = 12000) -> str:
         parts.append(f"## 第{ch.get('number')}章 {ch.get('title') or ''}\n{body}")
     text = "\n\n".join(parts)
     meta = novel.get("meta") or {}
-    head = f"书名：{meta.get('title') or ''}\n题材：{meta.get('topic') or ''}\n风格：{meta.get('style') or ''}\n"
+    head = (
+        f"书名：{meta.get('title') or ''}\n题材：{meta.get('topic') or ''}\n风格：{meta.get('style') or ''}\n\n"
+        f"{novel_bible_text(novel)}\n\n"
+    )
     return head + text[:limit]
 
 
@@ -44,10 +49,15 @@ class CrewLLM:
 
 
 def director_purify(crew: CrewLLM, novel: dict) -> dict:
-    prompt = f"""你是导演。把下面短篇提纯成可拍的场次表，并给出时长建议（抖音向 16:9）。
-按场景/节拍切片，禁止按字数硬切。人物宜少。开篇要能入题。必须完结闭环。
+    from app.video.novel_cast import character_bible
 
-正文：
+    cast_names = [c.get("name") for c in character_bible(novel) if c.get("name")][:6]
+    cast_hint = "、".join(cast_names) if cast_names else "（从正文推断，姓名须稳定）"
+    prompt = f"""你是导演。把下面短篇提纯成可拍的场次表，并给出时长建议。
+按场景/节拍切片，禁止按字数硬切。人物宜少且必须优先使用小说人设里的姓名。开篇要能入题。必须完结闭环。
+已知人设角色：{cast_hint}。cast 字段只能用这些人名（或正文明确配角），禁止随意改名。
+
+正文与设定：
 {_clip_text(novel)}
 
 输出 JSON：
@@ -83,8 +93,10 @@ def director_purify(crew: CrewLLM, novel: dict) -> dict:
     data = crew.ask_json(prompt, temperature=0.5)
     if not data.get("beats"):
         # deterministic fallback without LLM
+        from app.video.novel_cast import character_bible
+
         title = (novel.get("meta") or {}).get("title") or "短篇"
-        cast0 = [c.get("name") for c in (novel.get("memory") or {}).get("characters") or []][:3] or ["主角"]
+        cast0 = [c.get("name") for c in character_bible(novel) if c.get("name")][:3] or ["主角"]
         data = {
             "logline": (novel.get("meta") or {}).get("topic") or title,
             "style_brief": (novel.get("meta") or {}).get("style") or "",
@@ -160,10 +172,21 @@ def script_review(crew: CrewLLM, purify: dict) -> dict:
     return data
 
 
-def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict) -> dict:
+def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None = None) -> dict:
     """描述撰稿 + 表演指导 + 摄影师 合并一次调用（仍分字段，多 Agent 语义）。"""
-    prompt = f"""你同时扮演：描述撰稿、表演指导、摄影师。画幅 16:9。
+    from app.video.novel_cast import character_bible, format_character_block
+
+    rend = render or {}
+    aspect = rend.get("aspect") or "16:9"
+    style_label = rend.get("style_label") or rend.get("style") or "真人"
+    kind_label = rend.get("video_kind_label") or rend.get("video_kind") or "短剧场次"
+    chars = character_bible(novel)
+    prompt = f"""你同时扮演：描述撰稿、表演指导、摄影师。画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
 为每个 beat 产出：画面描述 prompt、表演标注、分镜 shots（每场 1～3 镜）。
+prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
+
+人设：
+{format_character_block(chars)}
 
 书讯：{(novel.get('meta') or {})}
 场次：{json.dumps(purify.get('beats') or [], ensure_ascii=False)[:7000]}
@@ -201,7 +224,7 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict) -> dict:
                     "movement": "固定",
                     "cast": beat.get("cast") or [],
                     "location": beat.get("location") or "",
-                    "prompt": f"16:9 cinematic still, {beat.get('action') or beat.get('title')}",
+                    "prompt": f"{aspect} {style_label} cinematic still, {beat.get('action') or beat.get('title')}",
                     "target_sec": normalize_clip_sec(beat.get("approx_sec")),
                 }
             )
@@ -227,65 +250,47 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict) -> dict:
     return data
 
 
-def build_locks(crew: CrewLLM, novel: dict, purify: dict) -> dict:
-    prompt = f"""你是定妆/美术指导。根据人物与场次建立风格与角色/场景 lock（16:9）。
-人物：{json.dumps((novel.get('memory') or {}).get('characters') or [], ensure_ascii=False)[:3000]}
+def build_locks(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None = None) -> dict:
+    from app.video.face_lock import harden_locks
+    from app.video.novel_cast import character_bible, format_character_block, seed_locks_from_novel
+
+    rend = render or {}
+    aspect = rend.get("aspect") or "16:9"
+    style_id = rend.get("style") or "live"
+    style_label = rend.get("style_label") or style_id
+    bible = character_bible(novel)
+    prompt = f"""你是定妆/美术指导。根据小说人设与场次建立风格与角色/场景 lock。
+画幅 {aspect} · 视觉风格 {style_label}。
+人设（必须沿用姓名与外貌/身份）：
+{format_character_block(bible)}
 场次地点：{json.dumps(list({b.get('location') for b in (purify.get('beats') or [])}), ensure_ascii=False)}
-风格：{purify.get('style_brief') or (novel.get('meta') or {}).get('style')}
+风格简述：{purify.get('style_brief') or (novel.get('meta') or {}).get('style')}
 输出 JSON：
 {{
-  "style": {{"seed": "seed-xxx", "palette": "", "lens": "35mm", "medium": "cinematic", "aspect": "16:9", "face_lock_policy": "strict", "ip_adapter_required": true}},
-  "characters": [{{"name": "", "face_id": "face_xxx", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "", "ip_adapter": {{"enabled": true, "weight": 0.85, "model": "ip-adapter-faceid"}}}}],
+  "style": {{"seed": "seed-xxx", "palette": "", "lens": "35mm", "medium": "{style_label}", "aspect": "{aspect}", "visual_style": "{style_id}", "face_lock_policy": "strict", "ip_adapter_required": true}},
+  "characters": [{{"name": "", "face_id": "face_xxx", "appearance": "", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "含外貌的人脸参考描述", "ip_adapter": {{"enabled": true, "weight": 0.85, "model": "ip-adapter-sdxl"}}}}],
   "locations": [{{"id": "L1", "name": "", "mood": "", "ref_prompt": ""}}]
 }}
-硬约束：每个角色必须有稳定 face_id；禁止变脸。"""
-    from app.video.face_lock import harden_locks
-
+硬约束：每个角色必须有稳定 face_id；ref_prompt 必须含人设外貌；禁止变脸/改名。"""
     data = crew.ask_json(prompt, temperature=0.45)
     if not data.get("characters"):
-        chars = []
-        for c in (novel.get("memory") or {}).get("characters") or []:
-            name = c.get("name") or ""
-            if name:
-                chars.append(
-                    {
-                        "name": name,
-                        "face_id": f"face_{name}",
-                        "wardrobe": [],
-                        "props": [],
-                        "do_not": ["随意改脸", "换脸"],
-                        "ref_prompt": f"character face reference sheet, {name}, same face always",
-                        "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-faceid"},
-                    }
-                )
-        if not chars:
-            chars = [
-                {
-                    "name": "主角",
-                    "face_id": "face_主角",
-                    "wardrobe": [],
-                    "props": [],
-                    "do_not": ["随意改脸", "换脸"],
-                    "ref_prompt": "protagonist face ref",
-                    "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-faceid"},
-                }
-            ]
-        locs = []
-        for i, name in enumerate({b.get("location") or "主场景" for b in (purify.get("beats") or [])}):
-            locs.append({"id": f"L{i+1}", "name": name, "mood": "", "ref_prompt": f"location {name}, 16:9"})
-        data = {
-            "style": {
-                "seed": "local-16x9",
-                "palette": "",
-                "lens": "35mm",
-                "medium": "cinematic",
-                "aspect": "16:9",
-                "face_lock_policy": "strict",
-                "ip_adapter_required": True,
-            },
-            "characters": chars,
-            "locations": locs or [{"id": "L1", "name": "主场景", "mood": "", "ref_prompt": "main set"}],
-        }
+        data = seed_locks_from_novel(novel, style=style_id, aspect=aspect)
+    else:
+        # merge appearance from bible when LLM omitted
+        by = {c.get("name"): c for c in bible if c.get("name")}
+        for ch in data.get("characters") or []:
+            src = by.get(ch.get("name") or "")
+            if src and not ch.get("appearance"):
+                ch["appearance"] = src.get("appearance") or src.get("identity") or ""
+            if src and not ch.get("ref_prompt"):
+                from app.video.novel_cast import ref_prompt_for_character
+
+                ch["ref_prompt"] = ref_prompt_for_character(src, style_label=style_label, aspect=aspect)
+        st = dict(data.get("style") or {})
+        st["aspect"] = aspect
+        st["visual_style"] = style_id
+        st["medium"] = style_label
+        data["style"] = st
     return harden_locks(data)
 
 

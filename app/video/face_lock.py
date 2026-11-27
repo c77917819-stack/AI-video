@@ -52,7 +52,8 @@ def ensure_character_face_lock(ch: dict) -> dict:
 
 def harden_locks(locks: dict) -> dict:
     style = dict(locks.get("style") or {})
-    style["aspect"] = "16:9"
+    # keep confirmed aspect/style if already set (do not force 16:9)
+    style.setdefault("aspect", "16:9")
     style.setdefault("face_lock_policy", "strict")
     style.setdefault("ip_adapter_required", True)
     chars = [ensure_character_face_lock(dict(c)) for c in (locks.get("characters") or [])]

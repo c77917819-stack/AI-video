@@ -1,0 +1,177 @@
+"""Confirmed render choices: episode count, video kind, aspect/resolution, visual style."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# --- aspect / resolution ---
+ASPECT_PRESETS: dict[str, dict[str, Any]] = {
+    "16:9": {"label": "横屏 16:9", "sizes": {"720p": (1280, 720), "1080p": (1920, 1080)}},
+    "9:16": {"label": "竖屏 9:16", "sizes": {"720p": (720, 1280), "1080p": (1080, 1920)}},
+    "1:1": {"label": "方形 1:1", "sizes": {"720p": (720, 720), "1080p": (1080, 1080)}},
+    "4:3": {"label": "传统 4:3", "sizes": {"720p": (960, 720), "1080p": (1440, 1080)}},
+}
+
+# --- visual style (真人 / 3D / 动漫 …) ---
+STYLE_PRESETS: dict[str, dict[str, str]] = {
+    "live": {
+        "label": "真人",
+        "prompt": "photorealistic live-action cinema still, natural skin, real human, shallow depth of field, film grain",
+        "negative": "anime, cartoon, 3d render, cgi, illustration, plastic skin",
+    },
+    "3d": {
+        "label": "3D",
+        "prompt": "high-end 3D CGI cinematic still, octane render, subsurface scattering, detailed materials",
+        "negative": "photoreal live-action, flat 2d anime, sketch",
+    },
+    "anime": {
+        "label": "动漫",
+        "prompt": "anime illustration, clean lineart, vibrant cel shading, key visual, anime keyframe",
+        "negative": "photorealistic, live-action, 3d render, western comic",
+    },
+    "comic": {
+        "label": "漫画",
+        "prompt": "graphic novel comic panel, bold ink, halftone, dynamic composition",
+        "negative": "photorealistic, 3d cgi, soft anime pastel",
+    },
+    "ink": {
+        "label": "水墨",
+        "prompt": "Chinese ink wash painting cinematic still, expressive brush, mist atmosphere",
+        "negative": "photorealistic photo, western comic, plastic 3d",
+    },
+}
+
+# --- what kind of video ---
+VIDEO_KINDS: dict[str, dict[str, str]] = {
+    "short_drama": {"label": "短剧场次", "hint": "按场次拍成连续短剧片"},
+    "trailer": {"label": "预告片", "hint": "高光预告，节奏更快"},
+    "recap": {"label": "剧情速览", "hint": "旁白推进的章节速览"},
+    "highlight": {"label": "高光混剪", "hint": "冲突与反转高光拼贴"},
+}
+
+
+def normalize_aspect(aspect: str | None) -> str:
+    a = (aspect or "16:9").strip()
+    return a if a in ASPECT_PRESETS else "16:9"
+
+
+def normalize_resolution(resolution: str | None) -> str:
+    r = (resolution or "720p").strip().lower()
+    return r if r in {"720p", "1080p"} else "720p"
+
+
+def normalize_style(style: str | None) -> str:
+    s = (style or "live").strip().lower()
+    aliases = {"真人": "live", "写实": "live", "三维": "3d", "动漫": "anime", "二次元": "anime", "漫画": "comic", "水墨": "ink"}
+    s = aliases.get(s, s)
+    return s if s in STYLE_PRESETS else "live"
+
+
+def normalize_video_kind(kind: str | None) -> str:
+    k = (kind or "short_drama").strip().lower()
+    aliases = {"短剧": "short_drama", "预告": "trailer", "速览": "recap", "高光": "highlight"}
+    k = aliases.get(k, k)
+    return k if k in VIDEO_KINDS else "short_drama"
+
+
+def resolve_size(aspect: str | None = None, resolution: str | None = None) -> tuple[int, int]:
+    a = normalize_aspect(aspect)
+    r = normalize_resolution(resolution)
+    sizes = ASPECT_PRESETS[a]["sizes"]
+    return sizes.get(r) or sizes["720p"]
+
+
+def style_prompt_bits(style: str | None = None) -> tuple[str, str]:
+    preset = STYLE_PRESETS[normalize_style(style)]
+    return preset["prompt"], preset["negative"]
+
+
+def aspect_prompt_bit(aspect: str | None = None) -> str:
+    a = normalize_aspect(aspect)
+    return {
+        "16:9": "16:9 widescreen cinematic frame",
+        "9:16": "9:16 vertical mobile frame",
+        "1:1": "1:1 square frame",
+        "4:3": "4:3 classic frame",
+    }[a]
+
+
+def compose_image_prompt(
+    base: str,
+    *,
+    style: str | None = None,
+    aspect: str | None = None,
+    video_kind: str | None = None,
+) -> str:
+    style_bit, _ = style_prompt_bits(style)
+    aspect_bit = aspect_prompt_bit(aspect)
+    kind = VIDEO_KINDS[normalize_video_kind(video_kind)]["label"]
+    core = (base or "").strip() or "cinematic still"
+    return f"{core}, {style_bit}, {aspect_bit}, {kind} mood, highly detailed"
+
+
+def compose_negative(style: str | None = None, extra: str = "") -> str:
+    _, neg = style_prompt_bits(style)
+    bits = [neg, "blurry, lowres, deformed, watermark, text overlay"]
+    if extra:
+        bits.append(extra)
+    return ", ".join(b for b in bits if b)
+
+
+def apply_confirm_to_project(
+    proj: dict,
+    *,
+    episode_count: int | None = None,
+    total_sec: int | None = None,
+    aspect: str | None = None,
+    resolution: str | None = None,
+    style: str | None = None,
+    video_kind: str | None = None,
+) -> dict:
+    """Mutate project with confirmed render choices (集数/画幅/风格/片种)."""
+    aspect_n = normalize_aspect(aspect or proj.get("aspect"))
+    res_n = normalize_resolution(resolution or (proj.get("render") or {}).get("resolution"))
+    style_n = normalize_style(style or (proj.get("render") or {}).get("style"))
+    kind_n = normalize_video_kind(video_kind or (proj.get("render") or {}).get("video_kind"))
+    w, h = resolve_size(aspect_n, res_n)
+    ep_n = int(episode_count or proj.get("episode_count") or (proj.get("purify") or {}).get("episode_count_suggest") or 1)
+    ep_n = max(1, min(ep_n, 8))
+
+    proj["aspect"] = aspect_n
+    proj["episode_count"] = ep_n
+    if total_sec:
+        proj.setdefault("duration", {})["total_sec"] = int(total_sec)
+    proj["render"] = {
+        "aspect": aspect_n,
+        "resolution": res_n,
+        "width": w,
+        "height": h,
+        "style": style_n,
+        "style_label": STYLE_PRESETS[style_n]["label"],
+        "video_kind": kind_n,
+        "video_kind_label": VIDEO_KINDS[kind_n]["label"],
+        "confirmed": True,
+    }
+    locks = dict(proj.get("locks") or {})
+    style_lock = dict(locks.get("style") or {})
+    style_lock["aspect"] = aspect_n
+    style_lock["visual_style"] = style_n
+    style_lock["visual_style_label"] = STYLE_PRESETS[style_n]["label"]
+    style_lock["medium"] = STYLE_PRESETS[style_n]["label"]
+    style_lock["resolution"] = res_n
+    style_lock["size"] = [w, h]
+    locks["style"] = style_lock
+    proj["locks"] = locks
+    providers = dict(proj.get("providers") or {})
+    providers["render"] = dict(proj["render"])
+    proj["providers"] = providers
+    return proj
+
+
+def options_payload() -> dict:
+    return {
+        "aspects": [{"id": k, "label": v["label"], "sizes": list(v["sizes"].keys())} for k, v in ASPECT_PRESETS.items()],
+        "resolutions": ["720p", "1080p"],
+        "styles": [{"id": k, "label": v["label"]} for k, v in STYLE_PRESETS.items()],
+        "video_kinds": [{"id": k, "label": v["label"], "hint": v["hint"]} for k, v in VIDEO_KINDS.items()],
+    }

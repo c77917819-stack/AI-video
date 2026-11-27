@@ -23,12 +23,31 @@ from app.prompts import (
 )
 from app.tools.kit import ToolKit
 
-# 闲聊默认只用 ideation；命中关键词再叠人设/世界观/架构/番茄短篇
+# 闲聊默认只用 ideation；命中关键词再叠人设/世界观/架构/番茄短篇/检索
 _CHAT_SKILL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("番茄", "短篇", "完结", "分章", "一万字", "短故事"), "short_story.md"),
     (("人设", "人物", "角色", "主角", "配角", "反派"), "characters.md"),
     (("世界观", "设定", "体系", "规则", "修炼", "力量体系"), "worldbuilding.md"),
     (("框架", "架构", "大纲", "卖点", "冲突", "分析创意", "立意", "开书"), "architecture.md"),
+    (
+        (
+            "搜索",
+            "查一下",
+            "联网",
+            "检索",
+            "爆款",
+            "漫剧",
+            "短剧",
+            "读者多",
+            "为什么火",
+            "为什么好看",
+            "写法",
+            "特性",
+            "市场",
+            "流行",
+        ),
+        "research.md",
+    ),
 )
 
 
@@ -44,6 +63,9 @@ class IdeationAgent(Agent):
         "create_novel",
         "get_novel",
         "save_novel",
+        "research_creative",
+        "search_local",
+        "search_web",
     )
 
     @staticmethod
@@ -71,14 +93,44 @@ class IdeationAgent(Agent):
                 messages.append({"role": item["role"], "content": item.get("content", "")})
         return messages
 
+    def _research_context(self, user_text: str) -> dict:
+        from app.searchkit import research_for_chat
+
+        store = getattr(self.tools, "store", None)
+        return research_for_chat(store, user_text)
+
+    def _messages_with_research(self, chat: dict, *, system: str, research: dict) -> list[dict]:
+        messages = self._chat_messages(chat, system=system)
+        brief = (research or {}).get("brief") or ""
+        if brief:
+            # Inject as an extra system note so the model grounds the next reply
+            messages.insert(
+                1,
+                {
+                    "role": "system",
+                    "content": (
+                        "下面是按需检索结果（本地技能/情报 + 联网摘要）。"
+                        "请消化后用自己的话给出可执行创意建议，勿整段照抄。\n"
+                        + brief
+                    ),
+                },
+            )
+        return messages
+
     def reply(self, chat_id: str, user_text: str) -> dict:
         text = (user_text or "").strip()
         if not text:
             raise RuntimeError("先说一句你的想法。")
         chat = self.use("load_chat", chat_id=chat_id)
         chat["messages"].append({"role": "user", "content": text})
-        system, _used = self._chat_system(text)
-        messages = self._chat_messages(chat, system=system)
+        system, used = self._chat_system(text)
+        research = self._research_context(text)
+        if research.get("used") and "research.md" not in used:
+            body = self._read_skill("research.md")
+            if body:
+                system = system + f"\n\n【按需技能 · research.md】\n{body}"
+                used.append("research.md")
+        messages = self._messages_with_research(chat, system=system, research=research)
         try:
             reply = self.ask_text(messages, temperature=0.7)
         except LLMError:
@@ -86,6 +138,8 @@ class IdeationAgent(Agent):
                 "本地模型还没连上。你的话我先记在对话里了。"
                 "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
             )
+        if research.get("used") and research.get("query"):
+            chat.setdefault("last_research", research)
         chat["messages"].append({"role": "assistant", "content": reply.strip()})
         return self.use("save_chat", chat=chat)
 
@@ -100,8 +154,25 @@ class IdeationAgent(Agent):
         # Persist user turn immediately so refresh mid-stream keeps it
         self.use("save_chat", chat=chat)
         system, used = self._chat_system(text)
-        messages = self._chat_messages(chat, system=system)
-        yield {"event": "meta", "skills": used}
+        research = self._research_context(text)
+        if research.get("used") and "research.md" not in used:
+            body = self._read_skill("research.md")
+            if body:
+                system = system + f"\n\n【按需技能 · research.md】\n{body}"
+                used.append("research.md")
+        messages = self._messages_with_research(chat, system=system, research=research)
+        yield {
+            "event": "meta",
+            "skills": used,
+            "research": {
+                "used": bool(research.get("used")),
+                "query": research.get("query") or "",
+                "sources": [
+                    f"{h.get('source')}:{h.get('title')}"
+                    for h in (research.get("hits") or [])[:8]
+                ],
+            },
+        }
         chunks: list[str] = []
         try:
             for delta in self.llm().stream_chat_messages(messages, temperature=0.7, max_tokens=2048):
@@ -117,6 +188,11 @@ class IdeationAgent(Agent):
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
         reply = "".join(chunks).strip() or "……"
+        if research.get("used"):
+            chat["last_research"] = {
+                "query": research.get("query"),
+                "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            }
         chat["messages"].append({"role": "assistant", "content": reply})
         saved = self.use("save_chat", chat=chat)
         yield {"event": "done", "chat": saved}

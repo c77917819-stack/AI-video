@@ -53,6 +53,14 @@ class ToolKit:
         self._add("new_chat", "开一段新的创意对话", "write", s.new_chat)
         self._add("load_chat", "按 id 读取对话", "read", s.load_chat)
         self._add("save_chat", "保存对话", "write", s.save_chat)
+        self._add(
+            "research_creative",
+            "按需检索爆款短故事/漫剧写法与读者点（本地+联网）",
+            "read",
+            self.research_creative,
+        )
+        self._add("search_local", "本地检索技能/情报/书架", "read", self.search_local)
+        self._add("search_web", "联网检索摘要（Bing CN）", "read", self.search_web)
 
         self._add(
             "get_chapter",
@@ -576,6 +584,21 @@ class ToolKit:
             by_id[hook_id] = current
         novel["memory"]["foreshadowing"] = list(by_id.values())
 
+    def research_creative(self, query: str = "") -> dict:
+        from app.searchkit import research_for_chat
+
+        return research_for_chat(self.store, query or "")
+
+    def search_local(self, query: str = "", limit: int = 8) -> list:
+        from app.searchkit import search_local
+
+        return search_local(self.store, query or "", limit=limit)
+
+    def search_web(self, query: str = "", limit: int = 5) -> list:
+        from app.searchkit import search_web
+
+        return search_web(query or "", limit=limit)
+
     def _require_video(self):
         if self._video is None:
             raise RuntimeError("视频流水线未绑定。请重启面板。")
@@ -597,6 +620,10 @@ class ToolKit:
         accepted: bool = True,
         total_sec: int | None = None,
         episode_count: int | None = None,
+        aspect: str | None = None,
+        resolution: str | None = None,
+        style: str | None = None,
+        video_kind: str | None = None,
         notes: str = "",
     ) -> dict:
         return self._require_video().confirm_script(
@@ -604,6 +631,10 @@ class ToolKit:
             accepted=accepted,
             total_sec=total_sec,
             episode_count=episode_count,
+            aspect=aspect,
+            resolution=resolution,
+            style=style,
+            video_kind=video_kind,
             notes=notes,
         )
 

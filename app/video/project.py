@@ -45,12 +45,33 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
             "suggest": {},
             "confirmed": False,
         },
+        "render": {
+            "aspect": "16:9",
+            "resolution": "720p",
+            "width": 1280,
+            "height": 720,
+            "style": "live",
+            "style_label": "真人",
+            "video_kind": "short_drama",
+            "video_kind_label": "短剧场次",
+            "confirmed": False,
+        },
+        "episode_count": 1,
         "reviews": {
             "script": {"pass": None, "notes": "", "by": ""},
             "look": {"pass": None, "notes": ""},
         },
         "locks": {
-            "style": {"seed": "", "palette": "", "lens": "", "medium": "", "aspect": "16:9"},
+            "style": {
+                "seed": "",
+                "palette": "",
+                "lens": "",
+                "medium": "真人",
+                "aspect": "16:9",
+                "visual_style": "live",
+                "resolution": "720p",
+                "size": [1280, 720],
+            },
             "characters": [],
             "locations": [],
         },
@@ -61,7 +82,8 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "providers": {
             "image": "auto",  # sdxl-turbo + IP-Adapter when GPU ready
             "tts": "auto",  # edge-tts
-            "video": "auto",  # ffmpeg kenburns; I2V later
+            "video": "auto",  # ffmpeg kenburns / SVD I2V
+            "render": {},
         },
     }
 
@@ -77,6 +99,9 @@ def load_project(store_root: Path, novel_id: str) -> dict[str, Any]:
     data.setdefault("locks", empty_project(novel_id)["locks"])
     data.setdefault("duration", empty_project(novel_id)["duration"])
     data.setdefault("providers", empty_project(novel_id)["providers"])
+    data.setdefault("render", empty_project(novel_id)["render"])
+    data.setdefault("episode_count", 1)
+    data.setdefault("aspect", "16:9")
     return data
 
 

@@ -135,7 +135,7 @@
       $("video-studio").hidden = true;
       $("video-studio").classList.remove("open");
     }
-    $("view-tag").textContent = "对话开书";
+    $("view-tag").textContent = "妙笔生影 · 对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
     renderChat();
@@ -234,7 +234,10 @@
     } else {
       box.hidden = true;
     }
-    $("video-meta").textContent = `16:9 · 单片≈10s · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
+    const rend = proj?.render || {};
+    const aspectLabel = rend.aspect || proj?.aspect || "16:9";
+    const styleLabel = rend.style_label || rend.style || "待选风格";
+    $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · 单片≈10s · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
     $("video-progress").innerHTML = videoState.exists
       ? `状态 <strong>${esc(proj?.status || "")}</strong><br/>
          集 ${esc(prog.episodes || 0)} · 片 ${esc(prog.clips_done || 0)}/${esc(prog.clips_total || 0)}<br/>
@@ -246,7 +249,7 @@
     const st = proj?.status || "";
     const actions = [];
     actions.push(["导演提纯+时长", "director", "primary"]);
-    if (st === "awaiting_script_review") actions.push(["确认提纯/建队列", "confirm", "primary"]);
+    if (st === "awaiting_script_review") actions.push(["确认集数风格画幅→开拍", "confirm", "primary"]);
     if (["queued", "running_queue", "error", "done"].includes(st)) {
       actions.push(["跑队列（一片片）", "drain", "primary"]);
       actions.push(["只跑 1 步", "step", "ghost"]);
@@ -264,7 +267,7 @@
 
     const panel = $("video-panel");
     if (!proj) {
-      panel.innerHTML = `<p class="lede">短篇 → 导演提纯 → 人确认时长 → 剧组定妆（角色参考图+IP-Adapter锁脸）→ 队列一片片生图/TTS/成片（约10秒）→ 变脸不过则本片重跑 → 合集 → 导出。生图/视频当前为占位，可后接 ComfyUI/Flux/I2V。</p>`;
+      panel.innerHTML = `<p class="lede">妙笔生影视频流：短篇 → 导演提纯（用人设设定）→ 确认集数/片种/画幅/风格 → 剧组定妆锁脸 → 队列生图/TTS/成片 → 合集导出。</p>`;
       return;
     }
     const phases = [
@@ -283,17 +286,53 @@
 
     const dur = proj.duration || {};
     const review = proj.reviews?.script || {};
+    const rend0 = proj.render || {};
     let confirmBlock = "";
     if (st === "awaiting_script_review") {
+      const epDef = proj.episode_count || proj.purify?.episode_count_suggest || 1;
+      const aspectDef = rend0.aspect || proj.aspect || "16:9";
+      const resDef = rend0.resolution || "720p";
+      const styleDef = rend0.style || "live";
+      const kindDef = rend0.video_kind || "short_drama";
       confirmBlock = `
-        <div class="section-h">确认提纯与时长</div>
-        <p class="muted">AI审：${review.pass ? "通过" : "需留意"} · ${esc(review.notes || "")}</p>
-        <div class="row">
-          <label>总时长(秒)</label>
-          <input id="v-total-sec" type="number" min="15" max="600" value="${esc(dur.total_sec || 60)}" style="width:100px" />
-          <label>集数</label>
-          <input id="v-ep-count" type="number" min="1" max="8" value="${esc(proj.episode_count || proj.purify?.episode_count_suggest || 1)}" style="width:80px" />
+        <div class="section-h">确认后再自动化</div>
+        <p class="muted">AI审：${review.pass ? "通过" : "需留意"} · ${esc(review.notes || "")} · 确认后才建队列/生图（用人设锁脸）</p>
+        <div class="row" style="flex-wrap:wrap;gap:8px">
+          <label>总时长(秒)<input id="v-total-sec" type="number" min="15" max="600" value="${esc(dur.total_sec || 60)}" style="width:88px;margin-left:6px" /></label>
+          <label>集数<input id="v-ep-count" type="number" min="1" max="8" value="${esc(epDef)}" style="width:64px;margin-left:6px" /></label>
+          <label>片种
+            <select id="v-video-kind" style="margin-left:6px">
+              <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
+              <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
+              <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
+              <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
+            </select>
+          </label>
+          <label>风格
+            <select id="v-style" style="margin-left:6px">
+              <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
+              <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
+              <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
+              <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
+              <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
+            </select>
+          </label>
+          <label>画幅
+            <select id="v-aspect" style="margin-left:6px">
+              <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9 横屏</option>
+              <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16 竖屏</option>
+              <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1 方形</option>
+              <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
+            </select>
+          </label>
+          <label>分辨率
+            <select id="v-resolution" style="margin-left:6px">
+              <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
+              <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
+            </select>
+          </label>
         </div>
+        <p class="muted" style="margin-top:8px">人设将从本书「设定/人物」拉取；风格与画幅写入生图提示词与锁脸。</p>
         <pre>${esc(JSON.stringify(proj.purify || {}, null, 2))}</pre>`;
     }
 
@@ -385,11 +424,15 @@
       label = "导演提纯";
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
-      label = "确认提纯并建队列";
+      label = "确认集数风格画幅并开拍";
       body = {
         accepted: true,
         total_sec: Number($("v-total-sec")?.value || 60),
         episode_count: Number($("v-ep-count")?.value || 1),
+        aspect: $("v-aspect")?.value || "16:9",
+        resolution: $("v-resolution")?.value || "720p",
+        style: $("v-style")?.value || "live",
+        video_kind: $("v-video-kind")?.value || "short_drama",
       };
     } else if (act === "drain") {
       path = `/api/novels/${current.id}/video/queue`;
@@ -411,7 +454,7 @@
   function taskTitle(run) {
     const task = run?.task || "";
     if (task === "write_book") return "一键写完全书";
-    if (task === "review_range") return "批量审查";
+    if (task === "review_range") return "全书审校修补";
     if (task === "short_story") return "短篇写作";
     if (task === "rewrite_range") return "批量重写";
     if (task === "video_pipeline") return "视频流水线";
@@ -491,8 +534,8 @@
       done: "完成",
       batch_start: "开始连写",
       book_start: "开始写书",
-      review_start: "批量审查",
-      review_done: "审查完成",
+      review_start: "全书审校",
+      review_done: "审校修补完成",
       short_start: "短篇启动",
       short_plan: "短篇规划",
       short_draft: "短篇正文",
@@ -781,18 +824,25 @@
     });
   }
 
-  function setChatSkills(skills) {
+  function setChatSkills(skills, research) {
     const el = $("chat-skills");
     if (!el) return;
     const list = Array.isArray(skills) ? skills.filter(Boolean) : [];
-    if (!list.length) {
+    const bits = [];
+    if (list.length) {
+      bits.push("技能：" + list.map((s) => String(s).replace(/\.md$/i, "")).join(" · "));
+    }
+    if (research?.used) {
+      const n = (research.sources || []).length;
+      bits.push(`检索：${research.query || "爆款/写法"}${n ? ` · ${n}条` : ""}`);
+    }
+    if (!bits.length) {
       el.hidden = true;
       el.textContent = "";
       return;
     }
-    const labels = list.map((s) => String(s).replace(/\.md$/i, ""));
     el.hidden = false;
-    el.textContent = "本次创意技能：" + labels.join(" · ");
+    el.textContent = bits.join(" ｜ ");
   }
 
   function renderChat() {
@@ -895,7 +945,7 @@
         ? [
             ["一键写短篇", "shortstory"],
             ["分析创意", "idea"],
-            ["全书审查", "review-book"],
+            ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
           ]
@@ -905,7 +955,7 @@
             ["生成架构", "architecture"],
             ["下一卷", "volume"],
             ["下一弧", "arc"],
-            ["全书审查", "review-book"],
+            ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
           ],
@@ -916,13 +966,13 @@
         ? [["一键写短篇", "shortstory"]]
         : [["生成架构", "architecture"], ["一键写完全书", "writebook"]],
       plan: isShort
-        ? [["一键写短篇", "shortstory"], ["全书审查", "review-book"]]
+        ? [["一键写短篇", "shortstory"], ["全书审校", "review-book"]]
         : [
             ["下一卷", "volume"],
             ["下一弧", "arc"],
             ["续细纲", "outlines"],
             ["一键写完全书", "writebook"],
-            ["全书审查", "review-book"],
+            ["全书审校", "review-book"],
           ],
       text: isShort
         ? [
@@ -941,7 +991,7 @@
             ["自动下一章", "auto"],
             ["连写多章", "autorun"],
             ["一键写完全书", "writebook"],
-            ["全书审查", "review-book"],
+            ["全书审校", "review-book"],
             ["定稿", "commit"],
             ["解锁", "unlock"],
             ["番茄发布包", "fanqie"],
@@ -1108,10 +1158,28 @@
         (current.arcs || []).filter((a) => a.status === "active").slice(-1)[0] ||
         (current.arcs || []).slice(-1)[0];
       const br = current.batch_review;
+      const brChanges = Array.isArray(br?.changes) ? br.changes : [];
+      const brJump =
+        brChanges.length || (br?.chapters || []).some((c) => c && (c.fixed || !c.pass))
+          ? `<div class="row" style="flex-wrap:wrap;gap:6px;margin:8px 0">
+              ${(brChanges.length
+                ? brChanges
+                : (br.chapters || []).filter((c) => c && (c.fixed || !c.pass))
+              )
+                .slice(0, 24)
+                .map((c) => {
+                  const n = c.number;
+                  const mark = c.fixed ? "已修" : c.after_pass || c.pass ? "通过" : "待看";
+                  return `<button type="button" class="ghost" data-goto-ch="${n}">第${n}章·${mark}</button>`;
+                })
+                .join("")}
+            </div>`
+          : "";
       const brBlock = br
-        ? `<div class="section-h">最近批量审查</div>
-        <p class="muted">第${br.start}-${br.end}章 · 通过 ${br.passed} / 问题 ${br.failed} · ${esc(br.at || "")}</p>
-        <pre>${esc(br.summary?.markdown || br.summary?.headline || JSON.stringify(br.summary || {}, null, 2))}</pre>`
+        ? `<div class="section-h">最近全书审校</div>
+        <p class="muted">第${br.start}-${br.end}章 · 通过 ${br.passed} / 修补 ${br.fixed || 0} / 仍有问题 ${br.failed}${br.auto_fix === false ? " · 仅审查" : " · 自动修补"} · ${esc(br.at || "")}</p>
+        ${brJump}
+        <pre>${esc(br.fix_log_markdown || br.summary?.markdown || br.summary?.headline || JSON.stringify(br.summary || {}, null, 2))}</pre>`
         : "";
       const fq = current.fanqie?.checklist;
       const fqBlock = fq
@@ -1198,6 +1266,25 @@
           renderToolbar();
           renderPanel();
         };
+      panel.querySelectorAll("[data-goto-ch]").forEach((btn) => {
+        btn.onclick = async () => {
+          const n = Number(btn.dataset.gotoCh);
+          if (!n) return;
+          selectedChapter = n;
+          tab = "text";
+          syncTabs();
+          renderChapters();
+          renderToolbar();
+          renderPanel();
+          try {
+            await loadBundle(n);
+            renderContext();
+            status(`已跳到第${n}章`, "ok");
+          } catch (err) {
+            status(err.message, "err");
+          }
+        };
+      });
       return;
     }
 
@@ -1487,18 +1574,20 @@
         },
       ],
       "review-book": [
-        "全书审查",
+        "全书审校修补",
         `/api/novels/${current.id}/review-range`,
-        { method: "POST", body: JSON.stringify({}) },
+        { method: "POST", body: JSON.stringify({ auto_fix: true, fix_rounds: 2 }) },
       ],
       "review-range": [
-        "区间审查",
+        "区间审校修补",
         `/api/novels/${current.id}/review-range`,
         {
           method: "POST",
           body: JSON.stringify({
             start: Number($("review-from")?.value) || 1,
             end: Number($("review-to")?.value) || 1,
+            auto_fix: true,
+            fix_rounds: 2,
           }),
         },
       ],
@@ -1656,8 +1745,8 @@
           } catch (_) {
             continue;
           }
-          if (evt.event === "meta" && evt.skills) {
-            setChatSkills(evt.skills);
+          if (evt.event === "meta" && (evt.skills || evt.research)) {
+            setChatSkills(evt.skills || [], evt.research);
           } else if (evt.event === "token" && evt.text) {
             gotToken = true;
             chat.messages[assistantIdx].content += evt.text;
@@ -1930,12 +2019,15 @@
   }
 
   $("review-range").onclick = () =>
-    startReviewJob("区间审查", {
+    startReviewJob("区间审校修补", {
       start: Number($("review-from").value) || 1,
       end: Number($("review-to").value) || 1,
+      auto_fix: true,
+      fix_rounds: 2,
     });
 
-  $("review-book").onclick = () => startReviewJob("全书审查", {});
+  $("review-book").onclick = () =>
+    startReviewJob("全书审校修补", { auto_fix: true, fix_rounds: 2 });
 
   $("fanqie-checklist").onclick = async () => {
     if (!current) return status("先打开一本书", "err");

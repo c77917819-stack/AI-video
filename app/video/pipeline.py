@@ -147,8 +147,14 @@ class VideoPipeline:
         accepted: bool = True,
         total_sec: int | None = None,
         episode_count: int | None = None,
+        aspect: str | None = None,
+        resolution: str | None = None,
+        style: str | None = None,
+        video_kind: str | None = None,
         notes: str = "",
     ) -> dict:
+        from app.video.render_spec import apply_confirm_to_project
+
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             if not accepted:
@@ -165,13 +171,25 @@ class VideoPipeline:
             proj["reviews"]["script"]["pass"] = True
             if notes:
                 proj["reviews"]["script"]["notes"] = notes
-            ep_n = int(episode_count or (proj.get("purify") or {}).get("episode_count_suggest") or 1)
-            ep_n = max(1, min(ep_n, 8))
-            proj["episode_count"] = ep_n
+            apply_confirm_to_project(
+                proj,
+                episode_count=episode_count,
+                total_sec=total_sec,
+                aspect=aspect,
+                resolution=resolution,
+                style=style,
+                video_kind=video_kind,
+            )
+            render = proj.get("render") or {}
             proj["status"] = "crew"
             proj["phase"] = "crew_pack"
             save_project(self._root(), proj)
-            runlog.log(f"人确认提纯/时长 · {proj['duration']['total_sec']}s · {ep_n} 集", kind="video")
+            runlog.log(
+                f"人确认 · {proj['duration']['total_sec']}s · {proj.get('episode_count')}集 · "
+                f"{render.get('aspect')} {render.get('resolution')} · "
+                f"{render.get('style_label')}/{render.get('video_kind_label')}",
+                kind="video",
+            )
             self._set_run(
                 novel_id,
                 status="running",
@@ -182,13 +200,21 @@ class VideoPipeline:
             return self._run_crew_and_queue(novel_id)
 
     def _run_crew_and_queue(self, novel_id: str) -> dict:
+        from app.video.novel_cast import ref_prompt_for_character
+        from app.video.render_spec import compose_image_prompt
+
         novel = self.store.load_novel(novel_id)
         proj = load_project(self._root(), novel_id)
-        runlog.log("📝 描述/表演/摄影：生成分镜包", kind="video")
-        pack = crew_mod.write_crew_pack(self._crew(), novel, proj.get("purify") or {})
+        render = proj.get("render") or {}
+        runlog.log("📝 描述/表演/摄影：生成分镜包（含人设）", kind="video")
+        pack = crew_mod.write_crew_pack(
+            self._crew(), novel, proj.get("purify") or {}, render=render
+        )
         proj["crew_pack"] = pack
-        runlog.log("🎨 定妆：建立 lock（强制角色参考图 + IP-Adapter 锁脸）", kind="video")
-        locks = harden_locks(crew_mod.build_locks(self._crew(), novel, proj.get("purify") or {}))
+        runlog.log("🎨 定妆：从小说人设定妆 + IP-Adapter 锁脸", kind="video")
+        locks = harden_locks(
+            crew_mod.build_locks(self._crew(), novel, proj.get("purify") or {}, render=render)
+        )
         # every beat/shot cast member must have a face lock (防漏锁→变脸)
         cast_names: list[str] = []
         for b in (proj.get("purify") or {}).get("beats") or []:
@@ -199,6 +225,8 @@ class VideoPipeline:
         if locks.get("_auto_cast_added"):
             runlog.log(f"补全锁脸角色：{locks['_auto_cast_added']}", kind="video")
         proj["locks"] = locks
+        style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
+        aspect = render.get("aspect") or proj.get("aspect") or "16:9"
         # character face ref cards (stable seed = face_id)
         img, _, _ = get_providers(proj.get("providers"))
         vroot = video_dir(self._root(), novel_id)
@@ -208,10 +236,18 @@ class VideoPipeline:
             face_id = ch.get("face_id") or f"face_{name}"
             safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
             path = refs_dir / f"{safe}_face.png"
+            ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
+                ch, style_label=style_label, aspect=aspect
+            )
             img.generate(
                 path,
                 title=name,
-                subtitle=f"portrait face reference sheet of {name}, consistent face, front view, 16:9",
+                subtitle=compose_image_prompt(
+                    ref_prompt,
+                    style=render.get("style"),
+                    aspect=aspect,
+                    video_kind=render.get("video_kind"),
+                ),
                 seed=face_id,
                 face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
                 ip_adapter=ch.get("ip_adapter"),
@@ -222,10 +258,16 @@ class VideoPipeline:
         for loc in locks.get("locations") or []:
             lid = loc.get("id") or "L1"
             path = refs_dir / f"{lid}.png"
+            loc_prompt = loc.get("ref_prompt") or f"location establishing shot, {loc.get('name') or lid}"
             img.generate(
                 path,
                 title=loc.get("name") or lid,
-                subtitle=f"location establishing shot, {loc.get('name') or lid}, 16:9 cinematic",
+                subtitle=compose_image_prompt(
+                    loc_prompt,
+                    style=render.get("style"),
+                    aspect=aspect,
+                    video_kind=render.get("video_kind"),
+                ),
                 seed=lid,
                 video_root=vroot,
             )
@@ -239,10 +281,16 @@ class VideoPipeline:
             if primary
             else None
         )
+        cover_base = (proj.get("purify") or {}).get("logline") or "movie poster cover"
         img.generate(
             cover_path,
             title=proj.get("title") or novel_id,
-            subtitle=(proj.get("purify") or {}).get("logline") or "16:9 movie poster cover",
+            subtitle=compose_image_prompt(
+                cover_base,
+                style=render.get("style"),
+                aspect=aspect,
+                video_kind=render.get("video_kind"),
+            ),
             seed=(primary or {}).get("face_id") or locks.get("style", {}).get("seed") or "cover",
             face_refs=cover_refs,
             ip_adapter=(primary or {}).get("ip_adapter"),
@@ -492,10 +540,20 @@ class VideoPipeline:
                 "model": "ip-adapter-sdxl",
                 "weight": 0.85,
             }
+            from app.video.novel_cast import shot_cast_prompt_suffix
+            from app.video.render_spec import compose_image_prompt
+
+            rend = proj.get("render") or {}
+            prompt_full = compose_image_prompt(
+                str(prompt) + shot_cast_prompt_suffix(shot, locks),
+                style=rend.get("style") or (locks.get("style") or {}).get("visual_style"),
+                aspect=rend.get("aspect") or (locks.get("style") or {}).get("aspect"),
+                video_kind=rend.get("video_kind"),
+            )
             meta = img.generate(
                 path,
                 title=clip_id,
-                subtitle=str(prompt)[:200],
+                subtitle=prompt_full[:400],
                 seed=seed,
                 face_refs=face_refs,
                 ip_adapter=ip,

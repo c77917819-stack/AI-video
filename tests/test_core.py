@@ -317,18 +317,19 @@ class QualityAndStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp))
             novel = store.create_novel({"title": "审", "topic": "t", "genre": "奇幻"})
+            long = "正文段落，推进冲突。" * 150  # >= 1260 floor for default 1800 target
             novel["chapters"] = [
                 {
                     "number": 1,
                     "title": "一",
-                    "text": "正文一" * 50,
+                    "text": long,
                     "status": "drafted",
                     "outline": {},
                 },
                 {
                     "number": 2,
                     "title": "二",
-                    "text": "正文二" * 50,
+                    "text": long,
                     "status": "drafted",
                     "outline": {},
                 },
@@ -369,15 +370,82 @@ class QualityAndStorageTests(unittest.TestCase):
                     "markdown": "# 测\n通过1问题1",
                 }
             )
-            out = engine.review_range(novel["id"], start=1, end=3)
+            out = engine.review_range(novel["id"], start=1, end=3, auto_fix=False)
             self.assertEqual(out["run"]["step"], "review_done")
             saved = store.load_novel(novel["id"])
             self.assertEqual(saved["batch_review"]["reviewed"], 2)
             self.assertEqual(saved["batch_review"]["passed"], 1)
             self.assertEqual(saved["batch_review"]["failed"], 1)
             self.assertTrue((store.novels / novel["id"] / "batch_review.md").exists())
+            self.assertTrue((store.novels / novel["id"] / "review_fix_log.md").exists())
             self.assertEqual(saved["chapters"][0]["review"]["pass"], True)
             self.assertEqual(saved["chapters"][1]["review"]["pass"], False)
+
+    def test_review_range_auto_fix_writes_changelog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            novel = store.create_novel(
+                {"title": "修", "topic": "t", "genre": "奇幻", "words_per_chapter": 1200}
+            )
+            body = ("问题正文，冲突推进。" * 150)
+            novel["chapters"] = [
+                {
+                    "number": 1,
+                    "title": "坏",
+                    "text": body,
+                    "status": "drafted",
+                    "outline": {},
+                },
+            ]
+            store.save_novel(novel)
+            engine = NovelEngine(store)
+            state = {"n": 0}
+
+            def fake_review(novel_id, number):
+                state["n"] += 1
+                passed = state["n"] >= 2  # fail first, pass after revise
+                return engine.orch.tools.call(
+                    "save_review",
+                    novel_id=novel_id,
+                    number=number,
+                    data={
+                        "pass": passed,
+                        "issues": []
+                        if passed
+                        else [{"type": "节奏", "detail": "平", "suggestion": "加冲突"}],
+                    },
+                )
+
+            def fake_revise(novel_id, number, note=""):
+                return engine.orch.tools.call(
+                    "save_revision",
+                    novel_id=novel_id,
+                    number=number,
+                    data={"title": "坏", "text": ("修好了，冲突升级。" * 150), "plan_next": ""},
+                )
+
+            engine.orch.review_chapter = fake_review  # type: ignore
+            engine.orch.revise_chapter = fake_revise  # type: ignore
+            engine.orch.agents.reviewer.summarize_batch = (  # type: ignore
+                lambda novel, reports: {
+                    "headline": "已修补",
+                    "passed": 1,
+                    "failed": 0,
+                    "top_risks": [],
+                    "continuity_notes": [],
+                    "next_actions": [],
+                    "markdown": "# ok",
+                }
+            )
+            out = engine.review_range(novel["id"], auto_fix=True, fix_rounds=2)
+            self.assertEqual(out["run"]["step"], "review_done")
+            saved = store.load_novel(novel["id"])
+            self.assertEqual(saved["batch_review"]["fixed"], 1)
+            self.assertEqual(saved["batch_review"]["passed"], 1)
+            self.assertTrue(saved["batch_review"]["changes"])
+            log = (store.novels / novel["id"] / "review_fix_log.md").read_text(encoding="utf-8")
+            self.assertIn("修改日志", log)
+            self.assertIn("已修补通过", log)
 
     def test_short_story_format_create(self):
         with tempfile.TemporaryDirectory() as tmp:
