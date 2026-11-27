@@ -760,6 +760,47 @@ class VideoCrewAgent(Agent):
         return self.use("video_queue_step", novel_id=novel_id, max_steps=max_steps)
 
 
+class VideoCameraAgent(Agent):
+    """运镜：场景内每镜推拉摇移 → Ken Burns / I2V 参数（实际由 crew.plan_camera_moves 执行）。"""
+
+    name = "video_camera"
+    skill_file = "video_camera.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status")
+
+
+class VideoAestheticAgent(Agent):
+    """审美：调色构图风格一致 → locks.style / 分镜 aesthetic（crew.plan_aesthetic）。"""
+
+    name = "video_aesthetic"
+    skill_file = "video_aesthetic.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status")
+
+
+class VideoCreativeAgent(Agent):
+    """创意：卖点/钩子/片种包装（crew.plan_creative）。"""
+
+    name = "video_creative"
+    skill_file = "video_creative.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_open")
+
+
+class VideoReviewAgent(Agent):
+    """逐步审查：图审/声审/片审/合集审；不过回上一步（pipeline 回修环）。"""
+
+    name = "video_review"
+    skill_file = "video_review.md"
+    model_role = "review"
+    allowed_tools = (
+        "get_novel",
+        "video_status",
+        "video_queue_step",
+        "video_retry_clip",
+    )
+
+
 class AgentRoster:
     def __init__(self, llm_factory, tools: ToolKit) -> None:
         self.ideation = IdeationAgent(llm_factory, tools)
@@ -770,7 +811,11 @@ class AgentRoster:
         self.short_story = ShortStoryAgent(llm_factory, tools)
         self.memory = MemoryAgent(llm_factory, tools)
         self.video_director = VideoDirectorAgent(llm_factory, tools)
+        self.video_creative = VideoCreativeAgent(llm_factory, tools)
+        self.video_camera = VideoCameraAgent(llm_factory, tools)
+        self.video_aesthetic = VideoAestheticAgent(llm_factory, tools)
         self.video_crew = VideoCrewAgent(llm_factory, tools)
+        self.video_review = VideoReviewAgent(llm_factory, tools)
 
     def list_agents(self) -> list[dict]:
         return [
@@ -784,6 +829,10 @@ class AgentRoster:
                 self.short_story,
                 self.memory,
                 self.video_director,
+                self.video_creative,
+                self.video_camera,
+                self.video_aesthetic,
                 self.video_crew,
+                self.video_review,
             )
         ]

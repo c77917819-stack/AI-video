@@ -27,12 +27,83 @@ def svd_ready() -> bool:
     return resolve_svd_root() is not None
 
 
-def _run_svd_raw(image: Path, out_mp4: Path, *, seed: int = 0) -> dict:
+def resolve_wan_root() -> Path | None:
+    try:
+        from app.video.wan_worker import resolve_wan_root as _r
+
+        return _r()
+    except Exception:
+        return None
+
+
+def wan_ready() -> bool:
+    try:
+        from app.video.wan_worker import wan_ready as _w
+
+        return bool(_w())
+    except Exception:
+        return False
+
+
+def _run_wan_raw(
+    image: Path,
+    out_mp4: Path,
+    *,
+    seed: int = 0,
+    motion: float = 0.5,
+    prompt: str = "",
+) -> dict:
+    py = CONDA_PY if CONDA_PY.exists() else Path(sys.executable)
+    worker = REPO_ROOT / "app" / "video" / "wan_worker.py"
+    env = os.environ.copy()
+    env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    env.setdefault("HF_HUB_DISABLE_XET", "1")
+    cmd = [
+        str(py),
+        str(worker),
+        "--image",
+        str(image),
+        "--out",
+        str(out_mp4),
+        "--seed",
+        str(int(seed or 0)),
+        "--motion",
+        str(float(motion)),
+        "--prompt",
+        prompt or "cinematic natural motion",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env, cwd=str(REPO_ROOT))
+    line = (proc.stdout or "").strip().splitlines()
+    meta: dict = {}
+    if line:
+        try:
+            meta = json.loads(line[-1])
+        except Exception:
+            meta = {"raw": line[-1][:500]}
+    if proc.returncode != 0 or not meta.get("ok") or not out_mp4.exists():
+        meta = dict(meta or {})
+        meta["ok"] = False
+        meta["returncode"] = proc.returncode
+        err = (proc.stderr or "")[-800:]
+        if err:
+            meta["stderr"] = err
+        return meta
+    return meta
+
+
+def _run_svd_raw(
+    image: Path,
+    out_mp4: Path,
+    *,
+    seed: int = 0,
+    motion_bucket_id: int = 127,
+) -> dict:
     py = CONDA_PY if CONDA_PY.exists() else Path(sys.executable)
     worker = REPO_ROOT / "app" / "video" / "svd_worker.py"
     env = os.environ.copy()
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     env.setdefault("HF_HUB_DISABLE_XET", "1")
+    motion = max(40, min(180, int(motion_bucket_id or 127)))
     cmd = [
         str(py),
         str(worker),
@@ -44,6 +115,8 @@ def _run_svd_raw(image: Path, out_mp4: Path, *, seed: int = 0) -> dict:
         "25",
         "--fps",
         "7",
+        "--motion",
+        str(motion),
         "--seed",
         str(int(seed or 0)),
     ]
@@ -105,12 +178,16 @@ def render_still_motion_clip(
     seconds: float = 10.0,
     title: str = "",
     seed: str | int = "",
+    camera: dict | None = None,
 ) -> dict:
-    """Prefer SVD I2V; fall back to Ken Burns + TTS. Lip-sync reserved."""
+    """Prefer Wan I2V → SVD I2V → Ken Burns + TTS. Lip-sync reserved."""
+    from app.video.camera import kenburns_zoompan, normalize_camera
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = _find_ffmpeg()
     sec = max(0.5, float(seconds or 10))
+    cam = normalize_camera(camera)
     meta: dict = {
         "provider": "ffmpeg_kenburns",
         "ffmpeg": bool(ffmpeg),
@@ -118,15 +195,55 @@ def render_still_motion_clip(
         "title": title,
         "lip_sync": "reserved",
         "i2v": "not_ready",
+        "wan_ready": wan_ready(),
         "svd_ready": svd_ready(),
+        "camera": cam,
     }
 
-    # --- try real I2V ---
+    seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
+    intensity = float(cam.get("intensity") or 0.5)
+
+    # --- try Wan I2V first when weights complete ---
+    if ffmpeg and image and Path(image).exists() and wan_ready():
+        raw = path.with_name(path.stem + ".wan_raw.mp4")
+        try:
+            wan_meta = _run_wan_raw(
+                Path(image),
+                raw,
+                seed=seed_i,
+                motion=intensity,
+                prompt=str((camera or {}).get("note") or title or ""),
+            )
+            if wan_meta.get("ok") and raw.exists():
+                _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
+                try:
+                    raw.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                meta.update(
+                    {
+                        "provider": "wan2.1-i2v",
+                        "i2v": "wan2.1-i2v-14b-480p",
+                        "has_audio": bool(audio and Path(audio).exists()),
+                        "wan": {k: wan_meta[k] for k in ("model", "device", "frames") if k in wan_meta},
+                    }
+                )
+                path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                return meta
+            meta["wan_error"] = wan_meta
+        except Exception as exc:
+            meta["wan_error"] = str(exc)
+
+    # --- SVD I2V fallback ---
     if ffmpeg and image and Path(image).exists() and svd_ready():
         raw = path.with_name(path.stem + ".svd_raw.mp4")
         try:
-            seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
-            svd_meta = _run_svd_raw(Path(image), raw, seed=seed_i)
+            svd_meta = _run_svd_raw(
+                Path(image),
+                raw,
+                seed=seed_i,
+                motion_bucket_id=int(cam.get("motion_bucket_id") or 127),
+            )
             if svd_meta.get("ok") and raw.exists():
                 _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
                 try:
@@ -138,6 +255,7 @@ def render_still_motion_clip(
                         "provider": "svd-xt",
                         "i2v": "svd-xt",
                         "has_audio": bool(audio and Path(audio).exists()),
+                        "motion_bucket_id": cam.get("motion_bucket_id"),
                         "svd": {k: svd_meta[k] for k in ("frames", "fps", "model", "device") if k in svd_meta},
                     }
                 )
@@ -147,17 +265,22 @@ def render_still_motion_clip(
         except Exception as exc:
             meta["svd_error"] = str(exc)
 
-    # --- Ken Burns fallback ---
-    meta["i2v"] = "fallback_kenburns" if meta.get("svd_ready") else "not_ready"
+    # --- Ken Burns fallback (运镜参数驱动 zoompan) ---
+    meta["i2v"] = (
+        "fallback_kenburns"
+        if (meta.get("wan_ready") or meta.get("svd_ready"))
+        else "not_ready"
+    )
     if not ffmpeg or not image or not Path(image).exists():
         meta["fallback"] = "placeholder"
         return write_placeholder_clip(path, image=image, audio=audio, seconds=sec, title=title)
 
     frames = max(12, int(sec * 24))
+    zp = kenburns_zoompan(cam["move"], float(cam["intensity"]), frames=frames)
     vf = (
         "scale=1280:720:force_original_aspect_ratio=increase,"
         "crop=1280:720,"
-        f"zoompan=z='min(zoom+0.0008,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1280x720:fps=24,"
+        f"{zp},"
         "format=yuv420p"
     )
     cmd = [ffmpeg, "-y", "-loop", "1", "-i", str(image)]
@@ -193,7 +316,7 @@ def render_still_motion_clip(
 
 
 class LocalVideoProvider:
-    name = "svd_or_kenburns"
+    name = "wan_svd_or_kenburns"
 
     def render_clip(
         self,
@@ -204,9 +327,16 @@ class LocalVideoProvider:
         seconds: float,
         title: str = "",
         seed: str | int = "",
+        camera: dict | None = None,
     ) -> dict:
         return render_still_motion_clip(
-            path, image=image, audio=audio, seconds=seconds, title=title, seed=seed
+            path,
+            image=image,
+            audio=audio,
+            seconds=seconds,
+            title=title,
+            seed=seed,
+            camera=camera,
         )
 
     def assemble(self, path: Path, clips: list[Path]) -> dict:

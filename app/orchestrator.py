@@ -50,16 +50,47 @@ class Orchestrator:
 
         status = provider_status()
         return {
-            "pipeline": "director→script_review→crew→locks→queue(storyboard/image_review/tts/render/clip_review)→assemble→export",
-            "aspect": "16:9",
+            "pipeline": (
+                "open→confirm→creative→director(scenes)→crew/locks(voice)→aesthetic→camera"
+                "→queue(storyboard/image_review/tts/tts_review/render/clip_review)"
+                "→assemble→episode_review→export"
+            ),
+            "aspect": "configurable",
             "clip_sec_default": 10,
             "eligible": "short_story",
-            "agents": ["video_director", "video_crew"],
-            "skills": ["video_director.md", "video_crew.md"],
+            "agents": [
+                "video_director",
+                "video_creative",
+                "video_camera",
+                "video_aesthetic",
+                "video_crew",
+                "video_review",
+            ],
+            "skills": [
+                "video_director.md",
+                "video_creative.md",
+                "video_camera.md",
+                "video_aesthetic.md",
+                "video_crew.md",
+                "video_review.md",
+            ],
             "providers": status,
             "face_lock": "IP-Adapter / face_id hard gate",
+            "voice_lock": "one_character_one_edge_tts_voice",
             "lip_sync": "reserved",
-            "i2v": "not_wired",
+            "i2v": "wan→svd→kenburns",
+            "flow_steps": [
+                "open",
+                "confirm",
+                "creative",
+                "director_scenes",
+                "locks_voice",
+                "aesthetic",
+                "camera",
+                "queue_clip_loop",
+                "assemble_episode",
+                "export",
+            ],
         }
 
     # --- chat / ideation ---

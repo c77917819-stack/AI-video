@@ -7,10 +7,11 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app import runlog
 from app.engine import NovelEngine
@@ -30,6 +31,43 @@ app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="stati
 
 _jobs: dict[str, threading.Thread] = {}
 _jobs_lock = threading.Lock()
+
+_FIELD_LABELS_CN = {
+    "words_per_chapter": "每章字数",
+    "book_chapters": "全书目标章数",
+    "auto_count": "连写章数",
+    "outline_count": "续细纲数",
+    "target_chapters": "目标章数",
+    "count": "章数",
+    "from_chapter": "起始章",
+    "to_chapter": "结束章",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_cn(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """把 pydantic 校验失败翻成中文，避免把「章数」误填进「每章字数」时只看到 ge=800。"""
+    msgs: list[str] = []
+    for err in exc.errors():
+        loc = [str(x) for x in (err.get("loc") or ()) if x not in {"body", "query", "path"}]
+        field = loc[-1] if loc else ""
+        label = _FIELD_LABELS_CN.get(field, field or "参数")
+        ctx = err.get("ctx") or {}
+        inp = err.get("input")
+        if field == "words_per_chapter":
+            tip = "这是每章正文目标字数（建议 1500–2000），不是「全书目标章数 / 连写章数」。"
+            if isinstance(inp, (int, float)) and 1 <= int(inp) < 800:
+                tip += f" 当前填了 {int(inp)}，像是章数；请改到「全书目标」或把字数调到 ≥800。"
+            msgs.append(f"「{label}」须在 800～5000 之间。{tip}")
+            continue
+        if err.get("type") == "greater_than_equal":
+            msgs.append(f"「{label}」不能小于 {ctx.get('ge', '')}（当前：{inp}）")
+        elif err.get("type") == "less_than_equal":
+            msgs.append(f"「{label}」不能大于 {ctx.get('le', '')}（当前：{inp}）")
+        else:
+            msgs.append(f"「{label}」无效：{err.get('msg') or '校验失败'}（当前：{inp}）")
+    detail = "；".join(msgs) if msgs else "参数校验失败，请检查表单。"
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 def _job_alive(novel_id: str) -> bool:
@@ -96,8 +134,24 @@ class SettingsIn(BaseModel):
     outline_count: int | None = Field(default=None, ge=1, le=10)
     auto_count: int | None = Field(default=None, ge=1, le=10)
     book_chapters: int | None = Field(default=None, ge=1, le=5000)
-    words_per_chapter: int | None = Field(default=None, ge=800, le=5000)
+    words_per_chapter: int | None = Field(
+        default=None,
+        ge=800,
+        le=5000,
+        description="每章正文目标字数（不是章数）",
+    )
     auto_commit: bool | None = None
+
+    @field_validator("words_per_chapter", mode="before")
+    @classmethod
+    def _coerce_words_per_chapter(cls, v):
+        if v is None or v == "":
+            return None
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise ValueError("每章字数须为整数") from None
+        return n
 
 
 class NovelIn(BaseModel):
@@ -105,7 +159,7 @@ class NovelIn(BaseModel):
     topic: str
     genre: str = "玄幻"
     style: str = "网文，节奏明快，对话自然"
-    words_per_chapter: int = 1800  # ~1500–2000 recommended; panel-configurable
+    words_per_chapter: int = Field(default=1800, ge=800, le=5000)  # 每章字数，非章数
     user_guide: str = ""
     format: str = "serial"  # serial | short_story
 
@@ -228,7 +282,18 @@ def get_settings() -> dict:
 
 @app.put("/api/settings")
 def put_settings(body: SettingsIn) -> dict:
-    return store.save_settings(body.model_dump())
+    payload = body.model_dump()
+    # 防御：把明显像「章数」的值误写入字数字段时，直接中文拒绝（不落盘）
+    wpc = payload.get("words_per_chapter")
+    if wpc is not None and isinstance(wpc, int) and 1 <= wpc < 800:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"「每章字数」不能是 {wpc}（这像是章数）。"
+                "请填每章正文目标字数，范围 800～5000，默认 1800；章数请改「全书目标」或「连写章数」。"
+            ),
+        )
+    return store.save_settings(payload)
 
 
 @app.get("/api/models")

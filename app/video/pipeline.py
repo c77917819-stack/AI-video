@@ -30,6 +30,16 @@ from app.video.face_lock import (
 )
 from app.video.providers import get_providers
 
+CLIP_STEPS = (
+    "storyboard",
+    "image_review",
+    "tts",
+    "tts_review",
+    "render",
+    "clip_review",
+)
+REVIEW_FAIL_LIMIT = 2
+
 
 class VideoPipeline:
     def __init__(self, store: Store, llm_factory: Callable[[str], Any]) -> None:
@@ -206,24 +216,48 @@ class VideoPipeline:
         novel = self.store.load_novel(novel_id)
         proj = load_project(self._root(), novel_id)
         render = proj.get("render") or {}
-        runlog.log("📝 描述/表演/摄影：生成分镜包（含人设）", kind="video")
-        pack = crew_mod.write_crew_pack(
-            self._crew(), novel, proj.get("purify") or {}, render=render
+        purify = crew_mod.normalize_purify_scenes(proj.get("purify") or {})
+        proj["purify"] = purify
+        n_scenes = len(purify.get("scenes") or purify.get("beats") or [])
+        runlog.log("💡 创意 Agent：卖点/钩子/片种包装", kind="video")
+        creative = crew_mod.plan_creative(self._crew(), novel, purify, render=render)
+        purify["creative"] = creative
+        proj["purify"] = purify
+        if creative.get("hook"):
+            runlog.log(f"钩子：{str(creative.get('hook'))[:80]}", kind="video")
+        runlog.log(f"📝 描述/表演/摄影：按 {n_scenes} 个场景拆镜（含人设）", kind="video")
+        pack = crew_mod.write_crew_pack(self._crew(), novel, purify, render=render)
+        pack["creative"] = creative
+        runlog.log("🎥 运镜 Agent：为每镜写入 Ken Burns / SVD 参数", kind="video")
+        pack["shots"] = crew_mod.plan_camera_moves(self._crew(), purify, list(pack.get("shots") or []))
+        runlog.log("🖼 审美 Agent：调色构图风格一致", kind="video")
+        aesthetic = crew_mod.plan_aesthetic(
+            self._crew(), novel, purify, list(pack.get("shots") or []), render=render
         )
+        pack["aesthetic"] = aesthetic
+        purify["aesthetic"] = aesthetic
+        proj["purify"] = purify
         proj["crew_pack"] = pack
         runlog.log("🎨 定妆：从小说人设定妆 + IP-Adapter 锁脸", kind="video")
         locks = harden_locks(
             crew_mod.build_locks(self._crew(), novel, proj.get("purify") or {}, render=render)
         )
-        # every beat/shot cast member must have a face lock (防漏锁→变脸)
+        # every scene/shot cast member must have a face lock (防漏锁→变脸)
         cast_names: list[str] = []
-        for b in (proj.get("purify") or {}).get("beats") or []:
-            cast_names.extend(b.get("cast") or [])
+        for sc in (purify.get("scenes") or purify.get("beats") or []):
+            cast_names.extend(sc.get("cast") or [])
         for sh in pack.get("shots") or []:
             cast_names.extend(sh.get("cast") or [])
         locks = ensure_all_cast_locked(locks, cast_names)
         if locks.get("_auto_cast_added"):
             runlog.log(f"补全锁脸角色：{locks['_auto_cast_added']}", kind="video")
+        locks = harden_locks(locks)  # 含一人一声 tts_voice / voice_map
+        vm = locks.get("voice_map") or {}
+        if vm:
+            runlog.log(
+                "🎙 声线锁定：" + "；".join(f"{n}→{v.split('-')[-1]}" for n, v in list(vm.items())[:8]),
+                kind="video",
+            )
         proj["locks"] = locks
         style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
         aspect = render.get("aspect") or proj.get("aspect") or "16:9"
@@ -281,7 +315,16 @@ class VideoPipeline:
             if primary
             else None
         )
-        cover_base = (proj.get("purify") or {}).get("logline") or "movie poster cover"
+        creative = (proj.get("purify") or {}).get("creative") or pack.get("creative") or {}
+        aesthetic = (proj.get("purify") or {}).get("aesthetic") or pack.get("aesthetic") or {}
+        cover_base = (
+            creative.get("cover_line")
+            or creative.get("hook")
+            or (proj.get("purify") or {}).get("logline")
+            or "movie poster cover"
+        )
+        if aesthetic.get("style_suffix"):
+            cover_base = f"{cover_base}, {aesthetic['style_suffix']}"
         img.generate(
             cover_path,
             title=proj.get("title") or novel_id,
@@ -316,13 +359,16 @@ class VideoPipeline:
                 clips.append(
                     {
                         "id": cid,
-                        "beat_id": sh.get("beat_id"),
+                        "scene_id": sh.get("scene_id") or sh.get("beat_id"),
+                        "beat_id": sh.get("beat_id") or sh.get("scene_id"),
                         "shot": sh,
                         "status": "queued",
                         "locked": False,
                         "face_fail_count": 0,
+                        "review_fail_count": 0,
                         "assets": {},
                         "reviews": {},
+                        "rework_feedback": "",
                     }
                 )
             episodes.append(
@@ -332,23 +378,35 @@ class VideoPipeline:
                     "clips": clips,
                     "assemble": "",
                     "status": "queued",
+                    "episode_fail_count": 0,
+                    "reviews": {},
                 }
             )
         proj["episodes"] = episodes
-        # queue: per clip steps then assemble
+        # queue: per clip (含逐步审查) → 自动合集 → 合集审
+        clip_steps = (
+            "storyboard",
+            "image_review",
+            "tts",
+            "tts_review",
+            "render",
+            "clip_review",
+        )
         queue: list[dict] = []
         for ep in episodes:
             for cl in ep["clips"]:
-                for step in ("storyboard", "image_review", "tts", "render", "clip_review"):
+                for step in clip_steps:
                     queue.append({"ep": ep["index"], "clip": cl["id"], "step": step})
             queue.append({"ep": ep["index"], "clip": "*", "step": "assemble"})
+            queue.append({"ep": ep["index"], "clip": "*", "step": "episode_review"})
         proj["queue"] = queue
         proj["queue_cursor"] = 0
         proj["status"] = "queued"
         proj["phase"] = "queue"
         save_project(self._root(), proj)
         runlog.log(
-            f"队列已建：{ep_n} 集 · {sum(len(e['clips']) for e in episodes)} 片 · {len(queue)} 步（一片片执行）",
+            f"队列已建：{ep_n} 集 · {n_scenes} 场景 · {sum(len(e['clips']) for e in episodes)} 片 · "
+            f"{len(queue)} 步（审不过回修；每集自动合片）",
             kind="video",
         )
         self._sync_novel_pointer(novel_id, proj)
@@ -413,8 +471,24 @@ class VideoPipeline:
                     # face reject: skip remaining steps of this clip in the forward queue
                     if item.get("clip") and item.get("clip") != "*":
                         cl_now = self._find_clip(proj, int(item["ep"]), item["clip"])
-                        if cl_now and cl_now.get("status") in {"requeued_face", "face_paused", "image_rejected", "clip_rejected"}:
+                        if cl_now and cl_now.get("status") in {
+                            "requeued_face",
+                            "requeued_review",
+                            "face_paused",
+                            "review_paused",
+                            "image_rejected",
+                            "tts_rejected",
+                            "clip_rejected",
+                        }:
                             self._skip_remaining_clip_steps(proj, int(item["ep"]), item["clip"])
+                    if item.get("step") == "episode_review":
+                        ep_now = next(
+                            (e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == int(item["ep"])),
+                            None,
+                        )
+                        if ep_now and ep_now.get("status") in {"requeued_episode", "episode_paused"}:
+                            # cursor already advanced; rework steps appended at end
+                            pass
                 except Exception as exc:
                     proj["error"] = str(exc)
                     proj["status"] = "error"
@@ -490,6 +564,9 @@ class VideoPipeline:
         if step == "assemble":
             self._assemble_episode(proj, ep, vid)
             return
+        if step == "episode_review":
+            self._run_episode_review(proj, ep)
+            return
         cl = self._find_clip(proj, ep, clip_id)
         if not cl:
             raise RuntimeError(f"找不到片 {clip_id}")
@@ -500,13 +577,18 @@ class VideoPipeline:
         shot = cl.get("shot") or {}
         shot["target_sec"] = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
         locks = proj.get("locks") or {}
+        # 上一步审查反馈注入 prompt/旁白（回修用）
+        feedback = (cl.get("rework_feedback") or "").strip()
         if step == "storyboard":
             path = folder / "storyboard.png"
-            prompt = shot.get("prompt") or shot.get("camera") or clip_id
+            prompt = shot.get("prompt") or shot.get("framing") or clip_id
+            if feedback:
+                prompt = f"{prompt}。修订要求：{feedback}"
             # late-bind any cast still missing a lock (LLM may invent names)
             if shot.get("cast"):
                 proj["locks"] = ensure_all_cast_locked(locks, list(shot.get("cast") or []))
-                locks = proj["locks"]
+                locks = harden_locks(proj["locks"])
+                proj["locks"] = locks
                 refs_dir = video_dir(self._root(), novel_id) / "locks" / "refs"
                 for ch in locks.get("characters") or []:
                     if ch.get("ref_images"):
@@ -514,9 +596,9 @@ class VideoPipeline:
                     name = ch.get("name") or "char"
                     face_id = ch.get("face_id") or f"face_{name}"
                     safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
-                    path = refs_dir / f"{safe}_face.png"
+                    ref_path = refs_dir / f"{safe}_face.png"
                     img.generate(
-                        path,
+                        ref_path,
                         title=name,
                         subtitle=f"portrait face reference sheet of {name}, consistent face, front view",
                         seed=face_id,
@@ -524,7 +606,7 @@ class VideoPipeline:
                         ip_adapter=ch.get("ip_adapter"),
                         video_root=video_dir(self._root(), novel_id),
                     )
-                    ch["ref_images"] = [str(path.relative_to(video_dir(self._root(), novel_id)))]
+                    ch["ref_images"] = [str(ref_path.relative_to(video_dir(self._root(), novel_id)))]
                 locks = harden_locks(locks)
                 proj["locks"] = locks
             binding = resolve_cast_refs(shot, locks)
@@ -579,10 +661,10 @@ class VideoPipeline:
                 cl.get("assets", {}).get("storyboard", ""),
                 face_gate_result=gate,
             )
-            # face gate never soft-passes; quality soft-pass only for pure placeholder stills
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
+                review["rework_step"] = "storyboard"
             elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
                 (proj.get("providers") or {}).get("image") == "placeholder"
             ):
@@ -590,48 +672,84 @@ class VideoPipeline:
                 note = (review.get("notes") or "").strip()
                 review["notes"] = (note + " · " if note else "") + "占位图质量放行（锁脸已过硬闸）"
             else:
-                # real image: trust face gate; LLM notes kept but pass if face ok
                 review["pass"] = True if gate.get("pass") else bool(review.get("pass"))
                 review["face_ok"] = bool(gate.get("face_ok"))
             review["face_gate"] = gate
             cl.setdefault("reviews", {})["image"] = review
             if not review.get("pass"):
                 cl["status"] = "image_rejected"
-                self._handle_face_reject(proj, ep, cl, from_step="storyboard", review=review)
+                self._handle_review_reject(proj, ep, cl, review=review, default_step="storyboard")
                 return
             cl["face_fail_count"] = 0
+            cl["review_fail_count"] = 0
+            cl["rework_feedback"] = ""
             cl["status"] = "image_approved"
         elif step == "tts":
+            from app.video.voice_cast import voice_for_shot
+
             path = folder / "voice.wav"
             lines = "。".join((shot.get("dialogue_beats") if isinstance(shot.get("dialogue_beats"), list) else []) or [])
             if not lines:
-                for b in (proj.get("purify") or {}).get("beats") or []:
-                    if b.get("id") == shot.get("beat_id"):
+                for b in (proj.get("purify") or {}).get("scenes") or (proj.get("purify") or {}).get("beats") or []:
+                    if b.get("id") in {shot.get("beat_id"), shot.get("scene_id")}:
                         lines = "。".join(b.get("dialogue_beats") or []) or (b.get("action") or "")
                         break
+            if feedback:
+                lines = f"{lines}（{feedback}）" if lines else feedback
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
-            tts.synthesize(path, text=lines or clip_id, seconds=sec)
+            vinfo = voice_for_shot(shot, locks)
+            # persist speaker binding on shot so redraw/TTS 重录仍同声
+            if vinfo.get("speaker"):
+                shot["speaker"] = vinfo["speaker"]
+            shot["tts_voice"] = vinfo["voice"]
+            cl["shot"] = shot
+            tts.synthesize(path, text=lines or clip_id, seconds=sec, voice=vinfo["voice"])
             cl.setdefault("assets", {})["tts"] = str(path.relative_to(video_dir(self._root(), novel_id)))
+            cl.setdefault("assets", {})["tts_meta"] = {
+                "voice": vinfo["voice"],
+                "speaker": vinfo.get("speaker"),
+                "source": vinfo.get("source"),
+            }
             cl["status"] = "voiced"
+            runlog.log(
+                f"🎙 TTS 集{ep} 片{clip_id} · {vinfo.get('speaker') or '旁白'} → {vinfo['voice']}",
+                kind="video",
+            )
+        elif step == "tts_review":
+            review = crew_mod.tts_review(self._crew(), cl, shot)
+            if (proj.get("providers") or {}).get("tts") == "placeholder":
+                review["pass"] = True
+                review["notes"] = ((review.get("notes") or "") + " · 占位TTS放行").strip(" ·")
+            cl.setdefault("reviews", {})["tts"] = review
+            if not review.get("pass"):
+                cl["status"] = "tts_rejected"
+                self._handle_review_reject(proj, ep, cl, review=review, default_step="tts")
+                return
+            cl["review_fail_count"] = 0
+            cl["rework_feedback"] = ""
+            cl["status"] = "tts_approved"
         elif step == "render":
             sb = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("storyboard", "")
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             path = folder / "clip.mp4"
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
+            cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else None
             meta = vid.render_clip(
                 path,
                 image=sb if sb.exists() else None,
                 audio=au if au.exists() else None,
                 seconds=sec,
                 title=clip_id,
+                seed=(cl.get("face_binding") or {}).get("bound", [{}])[0].get("face_id") or "",
+                camera=cam,
             )
-            # propagate face lock into render meta; lip-sync reserved
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
             meta["lip_sync"] = "reserved"
             meta["face_ids"] = list(sb_meta.get("face_ids") or [])
             meta["ip_adapter_applied"] = bool(sb_meta.get("ip_adapter_applied"))
             meta["face_match"] = sb_meta.get("face_match", 1.0 if sb_meta.get("ip_adapter_applied") else 0.0)
             meta["target_sec"] = sec
+            meta["tts_voice"] = (cl.get("assets") or {}).get("tts_meta", {}).get("voice") or shot.get("tts_voice")
             cl.setdefault("assets", {})["clip"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["render_meta"] = meta
             cl["status"] = "rendered"
@@ -648,6 +766,7 @@ class VideoPipeline:
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
+                review["rework_step"] = "storyboard"
             elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
                 (proj.get("providers") or {}).get("video") == "placeholder"
             ):
@@ -661,9 +780,11 @@ class VideoPipeline:
             cl.setdefault("reviews", {})["clip"] = review
             if not review.get("pass"):
                 cl["status"] = "clip_rejected"
-                self._handle_face_reject(proj, ep, cl, from_step="storyboard", review=review)
+                self._handle_review_reject(proj, ep, cl, review=review, default_step="render")
                 return
             cl["face_fail_count"] = 0
+            cl["review_fail_count"] = 0
+            cl["rework_feedback"] = ""
             cl["status"] = "approved"
         else:
             raise RuntimeError(f"未知步骤 {step}")
@@ -680,6 +801,50 @@ class VideoPipeline:
             break
         proj["queue_cursor"] = cur
 
+    def _handle_review_reject(
+        self,
+        proj: dict,
+        ep: int,
+        cl: dict,
+        *,
+        review: dict,
+        default_step: str = "storyboard",
+    ) -> None:
+        """审查不通过 → 反馈写入 clip，并从指定上一步重跑下游。"""
+        clip_id = cl.get("id")
+        from_step = str(review.get("rework_step") or default_step)
+        if from_step not in CLIP_STEPS:
+            from_step = default_step if default_step in CLIP_STEPS else "storyboard"
+        feedback = (review.get("feedback") or review.get("notes") or "").strip()
+        cl["rework_feedback"] = feedback
+        is_face = not review.get("face_ok", True) or "变脸" in (review.get("notes") or "")
+        if is_face:
+            fails = int(cl.get("face_fail_count") or 0) + 1
+            cl["face_fail_count"] = fails
+            limit = FACE_FAIL_LIMIT
+            pause_status = "face_paused"
+        else:
+            fails = int(cl.get("review_fail_count") or 0) + 1
+            cl["review_fail_count"] = fails
+            limit = REVIEW_FAIL_LIMIT
+            pause_status = "review_paused"
+        notes = review.get("notes") or "审查未过"
+        runlog.log(
+            f"⛔ 审查未过 集{ep} 片{clip_id} · 第{fails}次 ←回修 {from_step}：{notes}",
+            kind="error",
+        )
+        if fails >= limit:
+            cl["status"] = pause_status
+            cl["paused_reason"] = notes
+            runlog.log(f"片 {clip_id} 连续失败 {fails} 次，已暂停", kind="error")
+            return
+        start = CLIP_STEPS.index(from_step)
+        extra = [{"ep": ep, "clip": clip_id, "step": s} for s in CLIP_STEPS[start:]]
+        proj.setdefault("queue", []).extend(extra)
+        cl["status"] = "requeued_face" if is_face else "requeued_review"
+        proj["status"] = "queued"
+        runlog.log(f"本片回修入队：集{ep} 片{clip_id} ← {from_step} · {feedback[:80]}", kind="video")
+
     def _handle_face_reject(
         self,
         proj: dict,
@@ -689,28 +854,9 @@ class VideoPipeline:
         from_step: str,
         review: dict,
     ) -> None:
-        """Face/consistency fail → requeue this clip (do not advance as approved)."""
-        clip_id = cl.get("id")
-        fails = int(cl.get("face_fail_count") or 0) + 1
-        cl["face_fail_count"] = fails
-        notes = review.get("notes") or review.get("face_gate", {}).get("notes") or "变脸/锁脸未过"
-        runlog.log(f"⛔ 变脸硬闸未过 集{ep} 片{clip_id} · 第{fails}次：{notes}", kind="error")
-        if fails >= FACE_FAIL_LIMIT:
-            cl["status"] = "face_paused"
-            cl["paused_reason"] = notes
-            runlog.log(
-                f"片 {clip_id} 连续变脸失败 {fails} 次，已标红暂停（可手动重跑/换参考图）",
-                kind="error",
-            )
-            return
-        # auto requeue remaining pipeline for this clip
-        order = ["storyboard", "image_review", "tts", "render", "clip_review"]
-        start = order.index(from_step) if from_step in order else 0
-        extra = [{"ep": ep, "clip": clip_id, "step": s} for s in order[start:]]
-        proj.setdefault("queue", []).extend(extra)
-        cl["status"] = "requeued_face"
-        proj["status"] = "queued"
-        runlog.log(f"本片重跑入队：集{ep} 片{clip_id} ← {from_step}（防变脸）", kind="video")
+        review = dict(review or {})
+        review.setdefault("rework_step", from_step)
+        self._handle_review_reject(proj, ep, cl, review=review, default_step=from_step)
 
     def _assemble_episode(self, proj: dict, ep: int, vid) -> None:
         episode = next((e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == ep), None)
@@ -718,19 +864,81 @@ class VideoPipeline:
             raise RuntimeError(f"没有第{ep}集")
         missing = [c["id"] for c in episode.get("clips") or [] if c.get("status") != "approved"]
         if missing:
-            raise RuntimeError(f"第{ep}集尚有未通过片审的片：{missing}，不能合集")
+            # 不硬崩：标状态并让 episode_review 决定回修；合集跳过缺片时仍尽量合成已通过片
+            runlog.log(f"⚠ 第{ep}集仍有未过片审：{missing}，合集仅拼已通过片", kind="video")
         paths = []
         root = video_dir(self._root(), proj["novel_id"])
         for c in episode.get("clips") or []:
+            if c.get("status") != "approved":
+                continue
             rel = (c.get("assets") or {}).get("clip")
             if rel:
                 paths.append(root / rel)
+        if not paths:
+            raise RuntimeError(f"第{ep}集没有可合集的已通过片")
         out = root / "episodes" / f"E{ep:02d}" / "episode.mp4"
         meta = vid.assemble(out, paths)
+        meta["missing_clips"] = missing
         episode["assemble"] = str(out.relative_to(root))
         episode["assemble_meta"] = meta
-        episode["status"] = "assembled"
-        runlog.log(f"合集完成：第{ep}集 · {len(paths)} 片", kind="video")
+        episode["status"] = "assembled" if not missing else "assembled_partial"
+        runlog.log(f"合集完成：第{ep}集 · {len(paths)} 片" + (f" · 缺 {missing}" if missing else ""), kind="video")
+
+    def _run_episode_review(self, proj: dict, ep: int) -> None:
+        episode = next((e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == ep), None)
+        if not episode:
+            raise RuntimeError(f"没有第{ep}集")
+        review = crew_mod.episode_review(
+            self._crew(),
+            episode,
+            assemble_meta=episode.get("assemble_meta") or {},
+        )
+        # 规则硬约束：有未通过片则不过
+        missing = [c["id"] for c in episode.get("clips") or [] if c.get("status") != "approved"]
+        if missing:
+            review["pass"] = False
+            review["rework_clips"] = list(dict.fromkeys((review.get("rework_clips") or []) + missing))
+            review["rework_step"] = review.get("rework_step") if review.get("rework_step") != "assemble" else "render"
+            review["feedback"] = review.get("feedback") or f"未通过片需回修：{missing}"
+            review["notes"] = (review.get("notes") or "") + f" · 缺片/未过审 {missing}"
+        episode.setdefault("reviews", {})["episode"] = review
+        if review.get("pass"):
+            episode["status"] = "approved"
+            runlog.log(f"✅ 合集审通过：第{ep}集", kind="video")
+            return
+        fails = int(episode.get("episode_fail_count") or 0) + 1
+        episode["episode_fail_count"] = fails
+        notes = review.get("notes") or "合集审未过"
+        runlog.log(f"⛔ 合集审未过 第{ep}集 · 第{fails}次：{notes}", kind="error")
+        if fails >= REVIEW_FAIL_LIMIT:
+            episode["status"] = "episode_paused"
+            episode["paused_reason"] = notes
+            return
+        rework_clips = [c for c in (review.get("rework_clips") or []) if c]
+        step = str(review.get("rework_step") or "render")
+        extra: list[dict] = []
+        if rework_clips:
+            from_step = step if step in CLIP_STEPS else "render"
+            start = CLIP_STEPS.index(from_step)
+            for cid in rework_clips:
+                cl = self._find_clip(proj, ep, cid)
+                if cl:
+                    cl["rework_feedback"] = review.get("feedback") or notes
+                    cl["status"] = "requeued_review"
+                for s in CLIP_STEPS[start:]:
+                    extra.append({"ep": ep, "clip": cid, "step": s})
+            extra.append({"ep": ep, "clip": "*", "step": "assemble"})
+            extra.append({"ep": ep, "clip": "*", "step": "episode_review"})
+        else:
+            # 仅重合成 + 再审
+            extra = [
+                {"ep": ep, "clip": "*", "step": "assemble"},
+                {"ep": ep, "clip": "*", "step": "episode_review"},
+            ]
+        proj.setdefault("queue", []).extend(extra)
+        episode["status"] = "requeued_episode"
+        proj["status"] = "queued"
+        runlog.log(f"合集回修入队：第{ep}集 · clips={rework_clips or ['assemble-only']}", kind="video")
 
     def retry_clip(
         self,
@@ -745,11 +953,12 @@ class VideoPipeline:
             cl = self._find_clip(proj, ep, clip_id)
             if not cl:
                 raise RuntimeError("找不到该片")
-            order = ["storyboard", "image_review", "tts", "render", "clip_review"]
-            if from_step not in order:
+            if from_step not in CLIP_STEPS:
                 raise RuntimeError("from_step 无效")
-            # append steps to queue
-            extra = [{"ep": ep, "clip": clip_id, "step": s} for s in order[order.index(from_step) :]]
+            extra = [{"ep": ep, "clip": clip_id, "step": s} for s in CLIP_STEPS[CLIP_STEPS.index(from_step) :]]
+            # 保证该集末尾仍有合集
+            extra.append({"ep": ep, "clip": "*", "step": "assemble"})
+            extra.append({"ep": ep, "clip": "*", "step": "episode_review"})
             proj.setdefault("queue", []).extend(extra)
             cl["status"] = "requeued"
             proj["status"] = "queued"

@@ -51,6 +51,8 @@ def ensure_character_face_lock(ch: dict) -> dict:
 
 
 def harden_locks(locks: dict) -> dict:
+    from app.video.voice_cast import assign_voices_to_locks
+
     style = dict(locks.get("style") or {})
     # keep confirmed aspect/style if already set (do not force 16:9)
     style.setdefault("aspect", "16:9")
@@ -62,6 +64,8 @@ def harden_locks(locks: dict) -> dict:
     locks["style"] = style
     locks["characters"] = chars
     locks.setdefault("locations", locks.get("locations") or [])
+    # 一人一声：edge-tts 声线写入 locks（全片一致）
+    locks = assign_voices_to_locks(locks)
     return locks
 
 

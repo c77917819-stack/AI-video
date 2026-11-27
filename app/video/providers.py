@@ -225,9 +225,19 @@ class ImageProvider:
 class TTSProvider:
     name = "placeholder"
 
-    def synthesize(self, path: Path, *, text: str = "", seconds: float | None = None) -> Path:
+    def synthesize(
+        self,
+        path: Path,
+        *,
+        text: str = "",
+        seconds: float | None = None,
+        voice: str | None = None,
+    ) -> Path:
         sec = seconds if seconds is not None else max(1.5, min(12.0, 0.08 * max(1, len(text))))
-        return write_silent_wav(path, seconds=sec)
+        out = write_silent_wav(path, seconds=sec)
+        # voice ignored for silent placeholder but kept for API parity
+        _ = voice
+        return out
 
 
 class VideoProvider:
@@ -241,8 +251,15 @@ class VideoProvider:
         audio: Path | None,
         seconds: float,
         title: str = "",
+        seed: str | int = "",
+        camera: dict | None = None,
     ) -> dict:
-        return write_placeholder_clip(path, image=image, audio=audio, seconds=seconds, title=title)
+        meta = write_placeholder_clip(path, image=image, audio=audio, seconds=seconds, title=title)
+        if camera:
+            meta["camera"] = camera
+        if seed != "":
+            meta["seed"] = seed
+        return meta
 
     def assemble(self, path: Path, clips: list[Path]) -> dict:
         return assemble_episode(path, clips)
@@ -412,14 +429,24 @@ def provider_status() -> dict:
         except Exception:
             st["comfyui"] = False
             st["comfyui_url"] = comfy
-        st["flux"] = False  # weights may download; ComfyUI/workflow not wired yet
+        # Flux weights on disk vs Comfy workflow
+        from pathlib import Path as _P
+
+        flux_roots = [
+            _P.home() / "Models" / "flux-schnell",
+            _P.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--FLUX.1-schnell",
+        ]
+        st["flux_weights"] = any((r / "model_index.json").exists() for r in flux_roots)
+        st["flux"] = bool(st.get("comfyui") and st["flux_weights"])  # workflow still soft
         try:
-            from app.video.local_video import svd_ready
+            from app.video.local_video import svd_ready, wan_ready
 
             st["svd"] = svd_ready()
-            st["i2v"] = bool(st["svd"])
+            st["wan"] = wan_ready()
+            st["i2v"] = bool(st["svd"] or st["wan"])
         except Exception:
             st["svd"] = False
+            st["wan"] = False
             st["i2v"] = False
         # expose download brief if present
         try:
@@ -453,11 +480,12 @@ def provider_status() -> dict:
         except Exception:
             pass
     if st["ffmpeg"]:
-        st["video"] = (
-            "svd-xt I2V (+Ken Burns fallback)"
-            if st.get("i2v")
-            else "ffmpeg_kenburns (still+audio; SVD weights downloading/missing)"
-        )
+        if st.get("wan"):
+            st["video"] = "wan2.1→svd→kenburns"
+        elif st.get("i2v"):
+            st["video"] = "svd-xt I2V (+Ken Burns fallback)"
+        else:
+            st["video"] = "ffmpeg_kenburns (still+audio; Wan/SVD downloading/missing)"
     st["env"] = {
         "AI_VIDEO_IMAGE": os.environ.get("AI_VIDEO_IMAGE", "auto"),
         "AI_VIDEO_TTS": os.environ.get("AI_VIDEO_TTS", "auto"),

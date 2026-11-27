@@ -95,6 +95,51 @@
     return lines.join("\n\n") || JSON.stringify(arch, null, 2);
   }
 
+  function formatApiDetail(detail) {
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      return detail
+        .map((e) => {
+          if (typeof e === "string") return e;
+          const loc = (e.loc || []).filter((x) => x !== "body" && x !== "query");
+          const field = loc[loc.length - 1] || "";
+          if (field === "words_per_chapter") {
+            return `「每章字数」须在 800～5000（这是正文目标字数，不是章数）。当前：${e.input}`;
+          }
+          return e.msg || JSON.stringify(e);
+        })
+        .join("；");
+    }
+    if (detail && typeof detail === "object") return JSON.stringify(detail);
+    return String(detail || "请求失败");
+  }
+
+  /** 读「每章字数」：禁止把章数误写入；默认 1800，最小 800。 */
+  function readWordsPerChapter() {
+    const el = $("words-per-chapter");
+    const bookEl = $("book-chapters");
+    const autoEl = $("auto-count");
+    const raw = Number(el?.value);
+    const bookCh = Number(bookEl?.value);
+    const autoCh = Number(autoEl?.value);
+    if (!Number.isFinite(raw)) {
+      throw new Error("「每章字数」请填写数字，默认 1800，最少 800（正文目标字数，不是章数）。");
+    }
+    if (raw < 800) {
+      let tip = `「每章字数」至少 800（建议 1500–2000）。当前填了 ${raw}`;
+      if (raw === bookCh || raw === autoCh || (raw >= 1 && raw <= 200)) {
+        tip += "，像是「章数」——请改到「全书目标章数 / 连写章数」，字数栏请填例如 1800。";
+      } else {
+        tip += "。";
+      }
+      throw new Error(tip);
+    }
+    if (raw > 5000) {
+      throw new Error(`「每章字数」不能超过 5000（当前 ${raw}）。`);
+    }
+    return Math.round(raw);
+  }
+
   async function api(path, options = {}) {
     let res;
     try {
@@ -107,11 +152,7 @@
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(
-        typeof data.detail === "string"
-          ? data.detail
-          : JSON.stringify(data.detail || res.statusText)
-      );
+      throw new Error(formatApiDetail(data.detail) || res.statusText || "请求失败");
     }
     return data;
   }
@@ -1674,17 +1715,22 @@
       outline_count: Number($("outline-count").value) || 3,
       auto_count: Number($("auto-count").value) || 3,
       book_chapters: Number($("book-chapters").value) || 20,
-      words_per_chapter: Number($("words-per-chapter")?.value) || 1800,
+      words_per_chapter: readWordsPerChapter(),
       auto_commit: !!$("auto-commit").checked,
     };
   }
 
   function fillWritePrefs(s) {
     if (!$("outline-count")) return;
-    $("outline-count").value = s.outline_count ?? 3;
+    $("outline-count").value = s.outline_count ?? 1;
     $("auto-count").value = s.auto_count ?? 3;
     $("book-chapters").value = s.book_chapters ?? 20;
-    if ($("words-per-chapter")) $("words-per-chapter").value = s.words_per_chapter ?? 1800;
+    // 字数与章数严格分开；落盘值若异常（像章数）则回退默认 1800
+    if ($("words-per-chapter")) {
+      let wpc = Number(s.words_per_chapter);
+      if (!Number.isFinite(wpc) || wpc < 800 || wpc > 5000) wpc = 1800;
+      $("words-per-chapter").value = wpc;
+    }
     $("auto-commit").checked = !!s.auto_commit;
   }
 
@@ -1896,20 +1942,26 @@
   };
 
   $("save-settings").onclick = async () => {
-    fillSettings(await api("/api/settings", { method: "PUT", body: JSON.stringify(readSettings()) }));
-    status("模型设置已保存", "ok");
+    try {
+      fillSettings(await api("/api/settings", { method: "PUT", body: JSON.stringify(readSettings()) }));
+      status("模型设置已保存", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    }
   };
 
   $("save-write-prefs").onclick = async () => {
     try {
-      const wpc = Number($("words-per-chapter")?.value) || 1800;
+      const wpc = readWordsPerChapter();
+      const bookCh = Number($("book-chapters").value) || 20;
+      const autoCh = Number($("auto-count").value) || 3;
       fillWritePrefs(
         await api("/api/settings", {
           method: "PUT",
           body: JSON.stringify({
-            outline_count: Number($("outline-count").value) || 3,
-            auto_count: Number($("auto-count").value) || 3,
-            book_chapters: Number($("book-chapters").value) || 20,
+            outline_count: Number($("outline-count").value) || 1,
+            auto_count: autoCh,
+            book_chapters: bookCh,
             words_per_chapter: wpc,
             auto_commit: !!$("auto-commit").checked,
           }),
@@ -1923,7 +1975,7 @@
         });
         renderContext();
       }
-      status("写作参数已保存（每章目标 " + wpc + " 字）", "ok");
+      status(`写作参数已保存（每章 ${wpc} 字 · 全书 ${bookCh} 章）`, "ok");
     } catch (err) {
       status(err.message, "err");
     }

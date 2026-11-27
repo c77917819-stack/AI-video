@@ -114,20 +114,32 @@
           <div class="panel-title">写作控制</div>
           <div class="write-prefs" id="write-prefs">
             <div class="pref-item">
-              <label for="outline-count">续细纲</label>
-              <input id="outline-count" type="number" value="1" min="1" max="10" title="连写/一键写书会强制每章现编1章细纲" />
+              <label for="outline-count">续细纲（章）</label>
+              <input id="outline-count" name="outline_count" type="number" value="1" min="1" max="10" autocomplete="off" title="连写/一键写书会强制每章现编1章细纲" />
             </div>
             <div class="pref-item">
               <label for="auto-count">连写章数</label>
-              <input id="auto-count" type="number" value="3" min="1" max="10" />
+              <input id="auto-count" name="auto_count" type="number" value="3" min="1" max="10" autocomplete="off" title="一次连写多少章（章数，不是字数）" />
             </div>
             <div class="pref-item">
-              <label for="book-chapters">全书目标</label>
-              <input id="book-chapters" type="number" value="20" min="1" max="5000" />
+              <label for="book-chapters">全书目标章数</label>
+              <input id="book-chapters" name="book_chapters" type="number" value="20" min="1" max="5000" autocomplete="off" title="一键写书的目标章数" />
             </div>
             <div class="pref-item">
-              <label for="words-per-chapter">每章字数</label>
-              <input id="words-per-chapter" type="number" value="1800" min="800" max="5000" step="100" title="连载默认约1500–2000；不足70%审校打回不得定稿" />
+              <label for="words-per-chapter">每章字数（正文）</label>
+              <input
+                id="words-per-chapter"
+                name="words_per_chapter"
+                type="number"
+                value="1800"
+                min="800"
+                max="5000"
+                step="100"
+                placeholder="1800"
+                autocomplete="off"
+                title="每章正文目标字数，默认 1800，最少 800。不要填章数。"
+              />
+              <span class="pref-hint muted">默认 1800 · 最少 800 · 勿填章数</span>
             </div>
             <label class="check-row pref-check">
               <input id="auto-commit" type="checkbox" />
