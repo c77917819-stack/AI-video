@@ -85,6 +85,9 @@ class NovelEngine:
     def rewrite_range(self, novel_id: str, **kwargs) -> dict:
         return self.orch.rewrite_range(novel_id, **kwargs)
 
+    def rewrite_all(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.rewrite_all(novel_id, **kwargs)
+
     def review_range(self, novel_id: str, **kwargs) -> dict:
         return self.orch.review_range(novel_id, **kwargs)
 

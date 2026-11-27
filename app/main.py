@@ -217,6 +217,13 @@ class RewriteRangeIn(BaseModel):
     auto_commit: bool = True
 
 
+class RewriteAllIn(BaseModel):
+    note: str = ""
+    resume: bool = False
+    soft_skip: bool = True
+    rounds: int = Field(default=2, ge=1, le=4)
+
+
 class ReviewRangeIn(BaseModel):
     start: int | None = Field(default=None, ge=1, le=5000)
     end: int | None = Field(default=None, ge=1, le=5000)
@@ -701,6 +708,7 @@ def get_run(novel_id: str) -> dict:
         "idle",
         "review_done",
         "rewrite_done",
+        "rewrite_all_done",
     }
     if run.get("status") == "running" and not alive:
         finished = (
@@ -749,12 +757,20 @@ def get_run(novel_id: str) -> dict:
         goal == 0 or done < goal or committed < max(goal, 1)
     )
     unfinished_review = task in {"rewrite_range", "review_range"} and step not in done_steps
+    unfinished_rewrite_all = (
+        task == "rewrite_all"
+        and step not in done_steps
+        and goal > 0
+        and done < goal
+    )
     can_resume = (not alive) and run.get("status") in {"error", "idle"} and (
         interrupted
         or (task == "auto_run" and goal > 0 and done < goal)
         or (task == "write_book" and goal > 0 and committed < max(goal, committed + 1))
         or unfinished_short
         or unfinished_review
+        or unfinished_rewrite_all
+        or bool(run.get("can_resume") and unfinished_rewrite_all)
     )
     run["interrupted"] = interrupted and not alive
     run["can_resume"] = bool(can_resume)
@@ -901,6 +917,16 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
                         novel_id, start=start, end=end, auto_fix=bool(auto_fix)
                     )
                 )
+            if should_relaunch and task == "rewrite_all":
+                soft_skip = bool(run.get("soft_skip", True))
+                return _relaunch(
+                    lambda: engine.rewrite_all(
+                        novel_id,
+                        note=note,
+                        resume=True,
+                        soft_skip=soft_skip,
+                    )
+                )
             if should_relaunch and not task:
                 # Unknown interrupted job → continue as write_book one chapter ahead
                 committed = sum(
@@ -955,6 +981,28 @@ def rewrite_range(novel_id: str, body: RewriteRangeIn) -> dict:
             end=body.end,
             note=body.note,
             auto_commit=body.auto_commit,
+        )
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/rewrite-all")
+def rewrite_all(novel_id: str, body: RewriteAllIn = None) -> dict:  # type: ignore[assignment]
+    if body is None:
+        body = RewriteAllIn()
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        engine.rewrite_all(
+            novel_id,
+            note=body.note,
+            resume=body.resume,
+            soft_skip=body.soft_skip,
+            rounds=body.rounds,
         )
 
     _start_background(novel_id, worker)

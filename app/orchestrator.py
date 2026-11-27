@@ -276,8 +276,17 @@ class Orchestrator:
                 bits.append("审校未通过，请补写/重写并保持目标字数。")
         return "\n".join(bits) if bits else "按审校意见补写/重写，保持目标字数。"
 
-    def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 3) -> dict:
-        """带建议重写：有 note 必须先喂 Writer 再生成；再审→按 issues 补写。无 note 最多改写 1 轮。"""
+    def iterate_chapter(
+        self,
+        novel_id: str,
+        number: int,
+        note: str = "",
+        rounds: int = 3,
+        *,
+        parent_task: str | None = None,
+    ) -> dict:
+        """带建议重写：有 note 必须先喂 Writer 再生成；再审→按 issues 补写。无 note 最多改写 1 轮。
+        parent_task：嵌套在全书重写等任务中时，不把 run.task 改成 iterate，也不置 idle。"""
         from app import runlog
         from app.quality import chapter_length_report
 
@@ -292,11 +301,13 @@ class Orchestrator:
             rounds = max(2, min(int(rounds or 4), 5))
         else:
             rounds = 1
+        keep_task = (parent_task or "iterate").strip() or "iterate"
+        nested = bool(parent_task)
         self._set_run(
             novel_id,
             status="running",
-            task="iterate",
-            step="iterate",
+            task=keep_task,
+            step="iterate" if not nested else f"{keep_task}_ch_{number}",
             current_chapter=number,
             error="",
             message=(
@@ -426,21 +437,38 @@ class Orchestrator:
         passed = bool(last_review.get("pass")) and bool(last_length.get("ok"))
 
         if passed:
-            self._set_run(
-                novel_id,
-                status="idle",
-                task="iterate",
-                step="iterate_done",
-                current_chapter=number,
-                error="",
-                message=f"第{number}章迭代完成 · 审查通过",
-                event=f"第{number}章迭代通过",
-                live={
-                    "phase": "iterate_done",
-                    "detail": f"第{number}章审查通过",
-                    "number": number,
-                },
-            )
+            if nested:
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task=keep_task,
+                    step=f"{keep_task}_ch_{number}_done",
+                    current_chapter=number,
+                    error="",
+                    message=f"第{number}章重写完成 · 审查通过",
+                    event=f"第{number}章重写通过",
+                    live={
+                        "phase": "iterate_done",
+                        "detail": f"第{number}章审查通过",
+                        "number": number,
+                    },
+                )
+            else:
+                self._set_run(
+                    novel_id,
+                    status="idle",
+                    task="iterate",
+                    step="iterate_done",
+                    current_chapter=number,
+                    error="",
+                    message=f"第{number}章迭代完成 · 审查通过",
+                    event=f"第{number}章迭代通过",
+                    live={
+                        "phase": "iterate_done",
+                        "detail": f"第{number}章审查通过",
+                        "number": number,
+                    },
+                )
         else:
             issues = [
                 f"{i.get('type')}:{i.get('detail')}"
@@ -453,22 +481,40 @@ class Orchestrator:
                 f"可再点「重写」并附建议继续，或「只改写一轮」。"
             )
             runlog.log(f"⚠ {msg}", kind="review", chapter=number)
-            self._set_run(
-                novel_id,
-                status="idle",
-                task="iterate",
-                step="iterate_failed",
-                current_chapter=number,
-                error="",
-                soft_error=msg,
-                message=msg,
-                event=msg,
-                live={
-                    "phase": "iterate",
-                    "detail": msg,
-                    "number": number,
-                },
-            )
+            if nested:
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task=keep_task,
+                    step=f"{keep_task}_ch_{number}_soft",
+                    current_chapter=number,
+                    error="",
+                    soft_error=msg,
+                    message=msg,
+                    event=msg,
+                    live={
+                        "phase": "iterate",
+                        "detail": msg,
+                        "number": number,
+                    },
+                )
+            else:
+                self._set_run(
+                    novel_id,
+                    status="idle",
+                    task="iterate",
+                    step="iterate_failed",
+                    current_chapter=number,
+                    error="",
+                    soft_error=msg,
+                    message=msg,
+                    event=msg,
+                    live={
+                        "phase": "iterate",
+                        "detail": msg,
+                        "number": number,
+                    },
+                )
         return self.tools.call("get_novel", novel_id=novel_id)
     @staticmethod
     def _run_message(fields: dict, prev: dict) -> str:
@@ -2404,3 +2450,214 @@ class Orchestrator:
                 event=f"失败：{exc}",
             )
             raise
+
+    def rewrite_all(
+        self,
+        novel_id: str,
+        *,
+        note: str = "",
+        resume: bool = False,
+        soft_skip: bool = True,
+        rounds: int = 2,
+    ) -> dict:
+        """全书重写：对每章有正文的章节，把可选 note 喂给 Writer；失败软跳过，可续跑。"""
+        from app.jobctl import CONTROL, SkipChapter, StopJob
+        from app import runlog
+
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        run0 = dict(novel.get("run") or {})
+        author = (note or "").strip() or str(run0.get("note") or "").strip()
+
+        if resume and (run0.get("task") or "") == "rewrite_all" and run0.get("rewrite_queue"):
+            queue = [int(n) for n in (run0.get("rewrite_queue") or []) if int(n or 0) > 0]
+            cursor = max(0, int(run0.get("rewrite_cursor") or 0))
+            skipped = list(run0.get("rewrite_skipped") or [])
+            author = author or str(run0.get("note") or "").strip()
+        else:
+            targets = [
+                int(ch.get("number") or 0)
+                for ch in (novel.get("chapters") or [])
+                if int(ch.get("number") or 0) > 0
+                and (ch.get("text") or ch.get("draft") or "").strip()
+            ]
+            targets = sorted(set(targets))
+            if not targets:
+                raise RuntimeError("还没有可重写的正文。请先生成章节正文。")
+            queue = targets
+            cursor = 0
+            skipped = []
+            try:
+                self.store.snapshot_novel(novel_id, label="before-rewrite-all")
+                runlog.log("全书重写前快照 before-rewrite-all", kind="system")
+            except Exception as exc:
+                runlog.log(f"快照失败（继续）：{exc}", kind="error")
+
+        total = len(queue)
+        CONTROL.reset(novel_id)
+        self._set_run(
+            novel_id,
+            status="running",
+            task="rewrite_all",
+            goal_chapters=total,
+            done=min(cursor, total),
+            note=author,
+            step="rewrite_all_start",
+            error="",
+            interrupted=False,
+            can_resume=False,
+            message=f"全书重写 · {cursor}/{total}"
+            + (f" · 建议：{author[:40]}" if author else " · 无建议（每章最多改写1轮）"),
+            event=f"全书重写启动 · 共{total}章" + (" · 续跑" if resume and cursor else ""),
+            **({} if resume and cursor else {"events": [], "outputs": []}),
+            live={
+                "phase": "rewrite_all",
+                "detail": f"队列 {cursor}/{total}",
+            },
+            rewrite_queue=queue,
+            rewrite_cursor=cursor,
+            rewrite_skipped=skipped,
+            soft_skip=bool(soft_skip),
+        )
+        runlog.log(
+            f"全书重写队列 {total} 章 · 从第{cursor + 1}项起"
+            + (f" · 建议：{author[:80]}" if author else " · 无额外建议"),
+            kind="system",
+        )
+
+        try:
+            while cursor < total:
+                CONTROL.checkpoint(novel_id)
+                num = int(queue[cursor])
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="rewrite_all",
+                    current_chapter=num,
+                    done=cursor,
+                    goal_chapters=total,
+                    step=f"rewrite_all_{num}",
+                    rewrite_cursor=cursor,
+                    rewrite_queue=queue,
+                    rewrite_skipped=skipped,
+                    note=author,
+                    message=f"全书重写 · 第{num}章（{cursor + 1}/{total}）",
+                    event=f"重写第{num}章（{cursor + 1}/{total}）",
+                    live={
+                        "phase": "rewrite_all",
+                        "detail": f"Writer 重写第{num}章 · {cursor + 1}/{total}",
+                        "number": num,
+                    },
+                )
+                # 已定稿则先解锁，便于改写落盘
+                try:
+                    packed = self.tools.call("get_chapter", novel_id=novel_id, number=num)
+                    ch = packed.get("chapter") or {}
+                    if ch.get("status") == "committed":
+                        self.unlock_chapter(novel_id, num)
+                except Exception:
+                    pass
+
+                try:
+                    # 有建议：iterate 会强制先喂 Writer；无建议：最多 1 轮
+                    self.iterate_chapter(
+                        novel_id,
+                        num,
+                        note=author,
+                        rounds=max(1, min(int(rounds or 2), 4)) if author else 1,
+                        parent_task="rewrite_all",
+                    )
+                    runlog.log(f"✓ 第{num}章重写完成（{cursor + 1}/{total}）", kind="system", chapter=num)
+                except SkipChapter:
+                    skipped.append(num)
+                    runlog.log(f"↷ 软跳过第{num}章（用户/队列）", kind="system", chapter=num)
+                except StopJob:
+                    self._set_run(
+                        novel_id,
+                        status="idle",
+                        task="rewrite_all",
+                        step="rewrite_all_paused",
+                        done=cursor,
+                        goal_chapters=total,
+                        rewrite_cursor=cursor,
+                        rewrite_queue=queue,
+                        rewrite_skipped=skipped,
+                        interrupted=True,
+                        can_resume=True,
+                        message=f"全书重写已停止 · 进度 {cursor}/{total}，可续写",
+                        event="全书重写已停止（可续）",
+                        live={"phase": "rewrite_all", "detail": f"已停在 {cursor}/{total}"},
+                    )
+                    return self.tools.call("get_novel", novel_id=novel_id)
+                except Exception as exc:
+                    if soft_skip:
+                        skipped.append(num)
+                        runlog.log(f"↷ 第{num}章重写失败已软跳过：{exc}", kind="error", chapter=num)
+                    else:
+                        self._set_run(
+                            novel_id,
+                            status="error",
+                            task="rewrite_all",
+                            step="rewrite_all_error",
+                            done=cursor,
+                            goal_chapters=total,
+                            rewrite_cursor=cursor,
+                            rewrite_queue=queue,
+                            rewrite_skipped=skipped,
+                            interrupted=True,
+                            can_resume=True,
+                            error=str(exc),
+                            message=f"全书重写失败于第{num}章：{exc}",
+                            event=f"失败：第{num}章 {exc}",
+                        )
+                        raise
+
+                cursor += 1
+                self._set_run(
+                    novel_id,
+                    done=cursor,
+                    goal_chapters=total,
+                    rewrite_cursor=cursor,
+                    rewrite_queue=queue,
+                    rewrite_skipped=skipped,
+                    status="running",
+                    task="rewrite_all",
+                )
+
+            skip_n = len(skipped)
+            msg = f"全书重写完成 · {total - skip_n}/{total} 章成功"
+            if skip_n:
+                msg += f" · 软跳过 {skip_n} 章：{skipped[:12]}"
+            runlog.log(f"■ {msg}", kind="system")
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="rewrite_all",
+                step="rewrite_all_done",
+                done=total,
+                goal_chapters=total,
+                rewrite_cursor=total,
+                rewrite_queue=queue,
+                rewrite_skipped=skipped,
+                interrupted=False,
+                can_resume=False,
+                error="",
+                message=msg,
+                event=msg,
+                live={"phase": "rewrite_all_done", "detail": msg},
+            )
+        except StopJob as exc:
+            self._set_run(
+                novel_id,
+                status="idle",
+                task="rewrite_all",
+                step="rewrite_all_paused",
+                rewrite_cursor=cursor,
+                rewrite_queue=queue,
+                rewrite_skipped=skipped,
+                interrupted=True,
+                can_resume=True,
+                message=f"全书重写已停止 · {cursor}/{total}，可续写",
+                event=str(exc),
+            )
+            return self.tools.call("get_novel", novel_id=novel_id)
+

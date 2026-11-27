@@ -20,6 +20,8 @@
     "shortstory",
     "review-range",
     "review-book",
+    "rewrite-all",
+    "rewrite-all-resume",
     "video-director",
     "video-confirm",
     "video-queue",
@@ -609,6 +611,7 @@
     if (task === "review_range") return "全书审校修补";
     if (task === "short_story") return "短篇写作";
     if (task === "rewrite_range") return "批量重写";
+    if (task === "rewrite_all") return "全书重写";
     if (task === "video_pipeline") return "视频流水线";
     if (run?.goal_chapters) return "连写任务";
     if (run?.status === "running") return "写作任务";
@@ -1167,6 +1170,7 @@
             ["按目标刷新分章", "short-expand"],
             ["刷新设定", "short-plan"],
             ["一键写短篇", "shortstory"],
+            ["全书重写", "rewrite-all"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
@@ -1178,6 +1182,7 @@
             ["下一弧", "arc"],
             ["续细纲", "outlines"],
             ["一键写完全书", "writebook"],
+            ["全书重写", "rewrite-all"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
@@ -1230,6 +1235,7 @@
             ["解锁", "unlock"],
             ["续细纲", "outlines"],
             ["一键写短篇", "shortstory"],
+            ["全书重写", "rewrite-all"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
             ["导出MD", "export"],
@@ -1243,6 +1249,7 @@
             ["连写多章", "autorun"],
             ["续细纲", "outlines"],
             ["一键写完全书", "writebook"],
+            ["全书重写", "rewrite-all"],
             ["全书审校", "review-book"],
             ["定稿", "commit"],
             ["解锁", "unlock"],
@@ -1272,17 +1279,23 @@
         (hardInterrupt ||
           (task === "auto_run" && goal > 0 && done < goal) ||
           (task === "write_book" && goal > 0 && committed < Math.max(goal, committed + 1)) ||
-          (task === "short_story" && goal > 0 && done < goal))) ||
-      (!!run.can_resume && (hardInterrupt || (task === "short_story" && goal > 0 && done < goal)));
+          (task === "short_story" && goal > 0 && done < goal) ||
+          (task === "rewrite_all" && goal > 0 && done < goal))) ||
+      (!!run.can_resume &&
+        (hardInterrupt ||
+          (task === "short_story" && goal > 0 && done < goal) ||
+          (task === "rewrite_all" && goal > 0 && done < goal)));
     if (canResume && (tab === "text" || tab === "status" || tab === "plan")) {
       const label =
         task === "write_book"
           ? `继续写下一章（${committed}/${Math.max(goal, committed + 1)}）`
           : task === "auto_run"
             ? `从断点继续连写（${done}/${goal || "?"}）`
-            : hardInterrupt
-              ? "续写中断的任务"
-              : "继续任务";
+            : task === "rewrite_all"
+              ? `续跑全书重写（${done}/${goal || "?"}）`
+              : hardInterrupt
+                ? "续写中断的任务"
+                : "继续任务";
       const act =
         task === "write_book"
           ? "writebook-resume"
@@ -1290,7 +1303,9 @@
             ? "resume"
             : task === "short_story"
               ? "shortstory"
-              : "resume-job";
+              : task === "rewrite_all"
+                ? "rewrite-all-resume"
+                : "resume-job";
       (buttons[tab] || buttons.text).splice(tab === "text" ? 7 : 0, 0, [label, act]);
     }
     if (goal > 0 && committed >= goal && task === "write_book" && (tab === "status" || tab === "text")) {
@@ -1301,8 +1316,29 @@
       arch: new Set(["architecture", "short-plan", "short-expand"]),
       plan: new Set(["outlines", "short-plan", "short-expand", "volume", "arc"]),
       idea: new Set(["idea", "short-plan", "architecture"]),
-      text: new Set(["draft", "iterate", "commit", "auto", "autorun", "resume", "writebook", "writebook-resume"]),
-      status: new Set(["idea", "architecture", "short-plan", "short-expand", "outlines", "writebook", "shortstory"]),
+      text: new Set([
+        "draft",
+        "iterate",
+        "commit",
+        "auto",
+        "autorun",
+        "resume",
+        "writebook",
+        "writebook-resume",
+        "rewrite-all",
+        "rewrite-all-resume",
+      ]),
+      status: new Set([
+        "idea",
+        "architecture",
+        "short-plan",
+        "short-expand",
+        "outlines",
+        "writebook",
+        "shortstory",
+        "rewrite-all",
+        "rewrite-all-resume",
+      ]),
       memory: new Set(["commit", "architecture", "short-plan"]),
     };
     const fallbackPrimary = new Set([
@@ -1829,11 +1865,12 @@
         <textarea id="edit-text">${esc(ch.text || ch.draft || "")}</textarea>
         <div class="rewrite-inline" id="chapter-rewrite-box">
           <div class="section-h">带建议重写</div>
-          <p class="muted">填写建议后点「重写」：审查→按意见补写→再审（同步到右侧「改写/重写建议」）。</p>
+          <p class="muted">填写建议后点「重写」：审查→按意见补写→再审。全书逐章可用「全书重写」（可选同一建议）。</p>
           <textarea id="rewrite-note" rows="3" placeholder="例如：开场再紧一点；对话再冲一点；把反转藏到段末">${esc(sideNote)}</textarea>
           <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
             <button type="button" class="primary" id="btn-rewrite-suggest">重写</button>
             <button type="button" class="ghost" id="btn-revise-suggest">只改写一轮</button>
+            <button type="button" class="ghost" id="btn-rewrite-all">全书重写</button>
             <button type="button" class="ghost" id="save-text">保存手改</button>
           </div>
         </div>
@@ -1865,6 +1902,12 @@
         $("btn-revise-suggest").onclick = () => {
           syncNote();
           runAction("revise");
+        };
+      }
+      if ($("btn-rewrite-all")) {
+        $("btn-rewrite-all").onclick = () => {
+          syncNote();
+          runAction("rewrite-all");
         };
       }
       const ta = $("edit-text");
@@ -2118,6 +2161,32 @@
         `/api/novels/${current.id}/review-range`,
         { method: "POST", body: JSON.stringify({ auto_fix: true, fix_rounds: 2, recheck: true }) },
       ],
+      "rewrite-all": [
+        "全书重写",
+        `/api/novels/${current.id}/rewrite-all`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            note: (($("rewrite-note") && $("rewrite-note").value) || note || "").trim(),
+            resume: false,
+            soft_skip: true,
+            rounds: 2,
+          }),
+        },
+      ],
+      "rewrite-all-resume": [
+        "续跑全书重写",
+        `/api/novels/${current.id}/rewrite-all`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            note: (($("rewrite-note") && $("rewrite-note").value) || note || "").trim(),
+            resume: true,
+            soft_skip: true,
+            rounds: 2,
+          }),
+        },
+      ],
       "review-range": [
         "区间审校修补",
         `/api/novels/${current.id}/review-range`,
@@ -2138,6 +2207,14 @@
     if (act === "iterate") {
       const tip = (($("rewrite-note") && $("rewrite-note").value) || ($("note") && $("note").value) || "").trim();
       if (!tip) return status("「重写」需填写建议；无建议请用「只改写一轮」。", "err");
+    }
+    if (act === "rewrite-all") {
+      const tip = (($("rewrite-note") && $("rewrite-note").value) || ($("note") && $("note").value) || "").trim();
+      const nCh = (current.chapters || []).filter((c) => (c.text || c.draft || "").trim()).length;
+      const msg = tip
+        ? `将对约 ${nCh} 章有正文的章节逐章重写，并把建议喂给 Writer：\n「${tip.slice(0, 80)}${tip.length > 80 ? "…" : ""}」\n可随时跳过/停止后续跑。继续？`
+        : `将对约 ${nCh} 章有正文的章节逐章改写一轮（无额外建议）。可随时跳过/停止。继续？`;
+      if (!confirm(msg)) return;
     }
     try {
       progressLog = [];
@@ -2524,6 +2601,7 @@
     if (task === "write_book") return runAction("writebook-resume");
     if (task === "auto_run") return runAction("resume");
     if (task === "short_story") return runAction("shortstory");
+    if (task === "rewrite_all") return runAction("rewrite-all-resume");
     try {
       progressLog = [];
       connectStream(current.id, { reset: true });
@@ -2649,6 +2727,41 @@
       setBusy(false);
     }
   };
+
+  async function startRewriteAll(resume) {
+    if (!current) return status("先打开一本书", "err");
+    const tip = (($("rewrite-note") && $("rewrite-note").value) || ($("note") && $("note").value) || "").trim();
+    const nCh = (current.chapters || []).filter((c) => (c.text || c.draft || "").trim()).length;
+    if (!resume) {
+      const msg = tip
+        ? `将对约 ${nCh} 章有正文的章节逐章重写，并把建议喂给 Writer：\n「${tip.slice(0, 80)}${tip.length > 80 ? "…" : ""}」\n可随时跳过/停止后续跑。继续？`
+        : `将对约 ${nCh} 章有正文的章节逐章改写一轮（无额外建议）。可随时跳过/停止。继续？`;
+      if (!confirm(msg)) return;
+    }
+    try {
+      progressLog = [];
+      connectStream(current.id, { reset: true });
+      setBusy(true);
+      const started = await api(`/api/novels/${current.id}/rewrite-all`, {
+        method: "POST",
+        body: JSON.stringify({ note: tip, resume: !!resume, soft_skip: true, rounds: 2 }),
+      });
+      current = { ...current, run: started.run || started };
+      renderProgress(current.run, null, started);
+      status(resume ? "全书重写续跑已开始" : "全书重写已开始", "ok");
+      await waitForJob(current.id);
+      current = await api("/api/novels/" + current.id);
+      showDesk();
+      status("全书重写结束", "ok");
+    } catch (err) {
+      status(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if ($("rewrite-all")) $("rewrite-all").onclick = () => startRewriteAll(false);
+  if ($("rewrite-all-resume")) $("rewrite-all-resume").onclick = () => startRewriteAll(true);
 
   $("rewrite-range").onclick = async () => {
     if (!current) return status("先打开一本书", "err");
