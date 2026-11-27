@@ -12,8 +12,13 @@ class ToolKit:
 
     def __init__(self, store: Store) -> None:
         self.store = store
+        self._video = None  # bound later to VideoPipeline
         self._specs: dict[str, dict[str, Any]] = {}
         self._register_all()
+
+    def bind_video(self, pipeline) -> None:
+        """Attach VideoPipeline so video_* tools work."""
+        self._video = pipeline
 
     def catalog(self) -> list[dict[str, str]]:
         return [
@@ -77,6 +82,14 @@ class ToolKit:
         self._add("unlock_chapter", "解锁已定稿章节", "write", self.unlock_chapter)
         self._add("apply_commit", "定稿并回写人物/背景/伏笔/记忆", "write", self.apply_commit)
         self._add("patch_novel_fields", "手改书的字段", "write", self.patch_novel_fields)
+
+        self._add("video_status", "读短篇视频项目进度", "read", self.video_status)
+        self._add("video_open", "打开/创建短篇视频项目", "write", self.video_open)
+        self._add("video_run_director", "导演提纯+时长建议", "write", self.video_run_director)
+        self._add("video_confirm", "人确认提纯并建剧组队列", "write", self.video_confirm)
+        self._add("video_queue_step", "推进视频队列若干步", "write", self.video_queue_step)
+        self._add("video_retry_clip", "单片从某步重跑入队", "write", self.video_retry_clip)
+        self._add("video_export", "打包视频导出 zip", "write", self.video_export)
 
     def get_chapter(self, novel_id: str, number: int) -> dict:
         novel = self.store.load_novel(novel_id)
@@ -549,3 +562,50 @@ class ToolKit:
             current["chapter"] = item.get("chapter") or number
             by_id[hook_id] = current
         novel["memory"]["foreshadowing"] = list(by_id.values())
+
+    def _require_video(self):
+        if self._video is None:
+            raise RuntimeError("视频流水线未绑定。请重启面板。")
+        return self._video
+
+    def video_status(self, novel_id: str) -> dict:
+        return self._require_video().status(novel_id)
+
+    def video_open(self, novel_id: str) -> dict:
+        return self._require_video().create_or_open(novel_id)
+
+    def video_run_director(self, novel_id: str) -> dict:
+        return self._require_video().run_director(novel_id)
+
+    def video_confirm(
+        self,
+        novel_id: str,
+        *,
+        accepted: bool = True,
+        total_sec: int | None = None,
+        episode_count: int | None = None,
+        notes: str = "",
+    ) -> dict:
+        return self._require_video().confirm_script(
+            novel_id,
+            accepted=accepted,
+            total_sec=total_sec,
+            episode_count=episode_count,
+            notes=notes,
+        )
+
+    def video_queue_step(self, novel_id: str, *, max_steps: int = 1) -> dict:
+        return self._require_video().process_queue(novel_id, max_steps=max_steps)
+
+    def video_retry_clip(
+        self,
+        novel_id: str,
+        *,
+        ep: int,
+        clip_id: str,
+        from_step: str = "storyboard",
+    ) -> dict:
+        return self._require_video().retry_clip(novel_id, ep=ep, clip_id=clip_id, from_step=from_step)
+
+    def video_export(self, novel_id: str) -> dict:
+        return self._require_video().export(novel_id)

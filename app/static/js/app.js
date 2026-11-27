@@ -27,6 +27,10 @@
 
   const $ = (id) => document.getElementById(id);
   const status = (text, kind = "") => {
+    // Never toast huge truncated model dumps
+    if (typeof text === "string" && text.length > 220) {
+      text = text.slice(0, 200).replace(/\s+/g, " ") + "…";
+    }
     $("status").textContent = text;
     $("status").className = kind;
   };
@@ -34,6 +38,62 @@
     String(s ?? "").replace(/[&<>"']/g, (c) =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
     );
+
+  function ideaHasContent(idea) {
+    if (!idea || typeof idea !== "object") return false;
+    if (idea.core_conflict || idea.recommended_route || idea.audience) return true;
+    if (Array.isArray(idea.hooks) && idea.hooks.length) return true;
+    if (Array.isArray(idea.routes) && idea.routes.length) return true;
+    return Object.keys(idea).some((k) => {
+      const v = idea[k];
+      if (v == null || v === "") return false;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === "object") return Object.keys(v).length > 0;
+      return true;
+    });
+  }
+
+  function architectureHasContent(arch) {
+    if (!arch || typeof arch !== "object") return false;
+    if (arch.core_seed || arch.style_notes) return true;
+    if (arch.world && (arch.world.setting || (arch.world.rules || []).length)) return true;
+    if (Array.isArray(arch.characters) && arch.characters.length) return true;
+    return false;
+  }
+
+  function formatIdeaPreview(idea) {
+    const lines = [];
+    if (idea.hooks?.length) lines.push("钩子：\n" + idea.hooks.map((h) => "· " + h).join("\n"));
+    if (idea.recommended_route) lines.push("推荐路线：" + idea.recommended_route);
+    if (idea.routes?.length) {
+      lines.push(
+        "路线：\n" +
+          idea.routes
+            .map((r) => `· ${r.name || ""}：${r.summary || ""}（${r.tone || ""}）`)
+            .join("\n")
+      );
+    }
+    if (idea.risks?.length) lines.push("风险：\n" + idea.risks.map((r) => "· " + r).join("\n"));
+    return lines.join("\n\n") || JSON.stringify(idea, null, 2);
+  }
+
+  function formatArchPreview(arch, compass) {
+    const world = arch.world || {};
+    const lines = [];
+    if (arch.style_notes) lines.push("风格：" + arch.style_notes);
+    if (world.setting) lines.push("舞台：" + world.setting);
+    if (world.rules?.length) lines.push("规则：\n" + world.rules.map((r) => "· " + r).join("\n"));
+    if (arch.characters?.length) {
+      lines.push(
+        "人物：\n" +
+          arch.characters
+            .map((c) => `· ${c.name || ""}（${c.role || ""}）`)
+            .join("\n")
+      );
+    }
+    if (compass?.ending) lines.push("终局方向：" + compass.ending);
+    return lines.join("\n\n") || JSON.stringify(arch, null, 2);
+  }
 
   async function api(path, options = {}) {
     let res;
@@ -482,9 +542,18 @@
       (live.number != null ? `当前第${live.number}章` : "") ||
       (run.current_chapter != null ? `当前第${run.current_chapter}章` : "");
     const statsLine = stats
-      ? `书内 ${stats.committed} 定稿 / ${stats.drafted} 有正文 / 共 ${stats.chapters} 章`
+      ? `书内 ${stats.committed} 定稿 / ${stats.drafted} 有正文 / 共 ${stats.chapters} 章${
+          stats.words != null ? ` / 约${stats.words}字` : ""
+        }`
       : "";
-    $("task-progress-meta").textContent = [msg, goalHint, chapter, live.title ? `《${live.title}》` : ""]
+    $("task-progress-meta").textContent = [
+      msg,
+      goalHint,
+      goal > 0 ? `进度 ${done}/${goal} 章` : "",
+      chapter,
+      live.title ? `《${live.title}》` : "",
+      statsLine,
+    ]
       .filter(Boolean)
       .join(" · ");
 
@@ -985,10 +1054,26 @@
              <p class="muted">${vmeta?.has_project ? `项目状态：${esc(vmeta.status || "")}` : "尚未生成视频项目"} · 16:9</p>
              <div class="row"><button type="button" class="primary" id="status-open-video">${vmeta?.has_project ? "编辑视频" : "生成视频"}</button></div>`
           : `<div class="section-h">视频</div><p class="muted">MVP 仅短篇可生成视频</p>`;
+      const idea = current.idea || {};
+      const hasIdea = ideaHasContent(idea);
+      const arch = current.architecture || {};
+      const hasArch = architectureHasContent(arch);
+      const ideaBlock = hasIdea
+        ? `<div class="section-h">创意分析 <button type="button" class="ghost" id="goto-idea" style="margin-left:8px;padding:2px 8px;font-size:12px">打开创意页</button></div>
+           <p><strong>核心冲突</strong>：${esc(idea.core_conflict || "（见详情）")}</p>
+           <pre>${esc(formatIdeaPreview(idea))}</pre>`
+        : `<div class="section-h">创意分析</div><p class="muted">还没有。点工具栏「分析创意」，结果在本页与「创意」页签可见。</p>`;
+      const archBlock = hasArch
+        ? `<div class="section-h">框架 / 设定 <button type="button" class="ghost" id="goto-arch" style="margin-left:8px;padding:2px 8px;font-size:12px">打开设定页</button></div>
+           <p><strong>核心种子</strong>：${esc(arch.core_seed || "（见详情）")}</p>
+           <pre>${esc(formatArchPreview(arch, current.compass))}</pre>`
+        : `<div class="section-h">框架 / 设定</div><p class="muted">还没有。点工具栏「生成架构」，结果在本页与「设定」页签可见。</p>`;
       panel.innerHTML = `
         <div class="section-h">${esc(current.meta.title || "未命名")}</div>
         <p class="muted">${(current.meta.format || "") === "short_story" ? "短篇" : "连载"} · ${esc(current.meta.genre)} · ${esc(current.meta.topic)}</p>
         ${videoBlock}
+        ${ideaBlock}
+        ${archBlock}
         ${shortPlan}
         ${brBlock}
         ${fqBlock}
@@ -1024,13 +1109,30 @@
         <pre>${esc(hooks.map((h) => `${h.id} [${h.status}] ${h.content}`).join("\n") || "暂无")}</pre>`;
       const openV = $("status-open-video");
       if (openV) openV.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
+      if ($("goto-idea"))
+        $("goto-idea").onclick = () => {
+          tab = "idea";
+          syncTabs();
+          renderToolbar();
+          renderPanel();
+        };
+      if ($("goto-arch"))
+        $("goto-arch").onclick = () => {
+          tab = "arch";
+          syncTabs();
+          renderToolbar();
+          renderPanel();
+        };
       return;
     }
 
     if (tab === "idea") {
+      const idea = current.idea || {};
+      const hasIdea = ideaHasContent(idea);
       panel.innerHTML = `
         <div class="section-h">创意分析</div>
-        <pre>${current.idea?.core_conflict ? esc(JSON.stringify(current.idea, null, 2)) : "可点工具栏「分析创意」"}</pre>
+        <p class="muted">${hasIdea ? "已生成并落盘。也可在「书况」页看摘要。" : "还没有创意分析。"}</p>
+        <pre>${hasIdea ? esc(JSON.stringify(idea, null, 2)) : "点工具栏「分析创意」生成；一键写书也会自动分析。"}</pre>
         <label>作者指导</label>
         <textarea id="edit-guide">${esc(current.meta.user_guide || "")}</textarea>
         <div class="row"><button id="save-guide" class="ghost">保存指导</button></div>`;
@@ -1046,9 +1148,17 @@
 
     if (tab === "arch") {
       const arch = current.architecture || {};
+      const hasArch = architectureHasContent(arch);
+      const archChars = (arch.characters || [])
+        .map((c) => `${c.name || "？"}（${c.role || ""}）：${c.identity || ""} · 欲 ${c.desire || ""} · 缺 ${c.flaw || ""}`)
+        .join("\n");
       panel.innerHTML = `
-        <div class="section-h">核心种子</div><pre>${esc(arch.core_seed || "还没有架构")}</pre>
+        <div class="section-h">框架 / 设定</div>
+        <p class="muted">${hasArch ? "已生成并落盘。书况页有摘要；人物卡也在书况与记忆里。" : "还没有架构。"}</p>
+        <div class="section-h">核心种子</div><pre>${esc(arch.core_seed || (hasArch ? "（空）" : "点工具栏「生成架构」；一键写书也会自动生成"))}</pre>
+        <div class="section-h">风格备注</div><pre>${esc(arch.style_notes || "无")}</pre>
         <div class="section-h">世界</div><pre>${esc(JSON.stringify(arch.world || {}, null, 2))}</pre>
+        <div class="section-h">架构人物</div><pre>${esc(archChars || "无")}</pre>
         <div class="section-h">指南针</div><pre>${esc(JSON.stringify(current.compass || {}, null, 2))}</pre>`;
       return;
     }
@@ -1353,8 +1463,10 @@
         selectedChapter = drafted.number;
         if (act !== "commit") tab = "text";
       }
-      if (
-        act === "architecture" ||
+      // 创意/架构生成后切到对应页，避免内容已落盘却仍停在书况空白感
+      if (act === "idea") tab = "idea";
+      else if (act === "architecture") tab = "arch";
+      else if (
         act === "commit" ||
         act === "writebook" ||
         act === "writebook-resume" ||
@@ -1449,7 +1561,11 @@
       await refreshBooks();
       await refreshChat();
       await openNovel(novel.id);
-      status("书已创建，可生成架构", "ok");
+      tab = "status";
+      syncTabs();
+      renderToolbar();
+      renderPanel();
+      status("书已创建。书况页可看创意/框架摘要；先「分析创意」再「生成架构」，或直接「一键写完全书」。", "ok");
     } catch (err) {
       status(err.message, "err");
     }
@@ -1464,7 +1580,11 @@
       await refreshBooks();
       await refreshChat();
       await openNovel(novel.id);
-      status("短篇已创建，可点「一键写短篇」", "ok");
+      tab = "status";
+      syncTabs();
+      renderToolbar();
+      renderPanel();
+      status("短篇已创建。书况可见创意/框架；可「分析创意」或「一键写短篇」。", "ok");
     } catch (err) {
       status(err.message, "err");
     }

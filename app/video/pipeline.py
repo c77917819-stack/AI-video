@@ -201,7 +201,8 @@ class VideoPipeline:
         proj["locks"] = locks
         # character face ref cards (stable seed = face_id)
         img, _, _ = get_providers(proj.get("providers"))
-        refs_dir = video_dir(self._root(), novel_id) / "locks" / "refs"
+        vroot = video_dir(self._root(), novel_id)
+        refs_dir = vroot / "locks" / "refs"
         for ch in locks.get("characters") or []:
             name = ch.get("name") or "char"
             face_id = ch.get("face_id") or f"face_{name}"
@@ -210,21 +211,28 @@ class VideoPipeline:
             img.generate(
                 path,
                 title=name,
-                subtitle=f"FACE LOCK {face_id}",
+                subtitle=f"portrait face reference sheet of {name}, consistent face, front view, 16:9",
                 seed=face_id,
                 face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
                 ip_adapter=ch.get("ip_adapter"),
+                video_root=vroot,
             )
-            ch["ref_images"] = [str(path.relative_to(video_dir(self._root(), novel_id)))]
+            ch["ref_images"] = [str(path.relative_to(vroot))]
             ch["face_id"] = face_id
         for loc in locks.get("locations") or []:
             lid = loc.get("id") or "L1"
             path = refs_dir / f"{lid}.png"
-            img.generate(path, title=loc.get("name") or lid, subtitle="location ref", seed=lid)
-            loc["ref_images"] = [str(path.relative_to(video_dir(self._root(), novel_id)))]
+            img.generate(
+                path,
+                title=loc.get("name") or lid,
+                subtitle=f"location establishing shot, {loc.get('name') or lid}, 16:9 cinematic",
+                seed=lid,
+                video_root=vroot,
+            )
+            loc["ref_images"] = [str(path.relative_to(vroot))]
         proj["locks"] = harden_locks(locks)
         # AI cover (bind primary face)
-        cover_path = video_dir(self._root(), novel_id) / "cover.png"
+        cover_path = vroot / "cover.png"
         primary = (proj["locks"].get("characters") or [None])[0]
         cover_refs = (
             [{"face_id": primary.get("face_id"), "name": primary.get("name"), "ref_images": primary.get("ref_images")}]
@@ -234,10 +242,11 @@ class VideoPipeline:
         img.generate(
             cover_path,
             title=proj.get("title") or novel_id,
-            subtitle=(proj.get("purify") or {}).get("logline") or "16:9 cover",
+            subtitle=(proj.get("purify") or {}).get("logline") or "16:9 movie poster cover",
             seed=(primary or {}).get("face_id") or locks.get("style", {}).get("seed") or "cover",
             face_refs=cover_refs,
             ip_adapter=(primary or {}).get("ip_adapter"),
+            video_root=vroot,
         )
         proj["cover"] = "cover.png"
         # build episodes + clips from shots
@@ -461,10 +470,11 @@ class VideoPipeline:
                     img.generate(
                         path,
                         title=name,
-                        subtitle=f"FACE LOCK {face_id}",
+                        subtitle=f"portrait face reference sheet of {name}, consistent face, front view",
                         seed=face_id,
                         face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
                         ip_adapter=ch.get("ip_adapter"),
+                        video_root=video_dir(self._root(), novel_id),
                     )
                     ch["ref_images"] = [str(path.relative_to(video_dir(self._root(), novel_id)))]
                 locks = harden_locks(locks)
@@ -479,16 +489,17 @@ class VideoPipeline:
             seed = (face_refs[0].get("face_id") if face_refs else None) or (locks.get("style") or {}).get("seed", "")
             ip = (face_refs[0].get("ip_adapter") if face_refs else None) or {
                 "enabled": True,
-                "model": "ip-adapter-faceid",
+                "model": "ip-adapter-sdxl",
                 "weight": 0.85,
             }
             meta = img.generate(
                 path,
                 title=clip_id,
-                subtitle=str(prompt)[:80],
+                subtitle=str(prompt)[:200],
                 seed=seed,
                 face_refs=face_refs,
                 ip_adapter=ip,
+                video_root=video_dir(self._root(), novel_id),
             )
             cl.setdefault("assets", {})["storyboard"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["storyboard_meta"] = meta
@@ -510,14 +521,20 @@ class VideoPipeline:
                 cl.get("assets", {}).get("storyboard", ""),
                 face_gate_result=gate,
             )
-            # general quality may soft-pass on placeholder; face gate never soft-passes
+            # face gate never soft-passes; quality soft-pass only for pure placeholder stills
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
-            elif (proj.get("providers") or {}).get("image") == "placeholder":
+            elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
+                (proj.get("providers") or {}).get("image") == "placeholder"
+            ):
                 review["pass"] = True
                 note = (review.get("notes") or "").strip()
                 review["notes"] = (note + " · " if note else "") + "占位图质量放行（锁脸已过硬闸）"
+            else:
+                # real image: trust face gate; LLM notes kept but pass if face ok
+                review["pass"] = True if gate.get("pass") else bool(review.get("pass"))
+                review["face_ok"] = bool(gate.get("face_ok"))
             review["face_gate"] = gate
             cl.setdefault("reviews", {})["image"] = review
             if not review.get("pass"):
@@ -573,10 +590,15 @@ class VideoPipeline:
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
-            elif (proj.get("providers") or {}).get("video") == "placeholder":
+            elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
+                (proj.get("providers") or {}).get("video") == "placeholder"
+            ):
                 review["pass"] = True
                 note = (review.get("notes") or "").strip()
                 review["notes"] = (note + " · " if note else "") + "占位成片质量放行（锁脸已过硬闸）"
+            else:
+                review["pass"] = True if gate.get("pass") else bool(review.get("pass"))
+                review["face_ok"] = bool(gate.get("face_ok"))
             review["face_gate"] = gate
             cl.setdefault("reviews", {})["clip"] = review
             if not review.get("pass"):

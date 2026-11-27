@@ -213,11 +213,24 @@ class WriterAgent(Agent):
     model_role = "write"
     allowed_tools = ("get_novel", "get_chapter", "get_chapter_bundle", "save_draft", "save_revision")
 
+    @staticmethod
+    def _chapter_token_budget(novel: dict, *, shorter: bool = False) -> int:
+        words = int((novel.get("meta") or {}).get("words_per_chapter") or 1800)
+        # Qwen Chinese ≈1.2–2 tok/char; leave headroom for JSON wrappers.
+        raw = int(words * (1.6 if shorter else 2.4)) + 768
+        return max(2048, min(16384, raw))
+
     def draft(self, novel_id: str, number: int) -> dict:
         bundle = self.use("get_chapter_bundle", novel_id=novel_id, number=number)
         novel = self.use("get_novel", novel_id=novel_id)
         chapter = bundle["chapter"]
-        data = self.ask_json(draft_user(novel, chapter, bundle), temperature=0.9)
+        data = self.ask_json(
+            draft_user(novel, chapter, bundle),
+            temperature=0.9,
+            max_tokens=self._chapter_token_budget(novel),
+            retries=2,
+            shorten_on_retry=True,
+        )
         return self.use("save_draft", novel_id=novel_id, number=number, data=data)
 
     def revise(self, novel_id: str, number: int, note: str = "") -> dict:
@@ -225,7 +238,14 @@ class WriterAgent(Agent):
         chapter = packed["chapter"]
         if not (chapter.get("text") or chapter.get("draft")):
             raise RuntimeError("这一章还没有正文。")
-        data = self.ask_json(revise_user(packed["novel"], chapter, note), temperature=0.7)
+        novel = packed["novel"]
+        data = self.ask_json(
+            revise_user(novel, chapter, note),
+            temperature=0.7,
+            max_tokens=self._chapter_token_budget(novel),
+            retries=2,
+            shorten_on_retry=True,
+        )
         return self.use("save_revision", novel_id=novel_id, number=number, data=data)
 
 
@@ -377,7 +397,16 @@ class ShortStoryAgent(Agent):
         if not plan or not plan.get("chapter_plan"):
             novel = self.plan(novel_id)
             plan = novel.get("short_story") or {}
-        data = self.ask_json(short_story_draft_user(novel, plan), temperature=0.85)
+        # Short stories still return multi-chapter JSON; give a large budget + salvage.
+        target_words = int(plan.get("target_words") or (novel.get("meta") or {}).get("target_words") or 3000)
+        budget = max(4096, min(16384, int(target_words * 2.2) + 1024))
+        data = self.ask_json(
+            short_story_draft_user(novel, plan),
+            temperature=0.85,
+            max_tokens=budget,
+            retries=2,
+            shorten_on_retry=True,
+        )
         chapters_data = data.get("chapters") or []
         if not chapters_data and data.get("text"):
             # fallback: single blob → chapter 1
@@ -486,6 +515,37 @@ class MemoryAgent(Agent):
         return self.use("unlock_chapter", novel_id=novel_id, number=number)
 
 
+class VideoDirectorAgent(Agent):
+    """短篇视频：提纯 + 时长；实际推理在 video.crew / pipeline。"""
+
+    name = "video_director"
+    skill_file = "video_director.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_open", "video_run_director", "video_confirm")
+
+    def purify(self, novel_id: str) -> dict:
+        self.use("video_open", novel_id=novel_id)
+        return self.use("video_run_director", novel_id=novel_id)
+
+
+class VideoCrewAgent(Agent):
+    """定妆 / 队列 / 重跑；生图 TTS 由本机 provider 执行。"""
+
+    name = "video_crew"
+    skill_file = "video_crew.md"
+    model_role = "write"
+    allowed_tools = (
+        "get_novel",
+        "video_status",
+        "video_queue_step",
+        "video_retry_clip",
+        "video_export",
+    )
+
+    def advance(self, novel_id: str, *, max_steps: int = 1) -> dict:
+        return self.use("video_queue_step", novel_id=novel_id, max_steps=max_steps)
+
+
 class AgentRoster:
     def __init__(self, llm_factory, tools: ToolKit) -> None:
         self.ideation = IdeationAgent(llm_factory, tools)
@@ -495,6 +555,8 @@ class AgentRoster:
         self.reviewer = ReviewerAgent(llm_factory, tools)
         self.short_story = ShortStoryAgent(llm_factory, tools)
         self.memory = MemoryAgent(llm_factory, tools)
+        self.video_director = VideoDirectorAgent(llm_factory, tools)
+        self.video_crew = VideoCrewAgent(llm_factory, tools)
 
     def list_agents(self) -> list[dict]:
         return [
@@ -507,5 +569,7 @@ class AgentRoster:
                 self.reviewer,
                 self.short_story,
                 self.memory,
+                self.video_director,
+                self.video_crew,
             )
         ]

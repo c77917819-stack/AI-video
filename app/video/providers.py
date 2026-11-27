@@ -188,10 +188,11 @@ class ImageProvider:
         seed: str = "",
         face_refs: list[dict] | None = None,
         ip_adapter: dict | None = None,
+        video_root: Path | None = None,  # noqa: ARG002 — used by real providers
     ) -> dict:
         """
         Generate image. Always returns meta for face gate.
-        ComfyUI/Flux hook: pass face_refs + ip_adapter (FaceID) — placeholder records the bind.
+        Real providers: SDXL + IP-Adapter with face_refs.
         """
         # vary color by seed hash + primary face_id for stable look per character
         face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
@@ -248,35 +249,146 @@ class VideoProvider:
 
 
 class ComfyUIImageProvider(ImageProvider):
-    """Stub: wire ComfyUI workflow with IP-Adapter-FaceID + character ref images."""
+    """HTTP ComfyUI hook — falls back to local SDXL then placeholder."""
 
     name = "comfyui"
 
-    def generate(self, path: Path, *, title: str = "", subtitle: str = "", seed: str = "", face_refs=None, ip_adapter=None) -> dict:
-        # TODO: POST workflow to ComfyUI with face ref images + IP-Adapter nodes
-        meta = super().generate(
-            path,
-            title=title,
-            subtitle=subtitle or "comfyui-stub→placeholder",
-            seed=seed,
-            face_refs=face_refs,
-            ip_adapter=ip_adapter or {"enabled": True, "model": "ip-adapter-faceid", "weight": 0.85},
+    def generate(self, path: Path, *, title: str = "", subtitle: str = "", seed: str = "", face_refs=None, ip_adapter=None, video_root=None) -> dict:
+        try:
+            from app.video.local_image import LocalSDXLImageProvider, available
+
+            if available():
+                meta = LocalSDXLImageProvider().generate(
+                    path,
+                    title=title,
+                    subtitle=subtitle,
+                    seed=seed,
+                    face_refs=face_refs,
+                    ip_adapter=ip_adapter or {"enabled": True, "model": "ip-adapter-sdxl", "weight": 0.85},
+                    video_root=video_root,
+                )
+                meta["provider"] = "comfyui→sdxl"
+                return meta
+        except Exception as exc:
+            meta = super().generate(
+                path,
+                title=title,
+                subtitle=subtitle or "comfyui-fallback",
+                seed=seed,
+                face_refs=face_refs,
+                ip_adapter=ip_adapter,
+            )
+            meta["provider"] = "comfyui_stub"
+            meta["error"] = str(exc)
+            return meta
+        return super().generate(
+            path, title=title, subtitle=subtitle, seed=seed, face_refs=face_refs, ip_adapter=ip_adapter
         )
-        meta["provider"] = "comfyui_stub"
-        meta["note"] = "ComfyUI 未接线时回退占位，但仍强制 face_ids / IP-Adapter 元数据"
-        path.with_suffix(".meta.json").write_text(
-            __import__("json").dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return meta
 
 
-def get_providers(config: dict | None = None) -> tuple[ImageProvider, TTSProvider, VideoProvider]:
-    """Hook for ComfyUI / real TTS / I2V later."""
-    config = config or {}
-    image_name = (config.get("image") or "placeholder").lower()
-    if image_name in {"comfyui", "flux", "ip-adapter"}:
-        img: ImageProvider = ComfyUIImageProvider()
-    else:
+def get_providers(config: dict | None = None) -> tuple:
+    """Prefer local SDXL + edge-tts + ffmpeg Ken Burns; env/config can force placeholder."""
+    import os
+
+    config = dict(config or {})
+    image_name = (config.get("image") or os.environ.get("AI_VIDEO_IMAGE") or "auto").lower()
+    tts_name = (config.get("tts") or os.environ.get("AI_VIDEO_TTS") or "auto").lower()
+    video_name = (config.get("video") or os.environ.get("AI_VIDEO_VIDEO") or "auto").lower()
+
+    # --- image ---
+    img: object
+    if image_name == "placeholder":
         img = ImageProvider()
-    return img, TTSProvider(), VideoProvider()
+    elif image_name in {"comfyui", "flux"}:
+        img = ComfyUIImageProvider()
+    else:
+        try:
+            from app.video.local_image import LocalSDXLImageProvider, available, cuda_ok
+
+            if available() and (cuda_ok() or image_name in {"sdxl", "local", "ip-adapter"}):
+                img = LocalSDXLImageProvider()
+            elif image_name in {"sdxl", "local", "ip-adapter", "auto"} and available():
+                img = LocalSDXLImageProvider()
+            else:
+                img = ImageProvider()
+        except Exception:
+            img = ImageProvider()
+
+    # --- tts ---
+    tts: object
+    if tts_name == "placeholder":
+        tts = TTSProvider()
+    else:
+        try:
+            from app.video.local_tts import EdgeTTSProvider
+
+            tts = EdgeTTSProvider()
+        except Exception:
+            tts = TTSProvider()
+
+    # --- video ---
+    vid: object
+    if video_name == "placeholder":
+        vid = VideoProvider()
+    else:
+        try:
+            from app.video.local_video import LocalVideoProvider
+
+            vid = LocalVideoProvider()
+        except Exception:
+            vid = VideoProvider()
+
+    return img, tts, vid
+
+
+def provider_status() -> dict:
+    """Runtime capability probe for /api/system."""
+    import os
+
+    st = {
+        "image": "placeholder",
+        "tts": "placeholder",
+        "video": "placeholder",
+        "ffmpeg": bool(_find_ffmpeg()),
+        "cuda": False,
+        "sdxl": False,
+        "ip_adapter": False,
+        "edge_tts": False,
+    }
+    try:
+        from app.video.local_image import available, cuda_ok
+
+        st["sdxl"] = available()
+        st["cuda"] = cuda_ok()
+        if available():
+            st["image"] = "sdxl-turbo (+IP-Adapter when refs exist)"
+    except Exception as exc:
+        st["sdxl_error"] = str(exc)
+    try:
+        import edge_tts  # noqa: F401
+
+        st["edge_tts"] = True
+        st["tts"] = "edge-tts"
+    except Exception:
+        try:
+            import sys
+            from pathlib import Path
+
+            sp = Path.home() / "miniconda3" / "lib" / "python3.12" / "site-packages"
+            if sp.is_dir():
+                sys.path.insert(0, str(sp))
+            import edge_tts  # noqa: F401
+
+            st["edge_tts"] = True
+            st["tts"] = "edge-tts"
+        except Exception:
+            pass
+    if st["ffmpeg"]:
+        st["video"] = "ffmpeg_kenburns (still+audio; I2V not wired)"
+    st["env"] = {
+        "AI_VIDEO_IMAGE": os.environ.get("AI_VIDEO_IMAGE", "auto"),
+        "AI_VIDEO_TTS": os.environ.get("AI_VIDEO_TTS", "auto"),
+        "AI_VIDEO_VIDEO": os.environ.get("AI_VIDEO_VIDEO", "auto"),
+        "AI_VIDEO_SD_MODEL": os.environ.get("AI_VIDEO_SD_MODEL", "stabilityai/sdxl-turbo"),
+    }
+    return st

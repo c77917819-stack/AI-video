@@ -59,9 +59,9 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "queue_cursor": 0,
         "error": "",
         "providers": {
-            "image": "placeholder",
-            "tts": "placeholder",
-            "video": "placeholder",
+            "image": "auto",  # sdxl-turbo + IP-Adapter when GPU ready
+            "tts": "auto",  # edge-tts
+            "video": "auto",  # ffmpeg kenburns; I2V later
         },
     }
 

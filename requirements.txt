@@ -1,3 +1,6 @@
 fastapi>=0.115
 uvicorn>=0.32
 imageio-ffmpeg>=0.5
+edge-tts>=6.1
+# Optional GPU image stack (prefer conda env with torch+cuda):
+#   diffusers transformers accelerate safetensors pillow

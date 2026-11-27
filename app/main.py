@@ -24,6 +24,7 @@ store = Store(ROOT / "data")
 runlog.configure(ROOT / "data")
 engine = NovelEngine(store)
 video_pipe = VideoPipeline(store, llm_factory=engine.orch.llm)
+engine.orch.tools.bind_video(video_pipe)
 app = FastAPI(title="本地小说工坊")
 app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="static")
 
@@ -541,6 +542,10 @@ def get_run(novel_id: str) -> dict:
             "chapters": len(novel.get("chapters") or []),
             "committed": committed,
             "drafted": drafted,
+            "words": sum(
+                len(str(ch.get("text") or ch.get("draft") or ""))
+                for ch in (novel.get("chapters") or [])
+            ),
             "suggested_goal": max(committed + 1, int((run.get("goal_chapters") or 0) or 0)),
         },
         "updated_at": novel.get("updated_at"),

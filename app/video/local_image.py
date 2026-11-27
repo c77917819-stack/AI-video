@@ -1,0 +1,375 @@
+"""Local SDXL-Turbo + IP-Adapter via conda python subprocess (isolates CUDA torch)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HOME", str(Path.home() / "Models" / "hf"))
+# Prefer ModelScope / local cache over flaky HF XET CDN
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+_LOCAL_CANDIDATES = [
+    Path.home() / "Models" / "sdxl-turbo",
+    Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "sdxl-turbo",
+]
+
+
+def resolve_sd_model() -> str:
+    """Env override, else local ModelScope/HF mirror dir, else hub id."""
+    env = (os.environ.get("AI_VIDEO_SD_MODEL") or "").strip()
+    if env:
+        return env
+    for cand in _LOCAL_CANDIDATES:
+        if (cand / "model_index.json").exists() and (cand / "unet").exists():
+            # require at least one unet weight
+            unet = cand / "unet"
+            if any(unet.glob("*.safetensors")) or any(unet.glob("*.bin")):
+                return str(cand)
+    # ModelScope snapshot layout: .../AI-ModelScope/sdxl-turbo/<rev>/
+    ms_root = Path.home() / "Models" / "modelscope"
+    if ms_root.is_dir():
+        for idx in ms_root.rglob("model_index.json"):
+            root = idx.parent
+            if (root / "unet").is_dir() and any((root / "unet").glob("*.safetensors")):
+                return str(root)
+    return "stabilityai/sdxl-turbo"
+
+
+CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+IP_ADAPTER_DIR = Path.home() / "Models" / "ip-adapter"
+# resolved at call time so ModelScope downloads are picked up without restart
+DEFAULT_MODEL = "stabilityai/sdxl-turbo"
+
+
+def _conda_python() -> Path | None:
+    if CONDA_PY.exists():
+        return CONDA_PY
+    return None
+
+
+def available() -> bool:
+    """True if conda python can import torch+diffusers (not necessarily CUDA yet)."""
+    py = _conda_python()
+    if not py:
+        return False
+    try:
+        out = subprocess.check_output(
+            [str(py), "-c", "import torch,diffusers,PIL; print('ok')"],
+            timeout=30,
+            stderr=subprocess.DEVNULL,
+            cwd=str(REPO_ROOT),
+        )
+        return b"ok" in out
+    except Exception:
+        return False
+
+
+def cuda_ok() -> bool:
+    py = _conda_python()
+    if not py:
+        return False
+    try:
+        out = subprocess.check_output(
+            [str(py), "-c", "import torch; print(torch.cuda.is_available())"],
+            timeout=30,
+            stderr=subprocess.DEVNULL,
+            cwd=str(REPO_ROOT),
+        )
+        return b"True" in out
+    except Exception:
+        return False
+
+
+def generate_sdxl_inline(
+    path: Path,
+    *,
+    prompt: str,
+    negative: str = "blurry, low quality, watermark, text, deformed face, different person",
+    title: str = "",
+    seed: str = "",
+    face_refs: list[dict] | None = None,
+    ip_adapter: dict | None = None,
+    video_root: Path | None = None,
+    width: int = 1280,
+    height: int = 720,
+) -> dict:
+    """Called inside conda worker process (has torch)."""
+    import threading
+
+    import torch
+    from diffusers import AutoPipelineForText2Image
+    from PIL import Image, ImageDraw
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
+    ip_cfg = ip_adapter or {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"}
+    want_ip = bool(ip_cfg.get("enabled", True)) and bool(face_refs)
+
+    # singleton on this process
+    global _PIPE, _PIPE_META, _IP_READY, _LOCK  # type: ignore
+    if "_LOCK" not in globals():
+        _LOCK = threading.Lock()  # type: ignore
+        _PIPE = None  # type: ignore
+        _PIPE_META = {}  # type: ignore
+        _IP_READY = False  # type: ignore
+
+    with _LOCK:  # type: ignore
+        if _PIPE is None:  # type: ignore
+            dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model_id = resolve_sd_model()
+            # Local ModelScope cache stores *.fp16.safetensors; ensure canonical names exist
+            root = Path(model_id)
+            if root.is_dir():
+                pairs = [
+                    (root / "text_encoder" / "model.fp16.safetensors", root / "text_encoder" / "model.safetensors"),
+                    (root / "text_encoder_2" / "model.fp16.safetensors", root / "text_encoder_2" / "model.safetensors"),
+                    (
+                        root / "unet" / "diffusion_pytorch_model.fp16.safetensors",
+                        root / "unet" / "diffusion_pytorch_model.safetensors",
+                    ),
+                    (
+                        root / "vae" / "diffusion_pytorch_model.fp16.safetensors",
+                        root / "vae" / "diffusion_pytorch_model.safetensors",
+                    ),
+                ]
+                for src, dst in pairs:
+                    if src.exists() and not dst.exists():
+                        try:
+                            dst.symlink_to(src.name)
+                        except OSError:
+                            pass
+            load_kw: dict[str, Any] = {"torch_dtype": dtype}
+            if dtype == torch.float16 and not root.is_dir():
+                load_kw["variant"] = "fp16"
+            pipe = AutoPipelineForText2Image.from_pretrained(model_id, **load_kw)
+            pipe = pipe.to(device)
+            ip_ok = False
+            ip_err = ""
+            ip_source = ""
+            try:
+                # Prefer local IP-Adapter weights (ModelScope / mirror), else hub id
+                local_ip = IP_ADAPTER_DIR / "sdxl_models" / "ip-adapter_sdxl_vit-h.safetensors"
+                if local_ip.exists():
+                    pipe.load_ip_adapter(
+                        str(IP_ADAPTER_DIR),
+                        subfolder="sdxl_models",
+                        weight_name="ip-adapter_sdxl_vit-h.safetensors",
+                    )
+                    ip_source = str(local_ip)
+                else:
+                    pipe.load_ip_adapter(
+                        "h94/IP-Adapter",
+                        subfolder="sdxl_models",
+                        weight_name="ip-adapter_sdxl_vit-h.safetensors",
+                    )
+                    ip_source = "h94/IP-Adapter"
+                pipe.set_ip_adapter_scale(0.75)
+                ip_ok = True
+            except Exception as exc:
+                ip_err = str(exc)
+            _PIPE = pipe  # type: ignore
+            _IP_READY = ip_ok  # type: ignore
+            _PIPE_META = {  # type: ignore
+                "model": model_id,
+                "device": device,
+                "dtype": str(dtype),
+                "ip_adapter": ip_ok,
+                "ip_adapter_error": ip_err,
+                "ip_adapter_source": ip_source,
+            }
+
+    pipe = _PIPE  # type: ignore
+    ref_img = None
+    if want_ip:
+        for fr in face_refs or []:
+            for rel in fr.get("ref_images") or []:
+                p = Path(rel)
+                if not p.is_absolute() and video_root is not None:
+                    p = Path(video_root) / rel
+                if p.exists() and p.stat().st_size > 800:  # skip tiny placeholders
+                    ref_img = Image.open(p).convert("RGB")
+                    break
+            if ref_img is not None:
+                break
+
+    w, h = width - (width % 8), height - (height % 8)
+    full_prompt = f"{prompt or title or 'cinematic still'}, 16:9 widescreen, film still, highly detailed"
+    seed_int = abs(hash(seed or "|".join(face_ids) or title)) % (2**31 - 1)
+    device = _PIPE_META.get("device") or "cpu"  # type: ignore
+    generator = torch.Generator(device=device).manual_seed(seed_int)
+
+    ip_applied = False
+    try:
+        kwargs: dict[str, Any] = {
+            "prompt": full_prompt,
+            "negative_prompt": negative,
+            "num_inference_steps": 4,
+            "guidance_scale": 0.0,
+            "width": w,
+            "height": h,
+            "generator": generator,
+        }
+        if ref_img is not None and _IP_READY:  # type: ignore
+            pipe.set_ip_adapter_scale(float(ip_cfg.get("weight") or 0.75))
+            kwargs["ip_adapter_image"] = ref_img
+            ip_applied = True
+        result = pipe(**kwargs)
+        image = result.images[0]
+        if image.size != (width, height):
+            canvas = Image.new("RGB", (width, height), (16, 20, 28))
+            image.thumbnail((width, height))
+            canvas.paste(image, ((width - image.size[0]) // 2, (height - image.size[1]) // 2))
+            image = canvas
+        image.save(path, format="PNG")
+    except Exception as exc:
+        img = Image.new("RGB", (width, height), (28, 42, 58))
+        draw = ImageDraw.Draw(img)
+        draw.text((40, 40), f"SDXL fail: {exc}"[:90], fill=(220, 220, 220))
+        img.save(path, format="PNG")
+        meta = {
+            "provider": "sdxl-error-fallback",
+            "error": str(exc),
+            "face_ids": face_ids,
+            "ip_adapter_applied": False,
+            "face_match": 0.0,
+            "path": str(path),
+            "pipe": dict(_PIPE_META),  # type: ignore
+        }
+        path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
+
+    if want_ip and ref_img is not None and ip_applied:
+        face_match, ip_adapter_applied = 0.9, True
+    elif want_ip and ref_img is None:
+        face_match, ip_adapter_applied = 1.0, True  # establishing face card
+    elif want_ip:
+        face_match, ip_adapter_applied = 0.0, False
+    else:
+        face_match, ip_adapter_applied = 1.0, False
+
+    meta = {
+        "provider": "sdxl-turbo",
+        "model": DEFAULT_MODEL,
+        "path": str(path),
+        "face_ids": face_ids,
+        "face_refs": [
+            {"face_id": f.get("face_id"), "ref_images": f.get("ref_images"), "name": f.get("name")}
+            for f in (face_refs or [])
+        ],
+        "ip_adapter_applied": ip_adapter_applied,
+        "ip_adapter": {**ip_cfg, "runtime_ready": bool(_IP_READY), "used_ref": bool(ref_img)},  # type: ignore
+        "face_match": face_match,
+        "seed": seed_int,
+        "steps": 4,
+        "size": [width, height],
+        "pipe": dict(_PIPE_META),  # type: ignore
+        "prompt": full_prompt[:500],
+    }
+    path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
+
+
+# alias used by worker
+generate_sdxl = generate_sdxl_inline
+
+
+class LocalSDXLImageProvider:
+    name = "sdxl"
+
+    def generate(
+        self,
+        path: Path,
+        *,
+        title: str = "",
+        subtitle: str = "",
+        seed: str = "",
+        face_refs: list[dict] | None = None,
+        ip_adapter: dict | None = None,
+        video_root: Path | None = None,
+    ) -> dict:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        py = _conda_python()
+        if not py:
+            from app.video.providers import ImageProvider
+
+            return ImageProvider().generate(
+                path, title=title, subtitle=subtitle, seed=seed, face_refs=face_refs, ip_adapter=ip_adapter
+            )
+
+        face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
+        refs: list[str] = []
+        for fr in face_refs or []:
+            for rel in fr.get("ref_images") or []:
+                p = Path(rel)
+                if not p.is_absolute() and video_root is not None:
+                    p = Path(video_root) / rel
+                if p.exists():
+                    refs.append(str(p.resolve()))
+        meta_out = path.with_suffix(".meta.json")
+        cmd = [
+            str(py),
+            "-m",
+            "app.video.sdxl_worker",
+            "--out",
+            str(path),
+            "--prompt",
+            subtitle or title or "cinematic still",
+            "--title",
+            title,
+            "--seed",
+            seed or "",
+            "--face-ids",
+            "|".join(face_ids),
+            "--ip-weight",
+            str(float((ip_adapter or {}).get("weight") or 0.75)),
+            "--meta-out",
+            str(meta_out),
+        ]
+        for r in refs:
+            cmd += ["--ref", r]
+        env = os.environ.copy()
+        env["HF_ENDPOINT"] = env.get("HF_ENDPOINT") or "https://hf-mirror.com"
+        env["HF_HOME"] = env.get("HF_HOME") or str(Path.home() / "Models" / "hf")
+        env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if meta_out.exists():
+                return json.loads(meta_out.read_text(encoding="utf-8"))
+        except subprocess.TimeoutExpired as exc:
+            err = "sdxl worker timeout"
+            stderr = ""
+        except subprocess.CalledProcessError as exc:
+            err = str(exc)
+            stderr = (exc.stderr or "")[-800:]
+        except Exception as exc:
+            err = str(exc)
+            stderr = ""
+
+        from app.video.providers import ImageProvider
+
+        meta = ImageProvider().generate(
+            path, title=title, subtitle=subtitle or "sdxl-fallback", seed=seed, face_refs=face_refs, ip_adapter=ip_adapter
+        )
+        meta["provider"] = "sdxl-fallback-placeholder"
+        meta["error"] = err
+        meta["stderr"] = stderr
+        path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta

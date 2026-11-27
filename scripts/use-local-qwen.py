@@ -17,7 +17,7 @@ LOCAL = {
     "model": "novel-qwen",
     "review_model": "novel-qwen",
     "temperature": 0.85,
-    "max_tokens": 4096,
+    "max_tokens": 8192,
 }
 
 

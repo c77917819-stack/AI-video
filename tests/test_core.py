@@ -18,6 +18,18 @@ class JsonTests(unittest.TestCase):
         data = extract_json('前缀 {"pass": false, "issues": []} 后缀')
         self.assertFalse(data["pass"])
 
+    def test_truncated_chapter_json_salvage(self):
+        raw = '{ "title": "正式宣布支持小组", "text": "李明和张莉耐心地听取了每一'
+        data = extract_json(raw)
+        self.assertEqual(data["title"], "正式宣布支持小组")
+        self.assertIn("李明和张莉", data["text"])
+
+    def test_truncated_json_repair_closes_braces(self):
+        raw = '{"title": "雨夜", "text": "门开了", "plan_next": "去码头'
+        data = extract_json(raw)
+        self.assertEqual(data["title"], "雨夜")
+        self.assertIn("门开了", data["text"])
+
 
 class QualityAndStorageTests(unittest.TestCase):
     def test_outline_repetition_gate(self):
@@ -371,8 +383,12 @@ class StoreEngineTests(unittest.TestCase):
                     "reviewer",
                     "short_story",
                     "memory",
+                    "video_director",
+                    "video_crew",
                 },
             )
+            self.assertIn("video_director.md", catalog["skills"])
+            self.assertIn("video_status", {t["name"] for t in catalog["tools"]})
             roles = {a["name"]: a.get("model_role") for a in catalog["agents"]}
             self.assertEqual(roles["writer"], "write")
             self.assertEqual(roles["reviewer"], "review")
@@ -695,19 +711,55 @@ class StoreEngineTests(unittest.TestCase):
             engine.orch.analyze_idea = lambda novel_id: store.load_novel(novel_id)  # type: ignore
             engine.orch.auto_next_chapter = fake_next  # type: ignore
 
-            with self.assertRaises(RuntimeError):
-                engine.write_book(novel["id"], target_chapters=3, auto_commit=True)
-            saved = store.load_novel(novel["id"])
-            self.assertEqual(saved["run"]["task"], "write_book")
-            self.assertEqual(saved["run"]["status"], "error")
-            self.assertEqual(saved["run"]["done"], 1)
-            self.assertEqual(saved["run"]["goal_chapters"], 3)
+            # One chapter soft-fails (JSON etc.) then continues — book must not die.
+            def soft_then_ok(novel_id, **kwargs):
+                calls["n"] += 1
+                n = store.load_novel(novel_id)
+                if calls["n"] == 2:
+                    return engine.orch._set_run(
+                        novel_id,
+                        status="running",
+                        step="skipped",
+                        soft_error="模型没有返回可解析的 JSON（已自动重试）。摘要：截断",
+                        message="本章失败已跳过",
+                    )
+                num = sum(1 for ch in n.get("chapters") or [] if ch.get("status") == "committed") + 1
+                n.setdefault("chapters", []).append(
+                    {
+                        "number": num,
+                        "title": f"第{num}章",
+                        "text": "正文",
+                        "status": "committed",
+                        "outline": {"beats": ["a"]},
+                        "arc_index": 1,
+                    }
+                )
+                store.save_novel(n)
+                return engine.orch._set_run(
+                    novel_id,
+                    status="running",
+                    step="done",
+                    last_finished=num,
+                    current_chapter=num,
+                )
 
-            calls["n"] = 10  # avoid fail branch
+            engine.orch.auto_next_chapter = soft_then_ok  # type: ignore
+            calls["n"] = 0
+            done = engine.write_book(novel["id"], target_chapters=3, auto_commit=True)
+            self.assertEqual(done["run"]["status"], "idle")
+            self.assertEqual(done["run"]["step"], "book_done")
+            self.assertEqual(done["run"]["done"], 3)
+            self.assertEqual(
+                sum(1 for ch in done["chapters"] if ch["status"] == "committed"),
+                3,
+            )
+
+            # Resume path still works after interrupt-style partial progress
+            calls["n"] = 0
 
             def fake_next2(novel_id, **kwargs):
                 n = store.load_novel(novel_id)
-                num = len(n.get("chapters") or []) + 1
+                num = sum(1 for ch in n.get("chapters") or [] if ch.get("status") == "committed") + 1
                 n.setdefault("chapters", []).append(
                     {
                         "number": num,
@@ -728,14 +780,10 @@ class StoreEngineTests(unittest.TestCase):
                 )
 
             engine.orch.auto_next_chapter = fake_next2  # type: ignore
-            done = engine.write_book(novel["id"], target_chapters=3, resume=True)
-            self.assertEqual(done["run"]["status"], "idle")
-            self.assertEqual(done["run"]["step"], "book_done")
-            self.assertEqual(done["run"]["done"], 3)
-            self.assertEqual(
-                sum(1 for ch in done["chapters"] if ch["status"] == "committed"),
-                3,
-            )
+            more = engine.write_book(novel["id"], target_chapters=5, resume=True)
+            self.assertEqual(more["run"]["status"], "idle")
+            self.assertEqual(more["run"]["step"], "book_done")
+            self.assertEqual(more["run"]["done"], 5)
 
 
 class VideoPipelineTests(unittest.TestCase):
@@ -795,6 +843,12 @@ class VideoPipelineTests(unittest.TestCase):
                     return {}
 
             pipe._crew = lambda: FakeCrew()  # type: ignore
+            # unit tests force placeholder providers (no GPU model download)
+            from app.video.project import load_project as _lp
+
+            p = _lp(root, short["id"])
+            p["providers"] = {"image": "placeholder", "tts": "placeholder", "video": "placeholder"}
+            save_project(root, p)
             proj2 = pipe._run_crew_and_queue(short["id"])
             self.assertEqual(proj2["status"], "queued")
             self.assertGreater(len(proj2["queue"]), 3)

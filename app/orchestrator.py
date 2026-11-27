@@ -41,13 +41,25 @@ class Orchestrator:
             "tools": self.tools.catalog(),
             "skills": skills,
             "wired": True,
-            "video": {
-                "pipeline": "director→script_review→crew→locks→queue(storyboard/image_review/tts/render/clip_review)→assemble→export",
-                "aspect": "16:9",
-                "eligible": "short_story",
-                "providers": ["placeholder", "comfyui(hook)", "tts(hook)", "i2v(hook)"],
-            },
+            "video": self._video_catalog(),
             "note": "面板按钮经主编调度到专职 Agent；短篇可进视频工作室（剧组流水线）。",
+        }
+
+    def _video_catalog(self) -> dict:
+        from app.video.providers import provider_status
+
+        status = provider_status()
+        return {
+            "pipeline": "director→script_review→crew→locks→queue(storyboard/image_review/tts/render/clip_review)→assemble→export",
+            "aspect": "16:9",
+            "clip_sec_default": 10,
+            "eligible": "short_story",
+            "agents": ["video_director", "video_crew"],
+            "skills": ["video_director.md", "video_crew.md"],
+            "providers": status,
+            "face_lock": "IP-Adapter / face_id hard gate",
+            "lip_sync": "reserved",
+            "i2v": "not_wired",
         }
 
     # --- chat / ideation ---
@@ -547,8 +559,39 @@ class Orchestrator:
                 event=str(exc),
             )
         except Exception as exc:
-            self._set_run(novel_id, status="error", error=str(exc), event=f"失败：{exc}")
-            raise
+            from app import runlog
+            from app.agents.base import _short_model_error
+
+            short = _short_model_error(str(exc), limit=180)
+            recoverable = any(
+                key in short
+                for key in (
+                    "可解析的 JSON",
+                    "JSON",
+                    "截断",
+                    "模型没有返回",
+                    "模型未返回",
+                    "JSONDecodeError",
+                )
+            )
+            # Nested under write_book/auto_run: soft-skip so the whole book does not die.
+            if not settle and recoverable:
+                runlog.log(f"⚠ 本章生成失败，跳过并续写下一章：{short}", kind="error")
+                try:
+                    self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=False)
+                except Exception:
+                    pass
+                return self._set_run(
+                    novel_id,
+                    status="running",
+                    step="skipped",
+                    error="",
+                    soft_error=short,
+                    message=f"本章失败已跳过：{short}",
+                    event=f"本章失败已跳过：{short}",
+                )
+            self._set_run(novel_id, status="error", error=short, event=f"失败：{short}")
+            raise RuntimeError(short) from exc
 
     def auto_run(
         self,
@@ -619,6 +662,7 @@ class Orchestrator:
         )
         try:
             wrote = 0
+            soft_fails = 0
             for i in range(count):
                 CONTROL.checkpoint(novel_id)
                 self._set_run(
@@ -640,7 +684,27 @@ class Orchestrator:
                 if step == "stopped":
                     break
                 if step == "skipped":
+                    soft_fails += 1
+                    if soft_fails >= 5:
+                        from app.agents.base import _short_model_error
+
+                        soft = _short_model_error(
+                            str((novel.get("run") or {}).get("soft_error") or "连续多章失败"),
+                            limit=160,
+                        )
+                        return self._set_run(
+                            novel_id,
+                            status="error",
+                            task="auto_run",
+                            step="chapter_fail_streak",
+                            done=base_done + wrote,
+                            goal_chapters=goal_chapters,
+                            finished_chapters=finished,
+                            error=f"连续{soft_fails}章失败（可续写）。最近：{soft}",
+                            message=f"连写暂停：连续{soft_fails}章失败",
+                        )
                     continue
+                soft_fails = 0
                 last = (novel.get("run") or {}).get("last_finished")
                 if last is not None and last not in finished:
                     finished.append(last)
@@ -820,6 +884,7 @@ class Orchestrator:
         )
 
         try:
+            soft_fails = 0
             while True:
                 CONTROL.checkpoint(novel_id)
                 novel = self._ensure_book_plan(novel_id)
@@ -829,6 +894,10 @@ class Orchestrator:
                 if committed >= target_chapters:
                     break
 
+                words_done = sum(
+                    len(str(ch.get("text") or ch.get("draft") or ""))
+                    for ch in (novel.get("chapters") or [])
+                )
                 self._set_run(
                     novel_id,
                     status="running",
@@ -837,6 +906,11 @@ class Orchestrator:
                     goal_chapters=target_chapters,
                     step=f"write_{committed + 1}",
                     finished_chapters=finished,
+                    message=f"全书写作 · 已定稿{committed}/{target_chapters}章 · 约{words_done}字",
+                    live={
+                        "phase": "write",
+                        "detail": f"写第{committed + 1}章 · 进度 {committed}/{target_chapters} · 约{words_done}字",
+                    },
                 )
                 novel = self.auto_next_chapter(
                     novel_id,
@@ -850,7 +924,28 @@ class Orchestrator:
                 if step == "stopped":
                     break
                 if step == "skipped":
+                    soft_fails += 1
+                    if soft_fails >= 5:
+                        from app.agents.base import _short_model_error
+
+                        soft = _short_model_error(
+                            str((novel.get("run") or {}).get("soft_error") or "连续多章生成失败"),
+                            limit=160,
+                        )
+                        return self._set_run(
+                            novel_id,
+                            status="error",
+                            task="write_book",
+                            step="chapter_fail_streak",
+                            done=committed,
+                            goal_chapters=target_chapters,
+                            finished_chapters=finished,
+                            error=f"连续{soft_fails}章失败（可点续写）。最近：{soft}",
+                            message=f"已暂停全书任务：连续{soft_fails}章失败，可续写",
+                            event=f"连续{soft_fails}章失败，任务暂停可续写",
+                        )
                     continue
+                soft_fails = 0
                 last = (novel.get("run") or {}).get("last_finished")
                 if last is not None and last not in finished:
                     finished.append(last)
@@ -858,6 +953,10 @@ class Orchestrator:
                 novel = self.tools.call("get_novel", novel_id=novel_id)
                 committed = sum(
                     1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
+                )
+                words_done = sum(
+                    len(str(ch.get("text") or ch.get("draft") or ""))
+                    for ch in (novel.get("chapters") or [])
                 )
                 # if not auto-committing, count drafted chapters toward progress too
                 if not auto_commit:
@@ -879,6 +978,7 @@ class Orchestrator:
                     finished_chapters=list(finished),
                     step=f"checkpoint_{done_val}",
                     last_finished=last,
+                    message=f"全书写作 · 已定稿{done_val}/{target_chapters}章 · 约{words_done}字",
                 )
 
                 if not auto_commit:
@@ -891,18 +991,28 @@ class Orchestrator:
             committed = sum(
                 1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
             )
+            words_done = sum(
+                len(str(ch.get("text") or ch.get("draft") or ""))
+                for ch in (novel.get("chapters") or [])
+            )
+            done_final = (
+                committed
+                if auto_commit
+                else max(
+                    committed,
+                    sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft")),
+                )
+            )
             return self._set_run(
                 novel_id,
                 status="idle",
                 task="write_book",
                 step="book_done",
-                done=committed if auto_commit else max(
-                    committed,
-                    sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft")),
-                ),
+                done=done_final,
                 goal_chapters=target_chapters,
                 finished_chapters=finished,
                 error="",
+                message=f"全书任务完成 · {done_final}/{target_chapters}章 · 约{words_done}字",
             )
         except StopJob as exc:
             novel = self.tools.call("get_novel", novel_id=novel_id)
@@ -922,20 +1032,23 @@ class Orchestrator:
                 event=str(exc),
             )
         except Exception as exc:
+            from app.agents.base import _short_model_error
+
             novel = self.tools.call("get_novel", novel_id=novel_id)
             committed = sum(
                 1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
             )
+            short = _short_model_error(str(exc), limit=180)
             self._set_run(
                 novel_id,
                 status="error",
                 task="write_book",
-                error=str(exc),
+                error=short,
                 done=committed,
                 goal_chapters=target_chapters,
                 finished_chapters=finished,
             )
-            raise
+            raise RuntimeError(short) from exc
 
     def review_range(
         self,

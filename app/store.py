@@ -32,7 +32,7 @@ DEFAULT_SETTINGS = {
     "model": "",  # 写作模型
     "review_model": "",  # 审校/定稿模型；空则用写作模型
     "temperature": 0.8,
-    "max_tokens": 4096,
+    "max_tokens": 8192,
     # 写作任务参数（面板右侧/顶栏可编辑并保存）
     "outline_count": 1,
     "auto_count": 3,

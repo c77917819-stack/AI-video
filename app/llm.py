@@ -31,13 +31,21 @@ class LocalLLM:
         self.max_tokens = max_tokens
         self.timeout = timeout
 
-    def chat(self, system: str, user: str, *, temperature: float | None = None) -> str:
+    def chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
         return self.chat_messages(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
             temperature=temperature,
+            max_tokens=max_tokens,
         )
 
     def chat_json(
@@ -45,27 +53,32 @@ class LocalLLM:
         messages: list[dict],
         *,
         temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> dict:
         from app.jsonutil import extract_json
 
-        text = self.chat_messages(messages, temperature=temperature)
+        text = self.chat_messages(messages, temperature=temperature, max_tokens=max_tokens)
         try:
             return extract_json(text)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise LLMError(f"模型未返回可用 JSON：{text[:400]}") from exc
+            raise LLMError(f"模型未返回可用 JSON：{(text or '')[:180]}") from exc
 
     def chat_messages(
         self,
         messages: list[dict],
         *,
         temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         if not self.model:
             raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
+        token_budget = int(max_tokens) if max_tokens is not None else int(self.max_tokens)
+        # Keep within a sane ceiling; Ollama maps this to num_predict.
+        token_budget = max(256, min(token_budget, 16384))
         payload = {
             "model": self.model,
             "temperature": self.temperature if temperature is None else temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": token_budget,
             "messages": messages,
         }
         url = f"{self.base_url}/chat/completions"
