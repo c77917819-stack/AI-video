@@ -31,6 +31,25 @@ class JsonTests(unittest.TestCase):
         self.assertIn("门开了", data["text"])
 
 
+class IdeationSkillTests(unittest.TestCase):
+    def test_casual_chat_keeps_light_skill(self):
+        from app.agents.roles import IdeationAgent
+
+        agent = IdeationAgent(lambda role: None, ToolKit(Store(Path(tempfile.mkdtemp()))))
+        _system, used = agent._chat_system("今天天气不错，随便聊聊")
+        self.assertEqual(used, ["ideation.md"])
+
+    def test_deep_intent_loads_extra_skills(self):
+        from app.agents.roles import IdeationAgent
+
+        agent = IdeationAgent(lambda role: None, ToolKit(Store(Path(tempfile.mkdtemp()))))
+        _system, used = agent._chat_system("帮我分析创意框架和主角人设，顺便看看适不适合番茄短篇")
+        self.assertIn("ideation.md", used)
+        self.assertIn("architecture.md", used)
+        self.assertIn("characters.md", used)
+        self.assertIn("short_story.md", used)
+
+
 class QualityAndStorageTests(unittest.TestCase):
     def test_outline_repetition_gate(self):
         from app.quality import outline_repetition_report

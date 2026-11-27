@@ -257,6 +257,31 @@ def chat_message(body: ChatMessageIn) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/chat/message/stream")
+def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
+    """SSE: meta → token* → done|error. Frontend renders tokens as they arrive."""
+    chat = store.get_or_create_active_chat()
+    chat_id = chat["id"]
+    message = body.message
+
+    def generate():
+        try:
+            for evt in engine.chat_reply_stream(chat_id, message):
+                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/chat/create-novel")
 def create_novel_from_chat(body: CreateFromChatIn = CreateFromChatIn()) -> dict:
     chat = store.get_or_create_active_chat()
@@ -525,6 +550,17 @@ def get_run(novel_id: str) -> dict:
     payload = _chapter_live_payload(novel, run)
     stream_tail = runlog.read_from(novel_id, max(0, runlog.latest_seq(novel_id) - 120))
     control = CONTROL.snapshot(novel_id)
+    chapter_index = [
+        {
+            "number": int(ch.get("number") or 0),
+            "title": ch.get("title") or "",
+            "status": ch.get("status") or "",
+            "chars": len(str(ch.get("text") or ch.get("draft") or "")),
+            "summary": (ch.get("summary") or "")[:120],
+        }
+        for ch in (novel.get("chapters") or [])
+        if int(ch.get("number") or 0) > 0
+    ]
     return {
         "id": novel_id,
         "title": (novel.get("meta") or {}).get("title") or "",
@@ -532,6 +568,7 @@ def get_run(novel_id: str) -> dict:
         "live": payload["live"],
         "current_chapter": payload["current_chapter"],
         "recent_chapters": payload["recent_chapters"],
+        "chapter_index": chapter_index,
         "outputs": payload["outputs"],
         "events": payload["events"],
         "stream": stream_tail,

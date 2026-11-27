@@ -649,16 +649,19 @@
     connectStream(novelId);
     renderProgress(snap.run, snap.stats, snap);
     if (snap.stats && current.meta) {
-      $("book-meta").textContent = `${current.meta.genre} · 定稿 ${snap.stats.committed}/${snap.stats.chapters}`;
+      const fmt = (current.meta.format || "serial") === "short_story" ? "短篇" : "连载";
+      $("book-meta").textContent = `${fmt} · ${current.meta.genre} · 定稿 ${snap.stats.committed}/${snap.stats.chapters}${
+        snap.stats.words != null ? ` · 约${snap.stats.words}字` : ""
+      }`;
     }
+    // Keep chapter list in sync while one-click / autorun writes chapters.
+    if (snap.chapter_index) applyChapterIndex(snap.chapter_index);
     const run = snap.run || {};
     const liveNo = snap.live?.number || run.current_chapter;
     if (liveNo != null && selectedChapter !== liveNo) {
       selectedChapter = liveNo;
-      renderChapters();
-    } else {
-      renderChapters();
     }
+    renderChapters();
     // Live-update writing tab with full text while a chapter is being produced.
     if (snap.current_chapter && snap.current_chapter.text) {
       const liveText = snap.current_chapter.text || "";
@@ -780,6 +783,37 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  function applyChapterIndex(index) {
+    if (!current || !Array.isArray(index)) return false;
+    const prevBy = Object.fromEntries((current.chapters || []).map((c) => [Number(c.number), c]));
+    const next = index
+      .filter((s) => Number(s.number) > 0)
+      .map((stub) => {
+        const n = Number(stub.number);
+        const prev = prevBy[n] || {};
+        return {
+          ...prev,
+          number: n,
+          title: stub.title != null ? stub.title : prev.title || "",
+          status: stub.status || prev.status || "",
+          summary: stub.summary != null ? stub.summary : prev.summary || "",
+          chars: stub.chars != null ? stub.chars : prev.chars,
+          text: prev.text || "",
+          draft: prev.draft || "",
+          outline: prev.outline || {},
+        };
+      })
+      .sort((a, b) => a.number - b.number);
+    const same =
+      next.length === (current.chapters || []).length &&
+      next.every((ch, i) => {
+        const p = current.chapters[i];
+        return p && p.number === ch.number && p.title === ch.title && p.status === ch.status;
+      });
+    current.chapters = next;
+    return !same;
+  }
+
   function renderChapters() {
     const list = current?.chapters || [];
     if (!selectedChapter && list.length) selectedChapter = list[0].number;
@@ -789,7 +823,7 @@
           (ch) => `
         <div class="chapter-item ${selectedChapter === ch.number ? "active" : ""}" data-n="${ch.number}">
           <strong>第${ch.number}章 ${esc(ch.title || "")}</strong>
-          <div class="muted">${esc(ch.status)}</div>
+          <div class="muted">${esc(ch.status)}${ch.chars ? ` · ${ch.chars}字` : ""}</div>
         </div>`
         )
         .join("") || `<p class="empty">还没有章节</p>`;
@@ -1478,6 +1512,8 @@
       }
       syncTabs();
       await refreshBooks();
+      // Always re-fetch novel so chapter list reflects drafts/commits even for short acts
+      current = await api("/api/novels/" + current.id);
       await loadBundle(selectedChapter);
       showDesk();
       const finalRun = current.run || {};
@@ -1487,6 +1523,7 @@
       try {
         current = await api("/api/novels/" + current.id);
         renderProgress(current.run);
+        renderChapters();
         renderContext();
       } catch (_) {}
       status(err.message, "err");
@@ -1529,20 +1566,86 @@
     syncModelChip();
   }
 
+  async function sendChatStreaming(message) {
+    // Optimistic UI: show user bubble + empty assistant bubble that fills with tokens
+    if (!chat) chat = { messages: [] };
+    chat.messages = chat.messages || [];
+    chat.messages.push({ role: "user", content: message });
+    chat.messages.push({ role: "assistant", content: "" });
+    renderChat();
+    const assistantIdx = chat.messages.length - 1;
+    status("对话中…");
+    setBusy(true);
+    try {
+      const res = await fetch("/api/chat/message/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ message }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : data.detail ? JSON.stringify(data.detail) : res.statusText
+        );
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        while (buf.includes("\n")) {
+          const nl = buf.indexOf("\n");
+          let line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          line = line.trim();
+          if (!line || line.startsWith(":") || !line.startsWith("data:")) continue;
+          let evt;
+          try {
+            evt = JSON.parse(line.slice(5).trim());
+          } catch (_) {
+            continue;
+          }
+          if (evt.event === "token" && evt.text) {
+            chat.messages[assistantIdx].content += evt.text;
+            renderChat();
+          } else if (evt.event === "done" && evt.chat) {
+            chat = evt.chat;
+            renderChat();
+          } else if (evt.event === "error") {
+            throw new Error(evt.message || "对话失败");
+          }
+        }
+      }
+      status("已回复", "ok");
+    } catch (err) {
+      // Fallback to non-streaming endpoint
+      try {
+        chat = await api("/api/chat/message", {
+          method: "POST",
+          body: JSON.stringify({ message }),
+        });
+        renderChat();
+        status("已回复", "ok");
+      } catch (err2) {
+        if (chat?.messages?.[assistantIdx]?.role === "assistant" && !chat.messages[assistantIdx].content) {
+          chat.messages.pop();
+          if (chat.messages[chat.messages.length - 1]?.role === "user") chat.messages.pop();
+          renderChat();
+        }
+        status(err2.message || err.message, "err");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   $("chat-send").onclick = async () => {
     const message = $("chat-text").value.trim();
     if (!message) return status("先输入想法", "err");
-    try {
-      chat = await run("对话中", "/api/chat/message", {
-        method: "POST",
-        body: JSON.stringify({ message }),
-      });
-      $("chat-text").value = "";
-      renderChat();
-      status("已回复", "ok");
-    } catch (err) {
-      status(err.message, "err");
-    }
+    $("chat-text").value = "";
+    await sendChatStreaming(message);
   };
 
   $("chat-text").addEventListener("keydown", (e) => {

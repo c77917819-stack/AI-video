@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from app.agents.base import Agent
+from typing import Iterator
+
+from app.agents.base import SKILLS_DIR, Agent
 from app.llm import LLMError
 from app.prompts import (
     CHAT_SYSTEM,
@@ -21,6 +23,14 @@ from app.prompts import (
 )
 from app.tools.kit import ToolKit
 
+# 闲聊默认只用 ideation；命中关键词再叠人设/世界观/架构/番茄短篇
+_CHAT_SKILL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("番茄", "短篇", "完结", "分章", "一万字", "短故事"), "short_story.md"),
+    (("人设", "人物", "角色", "主角", "配角", "反派"), "characters.md"),
+    (("世界观", "设定", "体系", "规则", "修炼", "力量体系"), "worldbuilding.md"),
+    (("框架", "架构", "大纲", "卖点", "冲突", "分析创意", "立意", "开书"), "architecture.md"),
+)
+
 
 class IdeationAgent(Agent):
     name = "ideation"
@@ -36,16 +46,39 @@ class IdeationAgent(Agent):
         "save_novel",
     )
 
+    @staticmethod
+    def _read_skill(name: str) -> str:
+        path = SKILLS_DIR / name
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def _chat_system(self, user_text: str) -> tuple[str, list[str]]:
+        """闲聊：轻量 ideation；关键意图再挂对应 Skill。"""
+        parts = [CHAT_SYSTEM, self.skill or self._read_skill("ideation.md")]
+        used = ["ideation.md"]
+        text = user_text or ""
+        for keys, skill_name in _CHAT_SKILL_RULES:
+            if any(k in text for k in keys):
+                body = self._read_skill(skill_name)
+                if body and skill_name not in used:
+                    parts.append(f"【按需技能 · {skill_name}】\n{body}")
+                    used.append(skill_name)
+        return "\n\n".join(p for p in parts if p.strip()), used
+
+    def _chat_messages(self, chat: dict, *, system: str) -> list[dict]:
+        messages = [{"role": "system", "content": system}]
+        for item in chat["messages"][-20:]:
+            if item.get("role") in {"user", "assistant"}:
+                messages.append({"role": item["role"], "content": item.get("content", "")})
+        return messages
+
     def reply(self, chat_id: str, user_text: str) -> dict:
         text = (user_text or "").strip()
         if not text:
             raise RuntimeError("先说一句你的想法。")
         chat = self.use("load_chat", chat_id=chat_id)
         chat["messages"].append({"role": "user", "content": text})
-        messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\n" + self.skill}]
-        for item in chat["messages"][-20:]:
-            if item.get("role") in {"user", "assistant"}:
-                messages.append({"role": item["role"], "content": item.get("content", "")})
+        system, _used = self._chat_system(text)
+        messages = self._chat_messages(chat, system=system)
         try:
             reply = self.ask_text(messages, temperature=0.7)
         except LLMError:
@@ -55,6 +88,38 @@ class IdeationAgent(Agent):
             )
         chat["messages"].append({"role": "assistant", "content": reply.strip()})
         return self.use("save_chat", chat=chat)
+
+    def reply_stream(self, chat_id: str, user_text: str) -> Iterator[dict]:
+        """Yield SSE-style dicts: meta → token* → done(chat) | error."""
+        text = (user_text or "").strip()
+        if not text:
+            yield {"event": "error", "message": "先说一句你的想法。"}
+            return
+        chat = self.use("load_chat", chat_id=chat_id)
+        chat["messages"].append({"role": "user", "content": text})
+        # Persist user turn immediately so refresh mid-stream keeps it
+        self.use("save_chat", chat=chat)
+        system, used = self._chat_system(text)
+        messages = self._chat_messages(chat, system=system)
+        yield {"event": "meta", "skills": used}
+        chunks: list[str] = []
+        try:
+            for delta in self.llm().stream_chat_messages(messages, temperature=0.7, max_tokens=2048):
+                if not delta:
+                    continue
+                chunks.append(delta)
+                yield {"event": "token", "text": delta}
+        except LLMError:
+            fallback = (
+                "本地模型还没连上。你的话我先记在对话里了。"
+                "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
+            )
+            chunks = [fallback]
+            yield {"event": "token", "text": fallback}
+        reply = "".join(chunks).strip() or "……"
+        chat["messages"].append({"role": "assistant", "content": reply})
+        saved = self.use("save_chat", chat=chat)
+        yield {"event": "done", "chat": saved}
 
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
         chat = self.use("load_chat", chat_id=chat_id)
@@ -116,7 +181,22 @@ class IdeationAgent(Agent):
 
     def analyze_idea(self, novel_id: str) -> dict:
         novel = self.use("get_novel", novel_id=novel_id)
-        data = self.ask_json(idea_user(novel), temperature=0.7)
+        # 分析创意：叠架构 + 人设 + 世界观（短篇再叠番茄规范）
+        extras = ["architecture.md", "characters.md", "worldbuilding.md"]
+        fmt = ((novel.get("meta") or {}).get("format") or "").lower()
+        if fmt in {"short", "short_story", "短篇"}:
+            extras.append("short_story.md")
+        old = self.skill
+        bundle = [old or self._read_skill("ideation.md")]
+        for name in extras:
+            body = self._read_skill(name)
+            if body:
+                bundle.append(f"【{name}】\n{body}")
+        self.skill = "\n\n".join(bundle)
+        try:
+            data = self.ask_json(idea_user(novel), temperature=0.7)
+        finally:
+            self.skill = old
         novel["idea"] = data
         return self.use("save_novel", novel=novel)
 

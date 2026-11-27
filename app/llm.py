@@ -63,6 +63,10 @@ class LocalLLM:
         except (ValueError, json.JSONDecodeError) as exc:
             raise LLMError(f"模型未返回可用 JSON：{(text or '')[:180]}") from exc
 
+    def _token_budget(self, max_tokens: int | None) -> int:
+        token_budget = int(max_tokens) if max_tokens is not None else int(self.max_tokens)
+        return max(256, min(token_budget, 16384))
+
     def chat_messages(
         self,
         messages: list[dict],
@@ -72,9 +76,7 @@ class LocalLLM:
     ) -> str:
         if not self.model:
             raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
-        token_budget = int(max_tokens) if max_tokens is not None else int(self.max_tokens)
-        # Keep within a sane ceiling; Ollama maps this to num_predict.
-        token_budget = max(256, min(token_budget, 16384))
+        token_budget = self._token_budget(max_tokens)
         payload = {
             "model": self.model,
             "temperature": self.temperature if temperature is None else temperature,
@@ -120,20 +122,84 @@ class LocalLLM:
                 except Exception:
                     pass
         if result["error"] is not None:
-            exc = result["error"]
-            if isinstance(exc, urllib.error.HTTPError):
-                detail = exc.read().decode("utf-8", errors="replace")[:500]
-                raise LLMError(f"模型接口 {exc.code}：{detail}") from exc
-            if isinstance(exc, urllib.error.URLError):
-                raise LLMError(
-                    f"连不上本地模型 {self.base_url}。请先启动 Ollama 或兼容服务。({exc.reason})"
-                ) from exc
-            raise LLMError(str(exc)) from exc
+            raise self._wrap_http_error(result["error"])
         body = result["body"]
         try:
             return body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"模型响应格式无法识别：{body}") from exc
+
+    def stream_chat_messages(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ):
+        """Yield content token deltas from an OpenAI-compatible streaming chat API."""
+        if not self.model:
+            raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": self._token_budget(max_tokens),
+            "messages": messages,
+            "stream": True,
+        }
+        url = f"{self.base_url}/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "text/event-stream",
+            },
+            method="POST",
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise self._wrap_http_error(exc) from exc
+
+        with resp:
+            buf = ""
+            while True:
+                chunk = resp.read(256)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        return
+                    try:
+                        obj = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        yield str(delta)
+
+    @staticmethod
+    def _wrap_http_error(exc: Exception) -> LLMError:
+        if isinstance(exc, urllib.error.HTTPError):
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            return LLMError(f"模型接口 {exc.code}：{detail}")
+        if isinstance(exc, urllib.error.URLError):
+            return LLMError(f"连不上本地模型服务。({exc.reason})")
+        return LLMError(str(exc))
 
     def list_models(self) -> list[str]:
         url = f"{self.base_url}/models"
