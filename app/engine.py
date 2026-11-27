@@ -28,8 +28,8 @@ class NovelEngine:
     def create_novel_from_chat(self, chat_id: str, **kwargs) -> dict:
         return self.orch.create_novel_from_chat(chat_id, **kwargs)
 
-    def analyze_idea(self, novel_id: str) -> dict:
-        return self.orch.analyze_idea(novel_id)
+    def analyze_idea(self, novel_id: str, note: str = "") -> dict:
+        return self.orch.analyze_idea(novel_id, note=note or "")
 
     def set_title(self, novel_id: str, title: str) -> dict:
         return self.orch.set_title(novel_id, title)

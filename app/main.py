@@ -445,9 +445,10 @@ def set_or_rename_title(novel_id: str, body: TitleIn) -> dict:
 
 
 @app.post("/api/novels/{novel_id}/idea")
-def idea(novel_id: str) -> dict:
+def idea(novel_id: str, body: NoteIn = None) -> dict:  # type: ignore[assignment]
     try:
-        return engine.analyze_idea(novel_id)
+        note = (body.note if body else "") or ""
+        return engine.analyze_idea(novel_id, note=note)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 

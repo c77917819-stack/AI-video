@@ -116,8 +116,17 @@ def summarize_chat_user(messages: list[dict], *, format: str = "serial") -> str:
 }}"""
 
 
-def idea_user(novel: dict) -> str:
+def idea_user(novel: dict, note: str = "") -> str:
     meta = novel["meta"]
+    author = (note or "").strip()
+    note_block = (
+        f"""【作者本次创意建议——非空则优先吸收】
+{author}
+请在 hooks / core_conflict / routes / recommended_route 中体现上述方向；不要无视。
+"""
+        if author
+        else "（无额外建议：按主题与作者指导正常分析）"
+    )
     return f"""分析这个小说创意，给出可执行的创作路线，不要直接写正文。
 
 主题：{meta['topic']}
@@ -125,6 +134,8 @@ def idea_user(novel: dict) -> str:
 风格意向：{meta['style']}
 书名意向：{meta['title'] or '未定'}
 作者指导：{meta['user_guide'] or '无'}
+
+{note_block}
 
 输出 JSON：
 {{
@@ -136,7 +147,8 @@ def idea_user(novel: dict) -> str:
     {{"name": "路线名", "summary": "怎么讲", "tone": "调性"}}
   ],
   "recommended_route": "推荐哪条路线名",
-  "first_questions": ["开写前要作者拍板的问题"]
+  "first_questions": ["开写前要作者拍板的问题"],
+  "note_applied": {str(bool(author)).lower()}
 }}"""
 
 
@@ -455,9 +467,20 @@ def revise_user(novel: dict, chapter: dict, note: str) -> str:
         + (f" → {i.get('suggestion')}" if i.get("suggestion") else "")
         for i in issues[:8]
     ) or "（无结构化 issues，按作者说明与整体审校修订）"
-    return f"""这是「迭代本章」中的 Writer 重写/补写步骤。
-必须消化审查 issues：按条修改或扩写，不要只润色措辞；改完应能通过再审。
+    author = (note or "").strip()
+    author_block = (
+        f"""【作者强制重写要求——最高优先级，必须写进正文可见改动】
+{author}
+禁止只审查、禁止空话润色；若与审查意见冲突，以作者要求为准并兼顾字数下限。
+"""
+        if author
+        else "（无作者建议：按审校意见修订）"
+    )
+    return f"""这是「带建议重写 / 迭代本章」中的 Writer 重写步骤。
+必须先落实作者要求，再消化审查 issues；不要只润色措辞。
 保留已经成立的情节，直接给完整新正文。
+
+{author_block}
 
 字数口径（与审查同源）：当前约 {chars} 字；目标 {target} 字；下限 {floor} 字（=round(0.7×目标)）。
 改写后必须 ≥ {floor} 字。若 issues 含「字数」：优先补写场景/对话/动作冲突。
@@ -465,7 +488,6 @@ def revise_user(novel: dict, chapter: dict, note: str) -> str:
 【必须处理的审查意见】
 {issue_lines}
 
-作者说明：{note or '按上列审校意见修订'}
 审校原文：{json_inline(review)}
 细纲：{json_inline(chapter.get('outline'))}
 人物现状：{json_inline(character_cards(novel))}
@@ -476,7 +498,7 @@ def revise_user(novel: dict, chapter: dict, note: str) -> str:
 输出 JSON：
 {{
   "title": "",
-  "text": "改写后的完整正文",
+  "text": "改写后的完整正文（须体现作者建议）",
   "plan_next": "下一章一两句走向"
 }}"""
 

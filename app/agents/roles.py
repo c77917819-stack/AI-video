@@ -293,7 +293,7 @@ class IdeationAgent(Agent):
         self.use("new_chat")
         return novel
 
-    def analyze_idea(self, novel_id: str) -> dict:
+    def analyze_idea(self, novel_id: str, note: str = "") -> dict:
         novel = self.use("get_novel", novel_id=novel_id)
         # 分析创意：叠架构 + 人设 + 世界观（短篇再叠番茄规范）
         extras = ["architecture.md", "characters.md", "worldbuilding.md"]
@@ -308,9 +308,14 @@ class IdeationAgent(Agent):
                 bundle.append(f"【{name}】\n{body}")
         self.skill = "\n\n".join(bundle)
         try:
-            data = self.ask_json(idea_user(novel), temperature=0.7)
+            data = self.ask_json(idea_user(novel, note=note or ""), temperature=0.7)
         finally:
             self.skill = old
+        if not isinstance(data, dict):
+            data = {}
+        tip = (note or "").strip()
+        if tip:
+            data["author_note"] = tip
         novel["idea"] = data
         return self.use("save_novel", novel=novel)
 

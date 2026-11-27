@@ -1589,10 +1589,19 @@
     if (tab === "idea") {
       const { idea } = resolveIdeaArch(current);
       const hasIdea = ideaHasContent(idea);
+      const prevIdeaNote = esc(idea?.author_note || ($("idea-note") && $("idea-note").value) || "");
       panel.innerHTML = `
         <div class="section-h">创意分析</div>
         <p class="muted">${hasIdea ? "已生成并落盘（含短篇 premise 回落）。也可在「书况 / 设定」页看。" : "还没有创意分析。"}</p>
-        <pre>${hasIdea ? esc(JSON.stringify(idea, null, 2)) : "点工具栏「分析创意」生成；一键写书 / 写短篇也会自动分析。"}</pre>
+        <div class="rewrite-inline" id="idea-suggest-box">
+          <div class="section-h">创意建议（可选）</div>
+          <p class="muted">非必填。有内容会喂给创意 Agent；空则按主题照常分析。</p>
+          <textarea id="idea-note" rows="3" placeholder="例如：偏克苏鲁；主角更狠；结局要闭环；少后宫">${prevIdeaNote}</textarea>
+          <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+            <button type="button" class="primary" id="btn-idea-analyze" data-act="idea">分析创意</button>
+          </div>
+        </div>
+        <pre>${hasIdea ? esc(JSON.stringify(idea, null, 2)) : "填写上方建议（可空）后点「分析创意」；一键写书 / 写短篇也会自动分析。"}</pre>
         <label>作者指导</label>
         <textarea id="edit-guide">${esc(current.meta.user_guide || "")}</textarea>
         <div class="row"><button id="save-guide" class="ghost">保存指导</button></div>`;
@@ -1603,6 +1612,9 @@
         });
         status("指导已保存", "ok");
       };
+      if ($("btn-idea-analyze")) {
+        $("btn-idea-analyze").onclick = () => runAction("idea");
+      }
       return;
     }
 
@@ -1840,6 +1852,12 @@
       if ($("btn-rewrite-suggest")) {
         $("btn-rewrite-suggest").onclick = () => {
           syncNote();
+          const tip = (($("rewrite-note") && $("rewrite-note").value) || "").trim();
+          if (!tip) {
+            status("「重写」请先填写建议；无建议请用「只改写一轮」。", "err");
+            $("rewrite-note")?.focus();
+            return;
+          }
           runAction("iterate");
         };
       }
@@ -1967,7 +1985,16 @@
     const ch = chapter();
     const note = $("note").value;
     const map = {
-      idea: ["分析创意", `/api/novels/${current.id}/idea`, { method: "POST" }],
+      idea: [
+        "分析创意",
+        `/api/novels/${current.id}/idea`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            note: (($("idea-note") && $("idea-note").value) || "").trim(),
+          }),
+        },
+      ],
       architecture: ["生成/刷新框架", `/api/novels/${current.id}/architecture`, { method: "POST" }],
       "short-plan": ["刷新短篇设定/大纲", `/api/novels/${current.id}/short-plan`, { method: "POST" }],
       "short-expand": ["按目标刷新分章", `/api/novels/${current.id}/short-expand`, { method: "POST" }],
@@ -2108,6 +2135,10 @@
     };
     const spec = map[act];
     if (!spec) return status("先选一章", "err");
+    if (act === "iterate") {
+      const tip = (($("rewrite-note") && $("rewrite-note").value) || ($("note") && $("note").value) || "").trim();
+      if (!tip) return status("「重写」需填写建议；无建议请用「只改写一轮」。", "err");
+    }
     try {
       progressLog = [];
       const started = await run(spec[0], spec[1], spec[2]);

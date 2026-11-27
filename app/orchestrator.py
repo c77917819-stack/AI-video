@@ -104,8 +104,8 @@ class Orchestrator:
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
         return self.agents.ideation.create_novel_from_chat(chat_id, format=format)
 
-    def analyze_idea(self, novel_id: str) -> dict:
-        return self.agents.ideation.analyze_idea(novel_id)
+    def analyze_idea(self, novel_id: str, note: str = "") -> dict:
+        return self.agents.ideation.analyze_idea(novel_id, note=note or "")
 
     def set_title(self, novel_id: str, title: str) -> dict:
         return self.agents.ideation.set_title(novel_id, title)
@@ -277,7 +277,7 @@ class Orchestrator:
         return "\n".join(bits) if bits else "按审校意见补写/重写，保持目标字数。"
 
     def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 3) -> dict:
-        """迭代本章 = 审查 → 把 issues 喂给 Writer 重写/补写 → 再审；通过才算完成，否则限次继续。"""
+        """带建议重写：有 note 必须先喂 Writer 再生成；再审→按 issues 补写。无 note 最多改写 1 轮。"""
         from app import runlog
         from app.quality import chapter_length_report
 
@@ -286,8 +286,12 @@ class Orchestrator:
         if not (chapter.get("text") or chapter.get("draft")):
             self.draft_chapter(novel_id, number)
 
-        rounds = max(1, min(int(rounds or 3), 5))
         author = (note or "").strip()
+        # 无建议：只允许 1 轮改写（等同「只改写一轮」上限）；有建议：多轮迭代
+        if author:
+            rounds = max(2, min(int(rounds or 4), 5))
+        else:
+            rounds = 1
         self._set_run(
             novel_id,
             status="running",
@@ -295,37 +299,53 @@ class Orchestrator:
             step="iterate",
             current_chapter=number,
             error="",
-            message=f"迭代第{number}章 · 审查意见→重写→再审（最多{rounds}轮）",
-            event=f"开始迭代第{number}章（最多{rounds}轮）",
-            live={"phase": "iterate", "detail": f"第{number}章迭代启动", "number": number},
+            message=(
+                f"按建议重写第{number}章 → 再审（最多{rounds}轮）"
+                if author
+                else f"无建议·第{number}章最多改写1轮"
+            ),
+            event=f"开始重写第{number}章" + (f"：{author[:60]}" if author else "（无建议）"),
+            live={"phase": "iterate", "detail": f"第{number}章重写启动", "number": number},
+            note=author,
         )
 
-        # 过短草稿先自动扩到 floor，再进入审查循环（字数只计 text/draft 正文）
+        # 过短草稿先自动扩到 floor（字数只计 text/draft 正文）
         packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
         chapter = packed["chapter"]
         novel = packed["novel"]
         length0 = chapter_length_report(novel, chapter)
-        if not length0.get("ok"):
+        if not length0.get("ok") and not author:
             runlog.log(
                 f"第{number}章正文约{length0.get('chars')}字 < 下限{length0.get('floor')}，先自动扩写",
                 kind="system",
                 chapter=number,
             )
+            self.agents.writer.ensure_min_length(novel_id, number, max_rounds=2)
+
+        applied_author_note = False
+        # ★ 有建议：强制先 Writer 按 note 重写，禁止「只审查不写」
+        if author:
+            force_note = (
+                "【作者强制重写要求——必须落实到正文，禁止只润色/只审查】\n"
+                f"{author}\n"
+                "请据此重写完整本章正文；保留已成立情节，把建议写成可见改动。"
+            )
+            runlog.log(f"第{number}章按作者建议强制重写：{author[:120]}", kind="system", chapter=number)
             self._set_run(
                 novel_id,
                 step="iterate",
-                message=f"第{number}章过短，自动扩写至下限{length0.get('floor')}字",
+                message=f"第{number}章按建议重写中…",
                 live={
                     "phase": "iterate",
-                    "detail": f"扩写第{number}章至≥{length0.get('floor')}字",
+                    "detail": f"Writer 按建议重写第{number}章",
                     "number": number,
                 },
             )
-            self.agents.writer.ensure_min_length(novel_id, number, max_rounds=2)
+            self.revise_chapter(novel_id, number, force_note)
+            applied_author_note = True
 
-        # 先审一轮，拿到 issues
+        # 再审一轮，拿到 issues
         self.review_chapter(novel_id, number)
-        applied_author_note = False
         passed = False
         last_review: dict = {}
         last_length: dict = {}
@@ -338,52 +358,34 @@ class Orchestrator:
             last_length = chapter_length_report(novel, chapter)
             passed = bool(last_review.get("pass")) and bool(last_length.get("ok"))
 
-            # 已通过：若作者有额外说明且尚未消化，仍强制改写一轮；否则结束（不再做可能翻盘的终审）
             if passed:
-                if author and not applied_author_note:
-                    expand = self._expand_note_from_review(
-                        {"pass": True, "issues": []},
-                        {"ok": True},
-                        author_note=author,
-                    )
-                    applied_author_note = True
-                    runlog.log(
-                        f"第{number}章审校已过，仍按作者说明改写一轮（{attempt + 1}/{rounds}）",
-                        kind="review",
-                        chapter=number,
-                    )
-                    self._set_run(
-                        novel_id,
-                        step="iterate",
-                        message=f"第{number}章按作者说明改写中（{attempt + 1}/{rounds}）",
-                        live={
-                            "phase": "iterate",
-                            "detail": f"按作者说明改写第{number}章",
-                            "number": number,
-                        },
-                    )
-                    self.revise_chapter(novel_id, number, expand)
-                    self.review_chapter(novel_id, number)
-                    continue
+                # 有建议且本轮尚未喂过 Writer（理论上已强制喂过）→ 结束
                 runlog.log(
-                    f"第{number}章迭代通过（第{attempt + 1}轮检查）",
+                    f"第{number}章重写通过（第{attempt + 1}轮检查）"
+                    + (f" · 已落实建议" if applied_author_note else ""),
                     kind="review",
                     chapter=number,
                 )
                 break
 
+            # 无建议且已用完 1 轮改写额度：不再循环
+            if not author and attempt >= 0 and applied_author_note:
+                break
+
             expand = self._expand_note_from_review(
                 last_review,
                 last_length,
-                author_note=author if not applied_author_note else "",
+                author_note=author if author else "",
             )
-            if author and not applied_author_note:
+            if not author:
+                # 无建议：审查未过时允许补写 1 轮
                 applied_author_note = True
             n_issues = len(last_review.get("issues") or [])
             runlog.log(
                 f"第{number}章审校未过（issues={n_issues}，字数"
                 f"{last_length.get('chars')}/{last_length.get('target')}）"
-                f" → Writer 按意见重写/补写（{attempt + 1}/{rounds}）",
+                f" → Writer 重写（{attempt + 1}/{rounds}）"
+                + (f" · 建议：{author[:80]}" if author else ""),
                 kind="review",
                 chapter=number,
             )
@@ -397,15 +399,14 @@ class Orchestrator:
             self._set_run(
                 novel_id,
                 step="iterate",
-                message=f"第{number}章按审查意见重写中（{attempt + 1}/{rounds}）",
+                message=f"第{number}章按意见重写中（{attempt + 1}/{rounds}）",
                 live={
                     "phase": "iterate",
-                    "detail": f"按审查意见重写第{number}章（{attempt + 1}/{rounds}）",
+                    "detail": f"Writer 重写第{number}章（{attempt + 1}/{rounds}）",
                     "number": number,
                 },
             )
             self.revise_chapter(novel_id, number, expand)
-            # 重写后必须再审；通过才算本轮完成
             self.review_chapter(novel_id, number)
         else:
             # for 正常耗尽未 break
@@ -449,7 +450,7 @@ class Orchestrator:
             tip = "；".join(issues) if issues else (last_length.get("reason") or "仍有问题")
             msg = (
                 f"第{number}章迭代{rounds}轮后仍未通过审查：{tip}。"
-                f"可再点「迭代本章」继续，或手动改写后再审。"
+                f"可再点「重写」并附建议继续，或「只改写一轮」。"
             )
             runlog.log(f"⚠ {msg}", kind="review", chapter=number)
             self._set_run(
