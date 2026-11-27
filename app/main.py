@@ -546,16 +546,21 @@ def get_run(novel_id: str) -> dict:
     goal = int(run.get("goal_chapters") or 0)
     done = int(run.get("done") or 0)
     err = str(run.get("error") or "")
-    interrupted = bool(run.get("interrupted")) or ("中断" in err) or ("续写继续" in err)
+    # Only mark interrupted for real worker death / restart — not review soft-fails.
+    interrupted = bool(run.get("interrupted")) or (
+        ("中断" in err or "服务重启" in err or "进程退出" in err or "续写继续" in err)
+        and "审校" not in err
+        and "章长" not in err
+    )
     # Frontend used to compare goal vs committed (wrong for auto_run batch goals).
     can_resume = (not alive) and run.get("status") in {"error", "idle"} and (
         interrupted
         or (task == "auto_run" and goal > 0 and done < goal)
-        or (task == "write_book")
+        or (task == "write_book" and goal > 0 and committed < max(goal, committed + 1))
         or task in {"rewrite_range", "short_story", "review_range"}
     )
     run["interrupted"] = interrupted and not alive
-    run["can_resume"] = can_resume
+    run["can_resume"] = bool(can_resume)
     payload = _chapter_live_payload(novel, run)
     stream_tail = runlog.read_from(novel_id, max(0, runlog.latest_seq(novel_id) - 120))
     control = CONTROL.snapshot(novel_id)

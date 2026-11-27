@@ -47,6 +47,25 @@ class ChapterLengthGateTests(unittest.TestCase):
         self.assertTrue(ok["ok"])
         self.assertEqual(DEFAULT_WORDS_PER_CHAPTER, 1800)
 
+    def test_expand_note_feeds_review_reasons_to_writer(self):
+        from app.orchestrator import Orchestrator
+
+        note = Orchestrator._expand_note_from_review(
+            {
+                "pass": False,
+                "issues": [
+                    {"type": "字数", "detail": "过短", "suggestion": "补场景"},
+                    {"type": "重复", "detail": "又夜探", "suggestion": "换地点"},
+                ],
+            },
+            {"ok": False, "expand_note": "扩写到至少1260字"},
+            author_note="",
+        )
+        self.assertIn("扩写到至少1260字", note)
+        self.assertIn("字数", note)
+        self.assertIn("补场景", note)
+        self.assertIn("重复", note)
+
     def test_review_and_commit_hard_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp))

@@ -104,6 +104,29 @@ class Orchestrator:
     def unlock_chapter(self, novel_id: str, number: int) -> dict:
         return self.agents.memory.unlock(novel_id, number)
 
+    @staticmethod
+    def _expand_note_from_review(review: dict | None, length: dict | None, *, author_note: str = "") -> str:
+        """Feed review/length failures back to Writer as concrete rewrite instructions."""
+        bits: list[str] = []
+        if (author_note or "").strip():
+            bits.append(author_note.strip())
+        length = length or {}
+        if not length.get("ok"):
+            bits.append(length.get("expand_note") or "章长不足，请补写到目标70%以上。")
+        review = review if isinstance(review, dict) else {}
+        if not review.get("pass"):
+            issues = [i for i in (review.get("issues") or []) if isinstance(i, dict)]
+            if issues:
+                bits.append("审校未通过，请按下列意见补写/重写（不是只润色）：")
+                for issue in issues[:6]:
+                    typ = issue.get("type") or "问题"
+                    detail = issue.get("detail") or ""
+                    sug = issue.get("suggestion") or ""
+                    bits.append(f"- [{typ}] {detail}" + (f" → {sug}" if sug else ""))
+            else:
+                bits.append("审校未通过，请补写/重写并保持目标字数。")
+        return "\n".join(bits) if bits else "按审校意见补写/重写，保持目标字数。"
+
     def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 3) -> dict:
         from app.quality import chapter_length_report
 
@@ -111,7 +134,7 @@ class Orchestrator:
         chapter = packed["chapter"]
         if not (chapter.get("text") or chapter.get("draft")):
             self.draft_chapter(novel_id, number)
-        rounds = max(1, min(int(rounds), 4))
+        rounds = max(1, min(int(rounds), 5))
         for i in range(rounds):
             self.review_chapter(novel_id, number)
             packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
@@ -122,18 +145,13 @@ class Orchestrator:
             passed = bool(review.get("pass")) and bool(length.get("ok"))
             if passed and not (note.strip() and i == 0):
                 break
-            bits = []
-            if note.strip() and i == 0:
-                bits.append(note.strip())
-            if not length.get("ok"):
-                bits.append(length.get("expand_note") or "章长不足，请补写到目标70%以上。")
-            elif not review.get("pass"):
-                bits.append("按审校意见改写；若仅措辞问题也须保持目标字数。")
-            self.revise_chapter(novel_id, number, "；".join(bits))
+            expand = self._expand_note_from_review(
+                review, length, author_note=note if i == 0 else ""
+            )
+            self.revise_chapter(novel_id, number, expand)
         # Final review so commit gate sees fresh pass/length.
         self.review_chapter(novel_id, number)
         return self.tools.call("get_novel", novel_id=novel_id)
-
     @staticmethod
     def _run_message(fields: dict, prev: dict) -> str:
         step = str(fields.get("step") or prev.get("step") or "")
@@ -449,7 +467,7 @@ class Orchestrator:
                 number=next_number,
                 status="running",
             )
-            self.iterate_chapter(novel_id, next_number, note=note, rounds=3)
+            self.iterate_chapter(novel_id, next_number, note=note, rounds=4)
             revised = self.tools.call("get_novel", novel_id=novel_id)
             revised_ch = next(
                 (ch for ch in revised.get("chapters") or [] if ch.get("number") == next_number),
@@ -457,28 +475,80 @@ class Orchestrator:
             )
             from app.quality import chapter_length_report
 
-            review = revised_ch.get("review") if isinstance(revised_ch.get("review"), dict) else {}
-            length = chapter_length_report(revised, revised_ch)
-            if review:
-                runlog.log(
-                    f"【审校】pass={review.get('pass')} issues={len(review.get('issues') or [])}"
-                    f" · 字数{length.get('chars')}/{length.get('target')}（下限{length.get('floor')}）",
-                    kind="review",
-                    step="iterate",
-                    chapter=next_number,
-                )
-                for issue in (review.get("issues") or [])[:8]:
+            # review fail → feed reasons to Writer → re-review; never kill write_book.
+            extra_rounds = 3
+            for attempt in range(extra_rounds + 1):
+                review = revised_ch.get("review") if isinstance(revised_ch.get("review"), dict) else {}
+                length = chapter_length_report(revised, revised_ch)
+                if review or not length.get("ok"):
                     runlog.log(
-                        f"│ {issue.get('type')}: {issue.get('detail') or ''} → {issue.get('suggestion') or ''}",
+                        f"【审校】pass={review.get('pass')} issues={len(review.get('issues') or [])}"
+                        f" · 字数{length.get('chars')}/{length.get('target')}（下限{length.get('floor')}）"
+                        + (f" · 补写轮{attempt}" if attempt else ""),
                         kind="review",
                         step="iterate",
                         chapter=next_number,
                     )
-            if not length.get("ok") or not review.get("pass"):
-                raise RuntimeError(
-                    length.get("reason")
-                    or "审校未通过，不得定稿。请续写本章补写/重写后再审。"
+                    for issue in (review.get("issues") or [])[:8]:
+                        runlog.log(
+                            f"│ {issue.get('type')}: {issue.get('detail') or ''} → {issue.get('suggestion') or ''}",
+                            kind="review",
+                            step="iterate",
+                            chapter=next_number,
+                        )
+                if length.get("ok") and review.get("pass"):
+                    break
+                if attempt >= extra_rounds:
+                    # Soft-skip under batch/write_book; single-chapter settle still reports error.
+                    msg = (
+                        length.get("reason")
+                        or "审校多次未通过，本章先跳过，全书继续。"
+                    )
+                    if not settle:
+                        runlog.log(f"⚠ {msg}", kind="review", chapter=next_number)
+                        try:
+                            self.tools.call("prune_future_outlines", novel_id=novel_id, keep_next=False)
+                        except Exception:
+                            pass
+                        return self._set_run(
+                            novel_id,
+                            status="running",
+                            step="skipped",
+                            error="",
+                            soft_error=msg,
+                            current_chapter=next_number,
+                            message=f"第{next_number}章审校未过已跳过，继续下一章",
+                            event=f"第{next_number}章审校未过已跳过：{msg}",
+                            live={
+                                "phase": "iterate",
+                                "detail": f"第{next_number}章审校未过，已跳过继续全书",
+                                "number": next_number,
+                            },
+                        )
+                    raise RuntimeError(msg)
+                expand = self._expand_note_from_review(review, length)
+                self._sync_live(
+                    novel_id,
+                    phase="iterate",
+                    detail=f"审校未过，正在按意见补写第{next_number}章（第{attempt + 1}次）…",
+                    number=next_number,
+                    status="running",
                 )
+                runlog.log(
+                    f"↩ 审校未过 → 写作补写/重写（第{attempt + 1}/{extra_rounds}次）",
+                    kind="review",
+                    chapter=next_number,
+                )
+                self.revise_chapter(novel_id, next_number, expand)
+                self.review_chapter(novel_id, next_number)
+                revised = self.tools.call("get_novel", novel_id=novel_id)
+                revised_ch = next(
+                    (ch for ch in revised.get("chapters") or [] if ch.get("number") == next_number),
+                    {},
+                )
+
+            review = revised_ch.get("review") if isinstance(revised_ch.get("review"), dict) else {}
+            length = chapter_length_report(revised, revised_ch)
             runlog.log_block(
                 f"【改写后】第{next_number}章《{revised_ch.get('title') or ''}》",
                 revised_ch.get("text") or revised_ch.get("draft") or "",
@@ -599,6 +669,10 @@ class Orchestrator:
                     "模型没有返回",
                     "模型未返回",
                     "JSONDecodeError",
+                    "审校未通过",
+                    "审校多次未通过",
+                    "章长不足",
+                    "不得定稿",
                 )
             )
             # Nested under write_book/auto_run: soft-skip so the whole book does not die.

@@ -579,11 +579,12 @@
       const meta = $("task-progress-meta");
       if (meta && meta.parentNode) meta.parentNode.insertBefore(resumeBar, meta.nextSibling);
     }
-    const canResumePanel =
-      !busy &&
-      (run.can_resume ||
-        run.interrupted ||
-        (run.status === "error" && /中断|续写继续/.test(String(run.error || ""))));
+    // Only show「续写中断」for real worker death / service restart — not review/length soft fails.
+    const errText = String(run.error || "");
+    const reallyInterrupted =
+      !!run.interrupted ||
+      (run.status === "error" && /中断|服务重启|进程退出|续写继续/.test(errText));
+    const canResumePanel = !busy && reallyInterrupted && !run.job_alive;
     if (canResumePanel) {
       resumeBar.hidden = false;
       resumeBar.innerHTML = `<button type="button" class="primary" id="task-resume-job">续写中断的任务</button>
@@ -949,22 +950,26 @@
     const done = Number(run.done || 0);
     const task = run.task || "";
     // Do NOT compare batch goal to total committed chapters (that hid续写 after interrupt).
+    const errStr = String(run.error || "");
+    const hardInterrupt =
+      !!run.interrupted || /中断|服务重启|进程退出|续写继续/.test(errStr);
     const canResume =
-      !!run.can_resume ||
       ((run.status === "error" || run.status === "idle") &&
         !run.job_alive &&
-        (run.interrupted ||
-          /中断|续写继续/.test(String(run.error || "")) ||
+        (hardInterrupt ||
           (task === "auto_run" && goal > 0 && done < goal) ||
-          task === "write_book" ||
-          task === "short_story"));
+          (task === "write_book" && goal > 0 && committed < Math.max(goal, committed + 1)) ||
+          task === "short_story")) ||
+      (!!run.can_resume && hardInterrupt);
     if (canResume && (tab === "text" || tab === "status" || tab === "plan")) {
       const label =
         task === "write_book"
           ? `继续写下一章（${committed}/${Math.max(goal, committed + 1)}）`
           : task === "auto_run"
             ? `从断点继续连写（${done}/${goal || "?"}）`
-            : "续写中断的任务";
+            : hardInterrupt
+              ? "续写中断的任务"
+              : "继续任务";
       const act =
         task === "write_book"
           ? "writebook-resume"
