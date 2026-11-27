@@ -121,6 +121,7 @@ class Orchestrator:
         """抬升已有短篇的全书目标/章数到 ≥4，并同步 run.goal_chapters（不写正文）。"""
         from app.fanqie_rules import (
             DEFAULT_SHORT_TARGET,
+            as_int,
             coerce_book_target,
             per_chapter_words,
             suggested_chapter_count,
@@ -134,7 +135,8 @@ class Orchestrator:
 
         target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
         suggested = suggested_chapter_count(target)
-        need = int(meta.get("target_chapters") or meta.get("book_chapters") or 0)
+        # 模型偶发把目标章数写成 list；先收成标量再 int
+        need = as_int(meta.get("target_chapters"), 0) or as_int(meta.get("book_chapters"), 0)
         if need < 4:
             need = suggested
         need = max(4, min(40, need))
@@ -156,7 +158,7 @@ class Orchestrator:
             for c in (novel.get("chapters") or [])
             if (c.get("text") or c.get("draft") or "").strip()
         )
-        old_goal = int(run.get("goal_chapters") or 0)
+        old_goal = as_int(run.get("goal_chapters"), 0)
         run["goal_chapters"] = max(need, old_goal if old_goal > need else need)
         # 避免 1/1 → 100% 假完成：goal 抬高后 done 按已有正文章数
         run["done"] = min(done_now, run["goal_chapters"])
@@ -195,7 +197,7 @@ class Orchestrator:
             meta = dict(novel.get("meta") or {})
             need2 = max(
                 4,
-                int(meta.get("target_chapters") or 0),
+                as_int(meta.get("target_chapters"), 0),
                 len(novel.get("chapters") or []),
             )
             meta["target_chapters"] = need2
@@ -1002,7 +1004,9 @@ class Orchestrator:
         finished: list = []
         if resume:
             finished = list(run.get("finished_chapters") or [])
-            goal = int(run.get("goal_chapters") or count or 1)
+            from app.fanqie_rules import as_int
+
+            goal = as_int(run.get("goal_chapters"), 0) or as_int(count, 1) or 1
             already = int(run.get("done") or len(finished))
             remaining = max(0, goal - already)
             if remaining <= 0:
@@ -1208,14 +1212,16 @@ class Orchestrator:
         resume: bool = False,
     ) -> dict:
         """One-click: plan as needed, then write/commit until target chapter count."""
-        target_chapters = max(1, min(int(target_chapters), 5000))
+        from app.fanqie_rules import as_int
+
+        target_chapters = max(1, min(as_int(target_chapters, 20), 5000))
         novel = self.tools.call("get_novel", novel_id=novel_id)
         run = novel.get("run") or {}
         finished: list = list(run.get("finished_chapters") or []) if resume else []
 
         committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
         if resume and (run.get("task") or "") == "write_book":
-            stored_goal = int(run.get("goal_chapters") or 0)
+            stored_goal = as_int(run.get("goal_chapters"), 0)
             # Ignore stale goals already reached (e.g. leftover goal=1 after 15 commits).
             if stored_goal > committed:
                 target_chapters = max(target_chapters, stored_goal)
@@ -2061,18 +2067,22 @@ class Orchestrator:
 
     def write_short_story(self, novel_id: str, *, note: str = "", auto_commit: bool = True) -> dict:
         """One-shot Fanqie short story: plan → multi-chapter draft → review → revise → commit."""
-        from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target
+        from app.fanqie_rules import (
+            DEFAULT_SHORT_TARGET,
+            as_int,
+            coerce_book_target,
+            normalize_short_target,
+            suggested_chapter_count,
+        )
         from app.jobctl import CONTROL, StopJob
         from app import runlog
-
-        from app.fanqie_rules import coerce_book_target, suggested_chapter_count
 
         novel0 = self.tools.call("get_novel", novel_id=novel_id)
         meta0 = dict(novel0.get("meta") or {})
         target0 = coerce_book_target(meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
         goal0 = max(
             4,
-            int(meta0.get("target_chapters") or 0) or suggested_chapter_count(target0),
+            as_int(meta0.get("target_chapters"), 0) or suggested_chapter_count(target0),
             suggested_chapter_count(target0),
         )
         CONTROL.reset(novel_id)
@@ -2100,7 +2110,7 @@ class Orchestrator:
             )
             meta["target_chapters"] = max(
                 4,
-                int(meta.get("target_chapters") or 0) or suggested_chapter_count(meta["target_words"]),
+                as_int(meta.get("target_chapters"), 0) or suggested_chapter_count(meta["target_words"]),
                 suggested_chapter_count(meta["target_words"]),
             )
             novel["meta"] = meta
@@ -2126,7 +2136,7 @@ class Orchestrator:
             goal = max(
                 4,
                 len(novel.get("chapters") or []),
-                int((novel.get("meta") or {}).get("target_chapters") or 0),
+                as_int((novel.get("meta") or {}).get("target_chapters"), 0),
                 suggested_chapter_count(
                     coerce_book_target((novel.get("meta") or {}).get("target_words"), fallback=DEFAULT_SHORT_TARGET)
                 ),

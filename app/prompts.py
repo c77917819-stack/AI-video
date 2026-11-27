@@ -554,7 +554,9 @@ def short_story_plan_user(novel: dict) -> str:
     from app.fanqie_rules import coerce_book_target
 
     target = coerce_book_target(target, fallback=DEFAULT_SHORT_TARGET)
-    n_ch = max(int(meta.get("target_chapters") or 0) or 0, suggested_chapter_count(target))
+    from app.fanqie_rules import as_int
+
+    n_ch = max(as_int(meta.get("target_chapters"), 0), suggested_chapter_count(target))
     n_ch = max(4, n_ch)
     return f"""你在为「番茄小说」平台规划可上传的短篇/短故事（不是长连载）。
 必须遵守下列规范摘要（官方公告 + 标明的非官方摘要）：

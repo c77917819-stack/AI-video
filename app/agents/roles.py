@@ -220,7 +220,8 @@ class IdeationAgent(Agent):
             raise RuntimeError("先聊几句创意，再创建书。")
         is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
         try:
-            cfg_wpc = int((self.toolkit.store.load_settings() or {}).get("words_per_chapter") or 1800)
+            from app.fanqie_rules import as_int as _as_int
+            cfg_wpc = _as_int((self.toolkit.store.load_settings() or {}).get("words_per_chapter"), 1800)
         except Exception:
             cfg_wpc = 1800
         fallback = {
@@ -253,6 +254,7 @@ class IdeationAgent(Agent):
         if is_short:
             from app.fanqie_rules import (
                 DEFAULT_SHORT_TARGET,
+                as_int,
                 coerce_book_target,
                 per_chapter_words,
                 suggested_chapter_count,
@@ -263,8 +265,10 @@ class IdeationAgent(Agent):
             words = per_chapter_words(target)
             meta_chapter_goal = suggested_chapter_count(target)
         else:
+            from app.fanqie_rules import as_int
+
             target = 0
-            words = int(data.get("words_per_chapter") or fallback["words_per_chapter"])
+            words = as_int(data.get("words_per_chapter"), fallback["words_per_chapter"])
             meta_chapter_goal = 0
         meta = {
             "title": (data.get("title") or "").strip(),
@@ -574,6 +578,8 @@ class ShortStoryAgent(Agent):
         per: int,
     ) -> list[dict]:
         """Always produce exactly `need` chapters (≥4). Never keep a 1-chapter whole-book plan."""
+        from app.fanqie_rules import as_int
+
         cleaned: list[dict] = []
         for item in raw_plan or []:
             if isinstance(item, dict):
@@ -590,7 +596,7 @@ class ShortStoryAgent(Agent):
                     "number": i + 1,
                     "title": str(prev.get("title") or beat_list[i] or f"节点{i+1}")[:20],
                     "focus": str(prev.get("focus") or beat_list[i] or ""),
-                    "approx_words": int(prev.get("approx_words") or per),
+                    "approx_words": as_int(prev.get("approx_words"), per) or per,
                 }
             )
         return out
@@ -598,6 +604,7 @@ class ShortStoryAgent(Agent):
     def plan(self, novel_id: str) -> dict:
         from app.fanqie_rules import (
             DEFAULT_SHORT_TARGET,
+            as_int,
             coerce_book_target,
             per_chapter_words,
             suggested_chapter_count,
@@ -609,9 +616,9 @@ class ShortStoryAgent(Agent):
         meta0["target_words"] = coerce_book_target(
             meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET
         )
-        meta0["target_chapters"] = int(
-            meta0.get("target_chapters") or suggested_chapter_count(meta0["target_words"])
-        )
+        meta0["target_chapters"] = as_int(
+            meta0.get("target_chapters"), 0
+        ) or suggested_chapter_count(meta0["target_words"])
         if meta0["target_chapters"] < 4:
             meta0["target_chapters"] = suggested_chapter_count(meta0["target_words"])
         novel["meta"] = meta0
@@ -621,12 +628,13 @@ class ShortStoryAgent(Agent):
         meta = dict(novel.get("meta") or {})
         if data.get("title"):
             meta["title"] = data["title"]
+        llm_target = as_int(data.get("target_words"), 0)
         target = coerce_book_target(
-            data.get("target_words") if int(data.get("target_words") or 0) >= 5000 else None,
+            llm_target if llm_target >= 5000 else None,
             fallback=meta.get("target_words") or DEFAULT_SHORT_TARGET,
         )
         # 设定页指定的目标章数优先（≥4）；未设则按总字数建议（默认必 >1）
-        need = int(meta.get("target_chapters") or 0)
+        need = as_int(meta.get("target_chapters"), 0) or as_int(data.get("chapter_count"), 0)
         if need < 4:
             need = suggested_chapter_count(target)
         need = max(4, min(40, need))
@@ -724,6 +732,7 @@ class ShortStoryAgent(Agent):
         """短篇续细纲：在目标章数未达前继续扩章，不依赖分卷。"""
         from app.fanqie_rules import (
             DEFAULT_SHORT_TARGET,
+            as_int,
             coerce_book_target,
             per_chapter_words,
             suggested_chapter_count,
@@ -732,10 +741,11 @@ class ShortStoryAgent(Agent):
         novel = self.use("get_novel", novel_id=novel_id)
         meta = dict(novel.get("meta") or {})
         target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-        need = int(meta.get("target_chapters") or 0) or suggested_chapter_count(target)
+        need = as_int(meta.get("target_chapters"), 0) or suggested_chapter_count(target)
         need = max(4, min(40, need))
         meta["target_words"] = target
         meta["target_chapters"] = need
+        meta["book_chapters"] = need
         meta["format"] = "short_story"
         per = per_chapter_words(target, need)
         meta["words_per_chapter"] = per
@@ -744,10 +754,10 @@ class ShortStoryAgent(Agent):
         chapters = list(novel.get("chapters") or [])
         have = len(chapters)
         if have >= need:
-            # 已达目标：仍允许微调末章细纲，但不无章
+            # 已达目标：仍允许微调末章细纲，但不增章
             return self.use("save_novel", novel=novel)
 
-        add_n = max(1, min(int(count or 3), need - have))
+        add_n = max(1, min(as_int(count, 3), need - have))
         ss = dict(novel.get("short_story") or {})
         plan = list(ss.get("chapter_plan") or [])
         beats = list(ss.get("beats") or [])

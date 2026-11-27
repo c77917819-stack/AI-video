@@ -99,8 +99,51 @@ def is_media_length(target_words: int) -> bool:
     return int(target_words or 0) >= SHORT_STORY_MEDIA_MIN
 
 
+def as_int(raw, default: int = 0) -> int:
+    """把可能被模型写成 list/str 的字段收成标量 int；list 取首个可解析元素。"""
+    if raw is None or raw is False:
+        return int(default)
+    if isinstance(raw, bool):
+        return int(default)
+    if isinstance(raw, int):
+        return int(raw)
+    if isinstance(raw, float):
+        return int(raw)
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                return as_int(item, default)
+            except Exception:
+                continue
+        return int(default)
+    if isinstance(raw, dict):
+        for key in ("value", "count", "n", "target", "chapters", "words", "number"):
+            if key in raw:
+                try:
+                    return as_int(raw.get(key), default)
+                except Exception:
+                    pass
+        return int(default)
+    text = str(raw).strip()
+    if not text:
+        return int(default)
+    # 允许 "10章" / "约10000字"
+    digits = []
+    for ch in text:
+        if ch.isdigit() or (ch == "-" and not digits):
+            digits.append(ch)
+        elif digits:
+            break
+    if not digits:
+        return int(default)
+    try:
+        return int("".join(digits))
+    except ValueError:
+        return int(default)
+
+
 def normalize_short_target(raw: int | None) -> int:
-    n = int(raw or DEFAULT_SHORT_TARGET)
+    n = as_int(raw, DEFAULT_SHORT_TARGET)
     if n < SHORT_STORY_MIN:
         n = DEFAULT_SHORT_TARGET
     if n > SHORT_STORY_HARD_MAX:
@@ -110,10 +153,7 @@ def normalize_short_target(raw: int | None) -> int:
 
 def coerce_book_target(raw, *, fallback: int | None = None) -> int:
     """全书目标字数。拒绝把「每章字数」(如 800–2000) 误当成全书目标。"""
-    try:
-        n = int(raw or 0)
-    except (TypeError, ValueError):
-        n = 0
+    n = as_int(raw, 0)
     # 明显是单章体量，不当全书
     if 0 < n < SHORT_STORY_MIN:
         n = 0
@@ -128,6 +168,6 @@ def suggested_chapter_count(target_words: int) -> int:
 
 
 def per_chapter_words(target_words: int, chapter_count: int | None = None) -> int:
-    need = int(chapter_count or suggested_chapter_count(target_words))
+    need = as_int(chapter_count, 0) or suggested_chapter_count(target_words)
     need = max(1, need)
     return max(CHAPTER_SOFT_MIN, min(CHAPTER_SOFT_MAX, normalize_short_target(target_words) // need))

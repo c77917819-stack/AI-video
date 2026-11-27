@@ -18,6 +18,7 @@ from app.engine import NovelEngine
 from app.jobctl import CONTROL, StopJob
 from app.llm import LLMError
 from app.store import Store
+from app.fanqie_rules import as_int
 from app.video import VideoPipeline
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -380,8 +381,10 @@ def create_novel(body: NovelIn) -> dict:
         raise HTTPException(status_code=400, detail="先写一个主题。")
     payload = body.model_dump()
     # Prefer panel-configured default chapter length when client left the stock default.
-    cfg_wpc = int((store.load_settings() or {}).get("words_per_chapter") or 1800)
-    if int(payload.get("words_per_chapter") or 0) in {0, 1800} and cfg_wpc >= 800:
+    from app.fanqie_rules import as_int
+
+    cfg_wpc = as_int((store.load_settings() or {}).get("words_per_chapter"), 1800)
+    if as_int(payload.get("words_per_chapter"), 0) in {0, 1800} and cfg_wpc >= 800:
         payload["words_per_chapter"] = cfg_wpc
     return store.create_novel(payload)
 
@@ -395,9 +398,11 @@ def get_novel(novel_id: str) -> dict:
     meta = novel.get("meta") or {}
     fmt = str(meta.get("format") or "").lower()
     if fmt in {"short", "short_story", "短篇"}:
+        from app.fanqie_rules import as_int
+
         ch_n = len(novel.get("chapters") or [])
-        g0 = int((novel.get("run") or {}).get("goal_chapters") or 0)
-        tc = int(meta.get("target_chapters") or meta.get("book_chapters") or 0)
+        g0 = as_int((novel.get("run") or {}).get("goal_chapters"), 0)
+        tc = as_int(meta.get("target_chapters"), 0) or as_int(meta.get("book_chapters"), 0)
         if ch_n < 4 or g0 < 4 or tc < 4:
             try:
                 novel = engine.sync_short_story_scale(novel_id, expand_chapters=True)
@@ -664,12 +669,15 @@ def get_run(novel_id: str) -> dict:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     # 已有短篇若仍 1/1：自动抬目标 ≥4 并同步 run.goal（扩章壳，不重写正文）
+    from app.fanqie_rules import as_int
+
     meta0 = novel.get("meta") or {}
     fmt0 = str(meta0.get("format") or "").lower()
     if fmt0 in {"short", "short_story", "短篇"}:
         ch_n = len(novel.get("chapters") or [])
-        g0 = int((novel.get("run") or {}).get("goal_chapters") or 0)
-        if ch_n < 4 or g0 < 4 or int(meta0.get("target_chapters") or 0) < 4:
+        g0 = as_int((novel.get("run") or {}).get("goal_chapters"), 0)
+        tc0 = as_int(meta0.get("target_chapters"), 0) or as_int(meta0.get("book_chapters"), 0)
+        if ch_n < 4 or g0 < 4 or tc0 < 4:
             try:
                 novel = engine.sync_short_story_scale(novel_id, expand_chapters=True)
             except Exception:
@@ -679,8 +687,8 @@ def get_run(novel_id: str) -> dict:
     committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
     drafted = sum(1 for ch in novel.get("chapters") or [] if ch.get("text") or ch.get("draft"))
     task = str(run.get("task") or "")
-    goal = int(run.get("goal_chapters") or 0)
-    done = int(run.get("done") or 0)
+    goal = as_int(run.get("goal_chapters"), 0)
+    done = as_int(run.get("done"), 0)
     step = str(run.get("step") or "")
     # Heal stale "running" left by process restart / crashed worker.
     # 若进度已达目标或已是完成态步骤，收成 idle，不要误报「进程退出」。
@@ -793,12 +801,12 @@ def get_run(novel_id: str) -> dict:
             "words": sum(
                 chapter_body_chars(ch) for ch in (novel.get("chapters") or [])
             ),
-            "words_per_chapter": int(
-                run.get("words_per_chapter")
-                or target_words_per_chapter(novel)
-            ),
-            "words_goal": int(run.get("words_goal") or 0),
-            "suggested_goal": max(committed + 1, int((run.get("goal_chapters") or 0) or 0)),
+            "words_per_chapter": as_int(
+                run.get("words_per_chapter"), 0
+            )
+            or as_int(target_words_per_chapter(novel), 0),
+            "words_goal": as_int(run.get("words_goal"), 0),
+            "suggested_goal": max(committed + 1, as_int((run.get("goal_chapters") or 0), 0)),
         },
         "updated_at": novel.get("updated_at"),
     }
@@ -854,7 +862,7 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
                 return _relaunch(
                     lambda: engine.auto_run(
                         novel_id,
-                        count=int(run.get("goal_chapters") or 3),
+                        count=as_int(run.get("goal_chapters"), 3),
                         note=note,
                         auto_commit=auto_commit,
                         outline_count=1,
@@ -865,7 +873,7 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
                 committed = sum(
                     1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
                 )
-                target = max(int(run.get("goal_chapters") or 0), committed + 1)
+                target = max(as_int(run.get("goal_chapters"), 0), committed + 1)
 
                 def worker() -> None:
                     engine.write_book(

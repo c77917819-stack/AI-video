@@ -28,10 +28,9 @@ def length_floor(target: int) -> int:
 def target_words_per_chapter(novel: dict | None) -> int:
     meta = (novel or {}).get("meta") or {}
     fmt = str(meta.get("format") or "serial").lower()
-    try:
-        raw = int(meta.get("words_per_chapter") or 0)
-    except (TypeError, ValueError):
-        raw = 0
+    from app.fanqie_rules import as_int
+
+    raw = as_int(meta.get("words_per_chapter"), 0)
     if raw <= 0:
         raw = DEFAULT_WORDS_PER_CHAPTER
     # Short-story chapters stay shorter; serial aims ~1500–2000.

@@ -9,6 +9,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.fanqie_rules import as_int
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -208,8 +210,16 @@ class Store:
                 "topic": meta.get("topic", "").strip(),
                 "genre": meta.get("genre", "玄幻").strip() or "玄幻",
                 "style": meta.get("style", "网文，节奏明快，对话自然").strip(),
-                "words_per_chapter": int(meta.get("words_per_chapter") or DEFAULT_SETTINGS["words_per_chapter"]),
-                "target_words": int(meta.get("target_words") or 0),
+                "words_per_chapter": as_int(
+                    meta.get("words_per_chapter"), DEFAULT_SETTINGS["words_per_chapter"]
+                ),
+                "target_words": as_int(meta.get("target_words"), 0),
+                "target_chapters": as_int(
+                    meta.get("target_chapters") or meta.get("book_chapters"), 0
+                ),
+                "book_chapters": as_int(
+                    meta.get("book_chapters") or meta.get("target_chapters"), 0
+                ),
                 "format": (meta.get("format") or "serial").strip() or "serial",
                 "user_guide": meta.get("user_guide", "").strip(),
             },
