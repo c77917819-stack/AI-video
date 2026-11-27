@@ -45,14 +45,26 @@ def render_still_motion_clip(
     has_audio = bool(audio and Path(audio).exists() and Path(audio).stat().st_size > 44)
     if has_audio:
         cmd += ["-i", str(audio)]
+    # Force ~target seconds: pad short TTS with silence instead of -shortest truncating the shot.
     cmd += ["-vf", vf, "-t", str(sec), "-r", "24"]
     if has_audio:
-        cmd += ["-shortest", "-c:v", "libx264", "-c:a", "aac", "-pix_fmt", "yuv420p", str(path)]
+        cmd += [
+            "-af",
+            f"apad=whole_dur={sec}",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ]
     else:
         cmd += ["-c:v", "libx264", "-an", "-pix_fmt", "yuv420p", str(path)]
     try:
         subprocess.run(cmd, check=True, capture_output=True, timeout=180)
         meta["has_audio"] = has_audio
+        meta["audio_pad_to_sec"] = sec if has_audio else None
         path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
     except Exception as exc:
