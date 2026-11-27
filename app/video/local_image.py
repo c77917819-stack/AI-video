@@ -145,12 +145,16 @@ def generate_sdxl_inline(
         _PIPE_META = {}  # type: ignore
         _IP_READY = False  # type: ignore
 
-    # Avoid cuDNN Frontend graph failures on some driver/torch combos
+    # A800 + torch 2.5: cuDNN frontend SDP often fails; force math attention.
     os.environ.setdefault("TORCH_CUDNN_V8_API_DISABLED", "1")
     try:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.enabled = False
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
     except Exception:
         pass
 
@@ -185,40 +189,60 @@ def generate_sdxl_inline(
                 load_kw["variant"] = "fp16"
             pipe = AutoPipelineForText2Image.from_pretrained(model_id, **load_kw)
             pipe = pipe.to(device)
-            ip_ok = False
-            ip_err = ""
-            ip_source = ""
-            try:
-                # Prefer local IP-Adapter weights (ModelScope / mirror), else hub id
-                ip_root = resolve_ip_adapter_root()
-                if ip_root is not None:
-                    pipe.load_ip_adapter(
-                        str(ip_root),
-                        subfolder="sdxl_models",
-                        weight_name=_IP_WEIGHT_NAME,
-                    )
-                    ip_source = str(ip_root / "sdxl_models" / _IP_WEIGHT_NAME)
-                else:
-                    pipe.load_ip_adapter(
-                        "h94/IP-Adapter",
-                        subfolder="sdxl_models",
-                        weight_name=_IP_WEIGHT_NAME,
-                    )
-                    ip_source = "h94/IP-Adapter"
-                pipe.set_ip_adapter_scale(0.75)
-                ip_ok = True
-            except Exception as exc:
-                ip_err = str(exc)
+            # Do NOT load IP-Adapter until a real face ref exists — loading it
+            # breaks pure text2img (encoder_hid_dim_type) on some diffusers builds.
             _PIPE = pipe  # type: ignore
-            _IP_READY = ip_ok  # type: ignore
+            _IP_READY = False  # type: ignore
             _PIPE_META = {  # type: ignore
                 "model": model_id,
                 "device": device,
                 "dtype": str(dtype),
-                "ip_adapter": ip_ok,
-                "ip_adapter_error": ip_err,
-                "ip_adapter_source": ip_source,
+                "ip_adapter": False,
+                "ip_adapter_error": "",
+                "ip_adapter_source": "",
             }
+
+    def _ensure_ip_adapter() -> bool:
+        """Lazy-load IP-Adapter (vit-h + models/image_encoder) once per worker."""
+        global _IP_READY, _PIPE_META  # type: ignore
+        if _IP_READY:  # type: ignore
+            return True
+        pipe_local = _PIPE  # type: ignore
+        ip_root = resolve_ip_adapter_root()
+        try:
+            if ip_root is not None:
+                # vit-h weights need the ViT-H encoder under models/image_encoder
+                enc = "models/image_encoder" if (ip_root / "models" / "image_encoder").is_dir() else "image_encoder"
+                pipe_local.load_ip_adapter(
+                    str(ip_root),
+                    subfolder="sdxl_models",
+                    weight_name=_IP_WEIGHT_NAME,
+                    image_encoder_folder=enc,
+                )
+                src = str(ip_root / "sdxl_models" / _IP_WEIGHT_NAME)
+            else:
+                pipe_local.load_ip_adapter(
+                    "h94/IP-Adapter",
+                    subfolder="sdxl_models",
+                    weight_name=_IP_WEIGHT_NAME,
+                )
+                src = "h94/IP-Adapter"
+            pipe_local.set_ip_adapter_scale(0.75)
+            _IP_READY = True  # type: ignore
+            _PIPE_META = {  # type: ignore
+                **dict(_PIPE_META),  # type: ignore
+                "ip_adapter": True,
+                "ip_adapter_error": "",
+                "ip_adapter_source": src,
+            }
+            return True
+        except Exception as exc:
+            _PIPE_META = {  # type: ignore
+                **dict(_PIPE_META),  # type: ignore
+                "ip_adapter": False,
+                "ip_adapter_error": str(exc)[:300],
+            }
+            return False
 
     pipe = _PIPE  # type: ignore
     ref_img = None
@@ -235,25 +259,31 @@ def generate_sdxl_inline(
                 break
 
     w, h = width - (width % 8), height - (height % 8)
+    # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
+    gen_w, gen_h = min(w, 1024), min(h, 576)
+    gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
     full_prompt = f"{prompt or title or 'cinematic still'}, 16:9 widescreen, film still, highly detailed"
     seed_int = abs(hash(seed or "|".join(face_ids) or title)) % (2**31 - 1)
     device = _PIPE_META.get("device") or "cpu"  # type: ignore
     generator = torch.Generator(device=device).manual_seed(seed_int)
 
     ip_applied = False
+    use_ip = bool(ref_img is not None and want_ip)
+    if use_ip:
+        use_ip = _ensure_ip_adapter()
 
-    def _run_pipe(use_ip: bool):
+    def _run_pipe(with_ip: bool):
         kwargs: dict[str, Any] = {
             "prompt": full_prompt,
             "negative_prompt": negative,
             "num_inference_steps": 4,
             "guidance_scale": 0.0,
-            "width": w,
-            "height": h,
+            "width": gen_w,
+            "height": gen_h,
             "generator": generator,
         }
         applied = False
-        if use_ip and ref_img is not None and _IP_READY:  # type: ignore
+        if with_ip and ref_img is not None and _IP_READY:  # type: ignore
             pipe.set_ip_adapter_scale(float(ip_cfg.get("weight") or 0.75))
             kwargs["ip_adapter_image"] = ref_img
             applied = True
@@ -262,16 +292,16 @@ def generate_sdxl_inline(
 
     try:
         try:
-            image, ip_applied = _run_pipe(True)
+            image, ip_applied = _run_pipe(use_ip)
         except Exception as first_exc:
-            # Retry once with cuDNN disabled (common on A800 + torch 2.5 cuDNN frontend bugs)
             msg = str(first_exc)
-            if "cudnn" in msg.lower() or "execution plans" in msg.lower():
+            # IP path failed → fall back to text2img so queue still gets a real frame
+            if use_ip:
                 try:
-                    torch.backends.cudnn.enabled = False
+                    image, ip_applied = _run_pipe(False)
+                    _PIPE_META["ip_adapter_error"] = msg[:300]  # type: ignore
                 except Exception:
-                    pass
-                image, ip_applied = _run_pipe(True)
+                    raise first_exc from None
             else:
                 raise
         if image.size != (width, height):
@@ -393,7 +423,16 @@ class LocalSDXLImageProvider:
         env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
         env["TORCH_CUDNN_V8_API_DISABLED"] = env.get("TORCH_CUDNN_V8_API_DISABLED") or "1"
         # Ensure libcuda.so is visible to conda torch subprocess
+        local_lib = Path.home() / ".local" / "lib"
+        local_lib.mkdir(parents=True, exist_ok=True)
+        cuda_so = Path("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        if cuda_so.exists() and not (local_lib / "libcuda.so").exists():
+            try:
+                (local_lib / "libcuda.so").symlink_to(cuda_so)
+            except OSError:
+                pass
         lib_bits = [
+            str(local_lib),
             "/usr/lib/x86_64-linux-gnu",
             "/usr/local/cuda/lib64",
             "/usr/local/cuda-12.4/lib64",
