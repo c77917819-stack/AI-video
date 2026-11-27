@@ -6,6 +6,7 @@ from pathlib import Path
 
 from app.agents.roles import AgentRoster
 from app.llm import LocalLLM
+from app.quality import chapter_body_chars, count_chars
 from app.store import Store
 from app.tools.kit import ToolKit
 
@@ -524,7 +525,7 @@ class Orchestrator:
             "summary": chapter.get("summary") or "",
             "plan_next": chapter.get("plan_next") or "",
             "text_preview": text[:1600],
-            "text_chars": len(text),
+            "text_chars": count_chars(text),
             "review_pass": (chapter.get("review") or {}).get("pass")
             if isinstance(chapter.get("review"), dict)
             else None,
@@ -592,7 +593,7 @@ class Orchestrator:
                 "title": chapter.get("title") or "",
                 "summary": chapter.get("summary") or "",
                 "preview": (chapter.get("text") or "")[:500],
-                "chars": len(chapter.get("text") or ""),
+                "chars": count_chars(chapter.get("text") or ""),
             }
             outputs = [o for o in outputs if o.get("number") != entry["number"]]
             outputs.append(entry)
@@ -1303,7 +1304,7 @@ class Orchestrator:
                     break
 
                 words_done = sum(
-                    len(str(ch.get("text") or ch.get("draft") or ""))
+                    chapter_body_chars(ch)
                     for ch in (novel.get("chapters") or [])
                 )
                 self._set_run(
@@ -1372,7 +1373,7 @@ class Orchestrator:
                     1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
                 )
                 words_done = sum(
-                    len(str(ch.get("text") or ch.get("draft") or ""))
+                    chapter_body_chars(ch)
                     for ch in (novel.get("chapters") or [])
                 )
                 # if not auto-committing, count drafted chapters toward progress too
@@ -1415,7 +1416,7 @@ class Orchestrator:
                 1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed"
             )
             words_done = sum(
-                len(str(ch.get("text") or ch.get("draft") or ""))
+                chapter_body_chars(ch)
                 for ch in (novel.get("chapters") or [])
             )
             done_final = (
@@ -2192,7 +2193,7 @@ class Orchestrator:
                         runlog.log(f"第{ch.get('number')}章定稿跳过：{exc}", kind="system")
 
             novel = self.tools.call("get_novel", novel_id=novel_id)
-            chars = sum(len(c.get("text") or "") for c in novel.get("chapters") or [])
+            chars = sum(chapter_body_chars(c) for c in novel.get("chapters") or [])
             n = sum(1 for c in novel.get("chapters") or [] if (c.get("text") or "").strip())
             title = (novel.get("meta") or {}).get("title") or ""
             runlog.log(f"■ 番茄短篇完成：《{title}》{n}章约 {chars} 字", kind="system")

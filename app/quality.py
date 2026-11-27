@@ -9,33 +9,48 @@ DEFAULT_WORDS_PER_CHAPTER = 1800
 CHAPTER_LENGTH_MIN_RATIO = 0.70  # below this → review fail, no commit
 
 
+def count_chars(text: str | None) -> int:
+    """唯一字数口径：strip 后的字符数（中文按字、标点计入）。侧栏/审查/门禁共用。"""
+    return len(str(text or "").strip())
+
+
 def chapter_body_chars(chapter: dict | None) -> int:
     ch = chapter or {}
-    return len(str(ch.get("text") or ch.get("draft") or "").strip())
+    return count_chars(ch.get("text") or ch.get("draft") or "")
+
+
+def length_floor(target: int) -> int:
+    """下限 = round(0.7 * target)，至少 1。"""
+    t = max(1, int(target or 0))
+    return max(1, int(round(t * CHAPTER_LENGTH_MIN_RATIO)))
 
 
 def target_words_per_chapter(novel: dict | None) -> int:
     meta = (novel or {}).get("meta") or {}
     fmt = str(meta.get("format") or "serial").lower()
-    raw = int(meta.get("words_per_chapter") or 0)
+    try:
+        raw = int(meta.get("words_per_chapter") or 0)
+    except (TypeError, ValueError):
+        raw = 0
     if raw <= 0:
         raw = DEFAULT_WORDS_PER_CHAPTER
     # Short-story chapters stay shorter; serial aims ~1500–2000.
     if fmt in {"short", "short_story", "短篇"}:
         return max(600, min(1500, raw))
-    return max(1200, min(5000, raw))
+    return max(800, min(5000, raw))
 
 
 def chapter_length_report(novel: dict | None, chapter: dict | None) -> dict:
-    """Hard length gate: pass only if body >= ~70% of per-chapter target."""
+    """Hard length gate: pass only if body >= 70% of per-chapter target (floor=round(0.7*target))."""
     target = target_words_per_chapter(novel)
-    floor = max(1, int(round(target * CHAPTER_LENGTH_MIN_RATIO)))
+    floor = length_floor(target)
     chars = chapter_body_chars(chapter)
     ok = chars >= floor
+    deficit = max(0, floor - chars)
     reason = ""
     if not ok:
         reason = (
-            f"本章约{chars}字，未达目标{target}字的70%（至少{floor}字）。"
+            f"本章约{chars}字，未达目标{target}字的70%（下限{floor}字，还差约{deficit}字）。"
             "须补写/重写后再审校，不得定稿。"
         )
     return {
@@ -43,15 +58,59 @@ def chapter_length_report(novel: dict | None, chapter: dict | None) -> dict:
         "chars": chars,
         "target": target,
         "floor": floor,
+        "deficit": deficit,
         "ratio": round(chars / target, 3) if target else 0.0,
+        "min_ratio": CHAPTER_LENGTH_MIN_RATIO,
         "reason": reason,
+        "summary": (
+            f"正文{chars}字 · 目标{target}字 · 下限{floor}字（70%）"
+            + (" · 达标" if ok else f" · 未达标还差约{deficit}字")
+        ),
         "expand_note": (
-            f"本章过短（约{chars}字）。请补写或重写到至少{floor}字，争取约{target}字："
-            "用场景、对话、动作与代价把细纲写满，禁止空话注水。"
+            f"本章过短（约{chars}字）。请补写到至少{floor}字（目标{target}字的70%，还差约{deficit}字），"
+            "争取约{target}字：用场景、对话、动作与代价把细纲写满，禁止空话注水。"
             if not ok
             else ""
         ),
     }
+
+
+def reconcile_review_length(data: dict, length: dict) -> dict:
+    """以服务端字数门禁为准，纠正模型乱算的「字数」issue。"""
+    out = dict(data or {})
+    length = length or {}
+    issues = [i for i in (out.get("issues") or []) if isinstance(i, dict)]
+    if length.get("ok"):
+        # 字数已达标：去掉错误的字数否决，避免「1376≥1050 仍被说还差700」
+        kept = []
+        for issue in issues:
+            typ = str(issue.get("type") or "")
+            if "字数" in typ or "章长" in typ or "篇幅" in typ:
+                continue
+            kept.append(issue)
+        issues = kept
+        # 若仅因字数被打回，恢复 pass
+        if out.get("pass") is False and not issues:
+            out["pass"] = True
+        elif issues:
+            # 仍有其他问题则保持模型 pass；但至少字数不再挡
+            pass
+    else:
+        out["pass"] = False
+        # 用同源数字覆盖/插入字数 issue
+        issues = [i for i in issues if "字数" not in str(i.get("type") or "")]
+        issues.insert(
+            0,
+            {
+                "type": "字数",
+                "detail": length.get("reason") or "章长不足",
+                "suggestion": length.get("expand_note")
+                or f"扩写到至少{length.get('floor')}字（目标约{length.get('target')}字）",
+            },
+        )
+    out["issues"] = issues
+    out["length"] = length
+    return out
 
 
 _LOC_KEYS = [

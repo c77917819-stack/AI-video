@@ -573,10 +573,14 @@ def _chapter_live_payload(novel: dict, run: dict) -> dict:
         live.setdefault("beats", (outline.get("beats") or [])[:4])
         live.setdefault("why_new", outline.get("why_new") or "")
         live.setdefault("summary", current.get("summary") or "")
+        from app.quality import count_chars
+
         live["text_preview"] = text[:2400]
-        live["text_chars"] = len(text)
+        live["text_chars"] = count_chars(text)
         live["full_available"] = True
     recent = []
+    from app.quality import count_chars as _count_chars
+
     for ch in chapters:
         if ch.get("status") != "committed":
             continue
@@ -587,7 +591,7 @@ def _chapter_live_payload(novel: dict, run: dict) -> dict:
                 "title": ch.get("title") or "",
                 "summary": ch.get("summary") or "",
                 "preview": body[:420],
-                "chars": len(body),
+                "chars": _count_chars(body),
             }
         )
     recent = recent[-8:]
@@ -747,17 +751,27 @@ def get_run(novel_id: str) -> dict:
     payload = _chapter_live_payload(novel, run)
     stream_tail = runlog.read_from(novel_id, max(0, runlog.latest_seq(novel_id) - 120))
     control = CONTROL.snapshot(novel_id)
-    chapter_index = [
-        {
-            "number": int(ch.get("number") or 0),
-            "title": ch.get("title") or "",
-            "status": ch.get("status") or "",
-            "chars": len(str(ch.get("text") or ch.get("draft") or "")),
-            "summary": (ch.get("summary") or "")[:120],
-        }
-        for ch in (novel.get("chapters") or [])
-        if int(ch.get("number") or 0) > 0
-    ]
+    from app.quality import chapter_body_chars, chapter_length_report, target_words_per_chapter
+
+    chapter_index = []
+    for ch in novel.get("chapters") or []:
+        num = int(ch.get("number") or 0)
+        if num <= 0:
+            continue
+        length = chapter_length_report(novel, ch)
+        chapter_index.append(
+            {
+                "number": num,
+                "title": ch.get("title") or "",
+                "status": ch.get("status") or "",
+                "chars": length["chars"],
+                "target": length["target"],
+                "floor": length["floor"],
+                "length_ok": length["ok"],
+                "length_summary": length.get("summary") or "",
+                "summary": (ch.get("summary") or "")[:120],
+            }
+        )
     return {
         "id": novel_id,
         "title": (novel.get("meta") or {}).get("title") or "",
@@ -777,13 +791,11 @@ def get_run(novel_id: str) -> dict:
             "committed": committed,
             "drafted": drafted,
             "words": sum(
-                len(str(ch.get("text") or ch.get("draft") or ""))
-                for ch in (novel.get("chapters") or [])
+                chapter_body_chars(ch) for ch in (novel.get("chapters") or [])
             ),
             "words_per_chapter": int(
                 run.get("words_per_chapter")
-                or (novel.get("meta") or {}).get("words_per_chapter")
-                or 1800
+                or target_words_per_chapter(novel)
             ),
             "words_goal": int(run.get("words_goal") or 0),
             "suggested_goal": max(committed + 1, int((run.get("goal_chapters") or 0) or 0)),

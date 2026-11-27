@@ -1022,7 +1022,19 @@
           title: stub.title != null ? stub.title : prev.title || "",
           status: stub.status || prev.status || "",
           summary: stub.summary != null ? stub.summary : prev.summary || "",
-          chars: stub.chars != null ? stub.chars : prev.chars,
+          chars: (() => {
+            const body = countChars(
+              (stub.text != null ? stub.text : prev.text) ||
+                (stub.draft != null ? stub.draft : prev.draft) ||
+                ""
+            );
+            if (body > 0) return body;
+            return stub.chars != null ? stub.chars : prev.chars;
+          })(),
+          target: stub.target != null ? stub.target : prev.target,
+          floor: stub.floor != null ? stub.floor : prev.floor,
+          length_ok: stub.length_ok != null ? stub.length_ok : prev.length_ok,
+          length_summary: stub.length_summary || prev.length_summary || "",
           text: prev.text || "",
           draft: prev.draft || "",
           outline: prev.outline || {},
@@ -1039,11 +1051,47 @@
     return !same;
   }
 
+  /** 与后端 quality.count_chars / chapter_body_chars 同源：优先正文，不用过期 stub.chars。 */
+  function countChars(text) {
+    return String(text || "").trim().length;
+  }
+
   function chapterCharCount(ch) {
     if (!ch) return 0;
+    const body = countChars(ch.text || ch.draft || "");
+    if (body > 0) return body;
     const n = Number(ch.chars);
-    if (Number.isFinite(n) && n > 0) return n;
-    return String(ch.text || ch.draft || "").trim().length;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function chapterLengthInfo(ch) {
+    const meta = current?.meta || {};
+    const fmt = String(meta.format || "serial").toLowerCase();
+    let target = Number(ch?.target || meta.words_per_chapter || 1800);
+    if (!Number.isFinite(target) || target <= 0) target = 1800;
+    if (fmt === "short_story" || fmt === "short" || fmt === "短篇") {
+      target = Math.max(600, Math.min(1500, target));
+    } else {
+      target = Math.max(800, Math.min(5000, target));
+    }
+    const fromReview = ch?.review?.length;
+    if (fromReview && fromReview.target) {
+      target = Number(fromReview.target) || target;
+    }
+    const floor = Number(fromReview?.floor) || Math.max(1, Math.round(target * 0.7));
+    const chars = Number(fromReview?.chars) || chapterCharCount(ch);
+    const ok = fromReview && typeof fromReview.ok === "boolean" ? !!fromReview.ok : chars >= floor;
+    const deficit = Math.max(0, floor - chars);
+    return {
+      chars,
+      target,
+      floor,
+      ok,
+      deficit,
+      summary:
+        fromReview?.summary ||
+        `正文${chars}字 · 目标${target}字 · 下限${floor}字（70%）${ok ? " · 达标" : ` · 未达标还差约${deficit}字`}`,
+    };
   }
 
   function renderChapters() {
@@ -1052,13 +1100,15 @@
     $("chapter-list").innerHTML =
       list
         .map((ch) => {
-          const n = chapterCharCount(ch);
+          const len = chapterLengthInfo(ch);
           const status = ch.status || "";
-          const countLabel = n > 0 ? ` · ${n}字` : "";
+          const countLabel = len.chars > 0 ? ` · ${len.chars}字` : "";
+          const gate =
+            len.chars > 0 ? (len.ok ? " · 字数达标" : ` · 未达下限${len.floor}`) : "";
           return `
         <div class="chapter-item ${selectedChapter === ch.number ? "active" : ""}" data-n="${ch.number}">
           <strong>第${ch.number}章 ${esc(ch.title || "")}</strong>
-          <div class="muted">${esc(status)}${countLabel}</div>
+          <div class="muted">${esc(status)}${countLabel}${gate}</div>
         </div>`;
         })
         .join("") || `<p class="empty">还没有章节</p>`;
@@ -1313,6 +1363,10 @@
       <div class="info-block">
         <strong>当前章</strong>
         <div class="muted">${ch ? `第${ch.number}章 ${ch.title || ""} · ${ch.status}` : "未选章"}</div>
+      </div>
+      <div class="info-block">
+        <strong>字数（与审查同源）</strong>
+        <div class="muted">${ch ? esc(chapterLengthInfo(ch).summary) : "未选章"}</div>
       </div>
       <div class="info-block">
         <strong>运行断点</strong>
@@ -1720,12 +1774,13 @@
       const issues = (ch.review?.issues || [])
         .map((i) => `${i.type}：${i.detail} → ${i.suggestion}`)
         .join("\n");
+      const lenInfo = chapterLengthInfo(ch);
       panel.innerHTML = `
         <div class="editor-title">
           <span>第${ch.number}章</span>
           <input id="edit-title" value="${esc(ch.title || "")}" />
         </div>
-        <p class="muted">${esc(ch.status)}${ch.review ? (ch.review.pass ? " · 审查通过" : " · 审查有问题") : ""}</p>
+        <p class="muted">${esc(ch.status)}${ch.review ? (ch.review.pass ? " · 审查通过" : " · 审查有问题") : ""} · <span id="text-length-live">${esc(lenInfo.summary)}</span></p>
         <label>细纲</label>
         <pre>${esc((ch.outline?.beats || []).join("\n") || "无")}</pre>
         <label>正文（可改）</label>
@@ -1733,9 +1788,27 @@
         <div class="section-h">下一章走向</div>
         <pre>${esc(ch.plan_next || "生成/定稿后出现")}</pre>
         <div class="section-h">审查</div>
-        <pre>${esc(issues || "还没有审查")}</pre>
+        <pre>${esc((ch.review?.length?.summary ? ch.review.length.summary + "\n" : "") + (issues || "还没有审查"))}</pre>
         <div class="row"><button id="save-text" class="ghost">保存手改</button></div>`;
       $("save-text").onclick = saveText;
+      const ta = $("edit-text");
+      const live = $("text-length-live");
+      if (ta && live) {
+        const refreshLen = () => {
+          const meta = current?.meta || {};
+          let target = Number(meta.words_per_chapter || lenInfo.target || 1800);
+          const fmt = String(meta.format || "").toLowerCase();
+          if (fmt === "short_story" || fmt === "short") target = Math.max(600, Math.min(1500, target));
+          else target = Math.max(800, Math.min(5000, target));
+          const floor = Math.max(1, Math.round(target * 0.7));
+          const chars = countChars(ta.value);
+          const ok = chars >= floor;
+          live.textContent = `正文${chars}字 · 目标${target}字 · 下限${floor}字（70%）${
+            ok ? " · 达标" : ` · 未达标还差约${floor - chars}字`
+          }`;
+        };
+        ta.addEventListener("input", refreshLen);
+      }
       return;
     }
 

@@ -505,22 +505,11 @@ class ReviewerAgent(Agent):
         data = self.ask_json(review_user(novel, chapter), temperature=0.2)
         if not isinstance(data, dict):
             data = {"pass": False, "issues": [{"type": "审校", "detail": "审校结果无效", "suggestion": "重审"}]}
-        # Hard gate: too short → fail (补写/重写), not mere polish.
+        # 字数门禁与侧栏同源：floor=round(0.7*target)；纠正模型乱算
+        from app.quality import reconcile_review_length
+
         length = chapter_length_report(novel, chapter)
-        data["length"] = length
-        if not length.get("ok"):
-            data["pass"] = False
-            issues = [i for i in (data.get("issues") or []) if isinstance(i, dict)]
-            issues.insert(
-                0,
-                {
-                    "type": "字数",
-                    "detail": length.get("reason") or "章长不足",
-                    "suggestion": length.get("expand_note")
-                    or f"扩写到至少{length.get('floor')}字（目标约{length.get('target')}字）",
-                },
-            )
-            data["issues"] = issues
+        data = reconcile_review_length(data, length)
         return self.use("save_review", novel_id=novel_id, number=number, data=data)
 
     def summarize_batch(self, novel: dict, chapter_reports: list[dict]) -> dict:

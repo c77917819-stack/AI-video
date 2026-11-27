@@ -350,11 +350,11 @@ def outlines_user(novel: dict, count: int) -> str:
 
 
 def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
-    from app.quality import target_words_per_chapter
+    from app.quality import length_floor, target_words_per_chapter
 
     meta = novel["meta"]
     target = target_words_per_chapter(novel)
-    floor = max(1, int(round(target * 0.70)))
+    floor = length_floor(target)
     bundle = bundle or {}
     prev = bundle.get("previous_ending") or previous_text(novel, chapter["number"])
     handoff = bundle.get("previous_handoff") or previous_handoff(novel, chapter["number"])
@@ -402,11 +402,18 @@ def review_user(novel: dict, chapter: dict) -> str:
     recent = recent_digests(novel, 6)
     # exclude self from recent for comparison
     recent = [d for d in recent if d.get("number") != chapter.get("number")]
+    from app.quality import length_floor
+
     target = target_words_per_chapter(novel)
-    floor = max(1, int(round(target * 0.70)))
+    floor = length_floor(target)
     chars = chapter_body_chars(chapter)
+    deficit = max(0, floor - chars)
+    length_ok = chars >= floor
     return f"""审校下面这一章。审校是定稿硬门禁：不通过不得定稿。
-硬性字数：正文现约 {chars} 字；目标约 {target} 字，低于 {floor} 字（目标70%）必须 pass=false，issue type=字数，建议补写/重写扩到下限以上——不是润色几句了事。
+硬性字数（服务端统一口径，勿自行改算）：
+- 正文现约 {chars} 字；每章目标 {target} 字；下限 floor=round(0.7×目标)={floor} 字。
+- 当前字数门禁：{"达标" if length_ok else f"未达标，还差约{deficit}字"}。
+- 仅当正文 < {floor} 时，才可因字数把 pass 设为 false（type=字数）。若已 ≥ {floor}，禁止再报字数不足/还差XXX。
 另查会让长篇崩线的问题：人物动机、设定冲突、细纲写丢、伏笔、时间线。
 额外检查「重复磨章」：是否与近章在地点、动作、打听对象、冲突结果上高度同构。若重复，pass 必须为 false。
 只有字数达标且无明显崩线问题时，pass 才可为 true；issues 为空数组。
@@ -430,10 +437,18 @@ def review_user(novel: dict, chapter: dict) -> str:
 def revise_user(novel: dict, chapter: dict, note: str) -> str:
     from app.quality import chapter_body_chars, target_words_per_chapter
 
+    from app.quality import length_floor
+
     target = target_words_per_chapter(novel)
-    floor = max(1, int(round(target * 0.70)))
+    floor = length_floor(target)
     chars = chapter_body_chars(chapter)
     review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+    length = review.get("length") if isinstance(review.get("length"), dict) else {}
+    if length.get("chars") is not None:
+        chars = int(length.get("chars") or chars)
+    if length.get("target"):
+        target = int(length.get("target") or target)
+        floor = int(length.get("floor") or length_floor(target))
     issues = [i for i in (review.get("issues") or []) if isinstance(i, dict)]
     issue_lines = "\n".join(
         f"- [{i.get('type') or '问题'}] {i.get('detail') or ''}"
@@ -444,8 +459,8 @@ def revise_user(novel: dict, chapter: dict, note: str) -> str:
 必须消化审查 issues：按条修改或扩写，不要只润色措辞；改完应能通过再审。
 保留已经成立的情节，直接给完整新正文。
 
-当前约 {chars} 字；目标约 {target} 字，改写后必须 ≥ {floor} 字（不足则再审失败）。
-若 issues 含「字数」：优先补写场景/对话/动作冲突。
+字数口径（与审查同源）：当前约 {chars} 字；目标 {target} 字；下限 {floor} 字（=round(0.7×目标)）。
+改写后必须 ≥ {floor} 字。若 issues 含「字数」：优先补写场景/对话/动作冲突。
 
 【必须处理的审查意见】
 {issue_lines}
