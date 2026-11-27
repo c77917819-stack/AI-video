@@ -12,21 +12,49 @@ SYSTEM = (
 )
 
 CHAT_SYSTEM = (
-    "你是小说创作顾问，在写作面板里和作者对话。"
+    "你是小说创作顾问，在写作面板里和作者对话（创意 Skill：立意/人设/世界观等会按需挂载）。"
     "用简体中文，短段落，一次只推进一小步。"
     "帮作者澄清题材、冲突、人物欲望、调性与风险。"
     "不要直接写章节正文，不要输出 JSON。"
-    "作者若还含糊，就追问一个最关键的问题；若已经清晰，就总结当前共识并问还差什么。"
+    "作者若还含糊，就追问一个最关键的问题；若已经清晰，就总结当前共识，"
+    "并提示可点「根据对话创建书」或「根据对话创建短篇」。"
 )
 
 
-def summarize_chat_user(messages: list[dict]) -> str:
+def summarize_chat_user(messages: list[dict], *, format: str = "serial") -> str:
     lines = []
     for item in messages:
         role = "作者" if item.get("role") == "user" else "顾问"
         lines.append(f"{role}：{item.get('content', '')}")
     transcript = "\n".join(lines[-40:])
-    return f"""根据下面的创作对话，整理出可以开书的字段。
+    is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
+    if is_short:
+        return f"""根据下面的创作对话，整理出可开「番茄短篇」的字段。
+必须按短篇规范：开篇入题、冲突强、分章完结、无导流套话；给出合理 target_words（约 5000–20000）。
+若信息不足，也要给出合理默认，并在 missing 里列出缺口。
+
+对话：
+{transcript}
+
+输出 JSON：
+{{
+  "title": "书名，可空字符串",
+  "topic": "一句话到一小段主题",
+  "genre": "短篇类型",
+  "style": "番茄短篇口吻",
+  "user_guide": "短篇约束（分章、完结、平台安全）",
+  "words_per_chapter": 1000,
+  "target_words": 8000,
+  "idea": {{
+    "hooks": ["卖点"],
+    "core_conflict": "",
+    "risks": ["风险"],
+    "recommended_route": "短篇路线"
+  }},
+  "missing": ["还缺什么"],
+  "ready": true
+}}"""
+    return f"""根据下面的创作对话，整理出可以开连载长篇的字段。
 若信息不足，也要给出合理默认，并在 missing 里列出缺口。
 
 对话：

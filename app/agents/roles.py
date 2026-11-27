@@ -146,10 +146,21 @@ class IdeationAgent(Agent):
             "missing": ["模型未整理，已用对话原文作为主题"],
             "ready": True,
         }
+        # 与对话同路径：连载挂 ideation；短篇再叠 short_story Skill
+        old_skill = self.skill
+        skill_parts = [old_skill or self._read_skill("ideation.md"), self._read_skill("architecture.md")]
+        if is_short:
+            skill_parts.append(self._read_skill("short_story.md"))
+        self.skill = "\n\n".join(p for p in skill_parts if p and p.strip())
         try:
-            data = self.ask_json(summarize_chat_user(chat["messages"]), temperature=0.3)
+            data = self.ask_json(
+                summarize_chat_user(chat["messages"], format="short_story" if is_short else "serial"),
+                temperature=0.3,
+            )
         except (LLMError, RuntimeError):
             data = fallback
+        finally:
+            self.skill = old_skill
         topic = (data.get("topic") or "").strip() or fallback["topic"]
         if is_short:
             from app.fanqie_rules import DEFAULT_SHORT_TARGET, normalize_short_target

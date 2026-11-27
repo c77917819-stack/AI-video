@@ -208,7 +208,10 @@ def _fail(exc: Exception) -> HTTPException:
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(ROOT / "app" / "static" / "index.html")
+    return FileResponse(
+        ROOT / "app" / "static" / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.get("/api/settings")
@@ -276,7 +279,7 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
         generate(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-store",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

@@ -123,6 +123,16 @@ class IdeationSkillTests(unittest.TestCase):
         self.assertIn("characters.md", used)
         self.assertIn("short_story.md", used)
 
+    def test_summarize_chat_short_format_mentions_target(self):
+        from app.prompts import summarize_chat_user
+
+        prompt = summarize_chat_user(
+            [{"role": "user", "content": "想写都市复仇短篇"}],
+            format="short_story",
+        )
+        self.assertIn("短篇", prompt)
+        self.assertIn("target_words", prompt)
+
 
 class QualityAndStorageTests(unittest.TestCase):
     def test_outline_repetition_gate(self):

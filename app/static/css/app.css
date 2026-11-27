@@ -356,6 +356,16 @@ label {
   justify-content: flex-end;
 }
 
+.chat-skills {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  border-left: 2px solid color-mix(in srgb, var(--accent, #3d6b5a) 55%, transparent);
+}
+.chat-skills[hidden] {
+  display: none !important;
+}
 .chat-log {
   flex: 1;
   min-height: 320px;

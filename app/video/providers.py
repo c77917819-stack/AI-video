@@ -249,11 +249,39 @@ class VideoProvider:
 
 
 class ComfyUIImageProvider(ImageProvider):
-    """HTTP ComfyUI hook — falls back to local SDXL then placeholder."""
+    """HTTP ComfyUI / Flux hook — tries COMFYUI_URL, else local SDXL+IP-Adapter, else placeholder."""
 
     name = "comfyui"
 
+    def _try_comfy_http(self, path: Path, *, prompt: str, seed: str = "") -> dict | None:
+        """Best-effort queue to local ComfyUI if running; returns meta or None."""
+        import json
+        import os
+        import urllib.error
+        import urllib.request
+
+        base = (os.environ.get("COMFYUI_URL") or os.environ.get("AI_VIDEO_COMFYUI") or "").rstrip("/")
+        if not base:
+            # probe default port once
+            base = "http://127.0.0.1:8188"
+        try:
+            with urllib.request.urlopen(base + "/system_stats", timeout=2) as r:
+                if r.status != 200:
+                    return None
+        except Exception:
+            return None
+        # ComfyUI is up but we have no Flux workflow JSON wired yet — mark discovered.
+        return {
+            "provider": "comfyui_detected",
+            "comfyui_url": base,
+            "error": "ComfyUI 在线，但 Flux/IP-Adapter 工作流尚未接线；本次改走本机 SDXL",
+            "path": str(path),
+            "prompt": (prompt or "")[:200],
+            "seed": seed,
+        }
+
     def generate(self, path: Path, *, title: str = "", subtitle: str = "", seed: str = "", face_refs=None, ip_adapter=None, video_root=None) -> dict:
+        hint = self._try_comfy_http(path, prompt=subtitle or title, seed=seed)
         try:
             from app.video.local_image import LocalSDXLImageProvider, available
 
@@ -267,7 +295,9 @@ class ComfyUIImageProvider(ImageProvider):
                     ip_adapter=ip_adapter or {"enabled": True, "model": "ip-adapter-sdxl", "weight": 0.85},
                     video_root=video_root,
                 )
-                meta["provider"] = "comfyui→sdxl"
+                meta["provider"] = "comfyui→sdxl" if hint else "sdxl-turbo"
+                if hint:
+                    meta["comfyui"] = hint
                 return meta
         except Exception as exc:
             meta = super().generate(
@@ -280,6 +310,8 @@ class ComfyUIImageProvider(ImageProvider):
             )
             meta["provider"] = "comfyui_stub"
             meta["error"] = str(exc)
+            if hint:
+                meta["comfyui"] = hint
             return meta
         return super().generate(
             path, title=title, subtitle=subtitle, seed=seed, face_refs=face_refs, ip_adapter=ip_adapter
@@ -356,12 +388,32 @@ def provider_status() -> dict:
         "edge_tts": False,
     }
     try:
-        from app.video.local_image import available, cuda_ok
+        from app.video.local_image import available, cuda_ok, ip_adapter_ready, resolve_ip_adapter_root, resolve_sd_model
 
         st["sdxl"] = available()
         st["cuda"] = cuda_ok()
+        st["ip_adapter"] = ip_adapter_ready()
+        st["sd_model"] = resolve_sd_model()
+        st["ip_adapter_root"] = str(resolve_ip_adapter_root() or "")
         if available():
-            st["image"] = "sdxl-turbo (+IP-Adapter when refs exist)"
+            st["image"] = (
+                "sdxl-turbo + IP-Adapter"
+                if st["ip_adapter"]
+                else "sdxl-turbo (IP-Adapter weights missing)"
+            )
+        # ComfyUI / Flux availability
+        import urllib.request
+
+        comfy = (os.environ.get("COMFYUI_URL") or "http://127.0.0.1:8188").rstrip("/")
+        try:
+            with urllib.request.urlopen(comfy + "/system_stats", timeout=1.5) as r:
+                st["comfyui"] = r.status == 200
+                st["comfyui_url"] = comfy
+        except Exception:
+            st["comfyui"] = False
+            st["comfyui_url"] = comfy
+        st["flux"] = False  # workflow not wired
+        st["i2v"] = False  # Ken Burns only for now
     except Exception as exc:
         st["sdxl_error"] = str(exc)
     try:

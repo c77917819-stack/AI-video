@@ -36,7 +36,7 @@ def ensure_character_face_lock(ch: dict) -> dict:
     ip.setdefault("weight", 0.85)
     ip.setdefault("start_at", 0.0)
     ip.setdefault("end_at", 1.0)
-    ip.setdefault("model", "ip-adapter-faceid")  # ComfyUI / Flux hook name
+    ip.setdefault("model", "ip-adapter-sdxl")  # local SDXL vit-h; ComfyUI/Flux FaceID when wired
     ch.update(
         {
             "name": name,

@@ -46,6 +46,30 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 IP_ADAPTER_DIR = Path.home() / "Models" / "ip-adapter"
 # resolved at call time so ModelScope downloads are picked up without restart
 DEFAULT_MODEL = "stabilityai/sdxl-turbo"
+_IP_WEIGHT_NAME = "ip-adapter_sdxl_vit-h.safetensors"
+
+
+def resolve_ip_adapter_root() -> Path | None:
+    """Return directory that contains sdxl_models/<weight> (local mirror preferred)."""
+    candidates = [
+        IP_ADAPTER_DIR,
+        Path.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--IP-Adapter" / "snapshots" / "master",
+        Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "IP-Adapter",
+    ]
+    # HF hub snapshot layouts
+    hf = Path.home() / "Models" / "hf" / "hub"
+    if hf.is_dir():
+        for snap in hf.glob("models--h94--IP-Adapter/snapshots/*"):
+            candidates.append(snap)
+    for root in candidates:
+        weight = root / "sdxl_models" / _IP_WEIGHT_NAME
+        if weight.exists() and weight.stat().st_size > 1_000_000:
+            return root
+    return None
+
+
+def ip_adapter_ready() -> bool:
+    return resolve_ip_adapter_root() is not None
 
 
 def _conda_python() -> Path | None:
@@ -121,6 +145,15 @@ def generate_sdxl_inline(
         _PIPE_META = {}  # type: ignore
         _IP_READY = False  # type: ignore
 
+    # Avoid cuDNN Frontend graph failures on some driver/torch combos
+    os.environ.setdefault("TORCH_CUDNN_V8_API_DISABLED", "1")
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = False
+    except Exception:
+        pass
+
     with _LOCK:  # type: ignore
         if _PIPE is None:  # type: ignore
             dtype = torch.float16 if torch.cuda.is_available() else torch.float32
@@ -157,19 +190,19 @@ def generate_sdxl_inline(
             ip_source = ""
             try:
                 # Prefer local IP-Adapter weights (ModelScope / mirror), else hub id
-                local_ip = IP_ADAPTER_DIR / "sdxl_models" / "ip-adapter_sdxl_vit-h.safetensors"
-                if local_ip.exists():
+                ip_root = resolve_ip_adapter_root()
+                if ip_root is not None:
                     pipe.load_ip_adapter(
-                        str(IP_ADAPTER_DIR),
+                        str(ip_root),
                         subfolder="sdxl_models",
-                        weight_name="ip-adapter_sdxl_vit-h.safetensors",
+                        weight_name=_IP_WEIGHT_NAME,
                     )
-                    ip_source = str(local_ip)
+                    ip_source = str(ip_root / "sdxl_models" / _IP_WEIGHT_NAME)
                 else:
                     pipe.load_ip_adapter(
                         "h94/IP-Adapter",
                         subfolder="sdxl_models",
-                        weight_name="ip-adapter_sdxl_vit-h.safetensors",
+                        weight_name=_IP_WEIGHT_NAME,
                     )
                     ip_source = "h94/IP-Adapter"
                 pipe.set_ip_adapter_scale(0.75)
@@ -208,7 +241,8 @@ def generate_sdxl_inline(
     generator = torch.Generator(device=device).manual_seed(seed_int)
 
     ip_applied = False
-    try:
+
+    def _run_pipe(use_ip: bool):
         kwargs: dict[str, Any] = {
             "prompt": full_prompt,
             "negative_prompt": negative,
@@ -218,12 +252,28 @@ def generate_sdxl_inline(
             "height": h,
             "generator": generator,
         }
-        if ref_img is not None and _IP_READY:  # type: ignore
+        applied = False
+        if use_ip and ref_img is not None and _IP_READY:  # type: ignore
             pipe.set_ip_adapter_scale(float(ip_cfg.get("weight") or 0.75))
             kwargs["ip_adapter_image"] = ref_img
-            ip_applied = True
+            applied = True
         result = pipe(**kwargs)
-        image = result.images[0]
+        return result.images[0], applied
+
+    try:
+        try:
+            image, ip_applied = _run_pipe(True)
+        except Exception as first_exc:
+            # Retry once with cuDNN disabled (common on A800 + torch 2.5 cuDNN frontend bugs)
+            msg = str(first_exc)
+            if "cudnn" in msg.lower() or "execution plans" in msg.lower():
+                try:
+                    torch.backends.cudnn.enabled = False
+                except Exception:
+                    pass
+                image, ip_applied = _run_pipe(True)
+            else:
+                raise
         if image.size != (width, height):
             canvas = Image.new("RGB", (width, height), (16, 20, 28))
             image.thumbnail((width, height))
@@ -341,6 +391,17 @@ class LocalSDXLImageProvider:
         env["HF_ENDPOINT"] = env.get("HF_ENDPOINT") or "https://hf-mirror.com"
         env["HF_HOME"] = env.get("HF_HOME") or str(Path.home() / "Models" / "hf")
         env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        env["TORCH_CUDNN_V8_API_DISABLED"] = env.get("TORCH_CUDNN_V8_API_DISABLED") or "1"
+        # Ensure libcuda.so is visible to conda torch subprocess
+        lib_bits = [
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/local/cuda/lib64",
+            "/usr/local/cuda-12.4/lib64",
+            str(Path.home() / ".local" / "lib" / "ollama" / "cuda_v12"),
+        ]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [p for p in lib_bits if Path(p).is_dir()] + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+        )
         try:
             subprocess.run(
                 cmd,

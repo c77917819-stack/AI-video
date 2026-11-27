@@ -780,6 +780,20 @@
     });
   }
 
+  function setChatSkills(skills) {
+    const el = $("chat-skills");
+    if (!el) return;
+    const list = Array.isArray(skills) ? skills.filter(Boolean) : [];
+    if (!list.length) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    const labels = list.map((s) => String(s).replace(/\.md$/i, ""));
+    el.hidden = false;
+    el.textContent = "本次创意技能：" + labels.join(" · ");
+  }
+
   function renderChat() {
     const log = $("chat-log");
     const messages = chat?.messages || [];
@@ -1581,22 +1595,26 @@
   }
 
   async function sendChatStreaming(message) {
-    // Optimistic UI: show user bubble + empty assistant bubble that fills with tokens
+    // Always POST /api/chat/message/stream — tokens paint as they arrive.
     if (!chat) chat = { messages: [] };
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
     chat.messages.push({ role: "assistant", content: "" });
     renderChat();
     const assistantIdx = chat.messages.length - 1;
-    status("对话中…");
+    status("对话中（流式）…");
     setBusy(true);
+    setChatSkills([]);
+    let gotToken = false;
+    let gotDone = false;
     try {
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
         body: JSON.stringify({ message }),
+        cache: "no-store",
       });
-      if (!res.ok) {
+      if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
         throw new Error(
           typeof data.detail === "string" ? data.detail : data.detail ? JSON.stringify(data.detail) : res.statusText
@@ -1609,11 +1627,13 @@
         const { value, done } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        while (buf.includes("\n")) {
+        // SSE events are separated by blank lines; also handle single \n lines
+        while (true) {
           const nl = buf.indexOf("\n");
+          if (nl < 0) break;
           let line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
-          line = line.trim();
+          line = line.replace(/\r$/, "").trim();
           if (!line || line.startsWith(":") || !line.startsWith("data:")) continue;
           let evt;
           try {
@@ -1621,34 +1641,50 @@
           } catch (_) {
             continue;
           }
-          if (evt.event === "token" && evt.text) {
+          if (evt.event === "meta" && evt.skills) {
+            setChatSkills(evt.skills);
+          } else if (evt.event === "token" && evt.text) {
+            gotToken = true;
             chat.messages[assistantIdx].content += evt.text;
             renderChat();
-          } else if (evt.event === "done" && evt.chat) {
-            chat = evt.chat;
+          } else if (evt.event === "done") {
+            gotDone = true;
+            if (evt.chat) chat = evt.chat;
             renderChat();
           } else if (evt.event === "error") {
             throw new Error(evt.message || "对话失败");
           }
         }
       }
-      status("已回复", "ok");
+      if (!gotToken && !gotDone) {
+        throw new Error("流式无内容");
+      }
+      status(gotToken ? "已流式回复" : "已回复", "ok");
     } catch (err) {
-      // Fallback to non-streaming endpoint
-      try {
-        chat = await api("/api/chat/message", {
-          method: "POST",
-          body: JSON.stringify({ message }),
-        });
-        renderChat();
-        status("已回复", "ok");
-      } catch (err2) {
-        if (chat?.messages?.[assistantIdx]?.role === "assistant" && !chat.messages[assistantIdx].content) {
-          chat.messages.pop();
-          if (chat.messages[chat.messages.length - 1]?.role === "user") chat.messages.pop();
+      // Only fall back if we never received tokens (avoid double-posting user turn)
+      if (!gotToken) {
+        try {
+          // Pop optimistic bubbles; non-stream endpoint will re-append cleanly
+          if (chat?.messages?.[assistantIdx]?.role === "assistant") chat.messages.pop();
+          if (chat?.messages?.length && chat.messages[chat.messages.length - 1]?.role === "user") {
+            chat.messages.pop();
+          }
+          chat = await api("/api/chat/message", {
+            method: "POST",
+            body: JSON.stringify({ message }),
+          });
           renderChat();
+          setChatSkills(["ideation.md"]);
+          status("已回复（非流式兜底）", "ok");
+        } catch (err2) {
+          status(err2.message || err.message, "err");
         }
-        status(err2.message || err.message, "err");
+      } else {
+        status(err.message || "流式中断", "err");
+        try {
+          chat = await api("/api/chat");
+          renderChat();
+        } catch (_) {}
       }
     } finally {
       setBusy(false);
@@ -1690,6 +1726,7 @@
 
   $("create-short-from-chat").onclick = async () => {
     try {
+      // Same path as 根据对话创建书 — uses active chat + short_story Skill on server
       const novel = await run("根据对话创建短篇", "/api/chat/create-novel", {
         method: "POST",
         body: JSON.stringify({ format: "short_story" }),
@@ -1701,7 +1738,7 @@
       syncTabs();
       renderToolbar();
       renderPanel();
-      status("短篇已创建。书况可见创意/框架；可「分析创意」或「一键写短篇」。", "ok");
+      status("短篇已根据对话创建（番茄规范）。可「分析创意」或「一键写短篇」。", "ok");
     } catch (err) {
       status(err.message, "err");
     }
