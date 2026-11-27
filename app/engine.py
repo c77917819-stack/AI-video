@@ -43,6 +43,9 @@ class NovelEngine:
     def plan_short_story(self, novel_id: str) -> dict:
         return self.orch.plan_short_story(novel_id)
 
+    def sync_short_story_scale(self, novel_id: str, **kwargs) -> dict:
+        return self.orch.sync_short_story_scale(novel_id, **kwargs)
+
     def generate_volume(self, novel_id: str) -> dict:
         return self.orch.generate_volume(novel_id)
 

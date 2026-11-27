@@ -1093,8 +1093,8 @@
       status: isShort
         ? [
             ["分析创意", "idea"],
+            ["按目标刷新分章", "short-expand"],
             ["刷新设定", "short-plan"],
-            ["刷新分章", "short-plan"],
             ["一键写短篇", "shortstory"],
             ["全书审校", "review-book"],
             ["番茄发布包", "fanqie"],
@@ -1119,6 +1119,7 @@
         ? [
             ["生成/刷新框架", "architecture"],
             ["刷新设定", "short-plan"],
+            ["按目标刷新分章", "short-expand"],
             ["分析创意", "idea"],
             ["一键写短篇", "shortstory"],
           ]
@@ -1132,6 +1133,7 @@
       plan: isShort
         ? [
             ["续细纲", "outlines"],
+            ["按目标刷新分章", "short-expand"],
             ["刷新短篇大纲", "short-plan"],
             ["生成本章正文", "draft"],
             ["审查本章", "review"],
@@ -1225,17 +1227,18 @@
     }
     // 设定/大纲页：专属动作用主色；全局一键写仅 ghost，避免「只剩一键写短篇」观感
     const tabPrimary = {
-      arch: new Set(["architecture", "short-plan"]),
-      plan: new Set(["outlines", "short-plan", "volume", "arc"]),
+      arch: new Set(["architecture", "short-plan", "short-expand"]),
+      plan: new Set(["outlines", "short-plan", "short-expand", "volume", "arc"]),
       idea: new Set(["idea", "short-plan", "architecture"]),
       text: new Set(["draft", "commit", "auto", "autorun", "resume", "writebook", "writebook-resume"]),
-      status: new Set(["idea", "architecture", "short-plan", "outlines", "writebook", "shortstory"]),
+      status: new Set(["idea", "architecture", "short-plan", "short-expand", "outlines", "writebook", "shortstory"]),
       memory: new Set(["commit", "architecture", "short-plan"]),
     };
     const fallbackPrimary = new Set([
       "commit",
       "architecture",
       "short-plan",
+      "short-expand",
       "outlines",
       "auto",
       "autorun",
@@ -1557,7 +1560,7 @@
             <input id="arch-target-chapters" type="number" min="4" max="40" step="1" value="${tc}" />
           </label>
           <button type="button" class="primary" id="arch-save-targets">保存目标</button>
-          <button type="button" class="ghost" id="arch-apply-plan">按目标刷新分章</button>
+          <button type="button" class="primary" id="arch-apply-plan">按目标刷新分章</button>
         </div>
         <p class="muted">每章参考约 ${esc(String(current.meta?.words_per_chapter || Math.round(tw / tc)))} 字 · 现有 ${(current.chapters || []).length} 章</p>`
         : "";
@@ -1612,14 +1615,20 @@
                   ...current.meta,
                   target_words: tw,
                   target_chapters: tc,
+                  book_chapters: tc,
                   words_per_chapter: wpc,
                   format: "short_story",
                 },
               }),
             });
-            status(`已保存全书目标：${tw} 字 / ${tc} 章`, "ok");
+            // 立刻抬 run.goal 并扩章壳
+            current = await api(`/api/novels/${current.id}/short-expand`, { method: "POST" });
+            if ($("book-chapters")) $("book-chapters").value = String(tc);
+            status(`已保存并同步目标：${tw} 字 / ${tc} 章（run goal 已更新）`, "ok");
             renderToolbar();
+            renderChapters();
             renderPanel();
+            renderProgress(current.run);
           } catch (err) {
             status(err.message, "err");
           }
@@ -1629,10 +1638,42 @@
       if (applyPlan) {
         applyPlan.onclick = async () => {
           try {
-            if ($("arch-save-targets")) await $("arch-save-targets").onclick();
-            await runAction("short-plan");
+            setBusy(true);
+            // 先落盘输入框目标，再一键扩章同步 goal
+            let tw = Number($("arch-target-words")?.value || current.meta?.target_words || 10000);
+            let tc = Number($("arch-target-chapters")?.value || 0);
+            if (!Number.isFinite(tw) || tw < 5000) tw = 10000;
+            if (tw > 70000) tw = 70000;
+            if (!Number.isFinite(tc) || tc < 4) tc = Math.max(4, Math.round(tw / 1000));
+            if (tc > 40) tc = 40;
+            await api("/api/novels/" + current.id, {
+              method: "PUT",
+              body: JSON.stringify({
+                meta: {
+                  ...current.meta,
+                  target_words: tw,
+                  target_chapters: tc,
+                  book_chapters: tc,
+                  words_per_chapter: Math.max(600, Math.min(1500, Math.round(tw / tc))),
+                  format: "short_story",
+                },
+              }),
+            });
+            current = await api(`/api/novels/${current.id}/short-expand`, { method: "POST" });
+            const goal = current.run?.goal_chapters || tc;
+            const n = (current.chapters || []).length;
+            if ($("book-chapters")) $("book-chapters").value = String(goal);
+            status(`已按目标刷新分章：${n} 章 · goal ${current.run?.done || 0}/${goal}`, "ok");
+            tab = "plan";
+            syncTabs();
+            renderToolbar();
+            renderChapters();
+            renderPanel();
+            renderProgress(current.run);
           } catch (err) {
             status(err.message, "err");
+          } finally {
+            setBusy(false);
           }
         };
       }
@@ -1798,6 +1839,7 @@
       idea: ["分析创意", `/api/novels/${current.id}/idea`, { method: "POST" }],
       architecture: ["生成/刷新框架", `/api/novels/${current.id}/architecture`, { method: "POST" }],
       "short-plan": ["刷新短篇设定/大纲", `/api/novels/${current.id}/short-plan`, { method: "POST" }],
+      "short-expand": ["按目标刷新分章", `/api/novels/${current.id}/short-expand`, { method: "POST" }],
       volume: ["生成下一卷", `/api/novels/${current.id}/volume`, { method: "POST" }],
       arc: ["生成下一弧", `/api/novels/${current.id}/arc`, { method: "POST" }],
       outlines: [
@@ -1960,7 +2002,7 @@
       // 创意/架构生成后切到对应页，避免内容已落盘却仍停在书况空白感
       if (act === "idea") tab = "idea";
       else if (act === "architecture" || act === "short-plan") tab = "arch";
-      else if (act === "outlines" || act === "volume" || act === "arc") tab = "plan";
+      else if (act === "short-expand" || act === "outlines" || act === "volume" || act === "arc") tab = "plan";
       else if (
         act === "commit" ||
         act === "writebook" ||

@@ -116,14 +116,109 @@ class Orchestrator:
     def generate_architecture(self, novel_id: str) -> dict:
         return self.agents.architect.generate(novel_id)
 
-    def plan_short_story(self, novel_id: str) -> dict:
-        """Only refresh short-story plan / architecture / chapter outlines — no draft."""
+    def sync_short_story_scale(self, novel_id: str, *, expand_chapters: bool = True) -> dict:
+        """抬升已有短篇的全书目标/章数到 ≥4，并同步 run.goal_chapters（不写正文）。"""
+        from app.fanqie_rules import (
+            DEFAULT_SHORT_TARGET,
+            coerce_book_target,
+            per_chapter_words,
+            suggested_chapter_count,
+        )
+
         novel = self.tools.call("get_novel", novel_id=novel_id)
         meta = dict(novel.get("meta") or {})
+        fmt = str(meta.get("format") or "").lower()
+        if fmt not in {"short", "short_story", "短篇"}:
+            return novel
+
+        target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+        suggested = suggested_chapter_count(target)
+        need = int(meta.get("target_chapters") or meta.get("book_chapters") or 0)
+        if need < 4:
+            need = suggested
+        need = max(4, min(40, need))
+        # 若仍只有 1 章/goal 过小，强制抬到字数建议
+        have = len(novel.get("chapters") or [])
+        if have < 4:
+            need = max(need, suggested)
+        per = per_chapter_words(target, need)
         meta["format"] = "short_story"
+        meta["target_words"] = target
+        meta["target_chapters"] = need
+        meta["book_chapters"] = need
+        meta["words_per_chapter"] = per
         novel["meta"] = meta
+
+        run = dict(novel.get("run") or {})
+        done_now = sum(
+            1
+            for c in (novel.get("chapters") or [])
+            if (c.get("text") or c.get("draft") or "").strip()
+        )
+        old_goal = int(run.get("goal_chapters") or 0)
+        run["goal_chapters"] = max(need, old_goal if old_goal > need else need)
+        # 避免 1/1 → 100% 假完成：goal 抬高后 done 按已有正文章数
+        run["done"] = min(done_now, run["goal_chapters"])
+        if run.get("task") in {"", None}:
+            run["task"] = "short_story"
+        if have < need or old_goal < 4:
+            run["status"] = run.get("status") if run.get("status") == "running" else "idle"
+            run["interrupted"] = False
+            if run.get("status") != "running":
+                run["error"] = ""
+            run["message"] = (
+                f"短篇目标已同步为约 {target} 字 / {run['goal_chapters']} 章"
+                f"（现有 {have} 章，已写 {done_now} 章）。可点「按目标刷新分章」补大纲。"
+            )
+            if run.get("step") in {"short_done", "done"} and have < need:
+                run["step"] = "short_plan"
+        novel["run"] = run
+        arch = dict(novel.get("architecture") or {})
+        arch["target_words"] = target
+        arch["chapter_count"] = need
+        novel["architecture"] = arch
+        ss = dict(novel.get("short_story") or {})
+        ss["target_words"] = target
+        ss["chapter_count"] = need
+        ss["chapter_note"] = (
+            f"短篇目标约 {target} 字，规划 {need} 章（约 {per} 字/章）；不是一章写完全书。"
+        )
+        novel["short_story"] = ss
         self.tools.call("save_novel", novel=novel)
-        return self.agents.short_story.plan(novel_id)
+
+        if expand_chapters and have < need:
+            novel = self.agents.short_story.expand_outlines(novel_id, count=need - have)
+            # expand 后再钉一次 goal
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            run = dict(novel.get("run") or {})
+            meta = dict(novel.get("meta") or {})
+            need2 = max(
+                4,
+                int(meta.get("target_chapters") or 0),
+                len(novel.get("chapters") or []),
+            )
+            meta["target_chapters"] = need2
+            meta["book_chapters"] = need2
+            novel["meta"] = meta
+            run["goal_chapters"] = need2
+            run["done"] = min(
+                sum(
+                    1
+                    for c in (novel.get("chapters") or [])
+                    if (c.get("text") or c.get("draft") or "").strip()
+                ),
+                need2,
+            )
+            novel["run"] = run
+            novel = self.tools.call("save_novel", novel=novel)
+        return novel
+
+    def plan_short_story(self, novel_id: str) -> dict:
+        """刷新短篇设定/分章，并抬升目标与 run.goal。"""
+        self.sync_short_story_scale(novel_id, expand_chapters=True)
+        novel = self.agents.short_story.plan(novel_id)
+        # plan 后再同步一次 goal（以实际 chapters 为准）
+        return self.sync_short_story_scale(novel_id, expand_chapters=True)
 
     def generate_volume(self, novel_id: str) -> dict:
         return self.agents.planner.volume(novel_id, self.agents.architect)

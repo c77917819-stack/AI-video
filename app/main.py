@@ -389,9 +389,21 @@ def create_novel(body: NovelIn) -> dict:
 @app.get("/api/novels/{novel_id}")
 def get_novel(novel_id: str) -> dict:
     try:
-        return store.load_novel(novel_id)
+        novel = store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    meta = novel.get("meta") or {}
+    fmt = str(meta.get("format") or "").lower()
+    if fmt in {"short", "short_story", "短篇"}:
+        ch_n = len(novel.get("chapters") or [])
+        g0 = int((novel.get("run") or {}).get("goal_chapters") or 0)
+        tc = int(meta.get("target_chapters") or meta.get("book_chapters") or 0)
+        if ch_n < 4 or g0 < 4 or tc < 4:
+            try:
+                novel = engine.sync_short_story_scale(novel_id, expand_chapters=True)
+            except Exception:
+                pass
+    return novel
 
 
 @app.put("/api/novels/{novel_id}")
@@ -444,9 +456,18 @@ def architecture(novel_id: str) -> dict:
 
 @app.post("/api/novels/{novel_id}/short-plan")
 def short_plan(novel_id: str) -> dict:
-    """刷新短篇设定/分章规划（不写正文）。"""
+    """刷新短篇设定/分章规划（不写正文），并抬升目标章数 ≥4。"""
     try:
         return engine.plan_short_story(novel_id)
+    except (LLMError, RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/short-expand")
+def short_expand(novel_id: str) -> dict:
+    """一键：把已有短篇目标抬到 ≥4 章并扩细纲、同步 run.goal（不强制调 LLM 重写设定）。"""
+    try:
+        return engine.sync_short_story_scale(novel_id, expand_chapters=True)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
@@ -638,6 +659,17 @@ def get_run(novel_id: str) -> dict:
         novel = store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    # 已有短篇若仍 1/1：自动抬目标 ≥4 并同步 run.goal（扩章壳，不重写正文）
+    meta0 = novel.get("meta") or {}
+    fmt0 = str(meta0.get("format") or "").lower()
+    if fmt0 in {"short", "short_story", "短篇"}:
+        ch_n = len(novel.get("chapters") or [])
+        g0 = int((novel.get("run") or {}).get("goal_chapters") or 0)
+        if ch_n < 4 or g0 < 4 or int(meta0.get("target_chapters") or 0) < 4:
+            try:
+                novel = engine.sync_short_story_scale(novel_id, expand_chapters=True)
+            except Exception:
+                pass
     run = dict(novel.get("run") or {})
     alive = _job_alive(novel_id)
     committed = sum(1 for ch in novel.get("chapters") or [] if ch.get("status") == "committed")
