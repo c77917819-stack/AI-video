@@ -184,7 +184,7 @@ class OutlineIn(BaseModel):
 
 class NoteIn(BaseModel):
     note: str = ""
-    rounds: int = Field(default=2, ge=1, le=3)
+    rounds: int = Field(default=4, ge=1, le=5)  # 迭代：审查→重写→再审，默认最多 4 轮
 
 
 class AutoIn(BaseModel):

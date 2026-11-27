@@ -274,29 +274,174 @@ class Orchestrator:
         return "\n".join(bits) if bits else "按审校意见补写/重写，保持目标字数。"
 
     def iterate_chapter(self, novel_id: str, number: int, note: str = "", rounds: int = 3) -> dict:
+        """迭代本章 = 审查 → 把 issues 喂给 Writer 重写/补写 → 再审；通过才算完成，否则限次继续。"""
+        from app import runlog
         from app.quality import chapter_length_report
 
         packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
         chapter = packed["chapter"]
         if not (chapter.get("text") or chapter.get("draft")):
             self.draft_chapter(novel_id, number)
-        rounds = max(1, min(int(rounds), 5))
-        for i in range(rounds):
-            self.review_chapter(novel_id, number)
+
+        rounds = max(1, min(int(rounds or 3), 5))
+        author = (note or "").strip()
+        self._set_run(
+            novel_id,
+            status="running",
+            task="iterate",
+            step="iterate",
+            current_chapter=number,
+            error="",
+            message=f"迭代第{number}章 · 审查意见→重写→再审（最多{rounds}轮）",
+            event=f"开始迭代第{number}章（最多{rounds}轮）",
+            live={"phase": "iterate", "detail": f"第{number}章迭代启动", "number": number},
+        )
+
+        # 先审一轮，拿到 issues
+        self.review_chapter(novel_id, number)
+        applied_author_note = False
+        passed = False
+        last_review: dict = {}
+        last_length: dict = {}
+
+        for attempt in range(rounds):
             packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
             chapter = packed["chapter"]
             novel = packed["novel"]
-            review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
-            length = chapter_length_report(novel, chapter)
-            passed = bool(review.get("pass")) and bool(length.get("ok"))
-            if passed and not (note.strip() and i == 0):
+            last_review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+            last_length = chapter_length_report(novel, chapter)
+            passed = bool(last_review.get("pass")) and bool(last_length.get("ok"))
+
+            # 已通过：若作者有额外说明且尚未消化，仍强制改写一轮；否则结束（不再做可能翻盘的终审）
+            if passed:
+                if author and not applied_author_note:
+                    expand = self._expand_note_from_review(
+                        {"pass": True, "issues": []},
+                        {"ok": True},
+                        author_note=author,
+                    )
+                    applied_author_note = True
+                    runlog.log(
+                        f"第{number}章审校已过，仍按作者说明改写一轮（{attempt + 1}/{rounds}）",
+                        kind="review",
+                        chapter=number,
+                    )
+                    self._set_run(
+                        novel_id,
+                        step="iterate",
+                        message=f"第{number}章按作者说明改写中（{attempt + 1}/{rounds}）",
+                        live={
+                            "phase": "iterate",
+                            "detail": f"按作者说明改写第{number}章",
+                            "number": number,
+                        },
+                    )
+                    self.revise_chapter(novel_id, number, expand)
+                    self.review_chapter(novel_id, number)
+                    continue
+                runlog.log(
+                    f"第{number}章迭代通过（第{attempt + 1}轮检查）",
+                    kind="review",
+                    chapter=number,
+                )
                 break
+
             expand = self._expand_note_from_review(
-                review, length, author_note=note if i == 0 else ""
+                last_review,
+                last_length,
+                author_note=author if not applied_author_note else "",
+            )
+            if author and not applied_author_note:
+                applied_author_note = True
+            n_issues = len(last_review.get("issues") or [])
+            runlog.log(
+                f"第{number}章审校未过（issues={n_issues}，字数"
+                f"{last_length.get('chars')}/{last_length.get('target')}）"
+                f" → Writer 按意见重写/补写（{attempt + 1}/{rounds}）",
+                kind="review",
+                chapter=number,
+            )
+            for issue in (last_review.get("issues") or [])[:8]:
+                if isinstance(issue, dict):
+                    runlog.log(
+                        f"│ {issue.get('type')}: {issue.get('detail') or ''} → {issue.get('suggestion') or ''}",
+                        kind="review",
+                        chapter=number,
+                    )
+            self._set_run(
+                novel_id,
+                step="iterate",
+                message=f"第{number}章按审查意见重写中（{attempt + 1}/{rounds}）",
+                live={
+                    "phase": "iterate",
+                    "detail": f"按审查意见重写第{number}章（{attempt + 1}/{rounds}）",
+                    "number": number,
+                },
             )
             self.revise_chapter(novel_id, number, expand)
-        # Final review so commit gate sees fresh pass/length.
-        self.review_chapter(novel_id, number)
+            # 重写后必须再审；通过才算本轮完成
+            self.review_chapter(novel_id, number)
+        else:
+            # for 正常耗尽未 break
+            packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
+            chapter = packed["chapter"]
+            novel = packed["novel"]
+            last_review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+            last_length = chapter_length_report(novel, chapter)
+            passed = bool(last_review.get("pass")) and bool(last_length.get("ok"))
+
+        # 以循环结束后的审查结果为准（若 break 于通过，沿用该次审查，不再额外终审翻盘）
+        packed = self.tools.call("get_chapter", novel_id=novel_id, number=number)
+        chapter = packed["chapter"]
+        novel = packed["novel"]
+        last_review = chapter.get("review") if isinstance(chapter.get("review"), dict) else last_review
+        last_length = chapter_length_report(novel, chapter)
+        passed = bool(last_review.get("pass")) and bool(last_length.get("ok"))
+
+        if passed:
+            self._set_run(
+                novel_id,
+                status="idle",
+                task="iterate",
+                step="iterate_done",
+                current_chapter=number,
+                error="",
+                message=f"第{number}章迭代完成 · 审查通过",
+                event=f"第{number}章迭代通过",
+                live={
+                    "phase": "iterate_done",
+                    "detail": f"第{number}章审查通过",
+                    "number": number,
+                },
+            )
+        else:
+            issues = [
+                f"{i.get('type')}:{i.get('detail')}"
+                for i in (last_review.get("issues") or [])[:3]
+                if isinstance(i, dict)
+            ]
+            tip = "；".join(issues) if issues else (last_length.get("reason") or "仍有问题")
+            msg = (
+                f"第{number}章迭代{rounds}轮后仍未通过审查：{tip}。"
+                f"可再点「迭代本章」继续，或手动改写后再审。"
+            )
+            runlog.log(f"⚠ {msg}", kind="review", chapter=number)
+            self._set_run(
+                novel_id,
+                status="idle",
+                task="iterate",
+                step="iterate_failed",
+                current_chapter=number,
+                error="",
+                soft_error=msg,
+                message=msg,
+                event=msg,
+                live={
+                    "phase": "iterate",
+                    "detail": msg,
+                    "number": number,
+                },
+            )
         return self.tools.call("get_novel", novel_id=novel_id)
     @staticmethod
     def _run_message(fields: dict, prev: dict) -> str:

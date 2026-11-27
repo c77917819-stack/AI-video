@@ -433,13 +433,25 @@ def revise_user(novel: dict, chapter: dict, note: str) -> str:
     target = target_words_per_chapter(novel)
     floor = max(1, int(round(target * 0.70)))
     chars = chapter_body_chars(chapter)
-    return f"""改写这一章。保留已经成立的情节，消化审校意见和作者说明。
-当前约 {chars} 字；目标约 {target} 字，改写后必须 ≥ {floor} 字（不足则算失败）。
-若审校指出「字数」问题：优先补写扩场景/对话/动作，不要只润色措辞。
-直接给完整新正文。
+    review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+    issues = [i for i in (review.get("issues") or []) if isinstance(i, dict)]
+    issue_lines = "\n".join(
+        f"- [{i.get('type') or '问题'}] {i.get('detail') or ''}"
+        + (f" → {i.get('suggestion')}" if i.get("suggestion") else "")
+        for i in issues[:8]
+    ) or "（无结构化 issues，按作者说明与整体审校修订）"
+    return f"""这是「迭代本章」中的 Writer 重写/补写步骤。
+必须消化审查 issues：按条修改或扩写，不要只润色措辞；改完应能通过再审。
+保留已经成立的情节，直接给完整新正文。
 
-作者说明：{note or '按审校意见修订'}
-审校：{json_inline(chapter.get('review'))}
+当前约 {chars} 字；目标约 {target} 字，改写后必须 ≥ {floor} 字（不足则再审失败）。
+若 issues 含「字数」：优先补写场景/对话/动作冲突。
+
+【必须处理的审查意见】
+{issue_lines}
+
+作者说明：{note or '按上列审校意见修订'}
+审校原文：{json_inline(review)}
 细纲：{json_inline(chapter.get('outline'))}
 人物现状：{json_inline(character_cards(novel))}
 背景事实：{json_inline((novel['memory'].get('world_facts') or [])[-10:])}

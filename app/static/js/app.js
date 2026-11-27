@@ -1857,7 +1857,7 @@
       iterate: ch && [
         "迭代本章",
         `/api/novels/${current.id}/chapters/${ch.number}/iterate`,
-        { method: "POST", body: JSON.stringify({ note, rounds: 2 }) },
+        { method: "POST", body: JSON.stringify({ note, rounds: 4 }) },
       ],
       commit: ch && ["定稿", `/api/novels/${current.id}/chapters/${ch.number}/commit`, { method: "POST" }],
       unlock: ch && ["解锁", `/api/novels/${current.id}/chapters/${ch.number}/unlock`, { method: "POST" }],
@@ -2021,7 +2021,14 @@
       showDesk();
       const finalRun = current.run || {};
       if (finalRun.status === "error") status(finalRun.error || spec[0] + "失败", "err");
-      else status(spec[0] + "完成", "ok");
+      else if (act === "iterate") {
+        const chNow = (current.chapters || []).find((c) => c.number === selectedChapter);
+        const ok = !!(chNow?.review?.pass) && finalRun.step === "iterate_done";
+        const msg =
+          finalRun.message ||
+          (ok ? "迭代完成 · 审查通过" : "迭代结束仍有审查问题，可再点「迭代本章」");
+        status(msg, ok ? "ok" : "err");
+      } else status(spec[0] + "完成", "ok");
     } catch (err) {
       try {
         current = await api("/api/novels/" + current.id);
