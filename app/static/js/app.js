@@ -1177,7 +1177,7 @@
           : "";
       const brBlock = br
         ? `<div class="section-h">最近全书审校</div>
-        <p class="muted">第${br.start}-${br.end}章 · 通过 ${br.passed} / 修补 ${br.fixed || 0} / 仍有问题 ${br.failed}${br.auto_fix === false ? " · 仅审查" : " · 自动修补"} · ${esc(br.at || "")}</p>
+        <p class="muted">第${br.start}-${br.end}章 · 终检通过 ${br.passed} / 修补 ${br.fixed || 0} / 仍有问题 ${br.failed}${br.rounds === 2 || br.recheck ? " · 两轮（修补后再全检）" : br.auto_fix === false ? " · 仅审查" : " · 自动修补"} · ${esc(br.at || "")}</p>
         ${brJump}
         <pre>${esc(br.fix_log_markdown || br.summary?.markdown || br.summary?.headline || JSON.stringify(br.summary || {}, null, 2))}</pre>`
         : "";
@@ -1576,7 +1576,7 @@
       "review-book": [
         "全书审校修补",
         `/api/novels/${current.id}/review-range`,
-        { method: "POST", body: JSON.stringify({ auto_fix: true, fix_rounds: 2 }) },
+        { method: "POST", body: JSON.stringify({ auto_fix: true, fix_rounds: 2, recheck: true }) },
       ],
       "review-range": [
         "区间审校修补",
@@ -1588,6 +1588,7 @@
             end: Number($("review-to")?.value) || 1,
             auto_fix: true,
             fix_rounds: 2,
+            recheck: true,
           }),
         },
       ],
@@ -2024,10 +2025,11 @@
       end: Number($("review-to").value) || 1,
       auto_fix: true,
       fix_rounds: 2,
+      recheck: true,
     });
 
   $("review-book").onclick = () =>
-    startReviewJob("全书审校修补", { auto_fix: true, fix_rounds: 2 });
+    startReviewJob("全书审校修补", { auto_fix: true, fix_rounds: 2, recheck: true });
 
   $("fanqie-checklist").onclick = async () => {
     if (!current) return status("先打开一本书", "err");

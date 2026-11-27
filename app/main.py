@@ -167,6 +167,7 @@ class ReviewRangeIn(BaseModel):
     end: int | None = Field(default=None, ge=1, le=5000)
     auto_fix: bool = True
     fix_rounds: int = Field(default=2, ge=1, le=4)
+    recheck: bool = True  # after auto-fix, run a second full review pass
 
 
 class ShortStoryIn(BaseModel):
@@ -776,6 +777,7 @@ def review_range(novel_id: str, body: ReviewRangeIn) -> dict:
             end=body.end,
             auto_fix=body.auto_fix,
             fix_rounds=body.fix_rounds,
+            recheck=body.recheck,
         )
 
     _start_background(novel_id, worker)

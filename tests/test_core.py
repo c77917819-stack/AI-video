@@ -437,15 +437,22 @@ class QualityAndStorageTests(unittest.TestCase):
                     "markdown": "# ok",
                 }
             )
-            out = engine.review_range(novel["id"], auto_fix=True, fix_rounds=2)
+            out = engine.review_range(novel["id"], auto_fix=True, fix_rounds=2, recheck=True)
             self.assertEqual(out["run"]["step"], "review_done")
             saved = store.load_novel(novel["id"])
             self.assertEqual(saved["batch_review"]["fixed"], 1)
             self.assertEqual(saved["batch_review"]["passed"], 1)
+            self.assertEqual(saved["batch_review"]["rounds"], 2)
+            self.assertTrue(saved["batch_review"]["recheck"])
+            self.assertTrue(saved["batch_review"]["round2"])
+            self.assertEqual(saved["batch_review"]["round2"]["passed"], 1)
             self.assertTrue(saved["batch_review"]["changes"])
             log = (store.novels / novel["id"] / "review_fix_log.md").read_text(encoding="utf-8")
             self.assertIn("修改日志", log)
             self.assertIn("已修补通过", log)
+            self.assertIn("第2轮", log)
+            self.assertIn("二次全检", log)
+            self.assertGreaterEqual(state["n"], 3)  # round1 fail + pass after fix + round2
 
     def test_short_story_format_create(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1201,8 +1201,9 @@ class Orchestrator:
         end: int | None = None,
         auto_fix: bool = True,
         fix_rounds: int = 2,
+        recheck: bool = True,
     ) -> dict:
-        """Review chapters in [start, end]; optionally auto-revise failures and write a fix log."""
+        """Review chapters in [start, end]; auto-fix then optional second full recheck; log both rounds."""
         from datetime import datetime, timezone
 
         from app.jobctl import CONTROL, StopJob
@@ -1219,6 +1220,7 @@ class Orchestrator:
         if end_n < start_n:
             start_n, end_n = end_n, start_n
         rounds = max(1, min(int(fix_rounds or 2), 4))
+        do_recheck = bool(recheck) and bool(auto_fix)
 
         targets = [
             ch
@@ -1227,27 +1229,36 @@ class Orchestrator:
             and (ch.get("text") or ch.get("draft") or "").strip()
         ]
         CONTROL.reset(novel_id)
-        mode = "审校并自动修补" if auto_fix else "批量审查"
+        mode = "审校→修补→二次全检" if do_recheck else ("审校并自动修补" if auto_fix else "批量审查")
+        # progress: round1 over targets, then round2 over targets when recheck
+        total_steps = len(targets) * (2 if do_recheck else 1)
         self._set_run(
             novel_id,
             status="running",
             task="review_range",
-            goal_chapters=len(targets),
+            goal_chapters=total_steps,
             done=0,
             step="review_start",
             error="",
             message=f"{mode}第{start_n}-{end_n}章（{len(targets)}章有正文）",
             event=f"{mode}启动 · 第{start_n}-{end_n}章",
             events=[],
-            live={"phase": "review_start", "detail": f"第{start_n}-{end_n}章", "auto_fix": bool(auto_fix)},
+            live={
+                "phase": "review_start",
+                "detail": f"第{start_n}-{end_n}章",
+                "auto_fix": bool(auto_fix),
+                "recheck": do_recheck,
+            },
             outputs=[],
             current_chapter=None,
             review_start=start_n,
             review_end=end_n,
             review_auto_fix=bool(auto_fix),
+            review_recheck=do_recheck,
         )
         reports: list[dict] = []
         changes: list[dict] = []
+        round2_reports: list[dict] = []
         try:
             for idx, ch in enumerate(targets):
                 CONTROL.checkpoint(novel_id)
@@ -1261,10 +1272,15 @@ class Orchestrator:
                     task="review_range",
                     current_chapter=num,
                     done=idx,
-                    goal_chapters=len(targets),
-                    step=f"review_{num}",
-                    event=f"正在审查第{num}章",
-                    live={"phase": "review", "detail": f"第{num}章审查", "auto_fix": bool(auto_fix)},
+                    goal_chapters=total_steps,
+                    step=f"review1_{num}",
+                    event=f"第1轮审查第{num}章",
+                    live={
+                        "phase": "review_round1",
+                        "detail": f"第1轮 · 第{num}章",
+                        "auto_fix": bool(auto_fix),
+                        "recheck": do_recheck,
+                    },
                 )
                 try:
                     self.review_chapter(novel_id, num)
@@ -1414,15 +1430,118 @@ class Orchestrator:
                     status="running",
                     task="review_range",
                     done=idx + 1,
-                    goal_chapters=len(targets),
+                    goal_chapters=total_steps,
                     current_chapter=num,
                 )
 
-            novel = self.tools.call("get_novel", novel_id=novel_id)
-            summary = self.agents.reviewer.summarize_batch(novel, reports)
+            round1_passed = sum(1 for r in reports if r.get("pass"))
+            round1_failed = sum(1 for r in reports if not r.get("pass"))
             fixed_n = sum(1 for r in reports if r.get("fixed"))
-            failed_n = sum(1 for r in reports if not r.get("pass"))
-            passed_n = sum(1 for r in reports if r.get("pass"))
+            runlog.log(
+                f"■ 第1轮结束：通过{round1_passed} / 修补{fixed_n} / 问题{round1_failed}"
+                + (" → 开始二次全检" if do_recheck else ""),
+                kind="review",
+            )
+
+            # --- Round 2: full recheck after patches (review only, no further revise) ---
+            if do_recheck:
+                runlog.log("—— 第2轮：全书二次全检（修补后复审）——", kind="review")
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    task="review_range",
+                    step="recheck_start",
+                    event="修补完成，开始二次全检",
+                    live={"phase": "review_round2", "detail": "二次全检", "recheck": True},
+                    goal_chapters=total_steps,
+                    done=len(targets),
+                )
+                # refresh target stubs (titles may have changed)
+                novel = self.tools.call("get_novel", novel_id=novel_id)
+                by_num = {
+                    int(c.get("number") or 0): c
+                    for c in (novel.get("chapters") or [])
+                    if c.get("number")
+                }
+                for idx, ch0 in enumerate(targets):
+                    CONTROL.checkpoint(novel_id)
+                    num = int(ch0.get("number") or 0)
+                    ch = by_num.get(num) or ch0
+                    title0 = ch.get("title") or ch0.get("title") or ""
+                    runlog.log(f"第2轮复审第{num}章《{title0}》…", kind="review", chapter=num)
+                    self._set_run(
+                        novel_id,
+                        status="running",
+                        task="review_range",
+                        current_chapter=num,
+                        done=len(targets) + idx,
+                        goal_chapters=total_steps,
+                        step=f"review2_{num}",
+                        event=f"第2轮复审第{num}章",
+                        live={
+                            "phase": "review_round2",
+                            "detail": f"第2轮 · 第{num}章",
+                            "recheck": True,
+                        },
+                    )
+                    try:
+                        self.review_chapter(novel_id, num)
+                    except Exception as exc:
+                        runlog.log(f"第2轮第{num}章审查失败：{exc}", kind="error", chapter=num)
+                        round2_reports.append(
+                            {
+                                "number": num,
+                                "title": title0,
+                                "pass": False,
+                                "issues": [
+                                    {"type": "系统", "detail": str(exc), "suggestion": "稍后重试"}
+                                ],
+                                "round": 2,
+                            }
+                        )
+                        continue
+                    packed = self.tools.call("get_chapter", novel_id=novel_id, number=num)
+                    chapter = packed["chapter"] if isinstance(packed.get("chapter"), dict) else {}
+                    review = chapter.get("review") if isinstance(chapter.get("review"), dict) else {}
+                    length = chapter_length_report(packed["novel"], chapter)
+                    issues = [i for i in (review.get("issues") or []) if isinstance(i, dict)]
+                    passed = bool(review.get("pass")) and bool(length.get("ok"))
+                    round2_reports.append(
+                        {
+                            "number": num,
+                            "title": chapter.get("title") or title0,
+                            "pass": passed,
+                            "issues": issues,
+                            "round": 2,
+                            "fixed_in_round1": bool(
+                                next((r.get("fixed") for r in reports if r.get("number") == num), False)
+                            ),
+                        }
+                    )
+                    mark = "通过" if passed else f"有问题×{len(issues)}"
+                    runlog.log(f"第2轮第{num}章{mark}", kind="review", chapter=num)
+                    if not passed:
+                        for issue in issues[:5]:
+                            runlog.log(
+                                f"  · {issue.get('type')}: {issue.get('detail')}",
+                                kind="review",
+                                chapter=num,
+                            )
+                    self._set_run(
+                        novel_id,
+                        status="running",
+                        task="review_range",
+                        done=len(targets) + idx + 1,
+                        goal_chapters=total_steps,
+                        current_chapter=num,
+                    )
+
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            final_reports = round2_reports if do_recheck and round2_reports else reports
+            summary = self.agents.reviewer.summarize_batch(novel, final_reports)
+            summary_r1 = self.agents.reviewer.summarize_batch(novel, reports) if do_recheck else summary
+            passed_n = sum(1 for r in final_reports if r.get("pass"))
+            failed_n = sum(1 for r in final_reports if not r.get("pass"))
             fix_log_md = self._format_review_fix_log(
                 novel,
                 start_n=start_n,
@@ -1431,17 +1550,35 @@ class Orchestrator:
                 changes=changes,
                 auto_fix=bool(auto_fix),
                 summary=summary if isinstance(summary, dict) else {},
+                round2_reports=round2_reports if do_recheck else None,
+                summary_round1=summary_r1 if isinstance(summary_r1, dict) else {},
             )
             report = {
                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "start": start_n,
                 "end": end_n,
-                "reviewed": len(reports),
+                "reviewed": len(final_reports),
                 "passed": passed_n,
                 "failed": failed_n,
                 "fixed": fixed_n,
                 "auto_fix": bool(auto_fix),
-                "chapters": reports,
+                "recheck": do_recheck,
+                "rounds": 2 if do_recheck else 1,
+                "round1": {
+                    "passed": round1_passed,
+                    "failed": round1_failed,
+                    "fixed": fixed_n,
+                    "chapters": reports,
+                    "summary": summary_r1,
+                },
+                "round2": {
+                    "passed": sum(1 for r in round2_reports if r.get("pass")),
+                    "failed": sum(1 for r in round2_reports if not r.get("pass")),
+                    "chapters": round2_reports,
+                }
+                if do_recheck
+                else None,
+                "chapters": final_reports,
                 "changes": changes,
                 "summary": summary,
                 "fix_log_markdown": fix_log_md,
@@ -1453,12 +1590,13 @@ class Orchestrator:
             (folder / "review_fix_log.md").write_text(fix_log_md + "\n", encoding="utf-8")
             self.tools.call("save_novel", novel=novel)
             runlog.log(
-                f"■ 全书审校完成：通过{passed_n} / 修补{fixed_n} / 仍有问题{failed_n} — "
+                f"■ 全书审校完成（{'两轮' if do_recheck else '一轮'}）："
+                f"终检通过{passed_n} / 修补{fixed_n} / 仍有问题{failed_n} — "
                 f"{(summary or {}).get('headline') if isinstance(summary, dict) else ''}",
                 kind="review",
             )
             runlog.log("—— 修改日志 ——", kind="review")
-            for line in fix_log_md.splitlines()[:60]:
+            for line in fix_log_md.splitlines()[:80]:
                 if line.strip():
                     runlog.log(line, kind="review")
             headline = (summary.get("headline") if isinstance(summary, dict) else "") or ""
@@ -1467,10 +1605,13 @@ class Orchestrator:
                 status="idle",
                 task="review_range",
                 step="review_done",
-                done=len(reports),
-                goal_chapters=len(targets),
+                done=total_steps,
+                goal_chapters=total_steps,
                 error="",
-                message=f"审校完成：通过{passed_n}，修补{fixed_n}，仍有问题{failed_n}",
+                message=(
+                    f"审校完成（{'两轮' if do_recheck else '一轮'}）："
+                    f"终检通过{passed_n}，修补{fixed_n}，仍有问题{failed_n}"
+                ),
                 event=f"审校完成：{headline}",
                 live={
                     "phase": "review_done",
@@ -1479,8 +1620,10 @@ class Orchestrator:
                         "passed": passed_n,
                         "failed": failed_n,
                         "fixed": fixed_n,
+                        "rounds": 2 if do_recheck else 1,
                         "headline": headline,
                         "auto_fix": bool(auto_fix),
+                        "recheck": do_recheck,
                     },
                 },
             )
@@ -1514,28 +1657,43 @@ class Orchestrator:
         changes: list[dict],
         auto_fix: bool,
         summary: dict,
+        round2_reports: list[dict] | None = None,
+        summary_round1: dict | None = None,
     ) -> str:
         from datetime import datetime
 
         meta = novel.get("meta") or {}
         title = meta.get("title") or "未命名"
-        passed = sum(1 for r in reports if r.get("pass"))
-        failed = sum(1 for r in reports if not r.get("pass"))
+        passed1 = sum(1 for r in reports if r.get("pass"))
+        failed1 = sum(1 for r in reports if not r.get("pass"))
         fixed = sum(1 for r in reports if r.get("fixed"))
+        has_r2 = bool(round2_reports)
+        passed2 = sum(1 for r in (round2_reports or []) if r.get("pass")) if has_r2 else None
+        failed2 = sum(1 for r in (round2_reports or []) if not r.get("pass")) if has_r2 else None
+        mode = (
+            "审校→自动修补→二次全检"
+            if has_r2
+            else ("审校→自动修补" if auto_fix else "仅审查")
+        )
         lines = [
             f"# 《{title}》全书审校修改日志",
             "",
             f"- 时间：{datetime.now().astimezone().isoformat(timespec='seconds')}",
             f"- 范围：第{start_n}-{end_n}章（有正文 {len(reports)} 章）",
-            f"- 模式：{'审校→自动修补' if auto_fix else '仅审查'}",
-            f"- 结果：通过 {passed} · 自动修补成功 {fixed} · 仍有问题 {failed}",
-            f"- 总评：{summary.get('headline') or '—'}",
-            "",
-            "## 修改明细",
-            "",
+            f"- 模式：{mode}",
+            f"- 第1轮：通过 {passed1} · 自动修补成功 {fixed} · 仍有问题 {failed1}"
+            + (f" · 总评：{(summary_round1 or {}).get('headline') or '—'}" if has_r2 else ""),
         ]
+        if has_r2:
+            lines.append(
+                f"- 第2轮（终检）：通过 {passed2} · 仍有问题 {failed2} · 总评：{summary.get('headline') or '—'}"
+            )
+        else:
+            lines.append(f"- 结果：通过 {passed1} · 自动修补成功 {fixed} · 仍有问题 {failed1}")
+            lines.append(f"- 总评：{summary.get('headline') or '—'}")
+        lines += ["", "## 第1轮 · 修改明细", ""]
         if not changes:
-            lines.append("本次无需修改（全部通过或未开启自动修补且无记录项）。")
+            lines.append("第1轮无需修改（全部通过或未开启自动修补）。")
         else:
             for item in changes:
                 n = item.get("number")
@@ -1544,7 +1702,7 @@ class Orchestrator:
                 )
                 before = "通过" if item.get("before_pass") else "未通过"
                 after = "通过" if item.get("after_pass") else "未通过"
-                lines.append(f"- 审校前：{before} → 审校后：{after}")
+                lines.append(f"- 审校前：{before} → 修补后：{after}")
                 if item.get("note"):
                     lines.append(f"- 处理：{item.get('note')}")
                 ib = item.get("issues_before") or []
@@ -1559,8 +1717,23 @@ class Orchestrator:
                             )
                 ia = item.get("issues_after") or []
                 if ia and not item.get("after_pass"):
-                    lines.append("- 仍存问题：")
+                    lines.append("- 第1轮仍存问题：")
                     for issue in ia[:6]:
+                        if isinstance(issue, dict):
+                            lines.append(
+                                f"  - [{issue.get('type') or '问题'}] {issue.get('detail') or ''}"
+                            )
+                lines.append("")
+        if has_r2:
+            lines += ["## 第2轮 · 二次全检", ""]
+            for item in round2_reports or []:
+                mark = "通过" if item.get("pass") else "未通过"
+                tag = " · 曾修补" if item.get("fixed_in_round1") else ""
+                lines.append(
+                    f"### 第{item.get('number')}章《{item.get('title') or ''}》— {mark}{tag}"
+                )
+                if not item.get("pass"):
+                    for issue in (item.get("issues") or [])[:6]:
                         if isinstance(issue, dict):
                             lines.append(
                                 f"  - [{issue.get('type') or '问题'}] {issue.get('detail') or ''}"
