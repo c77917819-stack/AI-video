@@ -2016,6 +2016,7 @@
             ["改写", "revise"],
             ["定稿", "commit"],
             ["解锁", "unlock"],
+            ["章节阅读", "read-chapter"],
             ["续细纲", "outlines"],
             ["一键写短篇", "shortstory"],
             ["全书重写", "rewrite-all"],
@@ -2028,6 +2029,7 @@
             ["重写", "iterate"],
             ["审查", "review"],
             ["改写", "revise"],
+            ["章节阅读", "read-chapter"],
             ["自动下一章", "auto"],
             ["连写多章", "autorun"],
             ["续细纲", "outlines"],
@@ -2775,8 +2777,56 @@
     }
   }
 
+  function openChapterReader() {
+    const ch = chapter();
+    if (!ch) {
+      status("请先在左侧选一章", "err");
+      return;
+    }
+    const live = $("edit-text")?.value;
+    const body = (live != null && String(live).length ? live : ch.text || ch.draft || "").trim();
+    const title = ($("edit-title")?.value || ch.title || "").trim() || `第${ch.number}章`;
+    let box = document.getElementById("chapter-reader");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "chapter-reader";
+      box.className = "chapter-reader";
+      box.hidden = true;
+      box.innerHTML = `<div class="chapter-reader-panel" role="dialog" aria-modal="true" aria-labelledby="chapter-reader-title">
+        <header class="chapter-reader-head">
+          <strong id="chapter-reader-title">章节阅读</strong>
+          <button type="button" class="ghost chapter-reader-close" aria-label="关闭">关闭</button>
+        </header>
+        <div class="chapter-reader-meta muted" id="chapter-reader-meta"></div>
+        <pre class="chapter-reader-body" id="chapter-reader-body"></pre>
+      </div>`;
+      document.body.appendChild(box);
+      const close = () => {
+        box.hidden = true;
+      };
+      box.querySelector(".chapter-reader-close").onclick = close;
+      box.addEventListener("click", (e) => {
+        if (e.target === box) close();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !box.hidden) close();
+      });
+    }
+    $("chapter-reader-title").textContent = `第${ch.number}章 · ${title}`;
+    $("chapter-reader-meta").textContent = body
+      ? `${body.replace(/\s+/g, "").length} 字 · 状态 ${ch.status || "—"}`
+      : "尚无正文";
+    $("chapter-reader-body").textContent = body || "（本章还没有正文）";
+    box.hidden = false;
+    $("chapter-reader-body").scrollTop = 0;
+  }
+
   async function runAction(act) {
     if (!current) return status("先打开一本书", "err");
+    if (act === "read-chapter") {
+      openChapterReader();
+      return;
+    }
     if (act === "export") {
       window.open(`/api/novels/${current.id}/export`, "_blank");
       status("已开始导出 Markdown", "ok");
