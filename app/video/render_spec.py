@@ -25,9 +25,24 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
         "negative": "photoreal live-action, flat 2d anime, sketch",
     },
     "anime": {
-        "label": "动漫",
-        "prompt": "anime illustration, clean lineart, vibrant cel shading, key visual, anime keyframe",
-        "negative": "photorealistic, live-action, 3d render, western comic",
+        "label": "二次元（全程 Flux）",
+        "prompt": "anime illustration, clean lineart, vibrant cel shading, key visual, anime keyframe, 2D anime style",
+        "negative": "photorealistic, live-action, real human skin, DSLR photo, 3d render, western comic",
+    },
+    "anime_90s": {
+        "label": "90年代成熟二次元",
+        "prompt": (
+            "1990s mature Japanese anime aesthetic, late-90s cel animation, "
+            "hand-painted backgrounds, soft filmic contrast, subtle film grain, "
+            "nostalgic TV anime key visual, detailed adult character design, "
+            "classic 1990s anime coloring, pure 2D anime illustration, "
+            "not photoreal, not live-action, not real human photo, not modern moe, not chibi, not webgen"
+        ),
+        "negative": (
+            "photoreal, photorealistic, live-action, real human skin, real photo, "
+            "DSLR, photographic, 8k photo, cinema still photo, 3d render, "
+            "modern 2020s anime, moe pastel, chibi, webtoon flat color, western comic, plastic cgi"
+        ),
     },
     "comic": {
         "label": "漫画",
@@ -40,6 +55,37 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
         "negative": "photorealistic photo, western comic, plastic 3d",
     },
 }
+
+# 定妆/BG/分镜/成片：走 Flux、禁 SDXL+IP 的风格族
+FLUX_ANIME_STYLES = frozenset({"anime", "anime_90s", "comic", "ink"})
+
+
+def is_flux_anime_style(style: str | None) -> bool:
+    return normalize_style(style) in FLUX_ANIME_STYLES
+
+
+_ANIME_90S_MUST = "1990s mature Japanese anime"
+_PHOTOREAL_BAN = (
+    "not photoreal, not photorealistic, not live-action, not real human photo, "
+    "not DSLR, not photographic skin, pure 2D anime only"
+)
+
+
+def enforce_anime_90s_prompt(prompt: str, *, negative: str = "") -> tuple[str, str]:
+    """定妆/重绘硬钉 anime_90s 后缀，并禁 photoreal（Flux 无 negative 时靠正提示）。"""
+    pos, neg = style_prompt_bits("anime_90s")
+    core = (prompt or "").strip()
+    # 去掉易诱导写实的词
+    for bad in ("photorealistic", "photoreal", "live-action cinema", "real human", "DSLR"):
+        core = core.replace(bad, "").replace(bad.title(), "")
+    bits = [core]
+    if _ANIME_90S_MUST.lower() not in core.lower():
+        bits.append(pos)
+    if "pure 2d anime" not in core.lower() and "not photoreal" not in core.lower():
+        bits.append(_PHOTOREAL_BAN)
+    out = ", ".join(b for b in bits if b)
+    neg_out = compose_negative("anime_90s", ",".join(x for x in (negative, neg) if x))
+    return out, neg_out
 
 # --- what kind of video ---
 VIDEO_KINDS: dict[str, dict[str, str]] = {
@@ -61,9 +107,28 @@ def normalize_resolution(resolution: str | None) -> str:
 
 
 def normalize_style(style: str | None) -> str:
-    s = (style or "live").strip().lower()
-    aliases = {"真人": "live", "写实": "live", "三维": "3d", "动漫": "anime", "二次元": "anime", "漫画": "comic", "水墨": "ink"}
-    s = aliases.get(s, s)
+    raw = (style or "live").strip()
+    aliases = {
+        "真人": "live",
+        "写实": "live",
+        "三维": "3d",
+        "动漫": "anime",
+        "二次元": "anime",
+        "2d": "anime",
+        "nijigen": "anime",
+        "anime90": "anime_90s",
+        "anime_90": "anime_90s",
+        "90s": "anime_90s",
+        "90年代": "anime_90s",
+        "90年代二次元": "anime_90s",
+        "90年代成熟二次元": "anime_90s",
+        "成熟二次元": "anime_90s",
+        "漫画": "comic",
+        "水墨": "ink",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    s = aliases.get(raw.lower(), raw.lower())
     return s if s in STYLE_PRESETS else "live"
 
 
@@ -96,18 +161,41 @@ def aspect_prompt_bit(aspect: str | None = None) -> str:
     }[a]
 
 
+def project_style_id(proj: dict | None = None) -> str:
+    """Single source: style_locked → render.style → locks.style.visual_style → live。"""
+    proj = proj or {}
+    rend = proj.get("render") or {}
+    locks = (proj.get("locks") or {}).get("style") or {}
+    return normalize_style(
+        proj.get("style_locked")
+        or rend.get("style")
+        or locks.get("visual_style")
+        or locks.get("medium")
+        or "live"
+    )
+
+
+def project_style_label(proj: dict | None = None) -> str:
+    return STYLE_PRESETS[project_style_id(proj)]["label"]
+
+
 def compose_image_prompt(
     base: str,
     *,
     style: str | None = None,
     aspect: str | None = None,
     video_kind: str | None = None,
+    style_suffix: str | None = None,
 ) -> str:
     style_bit, _ = style_prompt_bits(style)
     aspect_bit = aspect_prompt_bit(aspect)
     kind = VIDEO_KINDS[normalize_video_kind(video_kind)]["label"]
     core = (base or "").strip() or "cinematic still"
-    return f"{core}, {style_bit}, {aspect_bit}, {kind} mood, highly detailed"
+    bits = [core, style_bit, aspect_bit, f"{kind} mood", "highly detailed"]
+    suf = (style_suffix or "").strip()
+    if suf and suf.lower() not in core.lower():
+        bits.append(suf)
+    return ", ".join(bits)
 
 
 def compose_negative(style: str | None = None, extra: str = "") -> str:
@@ -163,6 +251,8 @@ def apply_confirm_to_project(
         "video_kind_label": VIDEO_KINDS[kind_n]["label"],
         "confirmed": True,
     }
+    # 钉死风格，避免后续默认 live 冲掉（定妆/BG/分镜/LTX 都读 style_locked）
+    proj["style_locked"] = style_n
     locks = dict(proj.get("locks") or {})
     style_lock = dict(locks.get("style") or {})
     style_lock["aspect"] = aspect_n
@@ -171,10 +261,30 @@ def apply_confirm_to_project(
     style_lock["medium"] = STYLE_PRESETS[style_n]["label"]
     style_lock["resolution"] = res_n
     style_lock["size"] = [w, h]
+    pos, neg = style_prompt_bits(style_n)
+    if is_flux_anime_style(style_n):
+        style_lock["style_suffix"] = pos
+        style_lock["negative_suffix"] = neg
+        style_lock["cast_engine"] = "flux-anime"
+        style_lock["forbid_sdxl"] = True
+    else:
+        style_lock.setdefault("style_suffix", pos)
+        style_lock.setdefault("negative_suffix", neg)
+        style_lock["cast_engine"] = "sdxl" if style_n in {"live", "3d"} else "flux"
+        style_lock["forbid_sdxl"] = False
     locks["style"] = style_lock
     proj["locks"] = locks
+    # 同步 aesthetic，供分镜/LTX 后缀
+    purify = dict(proj.get("purify") or {})
+    aes = dict(purify.get("aesthetic") or {})
+    aes["style_suffix"] = style_lock.get("style_suffix") or pos
+    aes["negative_suffix"] = style_lock.get("negative_suffix") or neg
+    aes["visual_style"] = style_n
+    purify["aesthetic"] = aes
+    proj["purify"] = purify
     providers = dict(proj.get("providers") or {})
     providers["render"] = dict(proj["render"])
+    providers["image"] = "flux" if is_flux_anime_style(style_n) else providers.get("image") or "auto"
     proj["providers"] = providers
     return proj
 

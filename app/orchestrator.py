@@ -78,7 +78,7 @@ class Orchestrator:
             "providers": status,
             "face_lock": "IP-Adapter / face_id hard gate",
             "voice_lock": "one_character_one_edge_tts_voice",
-            "lip_sync": "reserved",
+            "lip_sync": "latentsync-1.6 (TTS→LatentSync→FFmpeg, hard-fail)",
             "i2v": "ltx-unsloth (hard-fail, no Diffusers/Wan fallback)",
             "flow_steps": [
                 "open",

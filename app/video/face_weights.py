@@ -74,3 +74,9 @@ CAST_REF_PROMPT_SUFFIX = (
     "neutral expression, plain seamless backdrop, identity reference sheet, "
     "no dramatic shadows, no three-quarter glamour angle"
 )
+
+# 定妆统一画质：全角色同分辨率/步数/采样；脸差异只靠 prompt+独立 seed
+CAST_REF_WIDTH = 768
+CAST_REF_HEIGHT = 432
+CAST_REF_STEPS = 4
+CAST_REF_GUIDANCE = 0.0  # Flux schnell

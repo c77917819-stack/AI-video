@@ -225,13 +225,180 @@ def note_changes_identity(note: str) -> bool:
     return any(k in suggestion for k in ("发型", "性别", "年龄", "长发", "短发", "换脸", "改成"))
 
 
+_MALE_HAIR = (
+    "短碎发",
+    "侧分短发",
+    "寸头",
+    "中分短发",
+    "微卷短发",
+    "板上寸",
+    "自然蓬松短发",
+    "偏分背头",
+)
+_FEMALE_HAIR = (
+    "齐肩直发",
+    "长直发",
+    "低马尾",
+    "波波头",
+    "微卷中长发",
+    "空气刘海短发",
+    "及肩外翻",
+    "高马尾",
+)
+_MALE_WARDROBE = (
+    "深蓝商务衬衫",
+    "灰色西装外套",
+    "黑色高领毛衣",
+    "浅蓝牛津纺衬衫",
+    "深色夹克",
+    "白色Polo衫",
+    "条纹衬衫配领带",
+    "卡其休闲西装",
+)
+_FEMALE_WARDROBE = (
+    "米色西装套装",
+    "白衬衫黑裙",
+    "针织开衫",
+    "职业连衣裙",
+    "浅蓝衬衫",
+    "深蓝外套",
+    "灰绿衬衫领结",
+    "黑色小西装",
+)
+_FACE_MARKS = (
+    "浓眉深目",
+    "圆脸温和",
+    "方脸下颌线清晰",
+    "高鼻梁窄脸",
+    "略圆鼻尖",
+    "细长眼",
+    "厚唇",
+    "薄唇",
+    "卧蚕",
+    "轻微法令纹",
+    "高颧骨",
+    "娃娃脸",
+)
+_ROLE_GENDER_HINTS = (
+    (("HR", "人事", "秘书", "前台", "女主", "女配", "女士", "姑娘"), "女"),
+    (("男主", "男配", "先生", "保安", "司机"), "男"),
+)
+_ROLE_AGE_HINTS = (
+    (("高层", "老板", "专家", "教授", "董事", "面试官"), (42, 55)),
+    (("经理", "主管", "组长", "HR"), (32, 40)),
+    (("小", "实习生", "新人", "助理", "学生"), (22, 27)),
+)
+
+
+def _stable_pick(name: str, options: tuple[str, ...] | list[str], *, salt: str = "") -> str:
+    opts = list(options)
+    if not opts:
+        return ""
+    h = int(hashlib.sha1(f"{salt}|{name}".encode("utf-8")).hexdigest()[:8], 16)
+    return opts[h % len(opts)]
+
+
+def _stable_age(name: str, lo: int, hi: int) -> int:
+    h = int(hashlib.sha1(f"age|{name}".encode("utf-8")).hexdigest()[:8], 16)
+    return int(lo) + (h % max(1, int(hi) - int(lo) + 1))
+
+
+def _wardrobe_text(ch: dict) -> str:
+    w = ch.get("wardrobe")
+    if isinstance(w, list):
+        return "、".join(str(x) for x in w if x)
+    return str(w or "").strip()
+
+
+def _role_bias_traits(name: str, role: str) -> dict[str, Any]:
+    blob = f"{name}|{role}"
+    out: dict[str, Any] = {}
+    for keys, g in _ROLE_GENDER_HINTS:
+        if any(k in blob for k in keys):
+            out["gender"] = g
+            break
+    for keys, (lo, hi) in _ROLE_AGE_HINTS:
+        if any(k in blob for k in keys):
+            out["age"] = _stable_age(name, lo, hi)
+            break
+    return out
+
+
+def _assign_distinct_look(out: dict) -> dict:
+    """Fill hair/wardrobe/face_mark from name-stable palettes when still generic."""
+    name = out.get("name") or "角色"
+    gender = out.get("gender") or "男"
+    hair = (out.get("hair") or "").strip()
+    generic_hair = hair in {"", "短发", "长发", "直发"}
+    if generic_hair:
+        out["hair"] = _stable_pick(
+            name, _FEMALE_HAIR if gender == "女" else _MALE_HAIR, salt="hair"
+        )
+    if not _wardrobe_text(out):
+        w = _stable_pick(
+            name, _FEMALE_WARDROBE if gender == "女" else _MALE_WARDROBE, salt="wardrobe"
+        )
+        out["wardrobe"] = [w]
+    if not (out.get("face_mark") or "").strip():
+        out["face_mark"] = _stable_pick(name, _FACE_MARKS, salt="face")
+    return out
+
+
+def diversify_cast_traits(chars: list[dict]) -> list[dict]:
+    """Ensure roster does not collapse to same age/hair/wardrobe; keep each seed unique."""
+    seen: set[tuple] = set()
+    out_list: list[dict] = []
+    for i, raw in enumerate(chars or []):
+        ch = enrich_character_traits(raw)
+        key = (
+            ch.get("gender"),
+            int(ch.get("age") or 0),
+            ch.get("hair"),
+            _wardrobe_text(ch),
+            ch.get("face_mark"),
+        )
+        if key in seen:
+            # bump age ± and re-pick hair/wardrobe with salt
+            name = ch.get("name") or f"char{i}"
+            try:
+                age = int(ch.get("age") or 30) + 1 + (i % 5)
+            except (TypeError, ValueError):
+                age = 28 + i
+            ch["age"] = max(18, min(65, age))
+            gender = ch.get("gender") or "男"
+            ch["hair"] = _stable_pick(
+                name, _FEMALE_HAIR if gender == "女" else _MALE_HAIR, salt=f"hair-d{i}"
+            )
+            ch["wardrobe"] = [
+                _stable_pick(
+                    name,
+                    _FEMALE_WARDROBE if gender == "女" else _MALE_WARDROBE,
+                    salt=f"ward-d{i}",
+                )
+            ]
+            ch["face_mark"] = _stable_pick(name, _FACE_MARKS, salt=f"face-d{i}")
+            lock_line = f"{gender}性，{ch['age']}岁，发型{ch['hair']}，{ch['face_mark']}，着{_wardrobe_text(ch)}"
+            ch["appearance"] = lock_line
+            ch["seed"] = face_seed_key(ch)
+            key = (
+                ch.get("gender"),
+                int(ch.get("age") or 0),
+                ch.get("hair"),
+                _wardrobe_text(ch),
+                ch.get("face_mark"),
+            )
+        seen.add(key)
+        out_list.append(ch)
+    return out_list
+
+
 def enrich_character_traits(
     ch: dict,
     novel: dict | None = None,
     *,
     note: str = "",
 ) -> dict:
-    """Force structured gender/age/hair from novel setting (+ optional redraw note)."""
+    """Force structured gender/age/hair/wardrobe from novel (+ optional redraw note)."""
     out = dict(ch or {})
     name = (out.get("name") or "").strip() or "角色"
     out["name"] = name
@@ -245,31 +412,38 @@ def enrich_character_traits(
     hair = (out.get("hair") or parsed.get("hair") or "").strip()
     if not gender:
         gender = _infer_gender_from_novel(name, novel) or _infer_gender_from_name(name)
-    # role-based soft hints
     role = str(out.get("role") or "")
+    bias = _role_bias_traits(name, role)
+    if not gender:
+        gender = bias.get("gender") or ""
     if not gender:
         if any(x in role for x in ("女主", "女配", "女士")):
             gender = "女"
         elif any(x in role for x in ("男主", "男配", "先生")):
             gender = "男"
-    if not hair:
-        # workplace short-drama defaults by gender once known
-        if gender == "女":
-            hair = "齐肩直发"
-        elif gender == "男":
-            hair = "短发"
     if not age:
-        age = 28 if (out.get("role") or "") else 30
+        age = bias.get("age")
+    if not hair:
+        hair = ""  # filled by _assign_distinct_look
+    if not age:
+        age = _stable_age(name, 26, 36)
     try:
         age = int(age)
     except (TypeError, ValueError):
-        age = 30
+        age = _stable_age(name, 26, 36)
     out["gender"] = gender or "男"
     out["age"] = age
-    out["hair"] = hair or "短发"
+    out["hair"] = hair
+    out = _assign_distinct_look(out)
     # keep appearance string enriched
-    ap = (out.get("appearance") or "").strip()
+    ward = _wardrobe_text(out)
+    mark = (out.get("face_mark") or "").strip()
     lock_line = f"{out['gender']}性，{out['age']}岁，发型{out['hair']}"
+    if mark:
+        lock_line += f"，{mark}"
+    if ward:
+        lock_line += f"，着{ward}"
+    ap = (out.get("appearance") or "").strip()
     if lock_line not in ap:
         out["appearance"] = f"{lock_line}" + (f"；{ap}" if ap else "")
     # stable unique face_id — never face_xxx / shared placeholders
@@ -280,9 +454,23 @@ def enrich_character_traits(
         # still bind to this name to avoid cross-character seed collision
         if not fid.endswith(name) and f"face_{name}" != fid:
             out["face_id"] = f"face_{name}"
+    # 禁止挂别人的参考图
+    own_stem = f"{''.join(c for c in name if c.isalnum() or c in '_-') or 'char'}_face"
+    refs = []
+    for r in list(out.get("ref_images") or []):
+        stem = Path(str(r)).stem
+        if stem == own_stem or Path(str(r)).name.startswith(own_stem):
+            refs.append(r)
+    out["ref_images"] = refs
     out = apply_redraw_note_traits(out, note)
-    # re-sync appearance after note overrides
+    out = _assign_distinct_look(out)
+    ward = _wardrobe_text(out)
+    mark = (out.get("face_mark") or "").strip()
     lock_line = f"{out.get('gender')}性，{out.get('age')}岁，发型{out.get('hair')}"
+    if mark:
+        lock_line += f"，{mark}"
+    if ward:
+        lock_line += f"，着{ward}"
     ap2 = (out.get("appearance") or "").strip()
     if lock_line.split("，")[0] not in ap2:
         out["appearance"] = f"{lock_line}" + (f"；{ap2}" if ap2 else "")
@@ -302,6 +490,8 @@ def face_seed_key(ch: dict, *, nonce: str = "") -> str:
             str(ch.get("gender") or ""),
             str(ch.get("age") or ""),
             str(ch.get("hair") or ""),
+            _wardrobe_text(ch),
+            str(ch.get("face_mark") or ""),
             str(ch.get("appearance") or "")[:96],
             str(ch.get("rework_note") or "")[:64],
             nonce,
@@ -387,11 +577,8 @@ def ref_prompt_for_character(
     hair = enriched.get("hair") or "短发"
     appearance = enriched.get("appearance") or enriched.get("identity") or ""
     role = enriched.get("role") or ""
-    wardrobe = (
-        "、".join(enriched.get("wardrobe") or [])
-        if isinstance(enriched.get("wardrobe"), list)
-        else (enriched.get("wardrobe") or "")
-    )
+    face_mark = enriched.get("face_mark") or ""
+    wardrobe = _wardrobe_text(enriched)
     gender_en = "female woman" if gender == "女" else "male man"
     from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
 
@@ -400,14 +587,17 @@ def ref_prompt_for_character(
         f"MUST be {gender_en}, {gender}性",
         f"{age} years old",
         f"hairstyle: {hair}",
+        f"facial features: {face_mark}" if face_mark else "",
+        f"wearing: {wardrobe}" if wardrobe else "",
         appearance,
-        role,
-        wardrobe,
+        f"role: {role}" if role else "",
         f"{style_label} style",
         f"{aspect} frame",
         "one person only, distinct unique face identity",
-        "do not reuse another character's face or hairstyle",
-        CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准
+        f"unique identity token: {enriched.get('face_id') or name}",
+        "do not reuse another character's face, hairstyle, wardrobe, or reference image",
+        "no shared face across cast, no identical twin look",
+        CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准（画质统一）
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
     if suggestion:
@@ -428,7 +618,14 @@ def prepare_character_lock(
     out["ref_prompt"] = ref_prompt_for_character(out, style_label=style_label, aspect=aspect, note=note)
     out["seed"] = face_seed_key(out)
     do_not = list(out.get("do_not") or [])
-    for rule in ("随意改脸", "换脸", "换发型串人", "复用他人参考图", "改性别漂移"):
+    for rule in (
+        "随意改脸",
+        "换脸",
+        "换发型串人",
+        "复用他人参考图",
+        "改性别漂移",
+        "与其他角色同脸同发型同服装",
+    ):
         if rule not in do_not:
             do_not.append(rule)
     out["do_not"] = do_not

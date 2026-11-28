@@ -1539,6 +1539,15 @@ class VideoLibrarySelectIn(BaseModel):
     clip_id: str = ""
 
 
+class VideoLibraryMutateIn(BaseModel):
+    kind: str  # cast | bg | storyboard | bgm
+    path: str = ""
+    name: str = ""
+    ep: int | None = None
+    clip_id: str = ""
+    note: str = ""
+
+
 @app.get("/api/novels/{novel_id}/video/library")
 def video_library(novel_id: str) -> dict:
     """素材库：定妆 / 场景BG / 分镜 / BGM。"""
@@ -1569,6 +1578,56 @@ def video_library_select(novel_id: str, body: VideoLibrarySelectIn) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/novels/{novel_id}/video/library/delete")
+def video_library_delete(novel_id: str, body: VideoLibraryMutateIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.delete_library_asset(
+            novel_id,
+            kind=body.kind,
+            path=body.path or "",
+            name=body.name or "",
+            ep=body.ep,
+            clip_id=body.clip_id or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/library/redraw")
+def video_library_redraw(novel_id: str, body: VideoLibraryMutateIn) -> dict:
+    """定妆/BG/分镜库卡重绘。分镜会入队并 drain。"""
+    try:
+        store.load_novel(novel_id)
+        out = video_pipe.redraw_library_asset(
+            novel_id,
+            kind=body.kind,
+            path=body.path or "",
+            name=body.name or "",
+            ep=body.ep,
+            clip_id=body.clip_id or "",
+            note=body.note or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+    # storyboard redraw queues work — kick drain if idle
+    if body.kind == "storyboard" and not _job_alive(novel_id):
+
+        def worker() -> None:
+            try:
+                video_pipe.drain_queue(novel_id)
+            except StopJob:
+                runlog.log("视频队列已停止", kind="system")
+
+        _start_background(novel_id, worker)
+        return {**out, "draining": True}
+    return out
+
+
 @app.post("/api/novels/{novel_id}/video/library/bgm")
 def video_library_bgm(novel_id: str) -> dict:
     """生成一条轻底乐并放入素材库。"""
@@ -1579,6 +1638,30 @@ def video_library_bgm(novel_id: str) -> dict:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/library/ensure-visuals")
+def video_library_ensure_visuals(novel_id: str) -> dict:
+    """扫 outline：缺角色定妆/缺场景 BG 自动补 lock 并生成（anime→Flux）。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        try:
+            video_pipe.ensure_outline_visuals(novel_id, generate=True)
+        except Exception as exc:
+            runlog.log(f"outline 补图失败：{exc}", kind="error")
+
+    if _job_alive(novel_id):
+        # 已有任务：仍同步跑补图（定妆入队不抢成片锁太久）
+        try:
+            return video_pipe.ensure_outline_visuals(novel_id, generate=True)
+        except (RuntimeError, ValueError) as exc:
+            raise _fail(exc) from exc
+    _start_background(novel_id, worker)
+    return {"ok": True, "started": True, "message": "已开始补齐定妆/场景图"}
 
 
 @app.post("/api/novels/{novel_id}/video/export")

@@ -1,7 +1,9 @@
-"""Standalone Flux.1-schnell worker — conda python with torch+diffusers.
+"""Standalone Flux.1-schnell worker — conda/ltx-venv python with torch+diffusers.
 
 Usage:
   python -m app.video.flux_worker --out /tmp/a.png --prompt "..." [--seed 0]
+
+跨进程 flock 小并发（AI_VIDEO_FLUX_CONCURRENCY，默认 4）；失败不留半截 PNG；OOM→rc3 硬停。
 """
 
 from __future__ import annotations
@@ -22,29 +24,73 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--prompt", default="cinematic still")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--width", type=int, default=1024)
-    ap.add_argument("--height", type=int, default=576)
+    ap.add_argument("--width", type=int, default=0)
+    ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--meta-out", default="")
     args = ap.parse_args()
 
-    from app.video.flux_adapter import try_generate_flux
-
-    meta = try_generate_flux(
-        Path(args.out),
-        prompt=args.prompt,
-        seed=int(args.seed or 0),
-        width=int(args.width),
-        height=int(args.height),
-        steps=int(args.steps),
+    from app.video.flux_adapter import (
+        acquire_flux_lock,
+        flux_default_size,
+        release_flux_lock,
+        try_generate_flux,
     )
-    if meta is None:
-        print(json.dumps({"ok": False, "error": "flux_weights_missing"}))
-        return 2
-    if args.meta_out:
-        Path(args.meta_out).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"ok": bool(meta.get("ok")), "provider": meta.get("provider"), "error": meta.get("error")}))
-    return 0 if meta.get("ok") else 1
+
+    dw, dh = flux_default_size()
+    width = int(args.width) if int(args.width or 0) > 0 else dw
+    height = int(args.height) if int(args.height or 0) > 0 else dh
+
+    lock_fd = None
+    try:
+        try:
+            lock_fd = acquire_flux_lock(
+                timeout=float(os.environ.get("AI_VIDEO_FLUX_LOCK_TIMEOUT") or "180")
+            )
+        except TimeoutError:
+            meta = {
+                "ok": False,
+                "provider": "flux-schnell",
+                "error": "flux_oom:serial_busy_no_stack",
+                "oom": True,
+            }
+            if args.meta_out:
+                Path(args.meta_out).write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            print(json.dumps({"ok": False, "error": meta["error"], "oom": True}))
+            return 3
+
+        meta = try_generate_flux(
+            Path(args.out),
+            prompt=args.prompt,
+            seed=int(args.seed or 0),
+            width=width,
+            height=height,
+            steps=int(args.steps),
+        )
+        if meta is None:
+            print(json.dumps({"ok": False, "error": "flux_weights_missing"}))
+            return 2
+        if args.meta_out:
+            Path(args.meta_out).write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        print(
+            json.dumps(
+                {
+                    "ok": bool(meta.get("ok")),
+                    "provider": meta.get("provider"),
+                    "error": meta.get("error"),
+                    "oom": bool(meta.get("oom")),
+                }
+            )
+        )
+        if meta.get("oom"):
+            return 3
+        return 0 if meta.get("ok") else 1
+    finally:
+        release_flux_lock(lock_fd)
 
 
 if __name__ == "__main__":

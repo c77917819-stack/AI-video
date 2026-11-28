@@ -591,6 +591,13 @@
   function syncVideoTaskBar(prog, proj, queueBusy, extra = {}) {
     const bar = $("task-progress-video");
     if (!bar) return;
+    // 只挂在集列表/切片详情/导出；提纯·定妆·素材库不占条
+    const allowPages = new Set(["episodes", "detail", "export"]);
+    if (!allowPages.has(videoStudioView)) {
+      bar.hidden = true;
+      bar.classList.remove("is-running", "is-error");
+      return;
+    }
     prog = prog || {};
     const st = (proj && proj.status) || prog.status || "";
     const done = Number(prog.clips_done || prog.clips_filmed || 0) || 0;
@@ -1370,12 +1377,14 @@
                 : `<div class="cast-progress" data-cast-progress="${esc(name)}" hidden>
                      <div class="cast-progress-track"><div class="cast-progress-bar" style="width:0%"></div></div>
                      <span class="cast-progress-label"></span></div>`;
-            const notePrev = esc(c.rework_note || job.note || "");
+            const notePrev = esc(
+              c.rework_note || c.ref_prompt || c.prompt || c.appearance || job.note || ""
+            );
             return `<article class="cast-card ${jobBusy ? "is-casting" : ""}" data-cast-name="${esc(name)}">
               ${media}
               <div class="cast-meta">
                 <strong>${esc(name)}</strong>
-                <label class="cast-note-label muted">重绘建议<textarea class="cast-note" rows="2" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea></label>
+                <label class="cast-note-label muted">重绘建议 / prompt<textarea class="cast-note" rows="3" placeholder="从 locks/meta 回填；可改后重绘" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea></label>
                 ${progress}
                 <div class="row cast-actions">
                   <button type="button" class="${ready ? "ghost" : "primary"}" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>${ready ? "重绘定妆" : "生成定妆图"}</button>
@@ -1453,8 +1462,9 @@
               <label>风格
                 <select id="v-style" style="margin-left:6px">
                   <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
+                  <option value="anime"${styleDef === "anime" ? " selected" : ""}>二次元（全程 Flux）</option>
+                  <option value="anime_90s"${styleDef === "anime_90s" ? " selected" : ""}>90年代成熟二次元</option>
                   <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
-                  <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
                   <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
                   <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
                 </select>
@@ -1491,7 +1501,11 @@
               <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
             </div>
           </div>
-          <p class="muted">定妆主路径 Flux 直调；有人脸参考时 SDXL+IP 锁脸。生成集时自动引用。</p>
+          <p class="muted">${
+            ["anime", "anime_90s", "comic", "ink"].includes(styleDef)
+              ? "二次元定妆：SDXL-Turbo 加速 + anime_90s 后缀（禁写实/禁 IP）；角色差异靠 prompt+独立 seed。"
+              : "写实定妆可用 SDXL+IP 锁脸；二次元请选「90年代成熟二次元」（定妆 SDXL-Turbo）。"
+          } 生成集时自动引用。</p>
           <div class="cast-grid">${castCards}</div>
           <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
             <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
@@ -1505,6 +1519,7 @@
           <div class="section-h" style="margin:0">定妆图 · 场景BG · 分镜 · BGM</div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="ghost" data-lib-refresh>刷新</button>
+            <button type="button" class="primary" data-lib-ensure-visuals>补齐定妆/场景</button>
             <button type="button" class="ghost" data-lib-make-bgm>生成轻底乐</button>
             <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
           </div>
@@ -1601,19 +1616,20 @@
             <button type="button" class="primary" data-save-polish>保存精修</button>
             <button type="button" class="ghost" data-vact="export">导出视频包</button>
           </div>
-          ${
-            proj.cover
-              ? `<div class="section-h">封面闸</div>
-                 <p class="muted">状态：${esc(coverGateSt || "—")} · ${esc(coverGate.message || "确认封面后再导出")}</p>
-                 <label class="cast-note-label muted">意见（可选）
-                   <textarea id="v-cover-note" class="cast-note" rows="2" placeholder="构图/文案/色调…">${esc(coverGate.notes || "")}</textarea>
-                 </label>
-                 <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
-                   <button type="button" class="primary" data-cover-gate="1">通过封面</button>
-                   <button type="button" class="ghost" data-cover-gate="0">驳回封面</button>
-                 </div>`
-              : `<p class="muted">尚无封面——通过剧本并跑剧组后会出现。</p>`
-          }
+          <div class="section-h">封面闸</div>
+          <p class="muted">状态：${esc(coverGateSt || (proj.cover ? "pending" : "无封面"))} · Flux anime 可随时生成/重绘</p>
+          <label class="cast-note-label muted">意见（可选）
+            <textarea id="v-cover-note" class="cast-note" rows="2" placeholder="构图/文案/色调…">${esc(coverGate.notes || "")}</textarea>
+          </label>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="primary" data-cover-redraw="1">${proj.cover ? "重绘封面" : "生成封面"}</button>
+            ${
+              proj.cover
+                ? `<button type="button" class="primary" data-cover-gate="1">通过封面</button>
+                   <button type="button" class="ghost" data-cover-gate="0">驳回封面</button>`
+                : ""
+            }
+          </div>
         </div>`;
     }
 
@@ -1740,6 +1756,29 @@
         }
       };
     });
+    panel.querySelectorAll("[data-cover-redraw]").forEach((btn) => {
+      btn.onclick = async () => {
+        const notes = ($("v-cover-note")?.value || "").trim();
+        const wasGen = (btn.textContent || "").includes("生成");
+        btn.disabled = true;
+        btn.textContent = wasGen ? "生成中…" : "重绘中…";
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/video/library/redraw`, {
+            method: "POST",
+            body: JSON.stringify({ kind: "cover", path: "cover.png", name: "封面", note: notes }),
+          });
+          status(`封面已${wasGen ? "生成" : "重绘"}（Flux anime）`, "ok");
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+          btn.disabled = false;
+          btn.textContent = wasGen ? "生成封面" : "重绘封面";
+        } finally {
+          setBusy(false);
+        }
+      };
+    });
 
     bindCastHandlers(panel, castJobs);
     if (page === "assets") {
@@ -1764,20 +1803,41 @@
     const counts = data.counts || {};
     const renderCard = (item) => {
       const kind = item.kind;
+      const isCover = kind === "cover" || item.label === "封面" || item.path === "cover.png";
+      const missing = !!item.missing;
       const src = coverUrl(current.id, item.path);
       const isAudio = kind === "bgm";
+      const showPrompt = ["cast", "bg", "storyboard", "cover"].includes(kind) || isCover;
+      const promptVal = item.prompt || "";
       const media = isAudio
         ? `<audio controls preload="metadata" src="${src}" class="lib-audio"></audio>`
-        : `<button type="button" class="lib-thumb" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">
+        : missing
+          ? `<div class="lib-thumb lib-thumb-empty muted">无封面</div>`
+          : `<button type="button" class="lib-thumb" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">
              <img src="${src}" alt="${esc(item.label || "")}" loading="lazy" /></button>`;
-      return `<article class="lib-card ${item.selected ? "is-selected" : ""}" data-lib-kind="${esc(kind)}" data-lib-path="${esc(item.path)}" data-lib-name="${esc(item.name || item.label || "")}" data-lib-ep="${esc(item.ep || "")}" data-lib-clip="${esc(item.clip_id || "")}">
+      return `<article class="lib-card ${item.selected ? "is-selected" : ""}${missing ? " is-missing" : ""}" data-lib-kind="${esc(isCover ? "cover" : kind)}" data-lib-path="${esc(item.path)}" data-lib-name="${esc(item.name || item.label || "")}" data-lib-ep="${esc(item.ep || "")}" data-lib-clip="${esc(item.clip_id || "")}">
         ${media}
         <div class="lib-meta">
           <strong>${esc(item.label || item.path)}</strong>
-          <span class="muted">${esc(kind)}${item.selected ? " · 已选用" : ""}</span>
+          <span class="muted">${esc(isCover ? "cover" : kind)}${item.selected ? " · 已选用" : ""}${missing ? " · 缺图" : ""}</span>
+          ${
+            showPrompt
+              ? `<label class="lib-prompt-label muted">prompt
+                   <textarea class="lib-prompt cast-note" rows="3" data-lib-prompt placeholder="原 prompt；编辑后点重绘">${esc(promptVal)}</textarea>
+                 </label>`
+              : ""
+          }
           <div class="row lib-actions">
-            ${isAudio ? "" : `<button type="button" class="ghost" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">预览</button>`}
-            <button type="button" class="primary" data-lib-select>选用</button>
+            ${isAudio || missing ? "" : `<button type="button" class="ghost" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">预览</button>`}
+            ${isCover ? "" : `<button type="button" class="primary" data-lib-select>选用</button>`}
+            ${
+              isCover
+                ? `<button type="button" class="primary" data-lib-redraw>${missing ? "生成" : "重绘"}</button>`
+                : ["cast", "bg", "storyboard"].includes(kind)
+                  ? `<button type="button" class="ghost" data-lib-redraw>重绘</button>
+                     <button type="button" class="ghost danger" data-lib-delete>删除</button>`
+                  : ""
+            }
             ${kind === "storyboard" && item.ep ? `<button type="button" class="ghost" data-enter-ep="${esc(item.ep)}">看该集</button>` : ""}
           </div>
         </div>
@@ -1805,6 +1865,24 @@
 
     panel.querySelector("[data-lib-refresh]")?.addEventListener("click", () => {
       loadVideoLibrary(panel).catch((e) => status(e.message, "err"));
+    });
+    panel.querySelector("[data-lib-ensure-visuals]")?.addEventListener("click", async () => {
+      try {
+        status("正在扫 outline 补定妆/场景…", "ok");
+        const out = await api(`/api/novels/${current.id}/video/library/ensure-visuals`, {
+          method: "POST",
+          body: "{}",
+        });
+        status(
+          out.message ||
+            `补图已启动 · 定妆缺${(out.missing_cast || []).length} · 场景缺${(out.missing_bg || []).length}`,
+          "ok"
+        );
+        ensureCastRefPoll();
+        setTimeout(() => loadVideoLibrary(panel).catch(() => {}), 2500);
+      } catch (err) {
+        status(err.message, "err");
+      }
     });
     panel.querySelector("[data-lib-make-bgm]")?.addEventListener("click", async () => {
       try {
@@ -1845,6 +1923,95 @@
         } finally {
           setBusy(false);
         }
+      };
+    });
+    panel.querySelectorAll("[data-lib-redraw]").forEach((btn) => {
+      btn.onclick = async () => {
+        const card = btn.closest(".lib-card");
+        if (!card) return;
+        const kind = card.dataset.libKind || "";
+        const label = card.dataset.libName || card.dataset.libPath || "";
+        const isCover = kind === "cover" || label === "封面";
+        const wasGenerate = (btn.textContent || "").includes("生成");
+        btn.disabled = true;
+        btn.textContent = isCover ? (wasGenerate ? "生成中…" : "重绘中…") : "重绘中…";
+        try {
+          const promptEl = card.querySelector("[data-lib-prompt]");
+          const note = (promptEl?.value || "").trim();
+          const out = await api(`/api/novels/${current.id}/video/library/redraw`, {
+            method: "POST",
+            body: JSON.stringify({
+              kind: isCover ? "cover" : kind,
+              path: card.dataset.libPath || "",
+              name: card.dataset.libName || "",
+              ep: card.dataset.libEp ? Number(card.dataset.libEp) : null,
+              clip_id: card.dataset.libClip || "",
+              note,
+            }),
+          });
+          if (isCover) {
+            status(`封面已${wasGenerate ? "生成" : "重绘"}（Flux anime）`, "ok");
+            await loadVideoLibrary(panel);
+            await refreshVideo().catch(() => {});
+          } else if (kind === "cast") {
+            const jobs = out.cast_ref_jobs || {};
+            if (videoState) videoState.cast_ref_jobs = jobs;
+            ensureCastRefPoll();
+            status(`已排队重绘定妆：${label}${note ? "（含编辑 prompt）" : ""}`, "ok");
+          } else if (kind === "storyboard") {
+            status(`已入队重绘分镜：${label}${note ? "（含编辑 prompt）" : ""}`, "ok");
+            await refreshVideo().catch(() => {});
+          } else {
+            status(`已重绘场景：${label}${note ? "（含编辑 prompt）" : ""}`, "ok");
+            await loadVideoLibrary(panel);
+          }
+        } catch (err) {
+          status(err.message, "err");
+          btn.disabled = false;
+          btn.textContent = wasGenerate ? "生成" : "重绘";
+        }
+      };
+    });
+    panel.querySelectorAll("[data-lib-delete]").forEach((btn) => {
+      btn.onclick = () => {
+        const card = btn.closest(".lib-card");
+        if (!card) return;
+        const kind = card.dataset.libKind || "";
+        const path = card.dataset.libPath || "";
+        const label = card.dataset.libName || path || "";
+        if (!window.confirm(`删除「${label}」？此操作不可撤销。`)) return;
+        // 乐观：立刻从 UI 去掉，后台删文件+索引
+        const section = card.closest(".lib-section");
+        card.remove();
+        if (section) {
+          const h = section.querySelector(".section-h");
+          const left = section.querySelectorAll(".lib-card").length;
+          if (h) {
+            const title = (h.textContent || "").split("·")[0].trim();
+            h.textContent = `${title} · ${left}`;
+          }
+          if (!left) {
+            const grid = section.querySelector(".lib-grid");
+            if (grid) grid.replaceWith(Object.assign(document.createElement("p"), { className: "muted", textContent: "暂无" }));
+          }
+        }
+        if (videoLibraryCache && kind && Array.isArray(videoLibraryCache[kind])) {
+          videoLibraryCache[kind] = videoLibraryCache[kind].filter((it) => it.path !== path);
+          if (videoLibraryCache.counts) {
+            videoLibraryCache.counts[kind] = Math.max(0, (videoLibraryCache.counts[kind] || 1) - 1);
+          }
+        }
+        status(`已删除：${label}`, "ok");
+        api(`/api/novels/${current.id}/video/library/delete`, {
+          method: "POST",
+          body: JSON.stringify({
+            kind,
+            path,
+            name: card.dataset.libName || "",
+            ep: card.dataset.libEp ? Number(card.dataset.libEp) : null,
+            clip_id: card.dataset.libClip || "",
+          }),
+        }).catch((err) => status(`删除未完全同步：${err.message}`, "err"));
       };
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
@@ -2224,6 +2391,13 @@
           await refreshOneCastCard(name);
         } else if (st === "error") {
           status(`定妆失败：${name}`, "err");
+        }
+      }
+      // 素材库页：定妆完成后替换缩略图
+      if (finished.length && videoStudioView === "assets") {
+        const libPanel = $("video-panel");
+        if (libPanel?.querySelector("#v-library-body")) {
+          await loadVideoLibrary(libPanel).catch(() => {});
         }
       }
       const active = Object.values(jobs).some((j) => j && (j.status === "running" || j.status === "queued"));

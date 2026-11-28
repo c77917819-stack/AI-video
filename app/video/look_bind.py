@@ -9,19 +9,46 @@ from app.video.render_spec import compose_negative
 
 
 def aesthetic_pack(proj: dict | None = None, shot: dict | None = None) -> dict:
-    """优先片级 aesthetic，否则全片 purify.aesthetic / crew_pack.aesthetic。"""
+    """优先片级 aesthetic，否则 purify/crew + 项目 style_locked（二次元后缀必跟）。"""
+    from app.video.render_spec import project_style_id, style_prompt_bits
+
     sh = shot or {}
     local = sh.get("aesthetic") if isinstance(sh.get("aesthetic"), dict) else {}
     if local and (local.get("style_suffix") or local.get("grade") or local.get("palette")):
-        return dict(local)
+        out = dict(local)
+    else:
+        out = {}
+        proj = proj or {}
+        for src in (
+            (proj.get("purify") or {}).get("aesthetic"),
+            (proj.get("crew_pack") or {}).get("aesthetic"),
+        ):
+            if isinstance(src, dict) and src:
+                out = dict(src)
+                break
+        if not out:
+            out = dict(local or {})
     proj = proj or {}
-    for src in (
-        (proj.get("purify") or {}).get("aesthetic"),
-        (proj.get("crew_pack") or {}).get("aesthetic"),
-    ):
-        if isinstance(src, dict) and src:
-            return dict(src)
-    return dict(local or {})
+    sid = project_style_id(proj)
+    pos, neg = style_prompt_bits(sid)
+    lock_suf = str(((proj.get("locks") or {}).get("style") or {}).get("style_suffix") or "").strip()
+    if lock_suf:
+        out["style_suffix"] = lock_suf
+    elif not str(out.get("style_suffix") or "").strip():
+        out["style_suffix"] = pos
+    # anime 族硬钉：避免写实 aesthetic 盖掉二次元 / 90s
+    from app.video.render_spec import is_flux_anime_style
+
+    if is_flux_anime_style(sid):
+        suf = str(out.get("style_suffix") or "")
+        need = "1990s" if sid == "anime_90s" else "anime"
+        if need not in suf.lower() and "二次元" not in suf:
+            out["style_suffix"] = pos
+        out["visual_style"] = sid
+        out["negative_suffix"] = neg
+    else:
+        out.setdefault("visual_style", sid)
+    return out
 
 
 def aesthetic_prompt_bits(aes: dict | None) -> str:
@@ -103,6 +130,68 @@ def shot_negative(shot: dict | None = None, *, proj: dict | None = None, style: 
     return compose_negative(style, extra)
 
 
+_FRAMING_CYCLE = (
+    "wide establishing shot",
+    "medium two-shot",
+    "close-up reaction",
+    "over-the-shoulder",
+    "low-angle hero",
+    "high-angle insert",
+    "profile medium",
+    "dutch subtle insert",
+)
+_MOVE_CYCLE = (
+    "static",
+    "push_in",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "orbit_slow",
+    "pull_out",
+    "track_side",
+)
+
+
+def diversify_shot_visual(shot: dict, *, clip_id: str = "", index: int = 0) -> dict:
+    """拉开邻镜构图/景别/运镜，避免同场同姿态刷屏。"""
+    if not isinstance(shot, dict):
+        return {}
+    sh = shot
+    idx = int(index or 0)
+    if not idx and clip_id:
+        # stable hash from clip id
+        idx = sum(ord(c) for c in str(clip_id)) % 97
+    framing = _FRAMING_CYCLE[idx % len(_FRAMING_CYCLE)]
+    move = _MOVE_CYCLE[idx % len(_MOVE_CYCLE)]
+    # only fill empties / weak framing — never wipe a strong explicit framing
+    cur_fr = str(sh.get("framing") or "").strip()
+    if not cur_fr or cur_fr.lower() in {"medium", "med", "ms", "ws", "cu", "ecu"}:
+        sh["framing"] = framing
+    cam = sh.get("camera") if isinstance(sh.get("camera"), dict) else {}
+    cam = dict(cam or {})
+    if not cam.get("move") or str(cam.get("move")) == "static" and idx % 3 != 0:
+        cam["move"] = move
+        cam["label"] = move.replace("_", " ")
+        try:
+            inten = float(cam.get("intensity") or 0.45)
+        except (TypeError, ValueError):
+            inten = 0.45
+        cam["intensity"] = max(0.25, min(0.85, inten + (0.08 if idx % 2 else -0.05)))
+    sh["camera"] = cam
+    # inject distinctive visual beat into prompt/visual
+    beat = f"{framing}, camera {move.replace('_', ' ')}, unique beat for {clip_id or idx}"
+    for key in ("visual", "prompt"):
+        base = str(sh.get(key) or "").strip()
+        if beat.lower() in base.lower():
+            continue
+        # if near-empty or missing framing words, prepend beat
+        if not base or len(base) < 40 or "shot" not in base.lower():
+            sh[key] = f"{beat}. {base}".strip() if base else beat
+        else:
+            sh[key] = f"{base}, {beat}"
+    return sh
+
+
 def stamp_look_on_shot(shot: dict, *, proj: dict | None = None, force: bool = True) -> dict:
     """原地写入 camera 字典 + aesthetic；把景别/运镜/调色压进 prompt（去重）。"""
     if not isinstance(shot, dict):
@@ -161,19 +250,33 @@ def i2v_prompt_for_shot(
     proj: dict | None = None,
 ) -> tuple[dict, str]:
     """返回 (normalized_camera, i2v_prompt)。camera.note 写入完整 I2V 约束。"""
+    from app.video.render_spec import project_style_id, style_prompt_bits
+
     sh = stamp_look_on_shot(dict(shot or {}), proj=proj, force=True)
     cam = normalize_camera(sh.get("camera") if isinstance(sh.get("camera"), dict) else {})
-    aes_bits = aesthetic_prompt_bits(sh.get("aesthetic") or aesthetic_pack(proj, sh))
+    aes = aesthetic_pack(proj, sh)
+    sh["aesthetic"] = aes
+    aes_bits = aesthetic_prompt_bits(aes)
+    sid = project_style_id(proj or {})
+    style_bit, _ = style_prompt_bits(sid)
     loc = location or sh.get("location") or sh.get("bg_key") or ""
     bits = [
         str(sh.get("prompt") or sh.get("visual") or sh.get("framing") or "").strip(),
         camera_prompt_bits(cam, framing=str(sh.get("framing") or "")),
+        style_bit,
         aes_bits,
         str(cam.get("note") or "").strip() if len(str(cam.get("note") or "")) <= 80 else "",
         str(feedback or "").strip(),
         "keep cast face identity from locked refs",
         f"keep scene BG {loc}".strip() if loc else "keep locked scene background",
         f"camera move {cam.get('move')} intensity {cam.get('intensity')}",
+        (
+            "1990s mature anime 2D motion, classic cel, film grain, no photoreal, no modern moe"
+            if sid == "anime_90s"
+            else "anime 2D motion, cel-shaded, no photoreal"
+            if sid in {"anime", "comic", "ink"}
+            else ""
+        ),
     ]
     # de-dupe rough
     seen: set[str] = set()

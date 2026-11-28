@@ -2,13 +2,95 @@
 
 ComfyUI+Flux workflow can take over when COMFYUI_URL is up; this module is the
 offline path so定妆/分镜 can prefer Flux when AI_VIDEO_IMAGE=flux and weights exist.
+
+Discipline: 全局 flock 小并发（默认 4）；默认 768×432；失败不写半截 PNG；OOM 硬停不重试。
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import subprocess
+import time
 from pathlib import Path
+
+_LTX_VENV_PY = Path("/mnt/models-ltx/ltx-venv/bin/python")
+_CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
+_FLUX_LOCK = Path(os.environ.get("AI_VIDEO_FLUX_LOCK") or "/tmp/ai-video-flux.lock")
+# 定妆/分镜默认降分辨率，避免双开 + 1024 打崩主机
+_FLUX_W = int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or "768")
+_FLUX_H = int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or "432")
+
+
+def flux_concurrency() -> int:
+    """定妆/Flux 并发上限（跨进程 flock 槽位数）。默认 4；OOM 仍硬停。"""
+    try:
+        n = int(os.environ.get("AI_VIDEO_FLUX_CONCURRENCY") or "4")
+    except ValueError:
+        n = 4
+    return max(1, min(20, n))
+
+
+def _is_oom_text(text: str) -> bool:
+    t = (text or "").lower()
+    return any(
+        k in t
+        for k in (
+            "out of memory",
+            "cuda oom",
+            "cuda_error_out_of_memory",
+            "torch.outofmemoryerror",
+            "flux_oom",
+            "cudnn_status_alloc_failed",
+        )
+    )
+
+
+def acquire_flux_lock(*, timeout: float = 120.0):
+    """跨进程多槽 flock：最多 flux_concurrency() 路并行。满槽超时硬失败。"""
+    n = flux_concurrency()
+    _FLUX_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.time() + max(5.0, float(timeout))
+    while True:
+        for i in range(n):
+            path = Path(f"{_FLUX_LOCK}.{i}")
+            fd = open(path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fd.seek(0)
+                fd.truncate()
+                fd.write(f"pid={os.getpid()} slot={i}/{n} at={time.time():.0f}\n")
+                fd.flush()
+                return fd
+            except BlockingIOError:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
+        if time.time() >= deadline:
+            raise TimeoutError("flux_serial_busy")
+        time.sleep(0.25)
+
+
+def release_flux_lock(fd) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fd.close()
+    except Exception:
+        pass
+
+
+def flux_default_size() -> tuple[int, int]:
+    w = max(256, min(1024, int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or _FLUX_W)))
+    h = max(256, min(576, int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or _FLUX_H)))
+    # Flux 要求 8 对齐
+    return (w - w % 8, h - h % 8)
 
 
 def resolve_flux_root() -> Path | None:
@@ -23,18 +105,71 @@ def resolve_flux_root() -> Path | None:
     return None
 
 
+def resolve_flux_python() -> Path | None:
+    """Prefer torch>=2.6 python (ltx-venv); base conda 2.5 会让 diffusers 禁用 torch → 黑图/placeholder。"""
+    env = (os.environ.get("AI_VIDEO_FLUX_PYTHON") or "").strip()
+    cands = [Path(env)] if env else []
+    cands += [_LTX_VENV_PY, _CONDA_PY]
+    for py in cands:
+        if not py or not py.is_file():
+            continue
+        try:
+            out = subprocess.check_output(
+                [
+                    str(py),
+                    "-c",
+                    "import torch; from diffusers import FluxPipeline; "
+                    "v=tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]); "
+                    "assert v>=(2,6); print('ok')",
+                ],
+                timeout=45,
+                stderr=subprocess.DEVNULL,
+            )
+            if b"ok" in out:
+                return py
+        except Exception:
+            continue
+    return None
+
+
 def flux_ready() -> bool:
-    return resolve_flux_root() is not None
+    return resolve_flux_root() is not None and resolve_flux_python() is not None
+
+
+def _image_mean_luma(path: Path) -> float:
+    try:
+        from PIL import Image
+
+        im = Image.open(path).convert("RGB").resize((48, 48))
+        px = list(im.getdata())
+        return sum(0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in px) / max(1, len(px))
+    except Exception:
+        return -1.0
+
+
+def _reject_bad_output(path: Path, *, reason: str) -> dict:
+    """失败勿留黑图/placeholder：删文件并返回 ok=False。"""
+    try:
+        if path.is_file():
+            path.unlink(missing_ok=True)
+        meta = path.with_suffix(".meta.json")
+        if meta.is_file():
+            meta.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"ok": False, "provider": "flux", "error": reason, "path": str(path), "deleted": True}
 
 
 def flux_status() -> dict:
     root = resolve_flux_root()
+    py = resolve_flux_python()
     mode = (os.environ.get("AI_VIDEO_IMAGE") or "auto").lower()
     return {
-        "ready": bool(root),
+        "ready": bool(root and py),
         "root": str(root) if root else "",
+        "python": str(py) if py else "",
         "prefer": mode in {"flux", "auto", "flux-first", "comfyui", ""},
-        "note": "定妆/分镜主路径直调 Flux.1-schnell（不经 Comfy）；有人脸 ref 时才 SDXL+IP 锁脸。",
+        "note": "定妆/分镜主路径直调 Flux.1-schnell（torch≥2.6）；失败不写黑图。",
     }
 
 
@@ -53,25 +188,61 @@ class LocalFluxImageProvider:
         face_refs=None,
         ip_adapter=None,
         video_root=None,
+        style: str | None = None,
+        negative: str = "",
     ) -> dict:
         import json
         import subprocess
 
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        conda = Path.home() / "miniconda3" / "bin" / "python"
-        if not conda.exists():
-            from app.video.providers import ImageProvider
+        py = resolve_flux_python()
+        if not py:
+            return _reject_bad_output(path, reason="flux_python_torch_lt_2.6")
+        try:
+            from app.video.render_spec import normalize_style
 
-            return ImageProvider().generate(
-                path, title=title, subtitle=subtitle, seed=seed, face_refs=face_refs, ip_adapter=ip_adapter
-            )
+            anime_mode = normalize_style(
+                style or (ip_adapter or {}).get("style") or os.environ.get("AI_VIDEO_STYLE")
+            ) in {"anime", "anime_90s", "comic", "ink"} or bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
+        except Exception:
+            anime_mode = bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
+        # 重绘前先腾 GPU
+        try:
+            from app.video.ltx_worker import serial_unload
 
+            serial_unload("pre_flux_anime" if anime_mode else "pre_flux")
+        except Exception:
+            pass
+        if anime_mode:
+            try:
+                subprocess.run(["pkill", "-f", "app.video.sdxl_worker"], check=False, capture_output=True)
+            except Exception:
+                pass
         repo = Path(__file__).resolve().parents[2]
         meta_out = path.with_suffix(".meta.json")
+        # 先清旧坏图，避免失败后仍显示黑图
+        if path.is_file():
+            path.unlink(missing_ok=True)
+        if meta_out.is_file():
+            meta_out.unlink(missing_ok=True)
         seed_i = abs(hash(seed or title or "flux")) % (2**31 - 1)
+        # 定妆 *_face.png：强制统一分辨率/步数（画质一致；脸差靠 prompt+seed）
+        is_cast_ref = path.name.endswith("_face.png") or bool((ip_adapter or {}).get("cast_ref"))
+        if is_cast_ref:
+            try:
+                from app.video.face_weights import CAST_REF_HEIGHT, CAST_REF_STEPS, CAST_REF_WIDTH
+
+                fw, fh, steps = int(CAST_REF_WIDTH), int(CAST_REF_HEIGHT), int(CAST_REF_STEPS)
+            except Exception:
+                fw, fh, steps = 768, 432, 4
+        else:
+            fw, fh = flux_default_size()
+            steps = 4
+        fw -= fw % 8
+        fh -= fh % 8
         cmd = [
-            str(conda),
+            str(py),
             "-m",
             "app.video.flux_worker",
             "--out",
@@ -81,22 +252,27 @@ class LocalFluxImageProvider:
             "--seed",
             str(seed_i),
             "--width",
-            "1024",
+            str(fw),
             "--height",
-            "576",
+            str(fh),
             "--steps",
-            "4",
+            str(steps),
             "--meta-out",
             str(meta_out),
         ]
         env = os.environ.copy()
         env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
         env["HF_ENDPOINT"] = env.get("HF_ENDPOINT") or "https://hf-mirror.com"
+        env["HF_HOME"] = env.get("HF_HOME") or str(Path.home() / "Models" / "hf")
         env["TORCH_CUDNN_V8_API_DISABLED"] = "1"
+        env["AI_VIDEO_FLUX_WIDTH"] = str(fw)
+        env["AI_VIDEO_FLUX_HEIGHT"] = str(fh)
+        if is_cast_ref:
+            env["AI_VIDEO_FLUX_CAST_REF"] = "1"
         try:
-            subprocess.run(
+            # 串行锁在 flux_worker 内（跨进程 flock）；此处勿再持锁以免父子死锁
+            proc = subprocess.run(
                 cmd,
-                check=True,
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
@@ -106,13 +282,62 @@ class LocalFluxImageProvider:
             if meta_out.exists():
                 meta = json.loads(meta_out.read_text(encoding="utf-8"))
             else:
-                meta = {"ok": path.is_file(), "provider": "flux-schnell", "path": str(path)}
-            # Flux has no IP-Adapter face lock — mark clearly; cast should prefer SDXL
-            meta.setdefault("ip_adapter_applied", False)
+                meta = {"ok": False, "provider": "flux-schnell", "path": str(path)}
+            stderr = proc.stderr or ""
+            err_raw = (meta.get("error") if isinstance(meta, dict) else None) or ""
+            # 优先真实异常行，避免 tqdm 进度条淹没 OOM
+            oom_hit = bool(meta.get("oom")) or _is_oom_text(err_raw) or _is_oom_text(stderr)
+            if proc.returncode != 0 or not meta.get("ok"):
+                if oom_hit:
+                    try:
+                        from app.video.ltx_worker import serial_unload
+
+                        serial_unload("flux_oom")
+                    except Exception:
+                        pass
+                    detail = err_raw or next(
+                        (
+                            ln
+                            for ln in reversed(stderr.splitlines())
+                            if "memory" in ln.lower() or "Error" in ln
+                        ),
+                        "cuda_oom",
+                    )
+                    return _reject_bad_output(path, reason=f"flux_oom:{detail}"[:400])
+                err = (
+                    err_raw
+                    or next(
+                        (
+                            ln
+                            for ln in reversed(stderr.splitlines())
+                            if ln.strip()
+                            and not ln.strip().startswith(
+                                ("0%", "25%", "50%", "75%", "100%", "Loading")
+                            )
+                        ),
+                        "",
+                    )
+                    or (stderr[-400:] if stderr else f"rc={proc.returncode}")
+                )
+                return _reject_bad_output(path, reason=f"flux_failed:{err}"[:400])
+            if not path.is_file() or path.stat().st_size < 2000:
+                return _reject_bad_output(path, reason="flux_empty_file")
+            luma = _image_mean_luma(path)
+            if luma >= 0 and luma < 12:
+                return _reject_bad_output(path, reason=f"flux_black_image luma={luma:.1f}")
+            meta.setdefault("ip_adapter_applied", bool(anime_mode and face_refs))
             meta.setdefault("face_ids", [f.get("face_id") for f in (face_refs or []) if f.get("face_id")])
             meta.setdefault("face_match", None)
-            meta["flux_note"] = "Flux 无 IP-Adapter；锁脸分镜请用 SDXL。可用作无脸场景/BG。"
-            if face_refs and path.is_file():
+            meta["python"] = str(py)
+            meta["luma"] = round(luma, 1)
+            meta["width"] = fw
+            meta["height"] = fh
+            if anime_mode:
+                meta["face_lock_mode"] = "anime_prompt"
+                meta["flux_note"] = "Flux anime · prompt-lock（跳过写实 SDXL IP）"
+            else:
+                meta["flux_note"] = "Flux 无 IP-Adapter；写实锁脸分镜请用 SDXL。"
+            if face_refs and path.is_file() and not anime_mode:
                 try:
                     from app.video.face_sim import enrich_meta_face_match
 
@@ -124,7 +349,17 @@ class LocalFluxImageProvider:
             meta_out.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             return meta
         except Exception as exc:
-            # soft fall through to SDXL
+            if _is_oom_text(str(exc)):
+                try:
+                    from app.video.ltx_worker import serial_unload
+
+                    serial_unload("flux_oom_exc")
+                except Exception:
+                    pass
+                return _reject_bad_output(path, reason=f"flux_oom:{exc}"[:400])
+            # anime：禁止 placeholder / SDXL；删坏图硬失败
+            if anime_mode:
+                return _reject_bad_output(path, reason=f"flux_anime_exc:{exc}"[:400])
             try:
                 from app.video.local_image import LocalSDXLImageProvider, available
 
@@ -135,7 +370,10 @@ class LocalFluxImageProvider:
                         subtitle=subtitle,
                         seed=seed,
                         face_refs=face_refs,
-                        ip_adapter=ip_adapter or {"enabled": True, "weight": 0.85},
+                        ip_adapter=ip_adapter
+                        or __import__(
+                            "app.video.face_weights", fromlist=["default_ip_adapter"]
+                        ).default_ip_adapter(),
                         video_root=video_root,
                     )
                     meta["provider"] = "flux→sdxl"
@@ -143,23 +381,15 @@ class LocalFluxImageProvider:
                     return meta
             except Exception:
                 pass
-            from app.video.providers import ImageProvider
-
-            meta = ImageProvider().generate(
-                path, title=title, subtitle=subtitle or "flux-fallback", seed=seed, face_refs=face_refs
-            )
-            meta["provider"] = "flux-fallback-placeholder"
-            meta["error"] = str(exc)[:300]
-            return meta
-
+            return _reject_bad_output(path, reason=f"flux_exc:{exc}"[:400])
 
 def try_generate_flux(
     path: Path,
     *,
     prompt: str,
     seed: int = 0,
-    width: int = 1024,
-    height: int = 576,
+    width: int | None = None,
+    height: int | None = None,
     steps: int = 4,
 ) -> dict | None:
     """Best-effort Flux schnell generate. Returns meta or None if unavailable."""
@@ -175,17 +405,34 @@ def try_generate_flux(
     if not torch.cuda.is_available():
         return {"ok": False, "provider": "flux", "error": "cuda_required", "root": str(root)}
 
+    dw, dh = flux_default_size()
+    width = int(width or dw)
+    height = int(height or dh)
+    width -= width % 8
+    height -= height % 8
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    pipe = None
     try:
         pipe = FluxPipeline.from_pretrained(str(root), torch_dtype=dtype)
-        # 40GB-class: sequential CPU offload keeps headroom next to Wan
+        # 串行 + offload：勿与 LTX/另一 Flux 叠开
+        if hasattr(pipe, "enable_attention_slicing"):
+            try:
+                pipe.enable_attention_slicing("auto")
+            except Exception:
+                pass
+        if hasattr(pipe, "enable_vae_slicing"):
+            try:
+                pipe.enable_vae_slicing()
+            except Exception:
+                pass
         if hasattr(pipe, "enable_model_cpu_offload"):
             pipe.enable_model_cpu_offload()
         else:
             pipe = pipe.to("cuda")
-        generator = torch.Generator(device="cuda").manual_seed(int(seed) & 0xFFFFFFFF)
+        generator = torch.Generator(device="cpu").manual_seed(int(seed) & 0xFFFFFFFF)
         out = pipe(
             prompt=(prompt or "cinematic still")[:800],
             num_inference_steps=max(1, min(8, int(steps))),
@@ -194,7 +441,21 @@ def try_generate_flux(
             height=int(height),
             generator=generator,
         ).images[0]
-        out.save(path)
+        # 原子写：foo.png → foo.png.partial（显式 PNG），成功再 rename
+        tmp = path.with_name(path.name + ".partial")
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+            out.save(tmp, format="PNG")
+            if not tmp.is_file() or tmp.stat().st_size < 2000:
+                raise RuntimeError("flux_empty_partial")
+            tmp.replace(path)
+        finally:
+            try:
+                if tmp.is_file():
+                    tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         meta = {
             "ok": True,
             "provider": "flux-schnell",
@@ -206,12 +467,59 @@ def try_generate_flux(
         }
         path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
+    except torch.cuda.OutOfMemoryError as exc:
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+            partial = path.with_name(path.name + ".partial")
+            if partial.is_file():
+                partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "provider": "flux",
+            "error": f"flux_oom:{exc}"[:400],
+            "oom": True,
+            "root": str(root),
+        }
     except Exception as exc:
-        return {"ok": False, "provider": "flux", "error": str(exc)[:400], "root": str(root)}
+        oom = _is_oom_text(str(exc))
+        if oom:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+            partial = path.with_name(path.name + ".partial")
+            if partial.is_file():
+                partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "provider": "flux",
+            "error": str(exc)[:400],
+            "oom": oom,
+            "root": str(root),
+        }
     finally:
         try:
+            del pipe
+        except Exception:
+            pass
+        try:
+            import gc
+
             import torch
 
+            gc.collect()
             torch.cuda.empty_cache()
         except Exception:
             pass

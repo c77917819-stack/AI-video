@@ -41,6 +41,8 @@ def resolve_sd_model() -> str:
     return "stabilityai/sdxl-turbo"
 
 
+# Prefer AI_VIDEO_SDXL_PYTHON; ltx-venv has torch>=2.6 matching diffusers 0.44
+_LTX_VENV_PY = Path("/mnt/models-ltx/ltx-venv/bin/python")
 CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 IP_ADAPTER_DIR = Path.home() / "Models" / "ip-adapter"
@@ -73,8 +75,40 @@ def ip_adapter_ready() -> bool:
 
 
 def _conda_python() -> Path | None:
+    env = (os.environ.get("AI_VIDEO_SDXL_PYTHON") or "").strip()
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    if _LTX_VENV_PY.is_file():
+        candidates.append(_LTX_VENV_PY)
     if CONDA_PY.exists():
-        return CONDA_PY
+        candidates.append(CONDA_PY)
+    for py in candidates:
+        if not py.is_file():
+            continue
+        try:
+            out = subprocess.check_output(
+                [
+                    str(py),
+                    "-c",
+                    "import torch; from diffusers import AutoPipelineForText2Image as P; "
+                    "assert not getattr(P,'_backends',None) or True; "
+                    "import inspect; assert 'from_pretrained' in dir(P); "
+                    "v=tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]); "
+                    "assert v>=(2,6); print('ok')",
+                ],
+                timeout=45,
+                stderr=subprocess.DEVNULL,
+                cwd=str(REPO_ROOT),
+            )
+            if b"ok" in out:
+                return py
+        except Exception:
+            continue
+    # last resort: any existing candidate (may still fail at generate)
+    for py in candidates:
+        if py.is_file():
+            return py
     return None
 
 
@@ -265,7 +299,16 @@ def generate_sdxl_inline(
     # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
     gen_w, gen_h = min(w, 1024), min(h, 576)
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
-    full_prompt = f"{prompt or title or 'cinematic still'}, 16:9 widescreen, film still, highly detailed"
+    anime_cast = bool(ip_cfg.get("cast_ref") or ip_cfg.get("anime_cast_sdxl"))
+    if anime_cast or "1990s" in (prompt or "").lower() or "anime" in (prompt or "").lower():
+        full_prompt = (
+            f"{prompt or title or 'anime character'}, 16:9 widescreen, "
+            f"pure 2D anime illustration, not photoreal, highly detailed"
+        )
+        # 定妆禁 IP，避免写实脸锁
+        want_ip = False
+    else:
+        full_prompt = f"{prompt or title or 'cinematic still'}, 16:9 widescreen, film still, highly detailed"
     seed_int = abs(hash(seed or "|".join(face_ids) or title)) % (2**31 - 1)
     device = _PIPE_META.get("device") or "cpu"  # type: ignore
     generator = torch.Generator(device=device).manual_seed(seed_int)
@@ -287,7 +330,9 @@ def generate_sdxl_inline(
         }
         applied = False
         if with_ip and ref_img is not None and _IP_READY:  # type: ignore
-            pipe.set_ip_adapter_scale(float(ip_cfg.get("weight") or 0.75))
+            pipe.set_ip_adapter_scale(
+                float(ip_cfg.get("ref_only_weight") or ip_cfg.get("weight") or REF_ONLY_WEIGHT_DEFAULT)
+            )
             kwargs["ip_adapter_image"] = ref_img
             applied = True
         result = pipe(**kwargs)
@@ -390,7 +435,27 @@ class LocalSDXLImageProvider:
         ip_adapter: dict | None = None,
         video_root: Path | None = None,
         negative: str = "",
+        style: str | None = None,
     ) -> dict:
+        # 硬闸：二次元分镜/BG 禁 SDXL；定妆 cast_ref 允许 SDXL-Turbo（须 anime_90s 提示）
+        try:
+            from app.video.render_spec import is_flux_anime_style, normalize_style
+
+            sid = normalize_style(
+                style
+                or (ip_adapter or {}).get("style")
+                or os.environ.get("AI_VIDEO_STYLE")
+                or os.environ.get("AI_VIDEO_FORCE_STYLE")
+            )
+            allow_anime_cast = bool(
+                (ip_adapter or {}).get("cast_ref") or (ip_adapter or {}).get("anime_cast_sdxl")
+            )
+            if is_flux_anime_style(sid) and not allow_anime_cast:
+                raise RuntimeError(f"anime 非定妆禁止 sdxl_worker（style={sid}）；BG/分镜走 Flux")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         py = _conda_python()
@@ -403,14 +468,24 @@ class LocalSDXLImageProvider:
 
         face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
         refs: list[str] = []
-        for fr in face_refs or []:
-            for rel in fr.get("ref_images") or []:
-                p = Path(rel)
-                if not p.is_absolute() and video_root is not None:
-                    p = Path(video_root) / rel
-                if p.exists():
-                    refs.append(str(p.resolve()))
+        # 二次元定妆：禁 IP 共用参考，纯 prompt+seed
+        anime_cast = bool((ip_adapter or {}).get("cast_ref") and (ip_adapter or {}).get("anime_skip_sdxl_ip"))
+        if not anime_cast:
+            for fr in face_refs or []:
+                for rel in fr.get("ref_images") or []:
+                    p = Path(rel)
+                    if not p.is_absolute() and video_root is not None:
+                        p = Path(video_root) / rel
+                    if p.exists():
+                        refs.append(str(p.resolve()))
         meta_out = path.with_suffix(".meta.json")
+        try:
+            from app.video.face_weights import CAST_REF_HEIGHT, CAST_REF_WIDTH
+
+            cast_w, cast_h = int(CAST_REF_WIDTH), int(CAST_REF_HEIGHT)
+        except Exception:
+            cast_w, cast_h = 768, 432
+        use_cast_size = bool((ip_adapter or {}).get("cast_ref") or path.name.endswith("_face.png"))
         cmd = [
             str(py),
             "-m",
@@ -429,10 +504,14 @@ class LocalSDXLImageProvider:
             str(float((ip_adapter or {}).get("weight") or 0.75)),
             "--meta-out",
             str(meta_out),
+            "--width",
+            str(cast_w if use_cast_size else 1280),
+            "--height",
+            str(cast_h if use_cast_size else 720),
         ]
         if negative:
             cmd += ["--negative", str(negative)[:800]]
-        if (ip_adapter or {}).get("required"):
+        if (ip_adapter or {}).get("required") and not anime_cast:
             cmd.append("--ip-required")
         for r in refs:
             cmd += ["--ref", r]

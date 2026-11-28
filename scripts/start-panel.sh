@@ -13,8 +13,17 @@ export AI_VIDEO_LTX_UNSLOTH_KEY="${AI_VIDEO_LTX_UNSLOTH_KEY:-/mnt/models-ltx/uns
 if [[ -z "${UNSLOTH_API_KEY:-}" && -f "${AI_VIDEO_LTX_UNSLOTH_KEY}" ]]; then
   export UNSLOTH_API_KEY="$(tr -d '\r\n' < "${AI_VIDEO_LTX_UNSLOTH_KEY}")"
 fi
+export AI_VIDEO_SDXL_PYTHON="${AI_VIDEO_SDXL_PYTHON:-/mnt/models-ltx/ltx-venv/bin/python}"
+export AI_VIDEO_FLUX_PYTHON="${AI_VIDEO_FLUX_PYTHON:-/mnt/models-ltx/ltx-venv/bin/python}"
+export AI_VIDEO_LATENTSYNC_REPO="${AI_VIDEO_LATENTSYNC_REPO:-/mnt/models-ltx/LatentSync}"
+export AI_VIDEO_LATENTSYNC_PYTHON="${AI_VIDEO_LATENTSYNC_PYTHON:-/home/vipuser/miniconda3/envs/latentsync/bin/python}"
+export AI_VIDEO_LATENTSYNC_CKPT="${AI_VIDEO_LATENTSYNC_CKPT:-/mnt/models-ltx/latentsync-checkpoints/latentsync_unet.pt}"
+export AI_VIDEO_LATENTSYNC_WHISPER="${AI_VIDEO_LATENTSYNC_WHISPER:-/mnt/models-ltx/latentsync-checkpoints/whisper/tiny.pt}"
+export AI_VIDEO_LATENTSYNC_UNET_CFG="${AI_VIDEO_LATENTSYNC_UNET_CFG:-/mnt/models-ltx/LatentSync/configs/unet/stage2_512.yaml}"
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export HF_HOME="${HF_HOME:-/mnt/models-ltx/hf-cache}"
 pkill -f 'python -m app.main' 2>/dev/null || true
 sleep 1
 nohup "$ROOT/.venv/bin/python" -m app.main > /tmp/novel-panel.log 2>&1 &
 echo $! > /tmp/novel-panel.pid
-echo "panel pid $(cat /tmp/novel-panel.pid) LTX=unsloth@$AI_VIDEO_LTX_UNSLOTH model=$AI_VIDEO_LTX_UNSLOTH_MODEL key=${UNSLOTH_API_KEY:+set}"
+echo "panel pid $(cat /tmp/novel-panel.pid) LTX=unsloth@$AI_VIDEO_LTX_UNSLOTH LatentSync=${AI_VIDEO_LATENTSYNC_CKPT}"

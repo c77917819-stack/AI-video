@@ -2752,3 +2752,8 @@ pre {
   font-weight: 650;
 }
 .workspace-chrome .panel-title { display: none; }
+
+.lib-thumb-empty{display:grid;place-items:center;min-height:120px;background:rgba(0,0,0,.06);border-radius:8px;font-size:13px}
+
+.lib-prompt-label{display:block;margin:6px 0 4px;font-size:11px}
+.lib-prompt{width:100%;min-height:4.2em;font-size:12px;line-height:1.35;resize:vertical}

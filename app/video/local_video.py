@@ -272,6 +272,7 @@ def render_still_motion_clip(
         )
 
     raw = path.with_name(path.stem + ".ltx_raw.mp4")
+    lip_raw = path.with_name(path.stem + ".latentsync.mp4")
     try:
         serial_unload("pre_ltx_clip")
         ltx_meta = ltx_generate_i2v(
@@ -281,30 +282,46 @@ def render_still_motion_clip(
             seed=seed_i,
             motion=motion,
         )
-        if ltx_meta.get("ok") and raw.exists():
-            _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
+        if not (ltx_meta.get("ok") and raw.exists()):
+            return _hard_fail(ltx_meta or {"error": "ltx_no_output"}, code="ltx_failed")
+
+        # TTS → LatentSync → FFmpeg（失败硬报错）
+        if not audio or not Path(audio).exists():
+            return _hard_fail("成片缺 TTS 音轨，无法跑 LatentSync", code="latentsync_no_audio")
+        try:
+            from app.video.lip_sync import LipSyncError, apply_lip_sync
+
+            lip = apply_lip_sync(clip_mp4=raw, audio=Path(audio), out_mp4=lip_raw, seed=seed_i, hard=True)
+        except Exception as lip_exc:
+            return _hard_fail(lip_exc, code="latentsync_failed")
+
+        # FFmpeg: stretch/trim lipsynced clip to target length (audio already in LatentSync out)
+        src_for_mux = lip_raw if lip_raw.is_file() else raw
+        _mux_stretch_with_audio(ffmpeg, src_for_mux, audio, path, sec)
+        for p in (raw, lip_raw):
             try:
-                raw.unlink(missing_ok=True)
+                p.unlink(missing_ok=True)
             except Exception:
                 pass
-            meta.update(
-                {
-                    "ok": True,
-                    "provider": "ltx-2.5-q5km",
-                    "i2v": engine_id,
-                    "video_engine": engine_id,
-                    "motion_scale": motion,
-                    "has_audio": bool(audio and Path(audio).exists()),
-                    "ltx": {
-                        k: ltx_meta[k]
-                        for k in ("gguf", "runner", "motion_scale", "provider", "verify", "fp8")
-                        if k in ltx_meta
-                    },
-                }
-            )
-            path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            return meta
-        return _hard_fail(ltx_meta or {"error": "ltx_no_output"}, code="ltx_failed")
+        meta.update(
+            {
+                "ok": True,
+                "provider": "ltx-2.5-q5km",
+                "i2v": engine_id,
+                "video_engine": engine_id,
+                "motion_scale": motion,
+                "has_audio": True,
+                "lip_sync": "latentsync",
+                "lip_sync_meta": lip if isinstance(lip, dict) else {"ok": True},
+                "ltx": {
+                    k: ltx_meta[k]
+                    for k in ("gguf", "runner", "motion_scale", "provider", "verify", "fp8")
+                    if k in ltx_meta
+                },
+            }
+        )
+        path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
     except Exception as exc:
         return _hard_fail(exc, code="ltx_exception")
     finally:
