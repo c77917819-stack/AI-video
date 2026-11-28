@@ -1086,8 +1086,8 @@ class VideoPipeline:
             if not episode:
                 raise RuntimeError(f"找不到第 {ep} 集")
             clips = list(episode.get("clips") or [])
-            # 入队前：画面过短 → 分镜扩写 Agent（LLM）再规则兜底；不改台词
-            from app.video.prompt_expand import ensure_cinematic_shot, prompt_too_short
+            # 入队前：短句/弱提示 → 强制 cinematic 扩写（构图光影动作人物）；不改台词
+            from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
             scene_by_clip = self._screenplay_scene_by_clip(proj, ep)
             expanded = 0
@@ -1095,20 +1095,22 @@ class VideoPipeline:
             for cl in clips:
                 shot = dict(cl.get("shot") or {})
                 cid = cl.get("id") or "?"
-                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                raw = shot.get("prompt") or shot.get("visual") or ""
+                if prompt_needs_cinematic(raw):
                     sc = scene_by_clip.get(str(cid)) or {}
                     ensure_cinematic_shot(
                         shot,
                         crew=self._crew(),
                         scene=sc,
-                        note="一键生成本集：短画面先扩成 cinematic 提示",
+                        note="一键生成本集：短/弱画面强制扩成 cinematic（构图·光影·动作·人物）",
                         use_llm=True,
+                        force=True,
                     )
                     cl["shot"] = shot
                     expanded += 1
-                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual")):
                     blocked.append(cid)
-                    cl["prompt_gate"] = {"pass": False, "reason": "提示过短"}
+                    cl["prompt_gate"] = {"pass": False, "reason": "提示过弱/过短"}
                 else:
                     cl["prompt_gate"] = {
                         "pass": True,
@@ -1337,16 +1339,17 @@ class VideoPipeline:
         feedback = (cl.get("rework_feedback") or "").strip()
         if step == "storyboard":
             path = folder / "storyboard.png"
-            from app.video.prompt_expand import ensure_cinematic_shot, prompt_too_short
+            from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
-            if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+            if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual")):
                 _ep, sc, _sp = self._find_screenplay_clip(proj, ep, clip_id)
                 ensure_cinematic_shot(
                     shot,
                     crew=self._crew(),
                     scene=sc or {},
-                    note=(cl.get("manual_rework_note") or "") or "分镜前：短画面扩成 cinematic 提示",
+                    note=(cl.get("manual_rework_note") or "") or "分镜前：短/弱画面强制 cinematic 扩写",
                     use_llm=True,
+                    force=True,
                 )
                 cl["shot"] = shot
                 save_project(self._root(), proj)
@@ -1912,19 +1915,20 @@ class VideoPipeline:
                 cl["manual_rework_note"] = suggestion
                 if prev and prev != suggestion:
                     cl["rework_feedback_prev"] = prev
-            # 从分镜起重跑：画面过短先 Agent 扩写（不改台词）
+            # 从分镜起重跑：短/弱画面强制 cinematic 扩写（不改台词）
             if from_step == "storyboard":
-                from app.video.prompt_expand import ensure_cinematic_shot, prompt_too_short
+                from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
                 shot = dict(cl.get("shot") or {})
-                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual")):
                     _e, sc, _c = self._find_screenplay_clip(proj, ep, clip_id)
                     ensure_cinematic_shot(
                         shot,
                         crew=self._crew(),
                         scene=sc or {},
-                        note=suggestion or "再生成本片：短画面先扩写",
+                        note=suggestion or "再生成本片：短/弱画面强制 cinematic 扩写",
                         use_llm=True,
+                        force=True,
                     )
                     cl["shot"] = shot
             extra = [{"ep": ep, "clip": clip_id, "step": s} for s in CLIP_STEPS[CLIP_STEPS.index(from_step) :]]
@@ -2087,18 +2091,19 @@ class VideoPipeline:
                     raise RuntimeError("尚未开拍建队列，请先确认提纯；剧本已保存")
                 if from_step not in CLIP_STEPS:
                     raise RuntimeError("from_step 无效")
-                # 再生成本片：未手动扩写时，短画面仍先走 Agent（不改台词）
+                # 再生成本片：未手动扩写时，短/弱画面仍强制 cinematic（不改台词）
                 if from_step == "storyboard" and not expand:
-                    from app.video.prompt_expand import ensure_cinematic_shot, prompt_too_short
+                    from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
                     shot = dict(live.get("shot") or {})
-                    if prompt_too_short(shot.get("prompt") or shot.get("visual") or clip.get("visual")):
+                    if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual") or clip.get("visual")):
                         ensure_cinematic_shot(
                             shot,
                             crew=self._crew(),
                             scene=scene or {},
-                            note=suggestion or "再生成本片：短画面先扩写",
+                            note=suggestion or "再生成本片：短/弱画面强制 cinematic 扩写",
                             use_llm=True,
+                            force=True,
                         )
                         # sync visual back; keep dialogue
                         dlg = clip.get("dialogue")

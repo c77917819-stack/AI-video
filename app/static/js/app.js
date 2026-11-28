@@ -776,6 +776,55 @@
       videoPlanDraft && videoPlanDraft.note != null ? String(videoPlanDraft.note) : String(proj.director_note || "");
     const directorNotePrev = esc(directorNoteDraft);
 
+    const EP_STEPS = ["规划", "剧本", "分镜", "成片", "通过"];
+    const epPipelineSteps = (prod, sp) => {
+      const clips = (prod && prod.clips) || [];
+      const spScenes = (sp && sp.scenes) || [];
+      const spClipN =
+        Number(sp?.clip_count || 0) ||
+        spScenes.reduce((a, s) => a + ((s.clips || []).length || 0), 0);
+      const hasScript =
+        spClipN > 0 ||
+        clips.some((c) => {
+          const sh = c.shot || {};
+          return !!(sh.visual || sh.prompt || sh.dialogue || c.visual);
+        });
+      const sbN = clips.filter(
+        (c) =>
+          c.assets?.storyboard ||
+          ["storyboarded", "queued", "tts", "rendered", "approved"].includes(c.status)
+      ).length;
+      const filmN = clips.filter(
+        (c) => c.assets?.clip || ["rendered", "approved", "assembled"].includes(c.status)
+      ).length;
+      const passN = clips.filter((c) => ["approved", "assembled"].includes(c.status)).length;
+      const assembled = !!(prod && prod.assemble);
+      const done = [
+        true,
+        hasScript,
+        sbN > 0,
+        filmN > 0 || assembled,
+        assembled || (clips.length > 0 && passN === clips.length),
+      ];
+      let currentIdx = done.findIndex((d) => !d);
+      if (currentIdx < 0) currentIdx = EP_STEPS.length - 1;
+      return { steps: EP_STEPS, done, currentIdx, sbN, filmN, passN, spClipN, clipN: clips.length };
+    };
+    const renderEpSteps = (pipe) => {
+      const { steps, currentIdx } = pipe;
+      return `<ol class="ep-steps" aria-label="本集进度">
+        ${steps
+          .map((label, i) => {
+            const cls = i < currentIdx ? "is-done" : i === currentIdx ? "is-current" : "is-todo";
+            const mark = i < currentIdx ? "✓" : i === currentIdx ? "●" : "○";
+            return `<li class="ep-step ${cls}" title="${esc(label)}"><span class="ep-step-mark">${mark}</span><span class="ep-step-label">${esc(
+              label
+            )}</span></li>`;
+          })
+          .join("")}
+      </ol>`;
+    };
+
     // Detail view: L/R — left preview+timeline, right 画面/台词编辑
     if (videoStudioView === "detail" && videoSelectedEp != null && videoSelectedEp > 0) {
       const epn = Number(videoSelectedEp);
@@ -937,6 +986,8 @@
         .replace(/^第\s*\d+\s*集\s*[·•\-—]?\s*/u, "")
         .trim();
       const statusLabel = prodEp?.status || (canGenerate ? "ready" : "剧本");
+      const detailPipe = epPipelineSteps(prodEp, spEp);
+      const detailStepsHtml = renderEpSteps(detailPipe);
       const actionBits = genEnabled
         ? `<button type="button" class="primary" data-gen-ep="${epn}">一键生成本集</button>
            <button type="button" class="ghost" data-gen-ep="${epn}" data-gen-force="1">强制重生成</button>`
@@ -949,16 +1000,70 @@
         ? `<a class="button-link ghost" href="${coverUrl(current.id, prodEp.assemble)}" target="_blank" rel="noopener">打开合集</a>`
         : "";
 
+      // 本集剧本：场次大纲 + 各片画面/台词摘要（可折叠）
+      const scriptScenes = spEp?.scenes || [];
+      let scriptBody = "";
+      if (scriptScenes.length) {
+        scriptBody = scriptScenes
+          .map((sc, si) => {
+            const clips = sc.clips || [];
+            const clipLines = clips.length
+              ? `<ol class="ep-script-clips">${clips
+                  .map((cl, ci) => {
+                    const vis = String(cl.visual || cl.action || "").trim();
+                    const dlg = String(cl.dialogue || "").trim();
+                    return `<li>
+                      <strong>${esc(cl.id || `片${ci + 1}`)}</strong>
+                      ${cl.framing ? `<span class="muted"> · ${esc(cl.framing)}</span>` : ""}
+                      <div class="ep-script-vis">${esc(vis || "（无画面）")}</div>
+                      ${dlg ? `<div class="ep-script-dlg">「${esc(dlg.slice(0, 160))}」</div>` : ""}
+                    </li>`;
+                  })
+                  .join("")}</ol>`
+              : `<p class="muted">本场尚无片</p>`;
+            return `<section class="ep-script-scene">
+              <h4>${esc(sc.id || `场${si + 1}`)} · ${esc(sc.title || sc.location || "场次")}</h4>
+              ${sc.summary || sc.goal ? `<p class="muted">${esc(String(sc.summary || sc.goal).slice(0, 200))}</p>` : ""}
+              ${sc.location ? `<p class="muted">地点：${esc(sc.location)}</p>` : ""}
+              ${clipLines}
+            </section>`;
+          })
+          .join("");
+      } else if (unified.length) {
+        scriptBody = `<ol class="ep-script-clips">${unified
+          .map((cl) => {
+            const vis = String(cl.visual || "").trim();
+            const dlg = String(cl.dialogue || "").trim();
+            return `<li>
+              <strong>${esc(cl.id)}</strong>
+              <div class="ep-script-vis">${esc(vis || "（无画面）")}</div>
+              ${dlg ? `<div class="ep-script-dlg">「${esc(dlg.slice(0, 160))}」</div>` : ""}
+            </li>`;
+          })
+          .join("")}</ol>`;
+      } else {
+        scriptBody = `<p class="muted">本集尚无剧本场次——请回提纯「通过剧本」，或在集列表点「重写」生成本集剧本。</p>`;
+      }
+      const scriptOpen = !scriptScenes.length && !unified.some((c) => c.visual) ? " open" : "";
+      const scriptHtml = `<details class="ep-script-panel"${scriptOpen}>
+        <summary>本集剧本 · ${esc(scriptScenes.length || 0)} 场 · ${esc(nClips)} 片</summary>
+        <div class="ep-script-body">${scriptBody}</div>
+      </details>`;
+
       panel.innerHTML = `
         <div class="video-page video-detail-page">
           <header class="video-detail-head">
             <button type="button" class="ghost video-detail-back" data-video-back-list>← 返回集列表</button>
             <div class="video-detail-heading">
               <h2 class="video-page-title">第 ${epn} 集${cleanTitle ? ` · ${esc(cleanTitle)}` : ""}</h2>
-              <p class="muted video-detail-sub">${esc(nClips)} 片 · ${esc(statusLabel)} · 切片详情</p>
+              <p class="muted video-detail-sub">${esc(nClips)} 片 · ${esc(statusLabel)} · 当前「${esc(
+                EP_STEPS[detailPipe.currentIdx] || "规划"
+              )}」</p>
+              ${detailStepsHtml}
             </div>
             <div class="video-detail-actions row">${actionBits}${assembleBit}</div>
           </header>
+          ${scriptHtml}
           <div class="detail-split">
             <aside class="detail-left" aria-label="预览与时间线">
               <div class="detail-preview">${previewHtml}</div>
@@ -1033,6 +1138,8 @@
     for (let i = 1; i <= listN; i++) {
       const prod = byProd[i];
       const sp = bySp[i];
+      const pipe = epPipelineSteps(prod, sp);
+      const stepLabel = EP_STEPS[pipe.currentIdx] || "规划";
       if (prod && ((prod.clips || []).length || prod.assemble || prod.status === "generating")) {
         const stInfo = clipStatusHint(prod.clips || []);
         listSource.push({
@@ -1044,6 +1151,8 @@
           assemble: prod.assemble,
           ready: stInfo.n > 0,
           clickable: true,
+          pipe,
+          stepLabel,
           hint: prod.assemble_meta?.skipped
             ? "尚无已通过片 · 请先生片"
             : prod.assemble
@@ -1051,9 +1160,7 @@
               : stInfo.hint + " · 点击进入",
         });
       } else if (sp) {
-        const n =
-          Number(sp.clip_count || 0) ||
-          (sp.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
+        const n = pipe.spClipN;
         listSource.push({
           idx: i,
           title: sp.title || `第${i}集`,
@@ -1063,10 +1170,11 @@
           assemble: "",
           ready: false,
           clickable: true,
-          hint: n ? `${n} 剧本片 · 点击进入` : "待通过剧本填片 · 仍可点进",
+          pipe,
+          stepLabel,
+          hint: n ? `${n} 剧本片 · 当前「${stepLabel}」` : `待填剧本 · 当前「${stepLabel}」`,
         });
       } else if (prod) {
-        // empty shell within real plan range
         listSource.push({
           idx: i,
           title: prod.title || `第${i}集`,
@@ -1076,7 +1184,9 @@
           assemble: "",
           ready: false,
           clickable: true,
-          hint: "尚无切片 · 点击查看",
+          pipe,
+          stepLabel,
+          hint: `尚无切片 · 当前「${stepLabel}」`,
         });
       } else {
         listSource.push({
@@ -1088,7 +1198,9 @@
           assemble: "",
           ready: false,
           clickable: true,
-          hint: "按规划占位 · 点击进入",
+          pipe,
+          stepLabel,
+          hint: `按规划占位 · 当前「${stepLabel}」`,
         });
       }
     }
@@ -1328,11 +1440,13 @@
                         : ""
                     }</div>`
                   : `<div class="ep-review-out muted" data-ep-review-slot="${ep.idx}"></div>`;
+                const pipeHtml = renderEpSteps(ep.pipe || epPipelineSteps(byProd[ep.idx], bySp[ep.idx]));
                 return `<div class="ep-card ep-card-nav" data-ep-card="${ep.idx}">
                   <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}" title="进入第 ${ep.idx} 集">
-                    <span class="ep-card-title">第 ${ep.idx} 集 · ${esc((ep.title || "").replace(/^第\d+集\s*[·•]?\s*/, "") || ep.title)} · ${esc(ep.status)}</span>
+                    <span class="ep-card-title">第 ${ep.idx} 集 · ${esc((ep.title || "").replace(/^第\d+集\s*[·•]?\s*/, "") || ep.title)} · ${esc(ep.stepLabel || ep.status)}</span>
                     <span class="ep-card-meta">${doneLabel} · ${esc(ep.hint)} →</span>
                   </button>
+                  ${pipeHtml}
                   <div class="ep-card-tools">
                     <input type="text" class="ep-note-input" data-ep-note="${ep.idx}" placeholder="可选建议（重写/审查）" />
                     <button type="button" class="ghost" data-ep-rewrite="${ep.idx}">重写</button>

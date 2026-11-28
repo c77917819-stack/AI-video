@@ -8,6 +8,30 @@ from app.video.camera import MOVE_LABELS, normalize_move
 
 # 短于该长度视为「太短」、需要扩写
 SHORT_PROMPT_CHARS = 72
+# 缺这些信号视为「弱提示」——即便字数够也强制 cinematic 扩写
+CINEMATIC_MARKERS = (
+    "光",
+    "影",
+    "构图",
+    "景别",
+    "运镜",
+    "大远景",
+    "远景",
+    "全景",
+    "中景",
+    "近景",
+    "特写",
+    "站位",
+    "姿态",
+    "动作",
+    "人物",
+    "lighting",
+    "cinematic",
+    "shot:",
+    "camera:",
+    "【景别】",
+    "【运镜】",
+)
 
 FRAMING_EN = {
     "大远景": "extreme wide establishing shot",
@@ -36,6 +60,19 @@ MOVE_EN = {
 def prompt_too_short(text: str | None, *, min_chars: int = SHORT_PROMPT_CHARS) -> bool:
     t = " ".join(str(text or "").split())
     return len(t) < min_chars
+
+
+def prompt_needs_cinematic(text: str | None, *, min_chars: int = SHORT_PROMPT_CHARS) -> bool:
+    """短句或缺少构图/光影/动作/人物信号 → 生成前必须扩写。"""
+    t = " ".join(str(text or "").split())
+    if not t or len(t) < min_chars:
+        return True
+    low = t.lower()
+    has_marker = any(m.lower() in low for m in CINEMATIC_MARKERS)
+    # 中等长度但无 cinematic 信号：仍扩
+    if not has_marker and len(t) < 180:
+        return True
+    return False
 
 
 def _framing_label(shot: dict) -> str:
@@ -91,14 +128,32 @@ def compose_cinematic_prompt(shot: dict, *, force: bool = False) -> str:
     if not force and not prompt_too_short(base) and "【景别】" in str(shot.get("prompt") or ""):
         return str(shot.get("prompt") or base)
 
-    if prompt_too_short(base) or force:
-        bits = [b for b in [base, location and f"场景：{location}", cast_s and f"出场：{cast_s}", emotion and f"情绪：{emotion}"] if b]
+    if prompt_too_short(base) or prompt_needs_cinematic(base) or force:
+        bits = [
+            b
+            for b in [
+                base,
+                location and f"场景：{location}",
+                cast_s and f"出场人物：{cast_s}",
+                emotion and f"情绪：{emotion}",
+            ]
+            if b
+        ]
         if not bits:
-            bits = [f"{framing_zh}镜头", location or "室内/外场景"]
+            bits = [f"{framing_zh}镜头", location or "室内/外场景", "人物姿态明确"]
+        if not any(x in "；".join(bits) for x in ("光", "影", "lighting")):
+            bits.append("自然光影层次、主体受光清晰")
+        if not any(x in "；".join(bits) for x in ("姿态", "动作", "站位")):
+            bits.append("人物站位与动作可拍")
+        if not any(x in "；".join(bits) for x in ("构图", framing_zh)):
+            bits.append(f"构图以{framing_zh}为主")
         base = "；".join(bits)
 
-    zh = f"{base}。【景别】{framing_zh}；【运镜】{move_zh}"
-    en = f"Shot: {framing_en}. Camera: {move_en}. Cinematic lighting, coherent continuity."
+    zh = f"{base}。【景别】{framing_zh}；【运镜】{move_zh}；【构图光影】主体清晰、层次光影、动作可读"
+    en = (
+        f"Shot: {framing_en}. Camera: {move_en}. "
+        f"Cinematic lighting, clear composition, readable action, character continuity."
+    )
     if dialogue:
         zh = f"{zh}。对白氛围：{dialogue[:80]}"
     return f"{zh} {en}".strip()
@@ -183,13 +238,14 @@ def ensure_cinematic_shot(
     scene: dict | None = None,
     note: str = "",
     use_llm: bool = True,
+    force: bool = False,
 ) -> dict:
-    """生成前闸：画面/prompt 过短则扩写（优先 LLM Agent，再规则）；永不改台词。"""
+    """生成前闸：短句或弱提示 → 扩写（优先 LLM，再规则）；永不改台词。"""
     if not isinstance(shot, dict):
         return shot
     dialogue_keep = shot.get("dialogue")
     text = shot.get("prompt") or shot.get("visual") or shot.get("action") or ""
-    if not prompt_too_short(text):
+    if not force and not prompt_needs_cinematic(text):
         return shot
     if use_llm and crew is not None:
         clip = {
