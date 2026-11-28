@@ -329,21 +329,13 @@ def _search_baidu(q: str, *, limit: int) -> list[dict]:
     url = "https://www.baidu.com/s?" + urllib.parse.urlencode({"wd": q, "rn": max(limit, 10)})
     raw = _http_get(url, timeout=12)
     out: list[dict] = []
-    # h3>a titles are stable enough on Baidu SERP
-    for m in re.finditer(
-        r'<h3[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>\s*</h3>([\s\S]{0,1200}?)(?=<h3|$)',
-        raw,
-    ):
-        href, title_html, rest = m.group(1), m.group(2), m.group(3)
+    # Prefer simple h3>a; Baidu markup varies
+    for m in re.finditer(r'<h3[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', raw):
+        href, title_html = m.group(1), m.group(2)
         title = _clean(title_html)
         if _is_junk_title(title):
             continue
-        snip_m = re.search(
-            r'class="[^"]*(?:c-abstract|content-right_8Zs40)[^"]*"[^>]*>([\s\S]*?)</(?:span|div|p)>',
-            rest,
-        ) or re.search(r"<span class=\"content-right[^\"]*\">([\s\S]*?)</span>", rest)
-        snip = _clean(snip_m.group(1) if snip_m else "")
-        out.append(_hit("web:baidu", title, snip, href, query=q, score=3))
+        out.append(_hit("web:baidu", title, "", href, query=q, score=3))
         if len(out) >= limit:
             break
     return out
@@ -426,10 +418,27 @@ def _search_tavily(q: str, *, limit: int) -> list[dict]:
     return out
 
 
+def _hits_on_topic(hits: list[dict], q: str) -> list[dict]:
+    """Drop off-topic SERP noise (dict pages / AI product landing)."""
+    keys = [t for t in re.split(r"\s+", q) if len(t) >= 2][:8]
+    topic = ("岗位", "职业", "就业", "工程师", "招聘", "薪资", "春招", "新职业", "人才")
+    out = []
+    for h in hits:
+        title = str(h.get("title") or "")
+        snip = str(h.get("snippet") or "")
+        blob = title + " " + snip
+        if _is_junk_title(title):
+            continue
+        if any(k in blob for k in topic) or sum(1 for k in keys if k in blob) >= 2:
+            out.append(h)
+    return out or [h for h in hits if not _is_junk_title(str(h.get("title") or ""))]
+
+
 def search_web(query: str, *, limit: int = 5) -> list[dict]:
     """Multi-source web search: Tavily(optional) → Baidu → Sogou → Bing. Soft-fail []."""
     q = rewrite_query(query)
     errors: list[str] = []
+    weak: list[dict] = []
     for name, fn in (
         ("tavily", _search_tavily),
         ("baidu", _search_baidu),
@@ -437,16 +446,21 @@ def search_web(query: str, *, limit: int = 5) -> list[dict]:
         ("bing", _search_bing),
     ):
         try:
-            hits = fn(q, limit=limit)
+            hits = fn(q, limit=max(limit, 8))
         except Exception as exc:
             errors.append(f"{name}:{type(exc).__name__}:{exc}")
             continue
-        # keep only non-junk real hits
-        good = [h for h in hits if h.get("title") and not _is_junk_title(str(h.get("title") or ""))]
-        if good:
+        good = _hits_on_topic(hits, q)
+        if good and any(k in ((g.get("title") or "") + (g.get("snippet") or "")) for g in good for k in ("岗位", "职业", "就业", "工程师", "招聘", "新职业")):
             return good[:limit]
+        if good:
+            weak = good
+            errors.append(f"{name}:offtopic")
+            continue
         if hits:
             errors.append(f"{name}:parsed0")
+    if weak:
+        return weak[:limit]
     err = "; ".join(errors)[:240] or "no_provider_hits"
     return [
         {
