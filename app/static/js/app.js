@@ -472,6 +472,7 @@
     if (prev && prev.view) {
       videoStudioView = prev.view;
       videoSelectedEp = prev.view === "detail" ? prev.ep : null;
+      if (prev.view !== "detail") videoSelectedClipId = null;
       renderVideoStudio();
       return;
     }
