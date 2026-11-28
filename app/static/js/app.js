@@ -400,9 +400,40 @@
     renderVideoStudio();
   }
 
+  function syncVideoSideChrome() {
+    const studio = $("video-studio");
+    if (!studio) return;
+    // 子路由（定妆/素材/集列表/详情/导出）收起左侧钉栏，只留顶栏导航
+    const sub =
+      videoStudioView === "cast" ||
+      videoStudioView === "assets" ||
+      videoStudioView === "episodes" ||
+      videoStudioView === "detail" ||
+      videoStudioView === "export";
+    studio.classList.toggle("video-studio--sub", sub);
+    const nav = $("video-top-nav");
+    if (!nav) return;
+    let desk = nav.querySelector("[data-video-desk]");
+    if (sub) {
+      if (!desk) {
+        desk = document.createElement("button");
+        desk.type = "button";
+        desk.className = "ghost video-top-desk";
+        desk.dataset.videoDesk = "1";
+        desk.textContent = "← 回书桌";
+        nav.insertBefore(desk, nav.firstChild);
+      }
+      desk.onclick = () => $("video-back")?.click();
+      desk.hidden = false;
+    } else if (desk) {
+      desk.hidden = true;
+    }
+  }
+
   function syncVideoTopNav() {
     const nav = $("video-top-nav");
     if (!nav) return;
+    syncVideoSideChrome();
     const active = videoStudioView === "detail" ? "episodes" : videoStudioView;
     nav.querySelectorAll("[data-vpage]").forEach((btn) => {
       const on = btn.dataset.vpage === active;
@@ -584,7 +615,7 @@
     const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
-    // 真实规划集数：用户锁定（保存规划/通过剧本）优先；否则不信任假 60 空壳
+    // 真实规划集数：锁定后严格用 target（规划 1 集绝不当成 2）
     const epsWithClips = (epList || []).filter((e) => ((e.clips || []).length || 0) > 0).length;
     const purifySuggest = Number(purify.episode_count_target || purify.episode_count_suggest || 0) || 0;
     const userLocked = !!(proj.episode_count_locked || plan0.user_locked);
@@ -593,10 +624,11 @@
       const m = String(plan0.rationale || "").match(/规划为\s*(\d+)\s*集/);
       if (m) planFromRationale = Number(m[1]) || 0;
     }
+    const lockedN = Number(proj.episode_count_target || plan0.episode_count || 0) || 0;
     const rawStored = Number(
       proj.episode_count_target || plan0.episode_count || screenplay.episode_count || proj.episode_count || 0
     ) || 0;
-    let epSuggest = rawStored;
+    let epSuggest = userLocked && lockedN > 0 ? lockedN : rawStored;
     if (
       !userLocked &&
       epSuggest >= 20 &&
@@ -783,7 +815,7 @@
     const bySp = Object.fromEntries(
       (spEps || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
     );
-    // 只展示真实规划集数内的集；有片的集始终保留；不灌 60 张空「规划」卡
+    // 列表张数 = 锁定/规划集数；锁定后绝不因旧 screenplay/薄壳多出一张
     const listN = epSuggest;
     const listSource = [];
     const clipStatusHint = (clips) => {
@@ -873,8 +905,9 @@
         });
       }
     }
-    // 兜底：规划外但仍有成片的集也挂上
+    // 有明确目标/锁定时列表严格 = listN；否则才兜底挂规划外成片
     for (const prod of epList || []) {
+      if (userLocked || lockedN > 0) break;
       const i = Number(prod.index || 0);
       if (i <= listN || i <= 0) continue;
       if (!((prod.clips || []).length || prod.assemble)) continue;

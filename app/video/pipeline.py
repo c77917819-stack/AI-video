@@ -367,9 +367,11 @@ class VideoPipeline:
             proj["screenplay"] = sp
 
     @staticmethod
-    def _rebuild_episode_shells(proj: dict, ep_n: int) -> None:
-        """Ensure episodes[] has 1..ep_n shells; keep higher-index eps that already have clips."""
+    def _rebuild_episode_shells(proj: dict, ep_n: int, *, strict: bool | None = None) -> None:
+        """Ensure episodes[] has exactly 1..ep_n shells when locked/strict; else may keep extras with clips."""
         ep_n = max(1, min(60, int(ep_n)))
+        if strict is None:
+            strict = bool(proj.get("episode_count_locked") or (proj.get("episode_plan") or {}).get("user_locked"))
         existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
         episodes = []
         for i in range(1, ep_n + 1):
@@ -384,11 +386,20 @@ class VideoPipeline:
                     "assemble": prev.get("assemble") or "",
                 }
             )
-        for idx, ep in existing.items():
-            if idx > ep_n and (ep.get("clips") or []):
-                episodes.append(ep)
+        if not strict:
+            for idx, ep in existing.items():
+                if idx > ep_n and (ep.get("clips") or []):
+                    episodes.append(ep)
         episodes.sort(key=lambda e: int(e.get("index") or 0))
         proj["episodes"] = episodes
+        # 锁定时 screenplay.episodes 也裁到 ep_n，避免 UI 从剧本侧读出多一集
+        sp = dict(proj.get("screenplay") or {})
+        if strict and sp:
+            sp_eps = list(sp.get("episodes") or [])
+            if sp_eps:
+                sp["episodes"] = [e for e in sp_eps if 1 <= int(e.get("index") or 0) <= ep_n][:ep_n]
+            sp["episode_count"] = ep_n
+            proj["screenplay"] = sp
 
     @staticmethod
     def _heal_inflated_episode_count(proj: dict) -> bool:
@@ -400,13 +411,11 @@ class VideoPipeline:
         # 用户「保存规划 / 通过剧本」落盘后锁定——刷新不得改回提纯建议
         if proj.get("episode_count_locked") or plan.get("user_locked"):
             locked_n = int(proj.get("episode_count_target") or plan.get("episode_count") or 0)
-            if locked_n > 0:
-                # still trim absurd empty padding beyond lock (e.g. leftover 60 shells)
-                if len(eps) > locked_n and all(
-                    not (e.get("clips") or []) for e in eps if int(e.get("index") or 0) > locked_n
-                ):
-                    VideoPipeline._rebuild_episode_shells(proj, locked_n)
-                    return True
+            if locked_n > 0 and len(eps) != locked_n:
+                # 锁定后列表必须 = 锁定集数（裁掉多出来的空壳/旧集）
+                before = len(eps)
+                VideoPipeline._rebuild_episode_shells(proj, locked_n, strict=True)
+                return len(proj.get("episodes") or []) != before or before != locked_n
             return False
         with_clips = [e for e in eps if (e.get("clips") or [])]
         purify = proj.get("purify") or {}

@@ -1083,6 +1083,15 @@ pre {
   display: grid;
 }
 
+/* 子路由页：收起左侧钉栏，主区全宽 */
+.video-studio.video-studio--sub {
+  grid-template-columns: 1fr;
+}
+
+.video-studio.video-studio--sub .video-side {
+  display: none;
+}
+
 .video-side {
   padding: 14px;
   border-right: 1px solid var(--line);
@@ -1095,6 +1104,10 @@ pre {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+
+.video-top-nav .video-top-desk {
+  margin-right: 4px;
 }
 
 .book-cover-wrap,
