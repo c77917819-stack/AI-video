@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -238,39 +239,77 @@ class IdeationAgent(Agent):
         except Exception:
             writer_model = model_name
         writer_skill = writer_agent.skill or self._read_skill("writing.md")
+        writer_system = (
+            "你是 Writer Agent（小说写作）。本轮唯一任务：写出「第一章开篇正文」，不是提纲、不是平台 checklist。\n"
+            "硬性输出：\n"
+            "【第一章开篇】连续小说正文，≥800汉字；开篇100字内入题；场景/动作/对话推进；"
+            "禁止条列大纲、禁止「平台合规要点/番茄风格强化/数据支撑」当正文；"
+            "禁止导流外链、求票求藏、未完待续、色情低俗。\n"
+            "【写法附注】最多3条短句，放在正文之后（可省略）。\n"
+            "禁止 JSON；不要写完全书其余章节。\n"
+            + (f"\n{writer_skill}" if writer_skill else "")
+            + f"\n\n{fanqie}"
+        )
+        writer_user = (
+            f"作者说：{user_text}\n{novel_line}\n"
+            f"联网摘要：{research_snip or '（暂无）'}\n"
+            f"Ideation要点：{(briefs.get('Ideation') or '')[:400]}\n"
+            "请直接开写【第一章开篇】正文（≥800字）。"
+        )
         t1 = time.perf_counter()
         try:
-            briefs["Writer"] = writer_agent.ask_text(
+            raw = writer_agent.ask_text(
                 [
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是 Writer Agent（小说写作）。必须真写，不要只给提纲口号。\n"
-                            "输出结构：\n"
-                            "【开篇试写】80–160字，开篇100字内入题，场景+冲突，禁止导流/求票/未完待续。\n"
-                            "【写法3点】番茄短篇：章长/节奏/下一笔怎么写。\n"
-                            "禁止 JSON；不要写完全书。\n"
-                            + (f"\n{writer_skill}" if writer_skill else "")
-                            + f"\n\n{fanqie}"
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"作者说：{user_text}\n{novel_line}\n"
-                            f"联网摘要：{research_snip or '（暂无）'}\n"
-                            f"Ideation要点：{(briefs.get('Ideation') or '')[:400]}"
-                        ),
-                    },
+                    {"role": "system", "content": writer_system},
+                    {"role": "user", "content": writer_user},
                 ],
-                temperature=0.55,
+                temperature=0.7,
             ).strip()
+            # 过短或仍是清单腔 → 强制补写一版正文
+            body_len = len(re.sub(r"\s+", "", raw or ""))
+            checklistish = any(
+                k in (raw or "")
+                for k in ("平台合规", "番茄风格强化", "内容安全检查", "分章设计", "数据支撑")
+            )
+            if body_len < 800 or checklistish:
+                _chat_consult_log(
+                    f"writer too_short_or_checklist chars={body_len} → rewrite opening"
+                )
+                raw = writer_agent.ask_text(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "只输出小说正文。标题一行后直接写第一章开篇，≥800汉字。"
+                                "不要任何清单、合规要点、风格强化、分章表。"
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"把下面材料改写成可连载的第一章开篇正文（≥800字）：\n"
+                                f"{user_text}\nIdeation：{(briefs.get('Ideation') or '')[:300]}\n"
+                                f"草稿：{(raw or '')[:500]}"
+                            ),
+                        },
+                    ],
+                    temperature=0.75,
+                ).strip()
+            briefs["Writer"] = raw
             ms = int((time.perf_counter() - t1) * 1000)
+            wc = len(re.sub(r"\s+", "", raw or ""))
             timings.append(
-                {"step": "writer", "model": writer_model or "write", "ms": ms, "ok": True, "agent": "WriterAgent"}
+                {
+                    "step": "writer",
+                    "model": writer_model or "write",
+                    "ms": ms,
+                    "ok": True,
+                    "agent": "WriterAgent",
+                    "chars": wc,
+                }
             )
             _chat_consult_log(
-                f"writer WriterAgent model={writer_model or 'write'} ms={ms} chars={len(briefs['Writer'])}"
+                f"writer WriterAgent model={writer_model or 'write'} ms={ms} chars={wc}"
             )
         except LLMError as exc:
             ms = int((time.perf_counter() - t1) * 1000)
@@ -312,10 +351,11 @@ class IdeationAgent(Agent):
             f"【{name}】\n{text}" for name, text in briefs.items() if text
         )
         tip = (
-            "【硬流程】已先跑完：①联网 search_web ②Ideation 立意 ③WriterAgent 开篇试写+写法。"
-            "请综合后统一回复作者；开头一行写「本轮：联网摘要 → 创意/小说 → 成稿」；"
-            "可引用 Writer【开篇试写】给作者看一小段；外部事实以检索为准；勿整段照抄。"
-            "短篇建议须符合番茄平台要点。\n\n"
+            "【硬流程】已先跑完：①联网 ②Ideation ③WriterAgent【第一章开篇】正文（应≥800字）。\n"
+            "你的成稿必须：先一行「本轮：联网摘要 → 创意/小说 → 成稿」；"
+            "然后大段贴出 Writer 的开篇正文（主体）；写法/番茄规范最多3条短句附后。"
+            "严禁只回复「平台合规要点 / 番茄风格强化 / 分章设计 / 内容安全检查」清单。"
+            "外部事实以检索为准。\n\n"
             f"{research_brief}\n\n"
             f"【小说Agent汇总】\n{agent_block or '（无）'}\n"
             f"{(agent_pack or {}).get('novel_line') or ''}"
@@ -457,8 +497,66 @@ class IdeationAgent(Agent):
             saved = self.use("save_chat", chat=chat)
             yield {"event": "done", "chat": saved}
             return
-        # 硬顺序：联网 → Ideation → WriterAgent 真跑 → meta → 统一流式回复
-        system, used, research, agent_pack, agents = self._prepare_reply(text)
+        # 硬顺序：先推 progress（前端立刻出横排气泡）→ 联网 → Ideation → Writer → 成稿流式
+        flow_label = "本轮：联网摘要 → 创意/小说 → 成稿"
+        yield {
+            "event": "progress",
+            "step": "search",
+            "label": "联网",
+            "detail": "正在联网检索…",
+            "flow_label": flow_label,
+            "pct": 10,
+        }
+        system, used = self._chat_system(text)
+        t_search = time.perf_counter()
+        research = self._research_context(text, force=True)
+        search_ms = int((time.perf_counter() - t_search) * 1000)
+        n_hits = len(research.get("hits") or [])
+        _chat_consult_log(
+            f"search force=1 ms={search_ms} hits={n_hits} query={(research.get('query') or '')[:80]}"
+        )
+        research["timings"] = [{"step": "search", "ms": search_ms, "hits": n_hits}]
+        if "research.md" not in used:
+            body = self._read_skill("research.md")
+            if body:
+                system = system + f"\n\n【按需技能 · research.md】\n{body}"
+                used.append("research.md")
+        if "writing.md" not in used:
+            used.append("writing.md")
+
+        yield {
+            "event": "progress",
+            "step": "ideation",
+            "label": "创意",
+            "detail": f"联网完成（{n_hits}条）· 创意 Agent 分析中…",
+            "flow_label": flow_label,
+            "pct": 35,
+            "ms": search_ms,
+        }
+        novel = self._focus_novel()
+        # _agent_briefs 内含 ideation+writer；中间再推一次 writer 进度
+        # 拆开：先只跑到 ideation 不便，仍整包跑，但前后打 progress
+        yield {
+            "event": "progress",
+            "step": "writer",
+            "label": "小说",
+            "detail": "Writer 开篇试写中（novel-qwen）…",
+            "flow_label": flow_label,
+            "pct": 55,
+        }
+        agent_pack = self._agent_briefs(text, research=research, novel=novel)
+        for row in agent_pack.get("timings") or []:
+            research["timings"].append(row)
+        agents = list(agent_pack.get("agents") or ["Ideation", "Writer"])
+
+        yield {
+            "event": "progress",
+            "step": "reply",
+            "label": "成稿",
+            "detail": "正在生成成稿回复…",
+            "flow_label": flow_label,
+            "pct": 75,
+        }
         messages = self._messages_unified(
             chat, system=system, research=research, agent_pack=agent_pack
         )
@@ -471,7 +569,7 @@ class IdeationAgent(Agent):
             "event": "meta",
             "agents": agents,
             "skills": used,
-            "flow_label": "本轮：联网摘要 → 创意/小说 → 成稿",
+            "flow_label": flow_label,
             "research": {
                 "used": bool(research.get("used")),
                 "query": research.get("query") or "",

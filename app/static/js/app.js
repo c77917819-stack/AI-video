@@ -2938,6 +2938,8 @@
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   }
 
+  const CHAT_FLOW_ORDER = ["search", "ideation", "writer", "reply"];
+
   function setChatSkills(skills, research, agents, flowLabel) {
     const el = $("chat-skills");
     if (!el) return;
@@ -2945,20 +2947,44 @@
       flowLabel ||
       research?.flow_label ||
       "本轮：联网摘要 → 创意/小说 → 成稿";
-    const n = (research?.sources || []).length;
-    const timings = Array.isArray(research?.timings) ? research.timings : [];
-    const writer = timings.find((t) => t.step === "writer");
-    const tipBits = [];
-    if (research?.used || n > 0) tipBits.push(n ? `检索${n}条` : "已联网");
-    if (writer?.model) tipBits.push(`Writer·${writer.model}${writer.ms ? ` ${Math.round(writer.ms / 1000)}s` : ""}`);
-    else if ((agents || []).includes("Writer")) tipBits.push("Writer 已跑");
     el.hidden = false;
     el.classList.remove("muted");
-    el.textContent = tipBits.length ? `${label}（${tipBits.join(" · ")}）` : label;
+    el.textContent = label;
+  }
+
+  function setChatFlowProgress(evt) {
+    const wrap = $("chat-flow-steps");
+    const detail = $("chat-flow-detail");
+    if (!wrap) return;
+    const step = String(evt?.step || "");
+    const idx = CHAT_FLOW_ORDER.indexOf(step);
+    wrap.hidden = false;
+    wrap.querySelectorAll(".chat-flow-step").forEach((node) => {
+      const key = node.getAttribute("data-step");
+      const at = CHAT_FLOW_ORDER.indexOf(key);
+      node.classList.toggle("is-active", key === step);
+      node.classList.toggle("is-done", idx >= 0 && at >= 0 && at < idx);
+    });
+    if (detail) {
+      const pct = evt?.pct != null ? ` ${evt.pct}%` : "";
+      detail.textContent = `${evt?.detail || evt?.label || "处理中…"}${pct}`;
+    }
+    if (evt?.flow_label) setChatSkills([], {}, [], evt.flow_label);
+  }
+
+  function clearChatFlowProgress() {
+    const wrap = $("chat-flow-steps");
+    const detail = $("chat-flow-detail");
+    if (wrap) {
+      wrap.hidden = true;
+      wrap.querySelectorAll(".chat-flow-step").forEach((node) => {
+        node.classList.remove("is-active", "is-done");
+      });
+    }
+    if (detail) detail.textContent = "";
   }
 
   function assistantWho(m) {
-    if (m?.agent && m.agent !== "Ideation") return String(m.agent);
     return "顾问";
   }
 
@@ -4412,18 +4438,24 @@
   }
 
   async function sendChatStreaming(message) {
-    // Always POST /api/chat/message/stream — tokens paint as they arrive.
+    // Always POST /api/chat/message/stream — progress first, then tokens.
     if (!chat) chat = { messages: [] };
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
-    chat.messages.push({ role: "assistant", content: "" });
+    chat.messages.push({
+      role: "assistant",
+      content: "正在接入…稍后显示联网 / 创意 / 小说 / 成稿进度。",
+      agent: "顾问",
+    });
     const assistantIdx = chat.messages.length - 1;
     renderChat({ streamIdx: assistantIdx });
-    status("对话中（流式）…");
+    setChatSkills([], {}, [], "本轮：联网摘要 → 创意/小说 → 成稿");
+    setChatFlowProgress({ step: "search", label: "联网", detail: "已发送，等待服务端进度…", pct: 5 });
+    status("对话中…");
     setBusy(true);
-    setChatSkills([]);
     let gotToken = false;
     let gotDone = false;
+    let holdingStatus = true;
     try {
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
@@ -4444,7 +4476,6 @@
         const { value, done } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        // SSE events are separated by blank lines; also handle single \n lines
         while (true) {
           const nl = buf.indexOf("\n");
           if (nl < 0) break;
@@ -4458,22 +4489,42 @@
           } catch (_) {
             continue;
           }
-          if (evt.event === "meta" && (evt.skills || evt.research || evt.agents || evt.flow_label)) {
+          if (evt.event === "progress") {
+            setChatFlowProgress(evt);
+            if (!gotToken) {
+              holdingStatus = true;
+              chat.messages[assistantIdx].content = evt.detail || evt.label || "处理中…";
+              paintChatStream(assistantIdx);
+            }
+            status(evt.detail || evt.label || "对话中…");
+          } else if (evt.event === "meta") {
             setChatSkills(evt.skills || [], evt.research, evt.agents || [], evt.flow_label);
+            setChatFlowProgress({
+              step: "reply",
+              label: "成稿",
+              detail: "材料齐了，开始流式成稿…",
+              pct: 80,
+              flow_label: evt.flow_label,
+            });
           } else if (evt.event === "token" && evt.text) {
-            gotToken = true;
+            if (!gotToken) {
+              gotToken = true;
+              holdingStatus = false;
+              chat.messages[assistantIdx].content = "";
+            }
             chat.messages[assistantIdx].content += evt.text;
             paintChatStream(assistantIdx);
           } else if (evt.event === "done") {
             gotDone = true;
             if (evt.chat) chat = evt.chat;
-            // Strip any residual replacement chars from saved reply for display
             const msgs = chat.messages || [];
             for (const m of msgs) {
               if (m?.role === "assistant" && typeof m.content === "string") {
                 m.content = cleanChatText(m.content);
               }
             }
+            clearChatFlowProgress();
+            setChatSkills([], chat.last_research, ["Ideation", "Writer"], "本轮：联网摘要 → 创意/小说 → 成稿");
             renderChat();
           } else if (evt.event === "error") {
             throw new Error(evt.message || "对话失败");
@@ -4483,12 +4534,13 @@
       if (!gotToken && !gotDone) {
         throw new Error("流式无内容");
       }
+      if (holdingStatus && gotDone) {
+        /* content replaced by done chat */
+      }
       status(gotToken ? "已流式回复" : "已回复", "ok");
     } catch (err) {
-      // Only fall back if we never received tokens (avoid double-posting user turn)
       if (!gotToken) {
         try {
-          // Pop optimistic bubbles; non-stream endpoint will re-append cleanly
           if (chat?.messages?.[assistantIdx]?.role === "assistant") chat.messages.pop();
           if (chat?.messages?.length && chat.messages[chat.messages.length - 1]?.role === "user") {
             chat.messages.pop();
@@ -4497,9 +4549,9 @@
             method: "POST",
             body: JSON.stringify({ message }),
           });
+          clearChatFlowProgress();
           renderChat();
-          const last = (chat.messages || []).filter((m) => m.role === "assistant").slice(-1)[0];
-          setChatSkills(last?.skills || ["ideation.md", "writing.md"], chat.last_research, last?.agents || ["Ideation", "Writer"]);
+          setChatSkills([], chat.last_research, ["Ideation", "Writer"], "本轮：联网摘要 → 创意/小说 → 成稿");
           status("已回复（非流式兜底）", "ok");
         } catch (err2) {
           status(err2.message || err.message, "err");
