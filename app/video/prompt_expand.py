@@ -127,25 +127,28 @@ def expand_shots(shots: list[dict], *, force: bool = False) -> list[dict]:
 
 
 def llm_expand_clip(crew: Any, clip: dict, *, scene: dict | None = None, note: str = "") -> dict:
-    """LLM 扩写单片 visual/framing/运镜；失败则规则兜底。"""
+    """LLM 扩写单片 visual/framing/运镜；失败则规则兜底。不改写原台词。"""
     sc = scene or {}
     suggestion = (note or "").strip()
     base = dict(clip)
+    dialogue_keep = str(base.get("dialogue") or "")
     framing = base.get("framing") or sc.get("framing") or "中景"
     move = normalize_move(base.get("suggested_move") or base.get("movement") or sc.get("suggested_move") or "static")
-    prompt = f"""你是短剧分镜导演。把这一镜的画面提示词扩写得可拍、具体，必须包含：
-1) 视觉：人物姿态/站位、环境、光影、关键道具（中文，80～160字）
+    prompt = f"""你是短剧分镜导演。把「画面」提示扩写成可直接给 FLUX/分镜用的 cinematic 描述，必须包含：
+1) 视觉 visual：构图、人物姿态/站位与锁定外貌、环境、光影、关键道具（中文，80～160字）
 2) 景别 framing（大远景/远景/全景/中景/近景/特写 之一）
 3) 运镜 suggested_move（static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|orbit_slow）
+4) prompt：可中英混排的成片提示（含 lighting / continuity）
+硬性：禁止改写、删改或替换原台词；台词仅作氛围参考，不要把台词全文塞进 visual。
 不要写元评论；不要输出思考过程。
 
 场次：{sc.get('id') or ''} {sc.get('title') or ''} · 地点 {sc.get('location') or ''}
 原画面：{base.get('visual') or base.get('action') or ''}
-原台词：{base.get('dialogue') or ''}
+原台词（勿改，仅参考）：{dialogue_keep}
 原景别：{framing}
 原运镜：{move}
 出场：{base.get('cast') or sc.get('cast') or []}
-人工意见：{suggestion or '无（请自动补强视觉+景别+运镜）'}
+人工意见：{suggestion or '无（请自动补强视觉+景别+运镜+光影）'}
 
 输出 JSON：{{"visual":"", "framing":"", "suggested_move":"", "emotion":"", "prompt":""}}"""
     data = {}
@@ -164,5 +167,54 @@ def llm_expand_clip(crew: Any, clip: dict, *, scene: dict | None = None, note: s
         base["emotion"] = str(data["emotion"]).strip()
     if data.get("prompt"):
         base["prompt"] = str(data["prompt"]).strip()
+    # 台词原样保留
+    base["dialogue"] = dialogue_keep
     # always run rule pass so 景别/运镜英文 cue 齐备
-    return expand_shot_inplace(base, force=True)
+    out = expand_shot_inplace(base, force=True)
+    out["dialogue"] = dialogue_keep
+    out["prompt_expanded_by"] = "llm"
+    return out
+
+
+def ensure_cinematic_shot(
+    shot: dict,
+    *,
+    crew: Any | None = None,
+    scene: dict | None = None,
+    note: str = "",
+    use_llm: bool = True,
+) -> dict:
+    """生成前闸：画面/prompt 过短则扩写（优先 LLM Agent，再规则）；永不改台词。"""
+    if not isinstance(shot, dict):
+        return shot
+    dialogue_keep = shot.get("dialogue")
+    text = shot.get("prompt") or shot.get("visual") or shot.get("action") or ""
+    if not prompt_too_short(text):
+        return shot
+    if use_llm and crew is not None:
+        clip = {
+            "visual": shot.get("visual") or shot.get("action") or "",
+            "action": shot.get("action") or "",
+            "dialogue": dialogue_keep or "",
+            "framing": shot.get("framing"),
+            "suggested_move": shot.get("suggested_move") or shot.get("movement"),
+            "movement": shot.get("movement"),
+            "cast": shot.get("cast"),
+            "emotion": shot.get("emotion"),
+            "location": shot.get("location") or shot.get("bg_key"),
+            "prompt": shot.get("prompt"),
+        }
+        try:
+            expanded = llm_expand_clip(crew, clip, scene=scene or {}, note=note)
+            for k in ("visual", "framing", "suggested_move", "movement", "emotion", "prompt", "prompt_expanded", "prompt_expanded_by"):
+                if expanded.get(k) is not None:
+                    shot[k] = expanded[k]
+        except Exception:
+            expand_shot_inplace(shot, force=True)
+            shot["prompt_expanded_by"] = "rule"
+    else:
+        expand_shot_inplace(shot, force=True)
+        shot["prompt_expanded_by"] = shot.get("prompt_expanded_by") or "rule"
+    if dialogue_keep is not None:
+        shot["dialogue"] = dialogue_keep
+    return shot
