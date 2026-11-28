@@ -213,12 +213,16 @@ class VideoPipeline:
                 if not sh.get("bg_image"):
                     sh["bg_image"] = sc_bg.get(sid) or lib.get(crew_mod.normalize_bg_key(sh.get("location"))) or ""
             existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
-            ep_n = max(
-                int(proj.get("episode_count") or 0),
-                int(sp.get("episode_count") or 0),
-                max((int(s.get("episode") or 1) for s in shots), default=1),
-            )
-            proj["episode_count"] = max(1, ep_n)
+            # 集数以用户目标为准，禁止被章数/散落 shot.episode 抬高
+            sp_n = int(sp.get("episode_count") or 0) or len(sp.get("episodes") or [])
+            target = int(proj.get("episode_count_target") or 0)
+            if target > 0:
+                ep_n = max(1, min(60, target))
+            else:
+                ep_n = max(1, min(60, int(proj.get("episode_count") or sp_n or 1)))
+            proj["episode_count"] = ep_n
+            if not target:
+                proj["episode_count_target"] = ep_n
             ledger = {int(e.get("index") or 0): e for e in (proj.get("episode_ledger") or [])}
             buckets: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
             for sh in shots:
@@ -375,8 +379,12 @@ class VideoPipeline:
                 purify["director_note"] = director_note
             proj["purify"] = purify
             proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
-            ep_suggest = int(purify.get("episode_count_suggest") or plan["episode_count"])
-            proj["episode_count"] = max(1, ep_suggest)
+            # 以规划目标为准，不用章数污染集数
+            ep_n = max(1, min(60, int(plan["episode_count"])))
+            proj["episode_count_target"] = ep_n
+            proj["episode_count"] = ep_n
+            purify["episode_count_suggest"] = ep_n
+            purify["episode_count_target"] = ep_n
             screenplay = crew_mod.build_screenplay(
                 purify,
                 plan=plan,
@@ -384,13 +392,16 @@ class VideoPipeline:
             )
             proj["screenplay"] = screenplay
             dur = purify.get("duration") or {}
+            ep_sec = int(plan["episode_sec"])
+            total_sec = ep_n * ep_sec
+            proj["episode_sec"] = ep_sec
             proj["duration"] = {
                 "status": "suggested",
-                "total_sec": int(dur.get("total_sec_suggest") or plan["total_sec"]),
-                "episode_sec": plan["episode_sec"],
+                "total_sec": total_sec,
+                "episode_sec": ep_sec,
                 "clip_sec": plan["clip_sec"],
                 "clips_per_episode": plan["clips_per_episode"],
-                "suggest": dur,
+                "suggest": {**(dur if isinstance(dur, dict) else {}), "total_sec_suggest": total_sec, "episode_count": ep_n},
                 "confirmed": False,
             }
             proj["status"] = "awaiting_script_review"
@@ -452,17 +463,40 @@ class VideoPipeline:
                 proj["reviews"]["script"]["notes"] = notes or "人驳回，请导演重跑"
                 save_project(self._root(), proj)
                 return proj
-            if total_sec:
-                proj["duration"]["total_sec"] = int(total_sec)
+            ep_n = max(
+                1,
+                min(
+                    60,
+                    int(
+                        episode_count
+                        or proj.get("episode_count_target")
+                        or proj.get("episode_count")
+                        or 1
+                    ),
+                ),
+            )
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+            # 总时长强制 = 集数 × 每集秒；调用方传入的 total_sec 仅作校验参考
+            computed_total = ep_n * ep_sec
+            if total_sec and abs(int(total_sec) - computed_total) > 5:
+                runlog.log(
+                    f"总时长以集数×每集为准：{ep_n}×{ep_sec}s={computed_total}s（忽略传入 {total_sec}s）",
+                    kind="video",
+                )
+            proj.setdefault("duration", {})
+            proj["duration"]["total_sec"] = computed_total
+            proj["duration"]["episode_sec"] = ep_sec
             proj["duration"]["confirmed"] = True
             proj["duration"]["status"] = "confirmed"
+            proj["episode_count_target"] = ep_n
+            proj["episode_count"] = ep_n
             proj["reviews"]["script"]["pass"] = True
             if notes:
                 proj["reviews"]["script"]["notes"] = notes
             apply_confirm_to_project(
                 proj,
-                episode_count=episode_count,
-                total_sec=total_sec,
+                episode_count=ep_n,
+                total_sec=computed_total,
                 aspect=aspect,
                 resolution=resolution,
                 style=style,
@@ -1484,7 +1518,21 @@ class VideoPipeline:
             if rel:
                 paths.append(root / rel)
         if not paths:
-            raise RuntimeError(f"第{ep}集没有可合集的已通过片")
+            # 非致命：跳过合集，引导先生片，队列可继续后续步骤
+            episode["status"] = "awaiting_clips"
+            episode["assemble"] = ""
+            episode["assemble_meta"] = {
+                "ok": False,
+                "skipped": True,
+                "reason": "no_approved_clips",
+                "message": f"第{ep}集尚无已通过片，请先「一键生成本集」或跑完分镜→配音→成片后再合集",
+                "missing_clips": missing,
+            }
+            runlog.log(
+                f"⏭ 第{ep}集合集跳过：无已通过片（{len(missing)} 片未过）。请先生片。",
+                kind="video",
+            )
+            return
         out = root / "episodes" / f"E{ep:02d}" / "episode.mp4"
         # P2: dialogue → SRT → burn-in
         srt_path = root / "episodes" / f"E{ep:02d}" / "episode.srt"
@@ -1730,6 +1778,82 @@ class VideoPipeline:
                 proj["status"] = "queued"
                 save_project(self._root(), proj)
                 runlog.log(f"剧本片再生成入队：集{ep} {clip_id} ← {from_step}", kind="video")
+            return proj
+
+    def update_plan(
+        self,
+        novel_id: str,
+        *,
+        episode_count: int | None = None,
+        episode_min: int | None = None,
+        episode_sec: int | None = None,
+    ) -> dict:
+        """Persist 集数 / 每集分钟；总时长 = 集数 × 每集分钟。驱动列表骨架。"""
+        with self._lock(novel_id):
+            proj = self.create_or_open(novel_id)
+            ep_n = int(episode_count) if episode_count is not None else int(
+                proj.get("episode_count_target") or proj.get("episode_count") or 1
+            )
+            ep_n = max(1, min(60, ep_n))
+            if episode_min is not None:
+                mins = max(1, min(10, int(episode_min)))
+                ep_sec = mins * 60
+            elif episode_sec is not None:
+                ep_sec = max(30, min(600, int(episode_sec)))
+            else:
+                ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+                ep_sec = max(30, min(600, ep_sec))
+            total_sec = ep_n * ep_sec
+            proj["episode_count_target"] = ep_n
+            proj["episode_count"] = ep_n
+            proj["episode_sec"] = ep_sec
+            plan = dict(proj.get("episode_plan") or {})
+            plan["episode_count"] = ep_n
+            plan["episode_sec"] = ep_sec
+            plan["total_sec"] = total_sec
+            clip_sec = int(plan.get("clip_sec") or 10)
+            plan["clips_per_episode"] = max(3, min(12, round(ep_sec / max(8, clip_sec))))
+            proj["episode_plan"] = plan
+            dur = dict(proj.get("duration") or {})
+            dur["episode_sec"] = ep_sec
+            dur["total_sec"] = total_sec
+            sug = dict(dur.get("suggest") or {})
+            sug["episode_sec"] = ep_sec
+            sug["episode_count"] = ep_n
+            sug["total_sec_suggest"] = total_sec
+            dur["suggest"] = sug
+            proj["duration"] = dur
+            # 驱动集列表骨架（无生产 clips 时仍显示 N 张进集卡）
+            existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+            episodes = []
+            for i in range(1, ep_n + 1):
+                prev = existing.get(i) or {}
+                episodes.append(
+                    {
+                        **prev,
+                        "index": i,
+                        "title": prev.get("title") or f"第{i}集",
+                        "clips": list(prev.get("clips") or []),
+                        "status": prev.get("status") or ("ready" if prev.get("clips") else "planned"),
+                        "assemble": prev.get("assemble") or "",
+                    }
+                )
+            # 保留超出目标的旧集（避免误删成片），但 episode_count 仍以目标为准
+            for idx, ep in existing.items():
+                if idx > ep_n:
+                    episodes.append(ep)
+            episodes.sort(key=lambda e: int(e.get("index") or 0))
+            proj["episodes"] = episodes
+            sp = dict(proj.get("screenplay") or {})
+            if sp:
+                sp["episode_count"] = ep_n
+                proj["screenplay"] = sp
+            save_project(self._root(), proj)
+            self._sync_novel_pointer(novel_id, proj)
+            runlog.log(
+                f"规划已保存：{ep_n} 集 × {ep_sec // 60} 分钟 = 总 {total_sec // 60} 分钟（{total_sec}s）",
+                kind="video",
+            )
             return proj
 
     def set_cover_gate(

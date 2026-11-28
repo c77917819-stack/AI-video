@@ -134,13 +134,24 @@ def apply_confirm_to_project(
     style_n = normalize_style(style or (proj.get("render") or {}).get("style"))
     kind_n = normalize_video_kind(video_kind or (proj.get("render") or {}).get("video_kind"))
     w, h = resolve_size(aspect_n, res_n)
-    ep_n = int(episode_count or proj.get("episode_count") or (proj.get("purify") or {}).get("episode_count_suggest") or 1)
-    ep_n = max(1, min(ep_n, 12))
+    ep_n = int(
+        episode_count
+        or proj.get("episode_count_target")
+        or proj.get("episode_count")
+        or (proj.get("purify") or {}).get("episode_count_suggest")
+        or 1
+    )
+    ep_n = max(1, min(ep_n, 60))
 
     proj["aspect"] = aspect_n
     proj["episode_count"] = ep_n
+    proj["episode_count_target"] = ep_n
     if total_sec:
         proj.setdefault("duration", {})["total_sec"] = int(total_sec)
+    else:
+        ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+        proj.setdefault("duration", {})["total_sec"] = ep_n * ep_sec
+        proj.setdefault("duration", {})["episode_sec"] = ep_sec
     proj["render"] = {
         "aspect": aspect_n,
         "resolution": res_n,

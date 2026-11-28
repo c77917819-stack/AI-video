@@ -1151,6 +1151,21 @@ pre {
 .video-ep-stats {
   margin: 6px 0 10px;
   font-size: 14px;
+  color: var(--ink);
+}
+
+.video-plan-lead {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #2a3842;
+}
+
+.video-plan-total {
+  margin: 0;
+  font-size: 14px;
+  color: #142028;
+  font-weight: 550;
 }
 
 .video-scene-list {
@@ -1281,6 +1296,8 @@ pre {
 
 .video-plan-field .plan-unit {
   font-size: 12px;
+  color: #3a4a54;
+  font-weight: 550;
 }
 
 .video-confirm-card {
@@ -1316,10 +1333,24 @@ pre {
 .video-ep-list { display: flex; flex-direction: column; gap: 10px; }
 
 .ep-card {
-  border: 1px solid var(--line);
+  border: 1px solid #b7c4cd;
   border-radius: 12px;
-  background: var(--surface);
+  background: #fff;
   overflow: hidden;
+  box-shadow: 0 1px 0 rgba(20, 32, 40, 0.04);
+}
+
+.ep-card-title {
+  color: #142028;
+  font-weight: 650;
+  font-size: 14px;
+}
+
+.ep-card-meta {
+  color: #31414c;
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
 }
 
 .ep-card-body {

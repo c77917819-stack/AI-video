@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from app.llm import LLMError, LocalLLM
 
-MAX_EPISODES = 12
+MAX_EPISODES = 60
 DEFAULT_EPISODE_SEC = 60
 DEFAULT_CLIP_SEC = 10
 

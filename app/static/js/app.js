@@ -502,17 +502,23 @@
     const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
-    const epSuggest =
-      Number(
-        proj.episode_count_target ||
-          proj.episode_count ||
-          screenplay.episode_count ||
-          purify.episode_count_suggest ||
-          plan0.episode_count ||
-          1
-      ) || 1;
-    const epSecDef = Number(proj.episode_sec || plan0.episode_sec || durSug.episode_sec || 60) || 60;
-    const epMinDef = Math.max(1, Math.min(3, Math.round(epSecDef / 60) || 1));
+    const epSuggest = Math.max(
+      1,
+      Math.min(
+        60,
+        Number(
+          proj.episode_count_target ||
+            plan0.episode_count ||
+            purify.episode_count_target ||
+            purify.episode_count_suggest ||
+            screenplay.episode_count ||
+            proj.episode_count ||
+            1
+        ) || 1
+      )
+    );
+    const epSecDef = Number(proj.episode_sec || plan0.episode_sec || dur.episode_sec || durSug.episode_sec || 60) || 60;
+    const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 1));
     const clipsEpDef =
       Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
     const clipSecDef = Number(plan0.clip_sec || screenplay.clip_sec || durSug.clip_sec_default || 10) || 10;
@@ -674,27 +680,29 @@
     const planBlock = `
       <div class="video-purify-card" id="v-sec-purify">
         <div class="section-h">① 导演提纯 · 规划</div>
-        <p class="muted">集数与每集分钟分开设置；默认每集 1 分钟。提纯后得到视频剧本，通过后进集列表。</p>
+        <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置（不是秒）。总时长 = 集数 × 每集分钟。改完先点「保存规划」再提纯。</p>
         <div class="video-plan-grid">
           <label class="video-plan-field">目标集数
-            <input id="v-ep-target" name="episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
-            <span class="muted plan-unit">集</span>
+            <input id="v-ep-target" name="episode_count" type="number" min="1" max="60" value="${esc(epSuggest)}" />
+            <span class="plan-unit">集</span>
           </label>
           <label class="video-plan-field">每集时长
-            <input id="v-ep-min" name="episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
-            <span class="muted plan-unit">分钟</span>
+            <input id="v-ep-min" name="episode_min" type="number" min="1" max="10" value="${esc(epMinDef)}" />
+            <span class="plan-unit">分钟</span>
           </label>
-          <p class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)} 秒 · 总约 ${esc(totalMinHint)} 分钟</p>
+          <p class="video-plan-total" id="v-ep-plan-hint">总时长 <strong>${esc(totalMinHint)}</strong> 分钟（${esc(epSuggest)}×${esc(epMinDef)}）· 约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)} 秒</p>
         </div>
         <label class="cast-note-label muted">提纯意见（可选）
           <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次…">${directorNotePrev}</textarea>
         </label>
         <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
-          <button type="button" class="primary" data-vact="director">运行导演提纯</button>
+          <button type="button" class="primary" data-save-plan>保存规划</button>
+          <button type="button" class="ghost" data-vact="director">运行导演提纯</button>
         </div>
         <p class="video-ep-stats">
           <strong>${esc(epSuggest)} 集</strong>
           · 每集 ${esc(epMinDef)} 分钟
+          · 总 ${esc(totalMinHint)} 分钟
           · 剧本 ${esc(spClipTotal || "—")} 片
           · 场次 ${esc(scenes.length)}
           ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
@@ -724,14 +732,14 @@
         }</p>
         <div class="video-plan-grid">
           <label class="video-plan-field">集数
-            <input id="v-ep-count" name="confirm_episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
-            <span class="muted plan-unit">集</span>
+            <input id="v-ep-count" name="confirm_episode_count" type="number" min="1" max="60" value="${esc(epSuggest)}" />
+            <span class="plan-unit">集</span>
           </label>
           <label class="video-plan-field">每集
-            <input id="v-confirm-ep-min" name="confirm_episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
-            <span class="muted plan-unit">分钟</span>
+            <input id="v-confirm-ep-min" name="confirm_episode_min" type="number" min="1" max="10" value="${esc(epMinDef)}" />
+            <span class="plan-unit">分钟</span>
           </label>
-          <span class="muted" id="v-confirm-total-hint">总时长约 ${esc(epSuggest * epMinDef)} 分钟（自动换算秒）</span>
+          <span class="video-plan-total" id="v-confirm-total-hint">总时长 <strong>${esc(epSuggest * epMinDef)}</strong> 分钟（${esc(epSuggest)}×${esc(epMinDef)}，按秒入队）</span>
         </div>
         <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
           <label>片种
@@ -771,55 +779,82 @@
         </div>
       </div>`;
 
-    // Episode list: prefer production episodes; else screenplay episodes
-    const listSource = epList.length
-      ? epList.map((ep) => {
-          const idx = Number(ep.index || 0);
-          const n = (ep.clips || []).length;
-          const done = (ep.clips || []).filter((c) => ["approved", "rendered"].includes(c.status)).length;
-          return {
-            idx,
-            title: ep.title || `第${idx}集`,
-            n,
-            done,
-            status: ep.status || "—",
-            assemble: ep.assemble,
-            ready: true,
-          };
-        })
-      : spEps.map((ep) => {
-          const idx = Number(ep.index || 0);
-          const n =
-            Number(ep.clip_count || 0) ||
-            (ep.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
-          return {
-            idx,
-            title: ep.title || `第${idx}集`,
-            n,
-            done: 0,
-            status: "剧本",
-            assemble: "",
-            ready: false,
-          };
+    // Episode list driven by saved 集数；生产集 / 剧本集补齐到目标
+    const byProd = Object.fromEntries(
+      (epList || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
+    );
+    const bySp = Object.fromEntries(
+      (spEps || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
+    );
+    const listN = Math.max(epSuggest, epList.length, spEps.length, 0);
+    const listSource = [];
+    for (let i = 1; i <= listN; i++) {
+      const prod = byProd[i];
+      const sp = bySp[i];
+      if (prod) {
+        const n = (prod.clips || []).length;
+        const done = (prod.clips || []).filter((c) => ["approved", "rendered"].includes(c.status)).length;
+        listSource.push({
+          idx: i,
+          title: prod.title || sp?.title || `第${i}集`,
+          n,
+          done,
+          status: prod.status || "—",
+          assemble: prod.assemble,
+          ready: n > 0,
+          hint: prod.assemble_meta?.skipped
+            ? "尚无已通过片 · 请先生片"
+            : done < n
+              ? "生成中/待审"
+              : n
+                ? "可进详情"
+                : "待一键生成",
         });
+      } else if (sp) {
+        const n =
+          Number(sp.clip_count || 0) ||
+          (sp.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
+        listSource.push({
+          idx: i,
+          title: sp.title || `第${i}集`,
+          n,
+          done: 0,
+          status: "剧本",
+          assemble: "",
+          ready: false,
+          hint: "通过剧本后可生成",
+        });
+      } else {
+        listSource.push({
+          idx: i,
+          title: `第${i}集`,
+          n: 0,
+          done: 0,
+          status: "规划",
+          assemble: "",
+          ready: false,
+          hint: "已按集数占位 · 保存规划/提纯后填充",
+        });
+      }
+    }
 
     const epListHtml = listSource.length
-      ? `<div class="section-h">③ 集列表 · 点进切片详情</div>
-         <p class="muted">每集都可进入；通过剧本后可在详情里一键生成本集（定妆+场景BG）。</p>
+      ? `<div class="section-h" id="v-sec-eps">③ 集列表 · ${esc(listSource.length)} 集（按规划）</div>
+         <p class="video-plan-lead">每集都可进入；通过剧本后在详情里「一键生成本集」。无已通过片时合集会跳过并提示先生片。</p>
          <div class="video-ep-list">
          ${listSource
            .map((ep) => {
-             const doneLabel = ep.ready ? `${ep.done}/${ep.n} 片` : `${ep.n} 片`;
+             const doneLabel = ep.ready ? `${ep.done}/${ep.n} 片` : ep.n ? `${ep.n} 片` : "暂无片";
              return `<div class="ep-card ep-card-nav" data-ep-card="${ep.idx}">
                <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}">
-                 <span>第 ${ep.idx} 集 · ${esc(ep.title)} · ${esc(ep.status)}${ep.assemble ? " · 已合集" : ""}</span>
-                 <span class="muted">${doneLabel} · 进入切片 →</span>
+                 <span class="ep-card-title">第 ${ep.idx} 集 · ${esc(ep.title)} · ${esc(ep.status)}${ep.assemble ? " · 已合集" : ""}</span>
+                 <span class="ep-card-meta">${doneLabel} · ${esc(ep.hint)} →</span>
                </button>
              </div>`;
            })
            .join("")}
          </div>`
-      : `<p class="muted">尚无集——先点「导演提纯」。</p>`;
+      : `<p class="video-plan-lead">尚无集——先设集数并「保存规划」，再点「导演提纯」。</p>`;
 
     const castChars = proj.locks?.characters || [];
     const castJobs = videoState.cast_ref_jobs || {};
@@ -906,20 +941,29 @@
 
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
-      const n = Math.max(1, Math.min(12, Number($("v-ep-target")?.value || epSuggest) || 1));
-      const mins = Math.max(1, Math.min(3, Number($("v-ep-min")?.value || epMinDef) || 1));
+      const n = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || epSuggest) || 1));
+      const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 1));
       const sec = mins * 60;
       const per = Math.max(3, Math.min(12, Math.round(sec / 10)));
-      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)} 秒 · 总约 ${n * mins} 分钟`;
+      if (hint)
+        hint.innerHTML = `总时长 <strong>${n * mins}</strong> 分钟（${n}×${mins}）· 约 ${per} 片/集 · 片约 ${Math.round(sec / per)} 秒`;
       const ch = $("v-confirm-total-hint");
-      const cn = Math.max(1, Math.min(12, Number($("v-ep-count")?.value || n) || 1));
-      const cm = Math.max(1, Math.min(3, Number($("v-confirm-ep-min")?.value || mins) || 1));
-      if (ch) ch.textContent = `总时长约 ${cn * cm} 分钟（自动换算秒）`;
+      const cn = Math.max(1, Math.min(60, Number($("v-ep-count")?.value || n) || 1));
+      const cm = Math.max(1, Math.min(10, Number($("v-confirm-ep-min")?.value || mins) || 1));
+      if (ch)
+        ch.innerHTML = `总时长 <strong>${cn * cm}</strong> 分钟（${cn}×${cm}，按秒入队）`;
+      if ($("v-ep-count") && document.activeElement !== $("v-ep-count")) $("v-ep-count").value = String(n);
+      if ($("v-confirm-ep-min") && document.activeElement !== $("v-confirm-ep-min"))
+        $("v-confirm-ep-min").value = String(mins);
     };
     $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-count")?.addEventListener("input", syncEpPlanHint);
     $("v-confirm-ep-min")?.addEventListener("input", syncEpPlanHint);
+
+    panel.querySelectorAll("[data-save-plan]").forEach((btn) => {
+      btn.onclick = () => saveVideoPlan().catch((e) => status(e.message, "err"));
+    });
 
     panel.querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -1316,6 +1360,30 @@
     box.classList.add("on");
   }
 
+  async function saveVideoPlan() {
+    if (!current) return;
+    const epN = Math.max(
+      1,
+      Math.min(60, Number($("v-ep-target")?.value || $("v-ep-count")?.value || 1) || 1)
+    );
+    const epMin = Math.max(
+      1,
+      Math.min(10, Number($("v-ep-min")?.value || $("v-confirm-ep-min")?.value || 1) || 1)
+    );
+    setBusy(true);
+    try {
+      await api(`/api/novels/${current.id}/video/plan`, {
+        method: "POST",
+        body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
+      });
+      status(`规划已保存：${epN} 集 × ${epMin} 分钟 = 总 ${epN * epMin} 分钟`, "ok");
+      videoStudioView = "list";
+      await refreshVideo();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function runVideoAction(act) {
     if (!current) return;
     if (act === "export") {
@@ -1344,9 +1412,16 @@
     if (act === "director") {
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
-      const epN = Number($("v-ep-target")?.value || $("v-ep-count")?.value || 0) || undefined;
-      const epMin = Math.max(1, Math.min(3, Number($("v-ep-min")?.value || 1) || 1));
+      const epN = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || $("v-ep-count")?.value || 1) || 1));
+      const epMin = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || 1) || 1));
       const note = ($("v-director-note")?.value || "").trim();
+      // 提纯前先落盘规划，避免集数丢失
+      try {
+        await api(`/api/novels/${current.id}/video/plan`, {
+          method: "POST",
+          body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
+        });
+      } catch (_) {}
       body = {
         episode_count: epN,
         episode_min: epMin,
@@ -1355,10 +1430,10 @@
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
       label = "通过剧本→建集列表";
-      const epN = Math.max(1, Math.min(12, Number($("v-ep-count")?.value || $("v-ep-target")?.value || 1) || 1));
+      const epN = Math.max(1, Math.min(60, Number($("v-ep-count")?.value || $("v-ep-target")?.value || 1) || 1));
       const epMin = Math.max(
         1,
-        Math.min(3, Number($("v-confirm-ep-min")?.value || $("v-ep-min")?.value || 1) || 1)
+        Math.min(10, Number($("v-confirm-ep-min")?.value || $("v-ep-min")?.value || 1) || 1)
       );
       body = {
         accepted: true,
@@ -1369,6 +1444,12 @@
         style: $("v-style")?.value || "live",
         video_kind: $("v-video-kind")?.value || "short_drama",
       };
+      try {
+        await api(`/api/novels/${current.id}/video/plan`, {
+          method: "POST",
+          body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
+        });
+      } catch (_) {}
       videoStudioView = "list";
       videoSelectedEp = null;
     } else if (act === "drain") {

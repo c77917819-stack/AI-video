@@ -258,8 +258,8 @@ class CreateFromChatIn(BaseModel):
 
 class VideoConfirmIn(BaseModel):
     accepted: bool = True
-    total_sec: int | None = Field(default=None, ge=15, le=1200)
-    episode_count: int | None = Field(default=None, ge=1, le=12)
+    total_sec: int | None = Field(default=None, ge=15, le=7200)
+    episode_count: int | None = Field(default=None, ge=1, le=60)
     aspect: str | None = None  # 16:9 | 9:16 | 1:1 | 4:3
     resolution: str | None = None  # 720p | 1080p
     style: str | None = None  # live | 3d | anime | comic | ink
@@ -268,11 +268,17 @@ class VideoConfirmIn(BaseModel):
 
 
 class VideoDirectorIn(BaseModel):
-    episode_count: int | None = Field(default=None, ge=1, le=12)
-    episode_min: int | None = Field(default=None, ge=1, le=3)  # UI minutes → backend *60
-    episode_sec: int | None = Field(default=None, ge=30, le=180)  # legacy; prefer episode_min
+    episode_count: int | None = Field(default=None, ge=1, le=60)
+    episode_min: int | None = Field(default=None, ge=1, le=10)  # UI minutes → backend *60
+    episode_sec: int | None = Field(default=None, ge=30, le=600)  # legacy; prefer episode_min
     clip_sec: int | None = Field(default=None, ge=8, le=12)
     note: str = ""  # optional director opinion fed into导演 Agent
+
+
+class VideoPlanIn(BaseModel):
+    episode_count: int | None = Field(default=None, ge=1, le=60)
+    episode_min: int | None = Field(default=None, ge=1, le=10)
+    episode_sec: int | None = Field(default=None, ge=30, le=600)
 
 
 class VideoQueueIn(BaseModel):
@@ -1227,6 +1233,21 @@ def video_status(novel_id: str) -> dict:
 def video_open(novel_id: str) -> dict:
     try:
         return video_pipe.create_or_open(novel_id)
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/plan")
+def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
+    """Save episode_count + per-episode minutes; total = count × minutes."""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.update_plan(
+            novel_id,
+            episode_count=body.episode_count,
+            episode_min=body.episode_min,
+            episode_sec=body.episode_sec,
+        )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
