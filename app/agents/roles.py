@@ -81,11 +81,21 @@ class IdeationAgent(Agent):
         return path.read_text(encoding="utf-8") if path.is_file() else ""
 
     def _chat_system(self, user_text: str) -> tuple[str, list[str]]:
-        """闲聊：轻量 ideation；关键意图再挂对应 Skill；始终挂系统时钟说明。"""
+        """闲聊：ideation + 常驻番茄短篇要点；关键意图再挂对应 Skill；始终挂系统时钟。"""
         from app.contextkit import clock_block
+        from app.fanqie_rules import chat_rules_brief
 
-        parts = [CHAT_SYSTEM, clock_block(), self.skill or self._read_skill("ideation.md")]
-        used = ["ideation.md"]
+        parts = [
+            CHAT_SYSTEM,
+            clock_block(),
+            self.skill or self._read_skill("ideation.md"),
+            chat_rules_brief(),
+        ]
+        used = ["ideation.md", "short_story.md"]
+        # 常驻挂 short_story skill 全文（与 fanqie_rules 同源摘要）
+        short_body = self._read_skill("short_story.md")
+        if short_body:
+            parts.append(f"【常驻技能 · short_story.md】\n{short_body}")
         text = user_text or ""
         for keys, skill_name in _CHAT_SKILL_RULES:
             if any(k in text for k in keys):
@@ -135,6 +145,8 @@ class IdeationAgent(Agent):
 
     def _agent_briefs(self, user_text: str, *, research: dict, novel: dict | None) -> dict:
         """先跑 Ideation / Writer 短汇总，再交给统一回复。"""
+        from app.fanqie_rules import chat_rules_brief
+
         agents: list[str] = ["Ideation", "Writer"]
         briefs: dict[str, str] = {}
         meta = (novel or {}).get("meta") or {}
@@ -151,6 +163,7 @@ class IdeationAgent(Agent):
             research_snip = "；".join(
                 f"{h.get('title')}" for h in (research.get("hits") or [])[:4] if h.get("title")
             )[:280]
+        fanqie = chat_rules_brief()
         # Ideation brief
         try:
             briefs["Ideation"] = self.ask_text(
@@ -158,9 +171,10 @@ class IdeationAgent(Agent):
                     {
                         "role": "system",
                         "content": (
-                            "你是 Ideation Agent。只输出 2–4 句中文要点：立意/冲突/调性建议。"
-                            "禁止正文，禁止 JSON。"
+                            "你是 Ideation Agent。只输出 2–4 句中文要点：立意/冲突/调性建议，"
+                            "并对齐番茄短篇（字数/钩子/分章/完结/禁区）。禁止正文，禁止 JSON。"
                             + (f"\n\n{self.skill}" if self.skill else "")
+                            + f"\n\n{fanqie}"
                         ),
                     },
                     {
@@ -180,9 +194,10 @@ class IdeationAgent(Agent):
                     {
                         "role": "system",
                         "content": (
-                            "你是 Writer Agent。只输出 2–4 句中文要点：可写性、节奏、下一笔写法提醒。"
-                            "禁止直接写章节正文，禁止 JSON。"
+                            "你是 Writer Agent。只输出 2–4 句中文要点：可写性、节奏、下一笔写法提醒；"
+                            "短篇按番茄章长/完结/禁区提醒。禁止直接写章节正文，禁止 JSON。"
                             + (f"\n\n{writer_skill}" if writer_skill else "")
+                            + f"\n\n{fanqie}"
                         ),
                     },
                     {
@@ -214,8 +229,8 @@ class IdeationAgent(Agent):
         )
         tip = (
             "【硬流程】下面材料已先跑完：①联网 search_web ②Ideation/Writer 汇总。"
-            "请综合后统一回复作者；开头标注〔Ideation · Writer · 联网〕；"
-            "外部事实以检索为准，没有就说不确定；勿整段照抄。\n\n"
+            "请综合后统一回复作者；开头标注〔Ideation · Writer · 联网 · 番茄〕；"
+            "外部事实以检索为准，没有就说不确定；勿整段照抄；短篇建议须符合番茄平台要点。\n\n"
             f"{research_brief}\n\n"
             f"【小说Agent汇总】\n{agent_block or '（无）'}\n"
             f"{(agent_pack or {}).get('novel_line') or ''}"

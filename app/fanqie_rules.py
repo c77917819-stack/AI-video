@@ -95,6 +95,20 @@ def rules_for_prompt() -> str:
     return RULES_MARKDOWN.strip()
 
 
+def chat_rules_brief() -> str:
+    """对话/Ideation/Writer 常驻摘要（完整 RULES 仍给 short_story plan/draft/review）。"""
+    return (
+        "【番茄短篇平台要点】"
+        f"默认目标约 {DEFAULT_SHORT_TARGET} 字（轻量 {SHORT_STORY_SWEET_MIN}–{SHORT_STORY_SWEET_MAX}；"
+        f"新媒体约 {SHORT_STORY_MEDIA_MIN // 10000}–{SHORT_STORY_MEDIA_MAX // 10000} 万；上限约 {SHORT_STORY_HARD_MAX // 10000} 万）。"
+        f"开篇 {HOOK_WITHIN_CHARS} 字内入题；第一章点明人物与主矛盾；"
+        f"分章约 {CHAPTER_SOFT_MIN}–{CHAPTER_SOFT_MAX} 字/章（非虚构单章不宜超 {SECTION_MAX_CHARS}）；"
+        f"标题约 {TITLE_MIN}–{TITLE_MAX} 字；必须完结闭环，禁止「未完待续」。"
+        "禁区：广告外链/导流、求票求藏求打赏、色情低俗、未成年伤害、涉政违规、极端暴力不适等。"
+        "对话里谈创意时按「一人一主矛盾一结局」收敛；可提示「根据对话创建短篇」。"
+    )
+
+
 def is_media_length(target_words: int) -> bool:
     return int(target_words or 0) >= SHORT_STORY_MEDIA_MIN
 

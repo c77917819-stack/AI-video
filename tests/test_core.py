@@ -129,8 +129,10 @@ class IdeationSkillTests(unittest.TestCase):
         from app.agents.roles import IdeationAgent
 
         agent = IdeationAgent(lambda role: None, ToolKit(Store(Path(tempfile.mkdtemp()))))
-        _system, used = agent._chat_system("今天天气不错，随便聊聊")
-        self.assertEqual(used, ["ideation.md"])
+        system, used = agent._chat_system("今天天气不错，随便聊聊")
+        self.assertEqual(used, ["ideation.md", "short_story.md"])
+        self.assertIn("番茄", system)
+        self.assertIn("开篇", system)
 
     def test_deep_intent_loads_extra_skills(self):
         from app.agents.roles import IdeationAgent
