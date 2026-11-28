@@ -433,9 +433,12 @@
       syncVideoTopNav();
       return;
     }
-    await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
+    const alreadyOpen = inVideoStudio && !$("video-studio")?.hidden;
+    if (!alreadyOpen) {
+      await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
+      videoPageHistory = [];
+    }
     inVideoStudio = true;
-    videoPageHistory = [];
     $("home").classList.add("hidden");
     $("desk").classList.remove("open");
     $("video-studio").hidden = false;
