@@ -2988,27 +2988,25 @@
 
   function renderChat(opts = {}) {
     const log = $("chat-log");
+    if (!log) return;
     const messages = chat?.messages || [];
     const streamIdx = opts.streamIdx;
-    log.innerHTML = messages
-      .map((m, i) => {
-        const role = m.role === "user" ? "user" : "assistant";
-        const who = m.role === "user" ? "你" : assistantWho(m);
-        const streaming = streamIdx === i ? " is-streaming" : "";
-        return `<div class="bubble ${role}${streaming}" data-idx="${i}">
-        <span class="who">${esc(who)}</span>
-        <div class="bubble-body"></div>
-      </div>`;
-      })
-      .join("");
-    log.querySelectorAll(".bubble").forEach((node) => {
-      const i = Number(node.dataset.idx);
-      const m = messages[i];
-      const body = node.querySelector(".bubble-body");
-      if (body && m) {
-        const text = cleanChatText(m.content || "");
-        body.textContent = text || (streamIdx === i ? "…" : "");
-      }
+    // 整表重建：每个气泡只有 who + 单一 bubble-body，正文只进 body.textContent
+    log.replaceChildren();
+    messages.forEach((m, i) => {
+      const role = m.role === "user" ? "user" : "assistant";
+      const bubble = document.createElement("div");
+      bubble.className = `bubble ${role}${streamIdx === i ? " is-streaming" : ""}`;
+      bubble.dataset.idx = String(i);
+      const who = document.createElement("span");
+      who.className = "who";
+      who.textContent = m.role === "user" ? "你" : assistantWho(m);
+      const body = document.createElement("div");
+      body.className = "bubble-body";
+      const text = cleanChatText(m.content || "");
+      body.textContent = text || (streamIdx === i ? "…" : "");
+      bubble.append(who, body);
+      log.append(bubble);
     });
     log.scrollTop = log.scrollHeight;
   }
@@ -3020,14 +3018,31 @@
       renderChat({ streamIdx: idx });
       return;
     }
-    let node = log.querySelector(`.bubble[data-idx="${idx}"] .bubble-body`);
-    if (!node) {
+    let bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
+    if (!bubble) {
       renderChat({ streamIdx: idx });
-      node = log.querySelector(`.bubble[data-idx="${idx}"] .bubble-body`);
+      bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
     }
-    const bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
-    if (bubble) bubble.classList.add("is-streaming");
-    if (node) node.textContent = cleanChatText(m.content) || "…";
+    if (!bubble) return;
+    bubble.classList.add("is-streaming");
+    // 去掉误加的文本节点 / 多余 body，只留一个 bubble-body 做替换
+    let body = null;
+    [...bubble.childNodes].forEach((n) => {
+      if (n.nodeType === Node.TEXT_NODE) {
+        n.remove();
+        return;
+      }
+      if (n.nodeType === Node.ELEMENT_NODE && n.classList?.contains("bubble-body")) {
+        if (!body) body = n;
+        else n.remove();
+      }
+    });
+    if (!body) {
+      body = document.createElement("div");
+      body.className = "bubble-body";
+      bubble.appendChild(body);
+    }
+    body.textContent = cleanChatText(m.content || "") || "…";
     log.scrollTop = log.scrollHeight;
   }
 

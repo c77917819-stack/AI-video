@@ -430,6 +430,7 @@ label {
 }
 
 .bubble {
+  position: static;
   box-sizing: border-box;
   display: block;
   width: fit-content;
@@ -440,22 +441,20 @@ label {
   padding: 10px 14px;
   border-radius: 10px;
   border: 1px solid #94a3b8;
-  white-space: pre-wrap;
+  white-space: normal;
+  overflow: visible;
   overflow-wrap: break-word;
   word-break: break-word;
   writing-mode: horizontal-tb;
-  line-height: 1.65;
+  text-orientation: mixed;
+  line-height: 1.55;
   font-size: 15px;
   font-weight: 500;
   color: #111111;
   background: #ffffff;
   -webkit-font-smoothing: antialiased;
-  animation: bubble-in 160ms ease both;
-}
-
-@keyframes bubble-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
+  transform: none;
+  animation: none;
 }
 
 .bubble.user {
@@ -478,22 +477,36 @@ label {
 }
 
 .bubble.assistant.is-streaming {
-  animation: none;
-  opacity: 1;
   border-color: #0f5c66;
   background: #ffffff;
   color: #111111;
 }
 
+.bubble .who,
+.bubble .bubble-body {
+  position: static;
+  float: none;
+  clear: both;
+  transform: none;
+  inset: auto;
+  top: auto;
+  left: auto;
+  right: auto;
+  bottom: auto;
+}
+
 .bubble .who {
   display: block;
   width: auto;
+  height: auto;
+  margin: 0 0 6px;
+  padding: 0;
   font-size: 12px;
   font-weight: 700;
+  line-height: 1.4;
   color: #334155;
-  margin-bottom: 6px;
   letter-spacing: 0.02em;
-  writing-mode: horizontal-tb;
+  white-space: nowrap;
 }
 
 .bubble .bubble-body {
@@ -501,33 +514,30 @@ label {
   width: auto;
   max-width: 100%;
   height: auto;
-  min-height: 0;
+  min-height: 1.55em;
+  margin: 0;
+  padding: 0;
   color: #111111;
   font-size: 15px;
   font-weight: 500;
-  line-height: 1.65;
-  letter-spacing: 0.01em;
-  writing-mode: horizontal-tb;
+  line-height: 1.55;
+  letter-spacing: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .bubble.assistant .bubble-body {
   color: #111111;
-  font-weight: 500;
 }
 
+/* 流式光标：行内，不叠层 */
 .bubble.assistant.is-streaming .bubble-body::after {
-  content: "";
-  display: inline-block;
-  width: 7px;
-  height: 1.05em;
-  margin-left: 3px;
-  vertical-align: -0.15em;
-  background: #0f5c66;
-  animation: chat-caret 0.9s steps(1) infinite;
-}
-
-@keyframes chat-caret {
-  50% { opacity: 0; }
+  content: "▍";
+  display: inline;
+  margin-left: 1px;
+  color: #0f5c66;
+  font-weight: 700;
 }
 
 .chat-input {
