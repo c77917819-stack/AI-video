@@ -4458,24 +4458,19 @@
   }
 
   async function sendChatStreaming(message) {
-    // Always POST /api/chat/message/stream — progress first, then tokens.
+    // progress → 步骤条 only；气泡等 token 再流式填充
     if (!chat) chat = { messages: [] };
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
-    chat.messages.push({
-      role: "assistant",
-      content: "正在接入…稍后显示联网摘要 / 创意分析 / 答复进度。",
-      agent: "顾问",
-    });
+    chat.messages.push({ role: "assistant", content: "", agent: "顾问" });
     const assistantIdx = chat.messages.length - 1;
     renderChat({ streamIdx: assistantIdx });
     setChatSkills([], {}, [], CHAT_FLOW_LABEL);
-    setChatFlowProgress({ step: "search", label: "联网摘要", detail: "已发送，等待服务端进度…", pct: 5 });
+    setChatFlowProgress({ step: "search", label: "联网摘要", detail: "正在检索并压缩联网摘要…", pct: 5 });
     status("对话中…");
     setBusy(true);
     let gotToken = false;
     let gotDone = false;
-    let holdingStatus = true;
     try {
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
@@ -4510,26 +4505,21 @@
             continue;
           }
           if (evt.event === "progress") {
+            // 进度只进步骤条，绝不写入气泡正文
             setChatFlowProgress(evt);
-            if (!gotToken) {
-              holdingStatus = true;
-              chat.messages[assistantIdx].content = evt.detail || evt.label || "处理中…";
-              paintChatStream(assistantIdx);
-            }
             status(evt.detail || evt.label || "对话中…");
           } else if (evt.event === "meta") {
             setChatSkills(evt.skills || [], evt.research, evt.agents || [], evt.flow_label);
             setChatFlowProgress({
               step: "reply",
               label: "答复",
-              detail: "材料齐了，开始顾问答复…",
+              detail: "开始流式答复…",
               pct: 80,
               flow_label: evt.flow_label || CHAT_FLOW_LABEL,
             });
           } else if (evt.event === "token" && evt.text) {
             if (!gotToken) {
               gotToken = true;
-              holdingStatus = false;
               chat.messages[assistantIdx].content = "";
             }
             chat.messages[assistantIdx].content += evt.text;
@@ -4553,9 +4543,6 @@
       }
       if (!gotToken && !gotDone) {
         throw new Error("流式无内容");
-      }
-      if (holdingStatus && gotDone) {
-        /* content replaced by done chat */
       }
       status(gotToken ? "已流式回复" : "已回复", "ok");
     } catch (err) {
