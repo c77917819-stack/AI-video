@@ -77,6 +77,7 @@ class VideoPipeline:
             }
         proj = load_project(self._root(), novel_id)
         self._ensure_screenplay(proj, save=True, novel_id=novel_id)
+        healed = self._heal_ready_status(proj)
         if proj.get("cover") and not (proj.get("cover_gate") or {}).get("status"):
             proj["cover_gate"] = {
                 "status": "pending",
@@ -84,6 +85,8 @@ class VideoPipeline:
                 "message": "请确认封面后再导出",
                 "notes": "",
             }
+            healed = True
+        if healed:
             save_project(self._root(), proj)
         try:
             novel = self.store.load_novel(novel_id)
@@ -309,8 +312,30 @@ class VideoPipeline:
             raise RuntimeError("视频工作室 MVP 仅支持短篇（format=short_story）。请先创建短篇。")
         title = (novel.get("meta") or {}).get("title") or "未命名"
         proj = ensure_project(self._root(), novel_id, title=title)
+        if self._heal_ready_status(proj):
+            save_project(self._root(), proj)
         self._sync_novel_pointer(novel_id, proj)
         return proj
+
+    @staticmethod
+    def _heal_ready_status(proj: dict) -> bool:
+        """If crew/confirm was interrupted but episode shells already exist → ready/queued."""
+        st = proj.get("status") or ""
+        eps = proj.get("episodes") or []
+        clip_n = sum(len(e.get("clips") or []) for e in eps)
+        if st != "crew" or clip_n <= 0:
+            return False
+        q = proj.get("queue") or []
+        if q:
+            proj["status"] = "queued"
+            proj["phase"] = "queue"
+        else:
+            proj["status"] = "ready"
+            proj["phase"] = "episodes"
+            for e in eps:
+                if not e.get("assemble") and e.get("status") in {None, "", "queued", "generating", "crew"}:
+                    e["status"] = "ready"
+        return True
 
     def _sync_novel_pointer(self, novel_id: str, proj: dict) -> None:
         novel = self.store.load_novel(novel_id)
@@ -931,14 +956,15 @@ class VideoPipeline:
             if n_queued == 0 and not force:
                 # only assemble/review
                 pass
+            # Drop leftover steps for this ep (stale assemble-before-storyboard kills the flow)
             cursor = int(proj.get("queue_cursor") or 0)
-            queue = list(proj.get("queue") or [])
-            if cursor > 0 and cursor <= len(queue):
-                queue = queue[cursor:]
-                cursor = 0
-            queue.extend(extra)
+            old = list(proj.get("queue") or [])
+            if cursor > 0 and cursor <= len(old):
+                old = old[cursor:]
+            kept = [q for q in old if int(q.get("ep") or 0) != int(ep)]
+            queue = kept + extra
             proj["queue"] = queue
-            proj["queue_cursor"] = cursor
+            proj["queue_cursor"] = 0
             episode["status"] = "generating"
             proj["status"] = "queued"
             proj["phase"] = "queue"
@@ -946,6 +972,7 @@ class VideoPipeline:
             save_project(self._root(), proj)
             runlog.log(
                 f"一键生成第{ep}集：{n_queued}/{len(clips)} 片入队 · {len(extra)} 步"
+                f"（清旧队本集 {len(old) - len(kept)} 项）"
                 f"{' · 强制重跑' if force else ''}",
                 kind="video",
             )
@@ -964,10 +991,14 @@ class VideoPipeline:
         """Process up to max_steps queue items (default 1 = 一步步)."""
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
-            if proj.get("status") not in {"queued", "running_queue", "done", "error", "ready"}:
+            if self._heal_ready_status(proj) and proj.get("status") == "ready" and (proj.get("queue") or []):
+                proj["status"] = "queued"
+            if proj.get("status") not in {"queued", "running_queue", "done", "error", "ready", "crew"}:
                 raise RuntimeError(f"当前状态 {proj.get('status')} 不能跑队列（需先确认提纯）")
-            if proj.get("status") == "ready" and not (proj.get("queue") or []):
+            if proj.get("status") in {"ready", "crew"} and not (proj.get("queue") or []):
                 raise RuntimeError("队列为空：请先在集详情点「一键生成本集」")
+            if proj.get("status") == "crew" and (proj.get("queue") or []):
+                proj["status"] = "queued"
             if proj.get("status") == "done" and int(proj.get("queue_cursor") or 0) >= len(proj.get("queue") or []):
                 return proj
             if proj.get("status") == "error":

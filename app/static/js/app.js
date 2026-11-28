@@ -440,7 +440,10 @@
       : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
 
     const st = proj?.status || "";
-    const canGenerate = ["ready", "queued", "running_queue", "done", "error"].includes(st) && epList.length > 0;
+    // crew = 通过剧本后定妆中/中断；有集列表即可进详情一键生成
+    const canGenerate =
+      ["ready", "queued", "running_queue", "done", "error", "crew", "generating"].includes(st) &&
+      epList.length > 0;
     const qLeft = Number(prog.queue_remaining || 0) || 0;
     const queueBusy = ["queued", "running_queue"].includes(st) || qLeft > 0;
     // 侧栏全集流程按钮常显，避免阶段切换后「消失」
@@ -636,9 +639,11 @@
               genEnabled
                 ? `<button type="button" class="primary" data-gen-ep="${epn}">一键生成本集</button>
                    <button type="button" class="ghost" data-gen-ep="${epn}" data-gen-force="1">强制重生成</button>`
-                : st === "awaiting_script_review"
-                  ? `<span class="muted">先点左侧「通过剧本→建集列表」</span>`
-                  : `<span class="muted">通过剧本后可一键生成（自动用定妆+场景BG）</span>`
+                : st === "awaiting_script_review" || st === "purifying"
+                  ? `<span class="muted">先回「提纯」页通过剧本→建集列表</span>`
+                  : !clips.length
+                    ? `<span class="muted">本集尚无切片——回提纯/通过剧本重建</span>`
+                    : `<span class="muted">状态 ${esc(st || "—")} · 可强制重生成或回定妆页补图</span>`
             }
             ${
               prodEp?.assemble
@@ -1557,6 +1562,15 @@
       current = await api("/api/novels/" + current.id);
     }
     await refreshVideo();
+    // 分页跳转：提纯完成停提纯页；通过剧本后去定妆，定妆就绪则进集列表
+    if (act === "director") {
+      videoStudioView = "purify";
+    } else if (act === "confirm") {
+      const pst = videoState?.project?.status || "";
+      videoStudioView = pst === "ready" || (videoState?.project?.episodes || []).length ? "episodes" : "cast";
+      videoSelectedEp = null;
+      renderVideoStudio();
+    }
     renderBookCover();
     status(label + "完成", "ok");
   }
