@@ -224,10 +224,53 @@
     $("model-chip").textContent = review && review !== model ? `${model} / 审校:${review}` : model;
   }
 
-  function setHashQuiet(next) {
+  function setHashQuiet(next, { replace = false } = {}) {
     const want = next || "#/";
     if (location.hash === want) return;
+    if (replace) {
+      const url = `${location.pathname}${location.search}${want}`;
+      history.replaceState(null, "", url);
+      return;
+    }
     location.hash = want;
+  }
+
+  /** 视频子页 hash：#/book/{id}/video/{purify|cast|library|episodes|episode/N|export} */
+  function videoHashFor(bookId, page, ep) {
+    const id = bookId || current?.id;
+    if (!id) return "";
+    let seg = page || "purify";
+    if (seg === "assets") seg = "library";
+    if (seg === "detail") {
+      const n = Number(ep || videoSelectedEp || 0);
+      if (n > 0) return `#/book/${id}/video/episode/${n}`;
+      return `#/book/${id}/video/episodes`;
+    }
+    if (!["purify", "cast", "library", "episodes", "export"].includes(seg)) seg = "purify";
+    return `#/book/${id}/video/${seg}`;
+  }
+
+  function parseVideoHash(hash) {
+    const h = String(hash || location.hash || "");
+    const m = h.match(
+      /^#\/book\/([a-zA-Z0-9]+)\/video(?:\/(purify|cast|library|assets|episodes|export|episode)(?:\/(\d+))?)?\/?$/
+    );
+    if (!m) return null;
+    let page = m[2] || "purify";
+    const ep = m[3] ? Number(m[3]) : null;
+    if (page === "assets") page = "library";
+    if (page === "episode") {
+      return { id: m[1], page: "detail", ep: ep && ep > 0 ? ep : null };
+    }
+    const view = page === "library" ? "assets" : page;
+    return { id: m[1], page: view, ep: null };
+  }
+
+  function syncVideoHash({ push = true } = {}) {
+    if (!current?.id || !inVideoStudio) return;
+    const want = videoHashFor(current.id, videoStudioView, videoSelectedEp);
+    if (!want || location.hash === want) return;
+    setHashQuiet(want, { replace: !push });
   }
 
   function showHome() {
@@ -369,27 +412,37 @@
     if (btn) btn.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
   }
 
-  async function openVideoStudio({ syncHash = true } = {}) {
+  async function openVideoStudio({ syncHash = true, page = null, ep = null } = {}) {
     if (!current) return;
-    const want = `#/book/${current.id}/video`;
-    // 已在本工作室：勿再写 hash，避免 hashchange→route→openNovel→showDesk 自跳循环
+    if (page) {
+      videoStudioView = page === "library" ? "assets" : page;
+      if (videoStudioView === "detail") {
+        videoSelectedEp = ep != null ? Number(ep) : videoSelectedEp;
+      } else if (page) {
+        videoSelectedEp = null;
+        videoSelectedClipId = null;
+      }
+    }
+    if (!["purify", "cast", "assets", "episodes", "export", "detail"].includes(videoStudioView)) {
+      videoStudioView = "purify";
+    }
+    const want = videoHashFor(current.id, videoStudioView, videoSelectedEp);
+    // 已在本工作室且 hash 已对齐：只刷新，避免 hashchange 自跳循环
     if (inVideoStudio && !$("video-studio")?.hidden && location.hash === want) {
       await refreshVideo();
+      syncVideoTopNav();
       return;
     }
     await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
     inVideoStudio = true;
     videoPageHistory = [];
-    if (!["purify", "cast", "assets", "episodes", "export", "detail"].includes(videoStudioView)) {
-      videoStudioView = "purify";
-    }
     $("home").classList.add("hidden");
     $("desk").classList.remove("open");
     $("video-studio").hidden = false;
     $("video-studio").classList.add("open");
     $("view-tag").textContent = "视频工作室";
     $("video-title").textContent = current.meta.title || "未命名";
-    if (syncHash) setHashQuiet(want);
+    if (syncHash) setHashQuiet(want, { replace: !page });
     await refreshVideo();
     syncVideoTopNav();
     maybeWatchRun();
@@ -464,15 +517,36 @@
       videoSelectedEp = null;
       videoSelectedClipId = null;
     }
-    renderVideoStudio();
+    const before = location.hash;
+    syncVideoHash({ push });
+    // hash 变了且 push：交给 hashchange→routeFromHash；否则本地点染
+    if (!push || location.hash === before) renderVideoStudio();
+  }
+
+  function ensureVideoHashSynced() {
+    if (!inVideoStudio || !current?.id) return;
+    const want = videoHashFor(current.id, videoStudioView, videoSelectedEp);
+    if (want && location.hash !== want) setHashQuiet(want, { replace: true });
   }
 
   function videoPageBack() {
+    // 优先浏览器历史（hash 路由），保证前进/后退与顶栏一致
+    const parsed = parseVideoHash(location.hash);
+    if (parsed && current?.id === parsed.id) {
+      const fallback = VIDEO_PAGE_BACK[videoStudioView];
+      if (fallback) {
+        goVideoPage(fallback, { push: true });
+        return;
+      }
+      $("video-back")?.click();
+      return;
+    }
     const prev = videoPageHistory.pop();
     if (prev && prev.view) {
       videoStudioView = prev.view;
       videoSelectedEp = prev.view === "detail" ? prev.ep : null;
       if (prev.view !== "detail") videoSelectedClipId = null;
+      syncVideoHash({ push: true });
       renderVideoStudio();
       return;
     }
@@ -868,6 +942,7 @@
         </div>`;
 
       bindVideoDetailHandlers(panel, epn);
+      ensureVideoHashSynced();
       return;
     }
 
@@ -1423,6 +1498,7 @@
     if (page === "assets") {
       loadVideoLibrary(panel).catch((e) => status(e.message, "err"));
     }
+    ensureVideoHashSynced();
   }
 
   async function loadVideoLibrary(panel) {
@@ -4401,18 +4477,36 @@
   };
 
   async function routeFromHash() {
-    const videoMatch = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/video\/?$/);
-    if (videoMatch) {
-      const id = videoMatch[1];
-      if (inVideoStudio && current?.id === id && !$("video-studio")?.hidden) return;
-      // 勿经 showDesk 改写 hash，否则会 #/book/id ↔ #/book/id/video 来回跳
+    const videoRoute = parseVideoHash(location.hash);
+    if (videoRoute) {
+      const { id, page, ep } = videoRoute;
+      // 裸 #/.../video → 规范到 /purify（replace，不堆历史）
+      if (/^#\/book\/[a-zA-Z0-9]+\/video\/?$/.test(location.hash)) {
+        setHashQuiet(videoHashFor(id, "purify"), { replace: true });
+      }
+      // 已在目标页：避免 hashchange 循环
+      if (
+        inVideoStudio &&
+        current?.id === id &&
+        !$("video-studio")?.hidden &&
+        videoStudioView === page &&
+        (page !== "detail" || Number(videoSelectedEp) === Number(ep))
+      ) {
+        return;
+      }
+      // 勿经 showDesk 改写 hash
       if (!current || current.id !== id) await openNovel(id, { syncHash: false });
       else {
-        // 已加载该书：只关书桌 UI，不碰 hash
-        inVideoStudio = false;
         $("desk").classList.remove("open");
       }
-      await openVideoStudio({ syncHash: false });
+      videoStudioView = page;
+      if (page === "detail") {
+        videoSelectedEp = ep != null ? Number(ep) : videoSelectedEp;
+      } else {
+        videoSelectedEp = null;
+        videoSelectedClipId = null;
+      }
+      await openVideoStudio({ syncHash: false, page, ep });
       return;
     }
     // 仅书桌：不要用前缀匹配，否则会吃掉 /video
