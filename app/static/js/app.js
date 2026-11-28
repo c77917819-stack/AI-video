@@ -2982,8 +2982,31 @@
     if (detail) detail.textContent = "";
   }
 
-  function assistantWho(m) {
+  function assistantWho() {
     return "顾问";
+  }
+
+  function makeChatMsgEl(m, i, streamIdx) {
+    const isUser = m.role === "user";
+    const el = document.createElement("article");
+    el.className =
+      "chat-msg " +
+      (isUser ? "chat-msg--user" : "chat-msg--assistant") +
+      (streamIdx === i ? " chat-msg--streaming" : "");
+    el.dataset.idx = String(i);
+    el.dataset.role = isUser ? "user" : "assistant";
+
+    const role = document.createElement("div");
+    role.className = "chat-msg__role";
+    role.textContent = isUser ? "你" : assistantWho();
+
+    const text = document.createElement("div");
+    text.className = "chat-msg__text";
+    const body = cleanChatText(m.content || "");
+    text.textContent = body || (streamIdx === i ? "…" : "");
+
+    el.append(role, text);
+    return el;
   }
 
   function renderChat(opts = {}) {
@@ -2991,23 +3014,9 @@
     if (!log) return;
     const messages = chat?.messages || [];
     const streamIdx = opts.streamIdx;
-    // 整表重建：每个气泡只有 who + 单一 bubble-body，正文只进 body.textContent
-    log.replaceChildren();
-    messages.forEach((m, i) => {
-      const role = m.role === "user" ? "user" : "assistant";
-      const bubble = document.createElement("div");
-      bubble.className = `bubble ${role}${streamIdx === i ? " is-streaming" : ""}`;
-      bubble.dataset.idx = String(i);
-      const who = document.createElement("span");
-      who.className = "who";
-      who.textContent = m.role === "user" ? "你" : assistantWho(m);
-      const body = document.createElement("div");
-      body.className = "bubble-body";
-      const text = cleanChatText(m.content || "");
-      body.textContent = text || (streamIdx === i ? "…" : "");
-      bubble.append(who, body);
-      log.append(bubble);
-    });
+    const frag = document.createDocumentFragment();
+    messages.forEach((m, i) => frag.appendChild(makeChatMsgEl(m, i, streamIdx)));
+    log.replaceChildren(frag);
     log.scrollTop = log.scrollHeight;
   }
 
@@ -3018,31 +3027,29 @@
       renderChat({ streamIdx: idx });
       return;
     }
-    let bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
-    if (!bubble) {
+    let el = log.querySelector(`.chat-msg[data-idx="${idx}"]`);
+    if (!el) {
       renderChat({ streamIdx: idx });
-      bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
+      el = log.querySelector(`.chat-msg[data-idx="${idx}"]`);
     }
-    if (!bubble) return;
-    bubble.classList.add("is-streaming");
-    // 去掉误加的文本节点 / 多余 body，只留一个 bubble-body 做替换
-    let body = null;
-    [...bubble.childNodes].forEach((n) => {
-      if (n.nodeType === Node.TEXT_NODE) {
-        n.remove();
-        return;
-      }
-      if (n.nodeType === Node.ELEMENT_NODE && n.classList?.contains("bubble-body")) {
-        if (!body) body = n;
-        else n.remove();
-      }
+    if (!el) return;
+    el.classList.add("chat-msg--streaming");
+    // 只改唯一正文节点；禁止追加兄弟节点
+    let text = el.querySelector(":scope > .chat-msg__text");
+    if (!text) {
+      text = document.createElement("div");
+      text.className = "chat-msg__text";
+      el.appendChild(text);
+    }
+    // 清掉误入的多余正文节点 / 裸文本
+    [...el.children].forEach((child) => {
+      if (child.classList.contains("chat-msg__text") && child !== text) child.remove();
+      if (child.classList.contains("bubble-body") || child.classList.contains("who")) child.remove();
     });
-    if (!body) {
-      body = document.createElement("div");
-      body.className = "bubble-body";
-      bubble.appendChild(body);
-    }
-    body.textContent = cleanChatText(m.content || "") || "…";
+    [...el.childNodes].forEach((n) => {
+      if (n.nodeType === Node.TEXT_NODE) n.remove();
+    });
+    text.textContent = cleanChatText(m.content || "") || "…";
     log.scrollTop = log.scrollHeight;
   }
 
