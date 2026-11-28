@@ -1472,6 +1472,56 @@ def video_cover_gate(novel_id: str, body: VideoCoverGateIn) -> dict:
         raise _fail(exc) from exc
 
 
+class VideoLibrarySelectIn(BaseModel):
+    kind: str  # cast | bg | storyboard | bgm
+    path: str
+    name: str = ""
+    ep: int | None = None
+    clip_id: str = ""
+
+
+@app.get("/api/novels/{novel_id}/video/library")
+def video_library(novel_id: str) -> dict:
+    """素材库：定妆 / 场景BG / 分镜 / BGM。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.list_library(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/library/select")
+def video_library_select(novel_id: str, body: VideoLibrarySelectIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.select_library_asset(
+            novel_id,
+            kind=body.kind,
+            path=body.path,
+            name=body.name or "",
+            ep=body.ep,
+            clip_id=body.clip_id or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/library/bgm")
+def video_library_bgm(novel_id: str) -> dict:
+    """生成一条轻底乐并放入素材库。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.ensure_library_bgm(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/export")
 def video_export(novel_id: str, force: bool = False) -> dict:
     try:

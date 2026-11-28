@@ -196,10 +196,14 @@ def assemble_episode(
                     from app.video.audio_mix import mix_bgm_onto_video
 
                     mixed = out_path.with_name(out_path.stem + ".mix.mp4")
+                    bgm_file = polish.get("bgm_path") or None
+                    if bgm_file and not Path(bgm_file).is_file():
+                        bgm_file = None
                     mix_meta = mix_bgm_onto_video(
                         ffmpeg,
                         work,
                         mixed,
+                        bgm_path=Path(bgm_file) if bgm_file else None,
                         bgm_volume=float(polish.get("bgm_volume") or 0.22),
                         sfx_enabled=bool(polish.get("sfx_enabled")),
                         sfx_volume=float(polish.get("sfx_volume") or 0.35),

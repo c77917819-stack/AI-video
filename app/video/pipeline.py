@@ -1582,10 +1582,16 @@ class VideoPipeline:
             "polish": {
                 "bgm_enabled": polish.get("bgm_enabled", True),
                 "bgm_volume": float(polish.get("bgm_volume") or 0.22),
+                "bgm_path": polish.get("bgm_path") or "",
                 "sfx_enabled": bool(polish.get("sfx_enabled")),
                 "sfx_volume": float(polish.get("sfx_volume") or 0.35),
             },
         }
+        # resolve relative bgm_path under video root
+        bp = assemble_kw["polish"].get("bgm_path") or ""
+        if bp and not Path(bp).is_file():
+            cand = root / bp
+            assemble_kw["polish"]["bgm_path"] = str(cand) if cand.is_file() else ""
         if hasattr(vid, "assemble"):
             try:
                 meta = vid.assemble(out, paths, **assemble_kw)
@@ -1953,6 +1959,338 @@ class VideoPipeline:
                 kind="video",
             )
             return proj
+
+    def list_library(self, novel_id: str) -> dict:
+        """素材库：定妆图 / 场景 BG / 分镜图 / BGM（可预览·选用）。"""
+        proj = self.create_or_open(novel_id)
+        root = video_dir(self._root(), novel_id)
+        selected = dict(proj.get("library_selection") or {})
+        polish = dict((proj.get("render") or {}).get("polish") or proj.get("polish") or {})
+
+        cast: list[dict] = []
+        for ch in (proj.get("locks") or {}).get("characters") or []:
+            name = ch.get("name") or ""
+            for rel in ch.get("ref_images") or []:
+                p = root / rel
+                if p.is_file():
+                    cast.append(
+                        {
+                            "kind": "cast",
+                            "id": f"cast:{name}:{rel}",
+                            "path": rel,
+                            "label": name or Path(rel).stem,
+                            "name": name,
+                            "selected": selected.get("cast") == rel or (ch.get("ref_images") or [None])[0] == rel,
+                            "bytes": p.stat().st_size,
+                        }
+                    )
+        # also scan locks/refs for orphans
+        refs_dir = root / "locks" / "refs"
+        seen = {c["path"] for c in cast}
+        if refs_dir.is_dir():
+            for p in sorted(refs_dir.glob("*.png")):
+                rel = str(p.relative_to(root))
+                if rel in seen:
+                    continue
+                label = p.stem.replace("_face", "")
+                cast.append(
+                    {
+                        "kind": "cast",
+                        "id": f"cast::{rel}",
+                        "path": rel,
+                        "label": label,
+                        "name": label,
+                        "selected": selected.get("cast") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+
+        bgs: list[dict] = []
+        bg_dirs = [root / "locks" / "bgs", root / "locks" / "bg"]
+        for bg_dir in bg_dirs:
+            if not bg_dir.is_dir():
+                continue
+            for p in sorted(bg_dir.rglob("*")):
+                if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    continue
+                rel = str(p.relative_to(root))
+                bgs.append(
+                    {
+                        "kind": "bg",
+                        "id": f"bg:{rel}",
+                        "path": rel,
+                        "label": p.stem,
+                        "selected": selected.get("bg") == rel or polish.get("selected_bg") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+        # scene bg from purify / clips
+        for sc in (proj.get("purify") or {}).get("scenes") or (proj.get("purify") or {}).get("beats") or []:
+            rel = sc.get("bg_image") or ""
+            if not rel:
+                continue
+            p = root / rel
+            if p.is_file() and not any(x["path"] == rel for x in bgs):
+                bgs.append(
+                    {
+                        "kind": "bg",
+                        "id": f"bg:{rel}",
+                        "path": rel,
+                        "label": sc.get("location") or sc.get("id") or Path(rel).stem,
+                        "location": sc.get("location") or "",
+                        "selected": selected.get("bg") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+        for ep in proj.get("episodes") or []:
+            for cl in ep.get("clips") or []:
+                for key in ("bg", "bg_file"):
+                    rel = (cl.get("assets") or {}).get(key) or ""
+                    if not rel:
+                        continue
+                    p = root / rel
+                    if p.is_file() and not any(x["path"] == rel for x in bgs):
+                        bgs.append(
+                            {
+                                "kind": "bg",
+                                "id": f"bg:{rel}",
+                                "path": rel,
+                                "label": Path(rel).stem,
+                                "selected": selected.get("bg") == rel,
+                                "bytes": p.stat().st_size,
+                            }
+                        )
+
+        boards: list[dict] = []
+        seen_sb: set[str] = set()
+        for ep in proj.get("episodes") or []:
+            epi = int(ep.get("index") or 0)
+            for cl in ep.get("clips") or []:
+                rel = (cl.get("assets") or {}).get("storyboard") or ""
+                if not rel:
+                    continue
+                p = root / rel
+                if not p.is_file():
+                    continue
+                seen_sb.add(rel)
+                boards.append(
+                    {
+                        "kind": "storyboard",
+                        "id": f"sb:{epi}:{cl.get('id')}",
+                        "path": rel,
+                        "label": f"E{epi:02d} · {cl.get('id')}",
+                        "ep": epi,
+                        "clip_id": cl.get("id"),
+                        "selected": selected.get("storyboard") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+        # disk scan: episodes/**/storyboard.png
+        for p in sorted((root / "episodes").rglob("storyboard.png")) if (root / "episodes").is_dir() else []:
+            rel = str(p.relative_to(root))
+            if rel in seen_sb:
+                continue
+            parts = Path(rel).parts  # episodes / E01 / clips / SC01_01 / storyboard.png
+            epi = 0
+            clip_id = ""
+            for part in parts:
+                if part.startswith("E") and part[1:].isdigit():
+                    epi = int(part[1:])
+                if part.startswith("SC") or (part not in {"episodes", "clips"} and part != "storyboard.png"):
+                    if part != f"E{epi:02d}" and part not in {"episodes", "clips"}:
+                        clip_id = part
+            boards.append(
+                {
+                    "kind": "storyboard",
+                    "id": f"sb:{rel}",
+                    "path": rel,
+                    "label": f"E{epi:02d} · {clip_id}" if epi else Path(rel).parent.name,
+                    "ep": epi or None,
+                    "clip_id": clip_id,
+                    "selected": selected.get("storyboard") == rel,
+                    "bytes": p.stat().st_size,
+                }
+            )
+
+        bgms: list[dict] = []
+        audio_dirs = [root / "locks" / "audio", root / "audio"]
+        for ad in audio_dirs:
+            if not ad.is_dir():
+                continue
+            for p in sorted(ad.rglob("*")):
+                if p.suffix.lower() not in {".mp3", ".wav", ".m4a", ".aac"}:
+                    continue
+                rel = str(p.relative_to(root))
+                bgms.append(
+                    {
+                        "kind": "bgm",
+                        "id": f"bgm:{rel}",
+                        "path": rel,
+                        "label": p.stem,
+                        "selected": polish.get("bgm_path") == rel or selected.get("bgm") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+        # soft_bgm leftovers near episodes
+        for p in root.rglob("*.soft_bgm.mp3"):
+            rel = str(p.relative_to(root))
+            if not any(x["path"] == rel for x in bgms):
+                bgms.append(
+                    {
+                        "kind": "bgm",
+                        "id": f"bgm:{rel}",
+                        "path": rel,
+                        "label": p.stem,
+                        "selected": polish.get("bgm_path") == rel,
+                        "bytes": p.stat().st_size,
+                    }
+                )
+
+        cover = proj.get("cover") or ""
+        if cover and (root / cover).is_file():
+            cast.insert(
+                0,
+                {
+                    "kind": "cast",
+                    "id": f"cover:{cover}",
+                    "path": cover,
+                    "label": "封面",
+                    "name": "封面",
+                    "selected": False,
+                    "bytes": (root / cover).stat().st_size,
+                },
+            )
+
+        return {
+            "cast": cast,
+            "bg": bgs,
+            "storyboard": boards,
+            "bgm": bgms,
+            "selected": selected,
+            "counts": {
+                "cast": len(cast),
+                "bg": len(bgs),
+                "storyboard": len(boards),
+                "bgm": len(bgms),
+            },
+        }
+
+    def select_library_asset(
+        self,
+        novel_id: str,
+        *,
+        kind: str,
+        path: str,
+        name: str = "",
+        ep: int | None = None,
+        clip_id: str = "",
+    ) -> dict:
+        """选用素材：定妆设主参考 / BG 写入精修与场景 / BGM 写入合集精修 / 分镜仅标记。"""
+        kind = (kind or "").strip().lower()
+        rel = (path or "").strip().lstrip("/")
+        if kind not in {"cast", "bg", "storyboard", "bgm"}:
+            raise RuntimeError("kind 须为 cast/bg/storyboard/bgm")
+        if not rel:
+            raise RuntimeError("缺少 path")
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            root = video_dir(self._root(), novel_id)
+            target = (root / rel).resolve()
+            if not str(target).startswith(str(root.resolve())) or not target.is_file():
+                raise RuntimeError("素材文件不存在")
+            sel = dict(proj.get("library_selection") or {})
+            sel[kind] = rel
+            proj["library_selection"] = sel
+            rend = dict(proj.get("render") or {})
+            polish = dict(rend.get("polish") or proj.get("polish") or {})
+
+            if kind == "cast":
+                char_name = (name or "").strip()
+                chars = list((proj.get("locks") or {}).get("characters") or [])
+                hit = None
+                for ch in chars:
+                    if char_name and ch.get("name") == char_name:
+                        hit = ch
+                        break
+                    if rel in (ch.get("ref_images") or []):
+                        hit = ch
+                        break
+                if hit is None and char_name:
+                    # attach to named lock if present else skip attach
+                    pass
+                if hit is not None:
+                    refs = [rel] + [r for r in (hit.get("ref_images") or []) if r != rel]
+                    hit["ref_images"] = refs
+                    hit["ref_ready"] = True
+                    locks = dict(proj.get("locks") or {})
+                    locks["characters"] = chars
+                    proj["locks"] = locks
+                    sel["cast_name"] = hit.get("name") or char_name
+                polish["selected_cast"] = rel
+
+            elif kind == "bg":
+                polish["selected_bg"] = rel
+                # apply to locations without ref / all scenes sharing label
+                locs = list((proj.get("locks") or {}).get("locations") or [])
+                for loc in locs:
+                    if not loc.get("ref_image") or loc.get("ref_image") == polish.get("selected_bg"):
+                        loc["ref_image"] = rel
+                if locs:
+                    locks = dict(proj.get("locks") or {})
+                    locks["locations"] = locs
+                    proj["locks"] = locks
+                for sc in (proj.get("purify") or {}).get("scenes") or []:
+                    if not sc.get("bg_image"):
+                        sc["bg_image"] = rel
+
+            elif kind == "bgm":
+                polish["bgm_enabled"] = True
+                polish["bgm_path"] = rel
+                if "bgm_volume" not in polish:
+                    polish["bgm_volume"] = 0.22
+
+            elif kind == "storyboard":
+                polish["selected_storyboard"] = rel
+                if ep:
+                    sel["storyboard_ep"] = int(ep)
+                if clip_id:
+                    sel["storyboard_clip"] = clip_id
+
+            rend["polish"] = polish
+            proj["render"] = rend
+            proj["polish"] = polish
+            save_project(self._root(), proj)
+            runlog.log(f"素材库选用 · {kind} · {rel}", kind="video")
+            return {"ok": True, "kind": kind, "path": rel, "selection": sel, "polish": polish}
+
+    def ensure_library_bgm(self, novel_id: str, *, duration_sec: float = 90.0) -> dict:
+        """Generate a soft BGM into locks/audio for the library."""
+        from app.video.audio_mix import ensure_soft_bgm
+        from app.video.providers import _find_ffmpeg
+
+        ffmpeg = _find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("找不到 ffmpeg，无法生成 BGM")
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            root = video_dir(self._root(), novel_id)
+            out = root / "locks" / "audio" / "soft_bgm.mp3"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            ensure_soft_bgm(ffmpeg, out, duration_sec=float(duration_sec or 90))
+            rel = str(out.relative_to(root))
+            rend = dict(proj.get("render") or {})
+            polish = dict(rend.get("polish") or {})
+            polish["bgm_enabled"] = True
+            polish["bgm_path"] = rel
+            polish.setdefault("bgm_volume", 0.22)
+            rend["polish"] = polish
+            proj["render"] = rend
+            proj["polish"] = polish
+            sel = dict(proj.get("library_selection") or {})
+            sel["bgm"] = rel
+            proj["library_selection"] = sel
+            save_project(self._root(), proj)
+            return {"ok": True, "path": rel, "bytes": out.stat().st_size}
 
     def export(self, novel_id: str, *, force: bool = False) -> dict:
         proj = load_project(self._root(), novel_id)

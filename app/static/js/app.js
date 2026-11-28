@@ -13,7 +13,8 @@
   let videoState = null;
   let inVideoStudio = false;
   let videoSelectedEp = null; // 切片详情集号
-  let videoStudioView = "purify"; // purify | cast | episodes | detail | export
+  let videoStudioView = "purify"; // purify | cast | assets | episodes | detail | export
+  let videoLibraryCache = null;
   let castRefPollTimer = null;
   let castRefRefreshing = false;
   const LONG_ACTS = new Set([
@@ -469,8 +470,9 @@
       `<nav class="video-side-jumps video-page-nav" aria-label="视频工作室分页">
          <button type="button" class="ghost" data-vpage="purify">①提纯</button>
          <button type="button" class="ghost" data-vpage="cast">②定妆</button>
-         <button type="button" class="ghost" data-vpage="episodes">③集列表</button>
-         <button type="button" class="ghost" data-vpage="export">④导出</button>
+         <button type="button" class="ghost" data-vpage="assets">③素材库</button>
+         <button type="button" class="ghost" data-vpage="episodes">④集列表</button>
+         <button type="button" class="ghost" data-vpage="export">⑤导出</button>
        </nav>`;
     $("video-actions").querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -625,8 +627,9 @@
         <nav class="video-page-tabs" aria-label="视频分页">
           <button type="button" class="ghost" data-vpage="purify">①提纯</button>
           <button type="button" class="ghost" data-vpage="cast">②定妆</button>
-          <button type="button" class="primary" data-vpage="episodes">③集列表</button>
-          <button type="button" class="ghost" data-vpage="export">④导出</button>
+          <button type="button" class="ghost" data-vpage="assets">③素材库</button>
+          <button type="button" class="primary" data-vpage="episodes">④集列表</button>
+          <button type="button" class="ghost" data-vpage="export">⑤导出</button>
         </nav>
         <div class="video-detail-bar">
           <button type="button" class="ghost" data-video-back-list>← 返回集列表</button>
@@ -667,7 +670,7 @@
     }
 
     // —— Paged views: purify | cast | episodes | export (detail handled above) ——
-    const page = ["purify", "cast", "episodes", "export"].includes(videoStudioView)
+    const page = ["purify", "cast", "assets", "episodes", "export"].includes(videoStudioView)
       ? videoStudioView
       : "purify";
     if (videoStudioView !== page && videoStudioView !== "detail") videoStudioView = page;
@@ -687,8 +690,9 @@
       const items = [
         ["purify", "①提纯"],
         ["cast", "②定妆"],
-        ["episodes", "③集列表"],
-        ["export", "④导出"],
+        ["assets", "③素材库"],
+        ["episodes", "④集列表"],
+        ["export", "⑤导出"],
       ];
       return `<nav class="video-page-tabs" aria-label="视频分页">
         ${items
@@ -926,6 +930,20 @@
             <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
           </div>
         </div>`;
+    } else if (page === "assets") {
+      bodyHtml = `<div class="video-page" id="v-library-page">
+        <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="section-h" style="margin:0">素材库</div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="ghost" data-vpage="cast">← 定妆</button>
+            <button type="button" class="ghost" data-lib-refresh>刷新</button>
+            <button type="button" class="ghost" data-lib-make-bgm>生成轻底乐</button>
+            <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
+          </div>
+        </div>
+        <p class="muted">定妆图 · 场景 BG · 分镜图 · BGM。点缩略图预览，点「选用」写入本项目。</p>
+        <div id="v-library-body" class="lib-loading muted">加载素材库…</div>
+      </div>`;
     } else if (page === "episodes") {
       bodyHtml = listSource.length
         ? `<div class="video-page">
@@ -1063,8 +1081,118 @@
     });
 
     bindCastHandlers(panel, castJobs);
+    if (page === "assets") {
+      loadVideoLibrary(panel).catch((e) => status(e.message, "err"));
+    }
   }
 
+  async function loadVideoLibrary(panel) {
+    if (!current) return;
+    const box = panel.querySelector("#v-library-body") || $("v-library-body");
+    if (!box) return;
+    box.innerHTML = `<p class="muted">加载素材库…</p>`;
+    const data = await api(`/api/novels/${current.id}/video/library`);
+    videoLibraryCache = data;
+    const sections = [
+      ["cast", "定妆图", data.cast || []],
+      ["bg", "场景 BG", data.bg || []],
+      ["storyboard", "分镜图", data.storyboard || []],
+      ["bgm", "BGM", data.bgm || []],
+    ];
+    const counts = data.counts || {};
+    const renderCard = (item) => {
+      const kind = item.kind;
+      const src = coverUrl(current.id, item.path);
+      const isAudio = kind === "bgm";
+      const media = isAudio
+        ? `<audio controls preload="metadata" src="${src}" class="lib-audio"></audio>`
+        : `<button type="button" class="lib-thumb" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">
+             <img src="${src}" alt="${esc(item.label || "")}" loading="lazy" /></button>`;
+      return `<article class="lib-card ${item.selected ? "is-selected" : ""}" data-lib-kind="${esc(kind)}" data-lib-path="${esc(item.path)}" data-lib-name="${esc(item.name || item.label || "")}" data-lib-ep="${esc(item.ep || "")}" data-lib-clip="${esc(item.clip_id || "")}">
+        ${media}
+        <div class="lib-meta">
+          <strong>${esc(item.label || item.path)}</strong>
+          <span class="muted">${esc(kind)}${item.selected ? " · 已选用" : ""}</span>
+          <div class="row lib-actions">
+            ${isAudio ? "" : `<button type="button" class="ghost" data-lib-preview="${esc(item.path)}" data-lib-title="${esc(item.label || "")}">预览</button>`}
+            <button type="button" class="primary" data-lib-select>选用</button>
+            ${kind === "storyboard" && item.ep ? `<button type="button" class="ghost" data-enter-ep="${esc(item.ep)}">看该集</button>` : ""}
+          </div>
+        </div>
+      </article>`;
+    };
+    box.innerHTML = sections
+      .map(([key, title, items]) => {
+        const n = counts[key] != null ? counts[key] : items.length;
+        return `<section class="lib-section">
+          <div class="section-h">${title} · ${esc(n)}</div>
+          ${
+            items.length
+              ? `<div class="lib-grid">${items.map(renderCard).join("")}</div>`
+              : `<p class="muted">${
+                  key === "bgm"
+                    ? "尚无 BGM — 可点「生成轻底乐」"
+                    : key === "cast"
+                      ? "尚无定妆 — 先通过剧本或定妆页生成"
+                      : "暂无"
+                }</p>`
+          }
+        </section>`;
+      })
+      .join("");
+
+    panel.querySelector("[data-lib-refresh]")?.addEventListener("click", () => {
+      loadVideoLibrary(panel).catch((e) => status(e.message, "err"));
+    });
+    panel.querySelector("[data-lib-make-bgm]")?.addEventListener("click", async () => {
+      try {
+        setBusy(true);
+        const out = await api(`/api/novels/${current.id}/video/library/bgm`, { method: "POST", body: "{}" });
+        status(`已生成 BGM：${out.path || ""}`, "ok");
+        await loadVideoLibrary(panel);
+      } catch (err) {
+        status(err.message, "err");
+      } finally {
+        setBusy(false);
+      }
+    });
+    panel.querySelectorAll("[data-lib-preview]").forEach((btn) => {
+      btn.onclick = () => openCastLightbox(coverUrl(current.id, btn.dataset.libPreview), btn.dataset.libTitle || "");
+    });
+    panel.querySelectorAll("[data-lib-select]").forEach((btn) => {
+      btn.onclick = async () => {
+        const card = btn.closest(".lib-card");
+        if (!card) return;
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/video/library/select`, {
+            method: "POST",
+            body: JSON.stringify({
+              kind: card.dataset.libKind,
+              path: card.dataset.libPath,
+              name: card.dataset.libName || "",
+              ep: card.dataset.libEp ? Number(card.dataset.libEp) : null,
+              clip_id: card.dataset.libClip || "",
+            }),
+          });
+          status(`已选用：${card.dataset.libName || card.dataset.libPath}`, "ok");
+          await loadVideoLibrary(panel);
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
+      };
+    });
+    panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
+      btn.onclick = () => {
+        videoSelectedEp = Number(btn.dataset.enterEp);
+        videoStudioView = "detail";
+        renderVideoStudio();
+      };
+    });
+  }
 
   function bindVideoDetailHandlers(panel, epn) {
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
