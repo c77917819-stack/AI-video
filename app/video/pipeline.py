@@ -325,13 +325,90 @@ class VideoPipeline:
         return proj
 
     @staticmethod
+    def _sync_episode_count_fields(proj: dict, ep_n: int, *, ep_sec: int | None = None, lock: bool = True) -> None:
+        """Write episode count everywhere UI/heal read; optionally lock against auto-heal."""
+        ep_n = max(1, min(60, int(ep_n)))
+        if ep_sec is None:
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+        ep_sec = max(30, min(600, int(ep_sec)))
+        total_sec = ep_n * ep_sec
+        proj["episode_count"] = ep_n
+        proj["episode_count_target"] = ep_n
+        proj["episode_sec"] = ep_sec
+        if lock:
+            proj["episode_count_locked"] = True
+        plan = dict(proj.get("episode_plan") or {})
+        plan["episode_count"] = ep_n
+        plan["episode_sec"] = ep_sec
+        plan["total_sec"] = total_sec
+        clip_sec = int(plan.get("clip_sec") or 10)
+        plan["clips_per_episode"] = max(3, min(12, round(ep_sec / max(8, clip_sec))))
+        if lock:
+            plan["user_locked"] = True
+            plan["source"] = plan.get("source") or "user"
+        proj["episode_plan"] = plan
+        purify = dict(proj.get("purify") or {})
+        if purify or lock:
+            purify["episode_count_suggest"] = ep_n
+            purify["episode_count_target"] = ep_n
+            proj["purify"] = purify
+        dur = dict(proj.get("duration") or {})
+        dur["episode_sec"] = ep_sec
+        dur["total_sec"] = total_sec
+        sug = dict(dur.get("suggest") or {})
+        sug["episode_sec"] = ep_sec
+        sug["episode_count"] = ep_n
+        sug["total_sec_suggest"] = total_sec
+        dur["suggest"] = sug
+        proj["duration"] = dur
+        sp = dict(proj.get("screenplay") or {})
+        if sp:
+            sp["episode_count"] = ep_n
+            proj["screenplay"] = sp
+
+    @staticmethod
+    def _rebuild_episode_shells(proj: dict, ep_n: int) -> None:
+        """Ensure episodes[] has 1..ep_n shells; keep higher-index eps that already have clips."""
+        ep_n = max(1, min(60, int(ep_n)))
+        existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+        episodes = []
+        for i in range(1, ep_n + 1):
+            prev = existing.get(i) or {}
+            episodes.append(
+                {
+                    **prev,
+                    "index": i,
+                    "title": prev.get("title") or f"第{i}集",
+                    "clips": list(prev.get("clips") or []),
+                    "status": prev.get("status") or ("ready" if prev.get("clips") else "planned"),
+                    "assemble": prev.get("assemble") or "",
+                }
+            )
+        for idx, ep in existing.items():
+            if idx > ep_n and (ep.get("clips") or []):
+                episodes.append(ep)
+        episodes.sort(key=lambda e: int(e.get("index") or 0))
+        proj["episodes"] = episodes
+
+    @staticmethod
     def _heal_inflated_episode_count(proj: dict) -> bool:
-        """Drop fake 60-empty shells; restore real planned episode count."""
+        """Drop fake 60-empty shells only. Never override a user-locked plan count."""
         eps = list(proj.get("episodes") or [])
         if not eps:
             return False
+        plan = proj.get("episode_plan") or {}
+        # 用户「保存规划 / 通过剧本」落盘后锁定——刷新不得改回提纯建议
+        if proj.get("episode_count_locked") or plan.get("user_locked"):
+            locked_n = int(proj.get("episode_count_target") or plan.get("episode_count") or 0)
+            if locked_n > 0:
+                # still trim absurd empty padding beyond lock (e.g. leftover 60 shells)
+                if len(eps) > locked_n and all(
+                    not (e.get("clips") or []) for e in eps if int(e.get("index") or 0) > locked_n
+                ):
+                    VideoPipeline._rebuild_episode_shells(proj, locked_n)
+                    return True
+            return False
         with_clips = [e for e in eps if (e.get("clips") or [])]
-        empty = [e for e in eps if not (e.get("clips") or [])]
         purify = proj.get("purify") or {}
         suggest = int(
             purify.get("episode_count_target")
@@ -339,32 +416,36 @@ class VideoPipeline:
             or 0
         )
         # parse "规划为 N 集" from plan rationale if present
-        plan = proj.get("episode_plan") or {}
         rationale = str(plan.get("rationale") or "")
         import re
 
         m = re.search(r"规划为\s*(\d+)\s*集", rationale)
         if m:
             suggest = max(suggest, int(m.group(1)))
-        sp_n = int((proj.get("screenplay") or {}).get("episode_count") or 0)
         stored = int(proj.get("episode_count_target") or proj.get("episode_count") or len(eps) or 0)
-        real = max(len(with_clips), suggest or 0, 1)
-        # Inflated: e.g. target/list=60 while only 2 real eps with clips / suggest=2
-        if stored < 20 and len(eps) < 20:
-            return False
-        if real >= stored:
+        # 仅治经典假 60：空壳/薄壳且远高于提纯建议；普通用户改集数（如 2→8）不碰
+        thin_shells = len(with_clips) > 0 and all(len(e.get("clips") or []) <= 1 for e in with_clips)
+        empty_heavy = len(with_clips) == 0 and len(eps) >= 20
+        inflated_vs_suggest = (
+            suggest > 0
+            and stored >= 20
+            and stored >= max(20, suggest * 5)
+            and (thin_shells or empty_heavy or len(with_clips) > suggest * 3)
+        )
+        if not inflated_vs_suggest:
             return False
         if len(with_clips) == 0 and suggest <= 0:
             return False
-        keep_n = max(real, len(with_clips))
+        keep_n = max(suggest or 0, 1)
         keep_n = max(1, min(60, keep_n))
-        # keep episodes that have clips or index <= keep_n
         kept = []
         for e in eps:
             idx = int(e.get("index") or 0)
-            if (e.get("clips") or []) or (1 <= idx <= keep_n):
+            nclips = len(e.get("clips") or [])
+            if 1 <= idx <= keep_n:
                 kept.append(e)
-        # ensure 1..keep_n skeletons for missing indices that had clips neighbors
+            elif nclips > 1:
+                kept.append(e)
         by_i = {int(e.get("index") or 0): e for e in kept}
         rebuilt = []
         for i in range(1, keep_n + 1):
@@ -380,35 +461,13 @@ class VideoPipeline:
                         "assemble": "",
                     }
                 )
-        # also keep any higher-index eps that still have clips
         for e in kept:
             idx = int(e.get("index") or 0)
-            if idx > keep_n and (e.get("clips") or []):
+            if idx > keep_n and len(e.get("clips") or []) > 1:
                 rebuilt.append(e)
         rebuilt.sort(key=lambda e: int(e.get("index") or 0))
         proj["episodes"] = rebuilt
-        proj["episode_count"] = keep_n
-        proj["episode_count_target"] = keep_n
-        plan = dict(plan)
-        plan["episode_count"] = keep_n
-        plan["total_sec"] = keep_n * int(plan.get("episode_sec") or proj.get("episode_sec") or 60)
-        proj["episode_plan"] = plan
-        sp = dict(proj.get("screenplay") or {})
-        if sp:
-            sp["episode_count"] = keep_n
-            # keep only first keep_n screenplay episodes if inflated
-            sp_eps = list(sp.get("episodes") or [])
-            if len(sp_eps) > keep_n:
-                sp["episodes"] = [e for e in sp_eps if int(e.get("index") or 0) <= keep_n][:keep_n]
-            proj["screenplay"] = sp
-        dur = dict(proj.get("duration") or {})
-        ep_sec = int(dur.get("episode_sec") or proj.get("episode_sec") or 60)
-        dur["total_sec"] = keep_n * ep_sec
-        sug = dict(dur.get("suggest") or {})
-        sug["episode_count"] = keep_n
-        sug["total_sec_suggest"] = keep_n * ep_sec
-        dur["suggest"] = sug
-        proj["duration"] = dur
+        VideoPipeline._sync_episode_count_fields(proj, keep_n, lock=False)
         return True
 
     @staticmethod
@@ -498,10 +557,9 @@ class VideoPipeline:
                 purify["director_note"] = director_note
             proj["purify"] = purify
             proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
-            # 以规划目标为准，不用章数污染集数
+            # 以规划目标为准，不用章数污染集数；用户/表单传入的集数锁定
             ep_n = max(1, min(60, int(plan["episode_count"])))
-            proj["episode_count_target"] = ep_n
-            proj["episode_count"] = ep_n
+            ep_sec = int(plan["episode_sec"])
             purify["episode_count_suggest"] = ep_n
             purify["episode_count_target"] = ep_n
             screenplay = crew_mod.build_screenplay(
@@ -511,9 +569,7 @@ class VideoPipeline:
             )
             proj["screenplay"] = screenplay
             dur = purify.get("duration") or {}
-            ep_sec = int(plan["episode_sec"])
             total_sec = ep_n * ep_sec
-            proj["episode_sec"] = ep_sec
             proj["duration"] = {
                 "status": "suggested",
                 "total_sec": total_sec,
@@ -523,6 +579,9 @@ class VideoPipeline:
                 "suggest": {**(dur if isinstance(dur, dict) else {}), "total_sec_suggest": total_sec, "episode_count": ep_n},
                 "confirmed": False,
             }
+            # 提纯用的集数来自表单/已存目标 → 锁定，避免刷新被 heal 打回
+            self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
+            self._rebuild_episode_shells(proj, ep_n)
             proj["status"] = "awaiting_script_review"
             proj["phase"] = "script_review"
             save_project(self._root(), proj)
@@ -595,20 +654,23 @@ class VideoPipeline:
                 ),
             )
             ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
-            # 总时长强制 = 集数 × 每集秒；调用方传入的 total_sec 仅作校验参考
+            # 若 confirm 带了 total_sec 且与集数不符，优先从 total 反推每集秒（前端传 epN×epMin×60）
+            if total_sec and ep_n > 0:
+                derived = max(30, min(600, int(round(int(total_sec) / ep_n))))
+                if abs(derived - ep_sec) > 5:
+                    ep_sec = derived
+            # 总时长强制 = 集数 × 每集秒
             computed_total = ep_n * ep_sec
             if total_sec and abs(int(total_sec) - computed_total) > 5:
                 runlog.log(
-                    f"总时长以集数×每集为准：{ep_n}×{ep_sec}s={computed_total}s（忽略传入 {total_sec}s）",
+                    f"总时长以集数×每集为准：{ep_n}×{ep_sec}s={computed_total}s（传入 {total_sec}s）",
                     kind="video",
                 )
+            self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
+            self._rebuild_episode_shells(proj, ep_n)
             proj.setdefault("duration", {})
-            proj["duration"]["total_sec"] = computed_total
-            proj["duration"]["episode_sec"] = ep_sec
             proj["duration"]["confirmed"] = True
             proj["duration"]["status"] = "confirmed"
-            proj["episode_count_target"] = ep_n
-            proj["episode_count"] = ep_n
             proj["reviews"]["script"]["pass"] = True
             if notes:
                 proj["reviews"]["script"]["notes"] = notes
@@ -621,6 +683,8 @@ class VideoPipeline:
                 style=style,
                 video_kind=video_kind,
             )
+            # apply_confirm 可能只写 count；再次锁定并同步 purify/plan
+            self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
             render = proj.get("render") or {}
             proj["status"] = "crew"
             proj["phase"] = "crew_pack"
@@ -674,12 +738,48 @@ class VideoPipeline:
             runlog.log(f"📜 剧本落镜：{len(sp_shots)} 片（来自 screenplay）", kind="video")
         runlog.log("🎥 运镜 Agent：为每镜写入 Ken Burns / SVD 参数", kind="video")
         pack["shots"] = crew_mod.plan_camera_moves(self._crew(), purify, list(pack.get("shots") or []))
-        runlog.log("🖼 审美 Agent：调色构图风格一致", kind="video")
+        # 导演/运镜后：短提示先规则扩写一轮，再交审美审
+        from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+        pre_short = 0
+        for sh in pack.get("shots") or []:
+            if prompt_too_short(sh.get("prompt") or sh.get("visual")):
+                expand_shot_inplace(sh, force=True)
+                pre_short += 1
+        if pre_short:
+            runlog.log(f"📝 短提示预扩写：{pre_short} 镜（视觉+景别+运镜）", kind="video")
+        runlog.log("🖼 审美 Agent：调色构图 + 审片提示词", kind="video")
         aesthetic = crew_mod.plan_aesthetic(
             self._crew(), novel, purify, list(pack.get("shots") or []), render=render
         )
         pack["aesthetic"] = aesthetic
         purify["aesthetic"] = aesthetic
+        pr = dict((aesthetic or {}).get("prompt_review") or {})
+        proj["prompt_review"] = pr
+        if pr.get("auto_expanded"):
+            runlog.log(f"审美自动扩写：{pr.get('auto_expanded')} 镜", kind="video")
+        if pr.get("pass") is False:
+            still = pr.get("still_short_ids") or pr.get("short_shot_ids") or []
+            runlog.log(
+                f"⚠ 提示词审美未过：仍短 {still[:8]} · {str(pr.get('notes') or '')[:120]}",
+                kind="video",
+            )
+            # 再强制扩写一轮；若仍短则标 gate，建集但不放行空壳入队
+            for sh in pack.get("shots") or []:
+                if (sh.get("shot_id") in still) or prompt_too_short(sh.get("prompt") or sh.get("visual")):
+                    expand_shot_inplace(sh, force=True)
+            still2 = [
+                s.get("shot_id")
+                for s in (pack.get("shots") or [])
+                if s.get("shot_id") and prompt_too_short(s.get("prompt") or s.get("visual"))
+            ]
+            pr["still_short_ids"] = still2
+            pr["pass"] = len(still2) == 0
+            pr["notes"] = (str(pr.get("notes") or "") + (" · 二次扩写后通过" if pr["pass"] else f" · 二次后仍短 {still2[:6]}")).strip(" ·")
+            proj["prompt_review"] = pr
+            pack["aesthetic"]["prompt_review"] = pr
+        else:
+            runlog.log("审美提示词：通过", kind="video")
         proj["purify"] = purify
         proj["crew_pack"] = pack
         runlog.log("🎨 定妆：从小说人设定妆 + IP-Adapter 锁脸", kind="video")
@@ -1032,6 +1132,34 @@ class VideoPipeline:
             if not episode:
                 raise RuntimeError(f"找不到第 {ep} 集")
             clips = list(episode.get("clips") or [])
+            # 入队前：短提示自动扩写；审美未过且仍短则挡下
+            from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+            expanded = 0
+            blocked: list[str] = []
+            for cl in clips:
+                shot = dict(cl.get("shot") or {})
+                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                    expand_shot_inplace(shot, force=True)
+                    cl["shot"] = shot
+                    expanded += 1
+                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                    blocked.append(cl.get("id") or "?")
+                    cl["prompt_gate"] = {"pass": False, "reason": "提示过短"}
+                else:
+                    cl["prompt_gate"] = {"pass": True, "expanded": bool(shot.get("prompt_expanded"))}
+            if expanded:
+                runlog.log(f"第{ep}集入队前扩写提示：{expanded} 片", kind="video")
+            if blocked and not force:
+                save_project(self._root(), proj)
+                raise RuntimeError(
+                    f"第{ep}集有 {len(blocked)} 片提示过短（已尝试扩写仍不足）：{', '.join(blocked[:8])}。"
+                    f"请在切片详情点「扩写提示」或勾选强制重生成。"
+                )
+            pr = dict(proj.get("prompt_review") or {})
+            if pr.get("pass") is False and blocked:
+                # already raising above
+                pass
             extra: list[dict] = []
             n_queued = 0
             for cl in clips:
@@ -1040,6 +1168,8 @@ class VideoPipeline:
                     continue
                 cid = cl.get("id")
                 if not cid:
+                    continue
+                if not force and (cl.get("prompt_gate") or {}).get("pass") is False:
                     continue
                 for step in CLIP_STEPS:
                     extra.append({"ep": int(ep), "clip": cid, "step": step})
@@ -1240,12 +1370,23 @@ class VideoPipeline:
         feedback = (cl.get("rework_feedback") or "").strip()
         if step == "storyboard":
             path = folder / "storyboard.png"
+            from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+            if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                expand_shot_inplace(shot, force=True)
+                cl["shot"] = shot
             prompt = shot.get("prompt") or shot.get("visual") or shot.get("framing") or clip_id
             if feedback:
                 prompt = f"{prompt}。修订要求：{feedback}"
             note = (cl.get("manual_rework_note") or shot.get("screenplay_note") or "").strip()
             if note and note not in str(prompt):
                 prompt = f"{prompt}。人工意见：{note}"
+            # 审美 style_suffix
+            aes = (shot.get("aesthetic") or {}).get("style_suffix") or (
+                ((proj.get("purify") or {}).get("aesthetic") or {}).get("style_suffix")
+            )
+            if aes and aes not in str(prompt):
+                prompt = f"{prompt}, {aes}"
             # Scene BG library → every storyboard
             bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
             if bg_rel:
@@ -1327,7 +1468,7 @@ class VideoPipeline:
             meta = img.generate(
                 path,
                 title=clip_id,
-                subtitle=prompt_full[:480],
+                subtitle=prompt_full[:1200],
                 seed=seed,
                 face_refs=face_refs,
                 ip_adapter=ip,
@@ -1855,11 +1996,13 @@ class VideoPipeline:
         target_sec: float | None = None,
         note: str = "",
         rewrite: bool = False,
+        expand: bool = False,
         regenerate: bool = False,
         from_step: str = "storyboard",
     ) -> dict:
-        """Edit one screenplay clip; optional LLM rewrite; optional queue regen."""
+        """Edit one screenplay clip; optional LLM rewrite/expand; optional queue regen."""
         from app.video.face_lock import normalize_clip_sec
+        from app.video.prompt_expand import expand_shot_inplace, llm_expand_clip, prompt_too_short
 
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
@@ -1874,6 +2017,20 @@ class VideoPipeline:
                 )
                 clip.clear()
                 clip.update(rewritten)
+            elif expand:
+                if visual is not None:
+                    clip["visual"] = visual
+                if dialogue is not None:
+                    clip["dialogue"] = dialogue
+                if target_sec is not None:
+                    clip["target_sec"] = normalize_clip_sec(target_sec)
+                if suggestion:
+                    clip["note"] = suggestion
+                expanded = llm_expand_clip(
+                    self._crew(), clip, scene=scene or {}, note=suggestion or "自动扩写视觉+景别+运镜"
+                )
+                clip.clear()
+                clip.update(expanded)
             else:
                 if visual is not None:
                     clip["visual"] = visual
@@ -1889,24 +2046,37 @@ class VideoPipeline:
                 shot = dict(live.get("shot") or {})
                 visual_t = (clip.get("visual") or "").strip()
                 dialogue_t = (clip.get("dialogue") or "").strip()
-                prompt = visual_t
-                if dialogue_t:
-                    prompt = f"{visual_t}. Dialogue: {dialogue_t}" if visual_t else f"Dialogue: {dialogue_t}"
+                prompt = visual_t or (clip.get("prompt") or "")
+                if dialogue_t and dialogue_t not in prompt:
+                    prompt = f"{prompt}. Dialogue: {dialogue_t}" if prompt else f"Dialogue: {dialogue_t}"
                 shot["visual"] = visual_t
                 shot["dialogue"] = dialogue_t
-                shot["prompt"] = prompt
+                shot["prompt"] = prompt or shot.get("prompt") or ""
                 shot["target_sec"] = normalize_clip_sec(clip.get("target_sec") or 10)
                 if clip.get("emotion"):
                     shot["emotion"] = clip.get("emotion")
                 if clip.get("framing"):
                     shot["framing"] = clip.get("framing")
+                if clip.get("suggested_move"):
+                    shot["suggested_move"] = clip.get("suggested_move")
+                    shot["movement"] = clip.get("suggested_move")
                 if suggestion:
                     shot["screenplay_note"] = suggestion
                     live["manual_rework_note"] = suggestion
                     live["rework_feedback"] = suggestion
+                if expand or prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                    expand_shot_inplace(shot, force=True)
+                    clip["visual"] = shot.get("visual") or clip.get("visual")
+                    clip["prompt"] = shot.get("prompt")
+                    clip["framing"] = shot.get("framing") or clip.get("framing")
+                    clip["suggested_move"] = shot.get("suggested_move") or clip.get("suggested_move")
                 live["shot"] = shot
+                live["prompt_gate"] = {
+                    "pass": not prompt_too_short(shot.get("prompt") or shot.get("visual")),
+                    "expanded": True,
+                }
             save_project(self._root(), proj)
-            tip = "重写" if rewrite else "保存"
+            tip = "扩写" if expand else ("重写" if rewrite else "保存")
             runlog.log(f"剧本片{tip}：集{ep} {clip_id}", kind="video")
             if regenerate:
                 if live is None:
@@ -1974,55 +2144,18 @@ class VideoPipeline:
             else:
                 ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
                 ep_sec = max(30, min(600, ep_sec))
+            # 显式改集数/分钟 → 锁定；仅改 polish 时沿用已有 lock
+            lock = episode_count is not None or episode_min is not None or episode_sec is not None
+            if not lock:
+                lock = bool(proj.get("episode_count_locked") or (proj.get("episode_plan") or {}).get("user_locked"))
+            self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=lock)
+            self._rebuild_episode_shells(proj, ep_n)
             total_sec = ep_n * ep_sec
-            proj["episode_count_target"] = ep_n
-            proj["episode_count"] = ep_n
-            proj["episode_sec"] = ep_sec
-            plan = dict(proj.get("episode_plan") or {})
-            plan["episode_count"] = ep_n
-            plan["episode_sec"] = ep_sec
-            plan["total_sec"] = total_sec
-            clip_sec = int(plan.get("clip_sec") or 10)
-            plan["clips_per_episode"] = max(3, min(12, round(ep_sec / max(8, clip_sec))))
-            proj["episode_plan"] = plan
-            dur = dict(proj.get("duration") or {})
-            dur["episode_sec"] = ep_sec
-            dur["total_sec"] = total_sec
-            sug = dict(dur.get("suggest") or {})
-            sug["episode_sec"] = ep_sec
-            sug["episode_count"] = ep_n
-            sug["total_sec_suggest"] = total_sec
-            dur["suggest"] = sug
-            proj["duration"] = dur
-            # 驱动集列表骨架（无生产 clips 时仍显示 N 张进集卡）
-            existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
-            episodes = []
-            for i in range(1, ep_n + 1):
-                prev = existing.get(i) or {}
-                episodes.append(
-                    {
-                        **prev,
-                        "index": i,
-                        "title": prev.get("title") or f"第{i}集",
-                        "clips": list(prev.get("clips") or []),
-                        "status": prev.get("status") or ("ready" if prev.get("clips") else "planned"),
-                        "assemble": prev.get("assemble") or "",
-                    }
-                )
-            # 保留超出目标的旧集（避免误删成片），但 episode_count 仍以目标为准
-            for idx, ep in existing.items():
-                if idx > ep_n:
-                    episodes.append(ep)
-            episodes.sort(key=lambda e: int(e.get("index") or 0))
-            proj["episodes"] = episodes
-            sp = dict(proj.get("screenplay") or {})
-            if sp:
-                sp["episode_count"] = ep_n
-                proj["screenplay"] = sp
             save_project(self._root(), proj)
             self._sync_novel_pointer(novel_id, proj)
             runlog.log(
-                f"规划已保存：{ep_n} 集 × {ep_sec // 60} 分钟 = 总 {total_sec // 60} 分钟（{total_sec}s）",
+                f"规划已保存：{ep_n} 集 × {ep_sec // 60} 分钟 = 总 {total_sec // 60} 分钟（{total_sec}s）"
+                + (" · 已锁定" if lock else ""),
                 kind="video",
             )
             return proj

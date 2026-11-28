@@ -584,9 +584,10 @@
     const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
-    // 真实规划集数：不信任被撑大的 60 空壳；优先提纯建议 / 有片的集
+    // 真实规划集数：用户锁定（保存规划/通过剧本）优先；否则不信任假 60 空壳
     const epsWithClips = (epList || []).filter((e) => ((e.clips || []).length || 0) > 0).length;
     const purifySuggest = Number(purify.episode_count_target || purify.episode_count_suggest || 0) || 0;
+    const userLocked = !!(proj.episode_count_locked || plan0.user_locked);
     let planFromRationale = 0;
     {
       const m = String(plan0.rationale || "").match(/规划为\s*(\d+)\s*集/);
@@ -596,7 +597,11 @@
       proj.episode_count_target || plan0.episode_count || screenplay.episode_count || proj.episode_count || 0
     ) || 0;
     let epSuggest = rawStored;
-    if (epSuggest >= 20 && (purifySuggest > 0 || planFromRationale > 0 || epsWithClips > 0)) {
+    if (
+      !userLocked &&
+      epSuggest >= 20 &&
+      (purifySuggest > 0 || planFromRationale > 0 || epsWithClips > 0)
+    ) {
       epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, 1);
     }
     if (!epSuggest) epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, epList.length || 1, 1);
@@ -646,6 +651,7 @@
           <label class="sp-field muted">重写建议<textarea class="sp-note" rows="2" placeholder="改台词/构图…">${esc(cl.note || "")}</textarea></label>
           <div class="row sp-clip-actions" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="ghost" data-sp-act="save">保存</button>
+            <button type="button" class="ghost" data-sp-act="expand">扩写提示</button>
             <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
             ${genEnabled ? `<button type="button" class="primary" data-sp-act="regen">再生成本片</button>` : ""}
           </div>
@@ -1380,6 +1386,7 @@
               target_sec: targetSec,
               note,
               rewrite: act === "rewrite",
+              expand: act === "expand",
               regenerate: act === "regen",
               from_step: "storyboard",
             }),
@@ -1387,11 +1394,13 @@
           videoStudioView = "detail";
           videoSelectedEp = ep;
           status(
-            act === "rewrite"
-              ? `已重写：${clipId}`
-              : act === "regen"
-                ? `已入队再生成：${clipId}`
-                : `已保存：${clipId}`,
+            act === "expand"
+              ? `已扩写提示：${clipId}`
+              : act === "rewrite"
+                ? `已重写：${clipId}`
+                : act === "regen"
+                  ? `已入队再生成：${clipId}`
+                  : `已保存：${clipId}`,
             "ok"
           );
           await refreshVideo();

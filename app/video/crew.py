@@ -173,8 +173,9 @@ class CrewLLM:
             {
                 "role": "system",
                 "content": (
-                    "你是短剧视频剧组中的专职成员。只输出一个 JSON 对象，不要 Markdown。"
-                    "内容简体中文；禁止乱码。"
+                    "你是短剧视频剧组中的专职成员（导演/运镜/审美/创意）。只输出一个 JSON 对象，不要 Markdown。"
+                    "内容简体中文；禁止乱码；禁止输出 <think> 或思考过程。"
+                    "写分镜/片提示必须含：视觉细节（姿态/站位/环境/光影）+ 景别 + 运镜；禁止空壳短句（如仅「中景」「对话」）。"
                     "【今天】以【今天 = Asia/Shanghai 真实日期】为准；禁止把当前年说成 2023。"
                     "涉及时事/趋势/外部事实必须依据【检索摘要】/search_web，勿整段照抄。"
                     f"\n{clock_block()}"
@@ -669,27 +670,30 @@ def shots_from_screenplay(screenplay: dict) -> list[dict]:
                 prompt = visual
                 if dialogue:
                     prompt = f"{visual}. Dialogue: {dialogue}" if visual else f"Dialogue: {dialogue}"
-                shots.append(
-                    {
-                        "scene_id": sid,
-                        "beat_id": sid,
-                        "shot_id": cl.get("id") or f"{sid}_{len(shots)+1:02d}",
-                        "episode": ep_i,
-                        "framing": cl.get("framing") or "中景",
-                        "movement": cl.get("suggested_move") or "static",
-                        "suggested_move": cl.get("suggested_move") or "static",
-                        "cast": list(cl.get("cast") or sc.get("cast") or []),
-                        "location": cl.get("location") or sc.get("location") or "",
-                        "bg_key": cl.get("bg_key") or "",
-                        "bg_image": cl.get("bg_image") or "",
-                        "emotion": cl.get("emotion") or sc.get("emotion") or "",
-                        "prompt": prompt,
-                        "dialogue": dialogue,
-                        "visual": visual,
-                        "target_sec": normalize_clip_sec(cl.get("target_sec") or 10),
-                        "screenplay_note": cl.get("note") or "",
-                    }
-                )
+                shot = {
+                    "scene_id": sid,
+                    "beat_id": sid,
+                    "shot_id": cl.get("id") or f"{sid}_{len(shots)+1:02d}",
+                    "episode": ep_i,
+                    "framing": cl.get("framing") or "中景",
+                    "movement": cl.get("suggested_move") or "static",
+                    "suggested_move": cl.get("suggested_move") or "static",
+                    "cast": list(cl.get("cast") or sc.get("cast") or []),
+                    "location": cl.get("location") or sc.get("location") or "",
+                    "bg_key": cl.get("bg_key") or "",
+                    "bg_image": cl.get("bg_image") or "",
+                    "emotion": cl.get("emotion") or sc.get("emotion") or "",
+                    "prompt": prompt,
+                    "dialogue": dialogue,
+                    "visual": visual,
+                    "target_sec": normalize_clip_sec(cl.get("target_sec") or 10),
+                    "screenplay_note": cl.get("note") or "",
+                }
+                from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+                if prompt_too_short(shot.get("prompt") or shot.get("visual")):
+                    expand_shot_inplace(shot, force=True)
+                shots.append(shot)
     return shots
 
 
@@ -806,7 +810,8 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
     prompt = f"""你同时扮演：描述撰稿、表演指导、摄影师。画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
 【硬约束】以场景为单位拆镜：每个 scene 拆 shot_count 镜（1～3），该场所有镜 target_sec 之和 ≈ 场景 target_sec。
 单镜约 8～12 秒。prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
-景别写在 framing；movement 可先沿用场景 suggested_move（运镜 Agent 稍后细化）。
+景别写在 framing；movement / suggested_move 写运镜（运镜 Agent 稍后细化机器参数）。
+【硬约束·提示词】每镜 prompt 必须 ≥80 字，且同时写清：①视觉（姿态/站位/环境/光影）②景别 ③运镜意图；禁止只写「中景」「对话」等空壳。
 
 人设：
 {format_character_block(chars)}
@@ -829,7 +834,8 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
       "cast": [],
       "location": "",
       "emotion": "",
-      "prompt": "",
+      "visual": "中文画面描述（姿态/环境/光影）",
+      "prompt": "完整可拍提示（含景别+运镜，≥80字）",
       "target_sec": 10
     }}
   ]
@@ -881,6 +887,11 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
             sh["suggested_move"] = sh.get("movement") or sc.get("suggested_move") or "static"
         if not sh.get("emotion"):
             sh["emotion"] = sc.get("emotion") or ""
+        # 导演落镜后立刻规则补齐短提示（审美审前）
+        from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+        if prompt_too_short(sh.get("prompt") or sh.get("visual")):
+            expand_shot_inplace(sh, force=True)
     data["scene_count"] = len(scenes)
     data["scenes"] = scenes
     return data
@@ -891,7 +902,7 @@ def plan_camera_moves(crew: CrewLLM, purify: dict, shots: list[dict]) -> list[di
     from app.video.camera import enrich_shots_with_camera
 
     scenes = _scenes_from_purify(purify)
-    prompt = f"""你是运镜 Agent。按场景为每镜选定运镜，写入 camera 机器字段。
+    prompt = f"""你是运镜 Agent。按场景为每镜选定运镜，写入 camera 机器字段；note 写清运镜意图（逼近眼神/揭示空间等），勿留空。
 同场多镜要有节奏变化。不要改 shot_id / scene_id / cast。
 
 场景：{json.dumps(scenes, ensure_ascii=False)[:4000]}
@@ -970,7 +981,9 @@ def plan_aesthetic(
     *,
     render: dict | None = None,
 ) -> dict:
-    """审美 Agent：调色构图风格一致 → 写入 style_suffix 供生图。"""
+    """审美 Agent：调色构图风格一致 + 审片提示词质量 → 写入 style_suffix；短提示标需扩写。"""
+    from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
     rend = render or {}
     aspect = rend.get("aspect") or "16:9"
     style = rend.get("style_label") or rend.get("style") or "真人"
@@ -978,13 +991,15 @@ def plan_aesthetic(
         {
             "shot_id": s.get("shot_id"),
             "framing": s.get("framing"),
-            "prompt": (s.get("prompt") or "")[:80],
+            "move": s.get("suggested_move") or s.get("movement"),
+            "prompt": (s.get("prompt") or s.get("visual") or "")[:160],
+            "short": prompt_too_short(s.get("prompt") or s.get("visual")),
         }
-        for s in (shots or [])[:12]
+        for s in (shots or [])[:16]
     ]
-    prompt = f"""你是审美 Agent。定全片调色/构图/风格一致性，服务生图，不改剧情。
+    prompt = f"""你是审美 Agent。做两件事：①定全片调色/构图/风格一致性；②审核每镜提示词是否可拍（须含视觉细节+景别+运镜）。
 画幅 {aspect} · 风格 {style} · style_brief：{purify.get('style_brief') or ''}
-分镜摘要：{json.dumps(shot_summary, ensure_ascii=False)}
+分镜摘要（short=true 表示提示过短）：{json.dumps(shot_summary, ensure_ascii=False)}
 
 输出 JSON：
 {{
@@ -994,9 +1009,17 @@ def plan_aesthetic(
   "style_suffix": "cinematic, coherent grade, {style}",
   "negative_suffix": "watermark, text, different face, oversaturated",
   "consistency_rules": [],
-  "per_shot": []
-}}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.35)
+  "prompt_review": {{
+    "pass": true,
+    "notes": "",
+    "short_shot_ids": [],
+    "expand_shot_ids": []
+  }},
+  "per_shot": [{{"shot_id": "SC01_01", "note": "", "prompt_ok": true, "need_expand": false}}]
+}}
+规则：prompt 过短或缺景别/运镜 → need_expand=true 并列入 expand_shot_ids；全部可拍才 pass=true。"""
+    # 审美审提示用 review 角色（面板 review_model = novel-qwen / 32B）
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), role="review", temperature=0.35)
     if not data:
         data = {
             "palette": {"primary": "amber", "secondary": "teal", "accent": "skin", "avoid": ["neon purple"]},
@@ -1005,23 +1028,63 @@ def plan_aesthetic(
             "style_suffix": f"coherent cinematic grade, {style}, {aspect}",
             "negative_suffix": "watermark, subtitle, different face, oversaturated, messy composition",
             "consistency_rules": ["同角色服饰色不跳", "同场景光源方向一致"],
+            "prompt_review": {"pass": True, "notes": "规则兜底", "short_shot_ids": [], "expand_shot_ids": []},
             "per_shot": [],
         }
     data.setdefault("style_suffix", f"{style}, {aspect}")
     data.setdefault("negative_suffix", "watermark, different face")
     data.setdefault("consistency_rules", [])
     data.setdefault("per_shot", [])
+    pr = dict(data.get("prompt_review") or {})
+    # 本地再扫一遍短提示，并入 expand 名单
+    short_ids = []
+    for s in shots or []:
+        if prompt_too_short(s.get("prompt") or s.get("visual")):
+            sid = s.get("shot_id") or ""
+            if sid:
+                short_ids.append(sid)
+    expand_ids = list(dict.fromkeys(list(pr.get("expand_shot_ids") or []) + list(pr.get("short_shot_ids") or []) + short_ids))
+    pr["short_shot_ids"] = short_ids
+    pr["expand_shot_ids"] = expand_ids
+    # 短提示自动扩写后再审；仍短则 pass=false（入队前挡下）
+    expanded_n = 0
+    for sh in shots or []:
+        sid = sh.get("shot_id")
+        if sid in expand_ids or prompt_too_short(sh.get("prompt") or sh.get("visual")):
+            expand_shot_inplace(sh, force=True)
+            expanded_n += 1
+    still_short = [
+        s.get("shot_id")
+        for s in (shots or [])
+        if s.get("shot_id") and prompt_too_short(s.get("prompt") or s.get("visual"))
+    ]
+    pr["still_short_ids"] = still_short
+    pr["auto_expanded"] = expanded_n
+    if still_short:
+        pr["pass"] = False
+        pr["notes"] = (str(pr.get("notes") or "").strip() + f" · 仍过短：{still_short[:8]}").strip(" ·")
+    elif pr.get("pass") is None:
+        pr["pass"] = True
+    else:
+        pr["pass"] = bool(pr.get("pass")) if not still_short else False
+        if expanded_n and pr.get("pass"):
+            pr["notes"] = (str(pr.get("notes") or "").strip() + f" · 已自动扩写 {expanded_n} 镜").strip(" ·")
+    data["prompt_review"] = pr
     # stamp onto shots
     by_id = {p.get("shot_id"): p for p in (data.get("per_shot") or []) if p.get("shot_id")}
     for sh in shots or []:
         sid = sh.get("shot_id")
         note = (by_id.get(sid) or {}).get("note") or ""
+        need = sid in expand_ids or bool((by_id.get(sid) or {}).get("need_expand"))
         sh["aesthetic"] = {
             "style_suffix": data.get("style_suffix"),
             "negative_suffix": data.get("negative_suffix"),
             "note": note,
             "grade": data.get("grade"),
             "palette": data.get("palette"),
+            "prompt_ok": not prompt_too_short(sh.get("prompt") or sh.get("visual")),
+            "need_expand": need,
+            "review_pass": bool(pr.get("pass")),
         }
         if data.get("style_suffix") and sh.get("prompt"):
             if data["style_suffix"] not in str(sh["prompt"]):

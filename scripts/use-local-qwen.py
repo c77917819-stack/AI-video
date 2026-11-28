@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Point the writing desk at local Ollama Qwen for novel writing."""
+"""Point the writing desk at local Ollama Qwen for novel writing + video crew."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ SETTINGS = ROOT / "data" / "settings.json"
 LOCAL = {
     "base_url": "http://127.0.0.1:11434/v1",
     "api_key": "ollama",
-    # novel-qwen = local Qwen2.5-14B Instruct (GGUF) imported via scripts/novel-modelfile
-    # also works with stock tag "qwen2.5:14b" after `ollama pull`
+    # novel-qwen = Qwen3-32B-Instruct Q4_K_M（scripts/novel-modelfile）
     "model": "novel-qwen",
     "review_model": "novel-qwen",
     "temperature": 0.85,

@@ -323,6 +323,7 @@ class VideoScreenplayClipIn(BaseModel):
     target_sec: float | None = Field(default=None, ge=8, le=12)
     note: str = ""
     rewrite: bool = False  # LLM rewrite from note
+    expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
     regenerate: bool = False  # enqueue video regen after save/rewrite
     from_step: str = "storyboard"
 
@@ -1431,6 +1432,7 @@ def video_screenplay_clip(novel_id: str, body: VideoScreenplayClipIn) -> dict:
             target_sec=body.target_sec,
             note=body.note or "",
             rewrite=body.rewrite,
+            expand=body.expand,
             regenerate=body.regenerate,
             from_step=body.from_step or "storyboard",
         )

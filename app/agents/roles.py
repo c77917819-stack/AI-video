@@ -1238,7 +1238,7 @@ class VideoAestheticAgent(Agent):
 
     name = "video_aesthetic"
     skill_file = "video_aesthetic.md"
-    model_role = "write"
+    model_role = "review"  # 审片提示走 review_model（novel-qwen / 32B）
     allowed_tools = ("get_novel", "video_status")
 
 
