@@ -1077,8 +1077,10 @@
             <aside class="detail-left" aria-label="全部切片">
               ${clipRailHtml}
             </aside>
-            <section class="detail-right" aria-label="当前片">
-              <div class="detail-current-preview">${previewHtml}</div>
+            <section class="detail-preview-pane" aria-label="预览">
+              <div class="detail-preview">${previewHtml}</div>
+            </section>
+            <section class="detail-right" aria-label="画面台词建议">
               ${editorHtml}
             </section>
           </div>
