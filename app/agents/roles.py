@@ -138,8 +138,8 @@ class IdeationAgent(Agent):
                 messages.append({"role": item["role"], "content": item.get("content", "")})
         return messages
 
-    def _research_context(self, user_text: str, *, force: bool = True) -> dict:
-        """顾问回复前默认强制联网（纯时钟问除外，由调用方跳过）。"""
+    def _research_context(self, user_text: str, *, force: bool = False) -> dict:
+        """顾问检索：默认按 needs_research；force/明确「联网」时必搜网页。"""
         from app.contextkit import clock_block
         from app.searchkit import research_for_chat
 
@@ -255,13 +255,22 @@ class IdeationAgent(Agent):
         agent_block = "\n\n".join(
             f"【{name}】\n{text}" for name, text in briefs.items() if text
         )
+        web_n = int((research or {}).get("web_hits") or 0)
+        explicit = bool((research or {}).get("explicit_web"))
+        fact_rule = (
+            "作者要真实/联网：禁止「虚构设定」；只依据【联网摘要】；"
+            f"本轮网页命中 {web_n} 条；无有效摘要就直说未命中，勿编造。\n"
+            if explicit
+            else "外部事实以检索为准；未检索到的不要假装网上查过。\n"
+        )
         tip = (
-            "【硬流程】已先跑完：①联网摘要（检索压缩）②Ideation 创意分析。\n"
+            "【硬流程】已跑：检索摘要（若有）→ Ideation → 你答复。\n"
+            f"{fact_rule}"
             "你只输出顾问答复正文（不要写进度句）。格式：\n"
             "本轮：联网摘要 → 创意分析 → 答复\n"
             "### 核心冲突\n### 角色要点\n### 建议（下一步）\n"
             "短篇规范内联进相关节；禁止开篇/章节正文；"
-            "请作者点「根据对话创建书/短篇」落笔。外部事实以检索为准。\n\n"
+            "请作者点「根据对话创建书/短篇」落笔。\n\n"
             f"{research_brief}\n\n"
             f"【创意分析】\n{agent_block or '（无）'}\n"
             f"{(agent_pack or {}).get('novel_line') or ''}"
@@ -273,15 +282,29 @@ class IdeationAgent(Agent):
         """联网摘要 → Ideation 创意分析 → 顾问答复。"""
         system, used = self._chat_system(text)
         t_search = time.perf_counter()
-        research = self._research_context(text, force=True)
+        from app.searchkit import needs_explicit_web
+
+        force_web = needs_explicit_web(text)
+        research = self._research_context(text, force=force_web)
         search_ms = int((time.perf_counter() - t_search) * 1000)
         n_hits = len(research.get("hits") or [])
         _chat_consult_log(
-            f"search force=1 ms={search_ms} hits={n_hits} query={(research.get('query') or '')[:80]}"
+            f"search force={int(force_web)} web={research.get('web_hits', 0)} "
+            f"local={research.get('local_hits', 0)} ms={search_ms} hits={n_hits} "
+            f"query={(research.get('query') or '')[:80]}"
         )
         research.setdefault("timings", [])
-        research["timings"].append({"step": "search", "ms": search_ms, "hits": n_hits})
-        if "research.md" not in used:
+        research["timings"].append(
+            {
+                "step": "search",
+                "ms": search_ms,
+                "hits": n_hits,
+                "web_hits": research.get("web_hits", 0),
+                "local_hits": research.get("local_hits", 0),
+                "force": force_web,
+            }
+        )
+        if research.get("used") and "research.md" not in used:
             body = self._read_skill("research.md")
             if body:
                 system = system + f"\n\n【按需技能 · research.md】\n{body}"
@@ -403,26 +426,58 @@ class IdeationAgent(Agent):
             saved = self.use("save_chat", chat=chat)
             yield {"event": "done", "chat": saved}
             return
-        # 硬顺序：progress → 联网摘要 → Ideation → 顾问答复（不写开篇）
-        flow_label = "本轮：联网摘要 → 创意分析 → 答复"
-        yield {
-            "event": "progress",
-            "step": "search",
-            "label": "联网摘要",
-            "detail": "正在检索并压缩联网摘要…",
-            "flow_label": flow_label,
-            "pct": 15,
-        }
+        from app.searchkit import needs_explicit_web, needs_research, rewrite_query
+
+        # 短跟进（如「不要虚构，要真实」）拼上一条用户原话再检索
+        search_text = text
+        if len(rewrite_query(text)) < 8 or (
+            needs_research(text) and not any(c.isalnum() or ("\u4e00" <= c <= "\u9fff") for c in rewrite_query(text))
+        ):
+            prev_users = [
+                m.get("content") or ""
+                for m in (chat.get("messages") or [])
+                if m.get("role") == "user"
+            ]
+            if len(prev_users) >= 2:
+                search_text = f"{prev_users[-2]}\n{text}"
+
+        force_web = needs_explicit_web(text) or needs_explicit_web(search_text)
+        will_search = force_web or needs_research(search_text)
+        flow_label = (
+            "本轮：联网摘要 → 创意分析 → 答复"
+            if will_search
+            else "本轮：创意分析 → 答复"
+        )
+        if will_search:
+            yield {
+                "event": "progress",
+                "step": "search",
+                "label": "联网摘要",
+                "detail": "正在检索并压缩联网摘要…",
+                "flow_label": flow_label,
+                "pct": 15,
+            }
         system, used = self._chat_system(text)
         t_search = time.perf_counter()
-        research = self._research_context(text, force=True)
+        research = self._research_context(search_text, force=force_web)
         search_ms = int((time.perf_counter() - t_search) * 1000)
         n_hits = len(research.get("hits") or [])
         _chat_consult_log(
-            f"search force=1 ms={search_ms} hits={n_hits} query={(research.get('query') or '')[:80]}"
+            f"search force={int(force_web)} web={research.get('web_hits', 0)} "
+            f"local={research.get('local_hits', 0)} ms={search_ms} hits={n_hits} "
+            f"query={(research.get('query') or '')[:80]}"
         )
-        research["timings"] = [{"step": "search", "ms": search_ms, "hits": n_hits}]
-        if "research.md" not in used:
+        research["timings"] = [
+            {
+                "step": "search",
+                "ms": search_ms,
+                "hits": n_hits,
+                "web_hits": research.get("web_hits", 0),
+                "local_hits": research.get("local_hits", 0),
+                "force": force_web,
+            }
+        ]
+        if research.get("used") and "research.md" not in used:
             body = self._read_skill("research.md")
             if body:
                 system = system + f"\n\n【按需技能 · research.md】\n{body}"
@@ -433,7 +488,11 @@ class IdeationAgent(Agent):
             "event": "progress",
             "step": "ideation",
             "label": "创意分析",
-            "detail": f"联网摘要就绪（{n_hits}条）· Ideation 分析中…",
+            "detail": (
+                f"联网摘要就绪（网页{research.get('web_hits', 0)}/共{n_hits}）· Ideation 分析中…"
+                if will_search
+                else "Ideation 分析中…"
+            ),
             "flow_label": flow_label,
             "pct": 45,
             "ms": search_ms,

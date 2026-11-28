@@ -18,6 +18,7 @@ _SEARCH_KEYS = (
     "搜索",
     "查一下",
     "联网",
+    "互联网",
     "检索",
     "搜一下",
     "搜一搜",
@@ -49,7 +50,42 @@ _SEARCH_KEYS = (
     "开篇",
     "查查",
     "帮我查",
+    "真实的",
+    "不要虚构",
+    "不用虚构",
+    "别虚构",
 )
+
+# Explicit "go online" — must hit Bing and prefer web hits
+_EXPLICIT_WEB_KEYS = (
+    "联网",
+    "互联网搜索",
+    "联网搜索",
+    "上网搜",
+    "百度",
+    "谷歌",
+    "搜一下",
+    "搜一搜",
+    "搜索一下",
+    "查一下",
+    "帮我查",
+    "帮我搜",
+)
+
+# Strip meta so Bing does not match on 「你/联网搜索」 itself
+_STRIP_SEARCH_META = re.compile(
+    r"("
+    r"你?联网搜索一下|互联网搜索|联网搜索一下|联网搜索|联网查一下|上网搜(一下)?|"
+    r"帮我(搜|查)(一下)?|请(联网)?(搜索|检索|查一下)|搜一下|搜一搜|搜索一下|查一下|查查|"
+    r"不用虚构设定|不要虚构设定|别虚构设定|不用虚构|不要虚构|别虚构|我要真实的|真实的|"
+    r"别编造|不要编造"
+    r")"
+)
+
+
+def needs_explicit_web(text: str) -> bool:
+    t = text or ""
+    return any(k in t for k in _EXPLICIT_WEB_KEYS)
 
 
 def needs_research(text: str) -> bool:
@@ -57,9 +93,11 @@ def needs_research(text: str) -> bool:
 
     t = text or ""
     # 纯问时钟：用系统时间，不走 Bing（易跑偏且乱码）
-    if needs_clock(t) and not any(k in t for k in ("搜索", "查一下", "联网", "检索", "新闻", "最新")):
+    if needs_clock(t) and not needs_explicit_web(t) and not any(
+        k in t for k in ("搜索", "新闻", "最新")
+    ):
         return False
-    if any(k in t for k in _SEARCH_KEYS):
+    if needs_explicit_web(t) or any(k in t for k in _SEARCH_KEYS):
         return True
     # question about craft/market
     if ("怎么" in t or "如何" in t or "为何" in t) and any(
@@ -111,7 +149,9 @@ def _clean(text: str) -> str:
 
 def rewrite_query(user_text: str) -> str:
     """Bias query toward craft/market intel the author asked about."""
-    t = (user_text or "").strip()
+    t = _STRIP_SEARCH_META.sub(" ", user_text or "")
+    t = re.sub(r"^[你您]+\s*", "", t.strip())
+    t = t.strip()
     extras: list[str] = []
     if any(k in t for k in ("漫剧", "短剧", "竖屏")):
         extras += ["漫剧", "短剧", "竖屏剧", "爆款结构", "三分钟钩子"]
@@ -121,9 +161,17 @@ def rewrite_query(user_text: str) -> str:
         extras += ["读者心理", "爽点", "情绪钩子", "为何好看"]
     if any(k in t for k in ("写法", "特性", "技巧", "怎么写")):
         extras += ["写作技巧", "叙事节奏", "冲突设计"]
-    # keep user nouns
+    if any(k in t for k in ("AI岗位", "AI 岗位", "新兴岗位", "兴起")):
+        extras += ["2026 AI岗位", "人工智能 新兴职业", "生成式AI 就业"]
+    # keep user nouns；弱化「今年/那些」以免 Bing 只命中百科「今年」
     core = re.sub(r"[？?！!。，,、\s]+", " ", t)
-    parts = [core] + extras
+    core = re.sub(r"(今年|那些|一下|什么)", " ", core)
+    core = re.sub(r"\s+", " ", core).strip()
+    # 关键主题词提前，避免首词带偏检索
+    lead: list[str] = []
+    if re.search(r"AI|人工智能", core, re.I):
+        lead.append("AI新兴岗位")
+    parts = lead + extras + ([core] if core else [])
     q = " ".join(dict.fromkeys(p for p in parts if p)).strip()
     return q[:120] or "短篇爆款写法 读者心理"
 
@@ -392,6 +440,7 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
             "skills": [],
             "clock": True,
         }
+    explicit = force or needs_explicit_web(text) or needs_research(text)
     if not force and not needs_research(text):
         # still attach clock so model never invents wall time
         return {
@@ -401,14 +450,21 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
             "brief": clock_block(),
             "skills": [],
             "clock": True,
+            "web_hits": 0,
+            "local_hits": 0,
+            "explicit_web": False,
         }
     query = rewrite_query(text)
     local = search_local(store, query, limit=6)
-    web = search_web(text if force else query, limit=5)
-    # prefer intel/skills first, then web
-    hits = [h for h in local if h.get("source") in {"local_intel", "skill"}][:4]
-    hits += web[:4]
-    hits += [h for h in local if h.get("source") == "novel"][:2]
+    # Always search cleaned query (never raw「你联网搜索…」→ Bing 百科「你」)
+    web = search_web(query, limit=8 if (force or needs_explicit_web(text)) else 5)
+    local_pref = [h for h in local if h.get("source") in {"local_intel", "skill"}]
+    novel_hits = [h for h in local if h.get("source") == "novel"]
+    if force or needs_explicit_web(text):
+        # 用户明确要联网：网页优先
+        hits = web[:6] + local_pref[:2] + novel_hits[:1]
+    else:
+        hits = local_pref[:4] + web[:4] + novel_hits[:2]
     # unique + mojibake-scrubbed
     seen = set()
     merged = []
@@ -422,6 +478,11 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
         seen.add(key)
         merged.append(h)
     brief = clock_block() + "\n\n" + (format_research_brief(merged) if merged else "【检索】暂无可用摘要。")
+    if force or needs_explicit_web(text):
+        brief += (
+            "\n\n【硬约束】作者要求联网/真实信息：答复必须依据上方检索摘要；"
+            "禁止写「虚构设定」；摘要无效就直说检索未命中，不要编造岗位/事实清单。"
+        )
     return {
         "used": bool(merged),
         "query": query,
@@ -429,4 +490,7 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
         "brief": brief,
         "skills": ["research.md"] if merged else [],
         "clock": True,
+        "web_hits": len(web),
+        "local_hits": len(local),
+        "explicit_web": bool(force or needs_explicit_web(text)),
     }
