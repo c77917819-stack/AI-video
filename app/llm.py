@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import threading
 import time
@@ -169,12 +170,15 @@ class LocalLLM:
             raise self._wrap_http_error(exc) from exc
 
         with resp:
+            # Incremental UTF-8: never decode mid-character byte cuts (was causing ��).
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
             buf = ""
             while True:
-                chunk = resp.read(256)
+                chunk = resp.read(4096)
                 if not chunk:
+                    buf += decoder.decode(b"", final=True)
                     break
-                buf += chunk.decode("utf-8", errors="replace")
+                buf += decoder.decode(chunk)
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
                     line = line.strip()
@@ -197,6 +201,20 @@ class LocalLLM:
                     delta = (choices[0].get("delta") or {}).get("content")
                     if delta:
                         yield str(delta)
+            # Flush any trailing complete SSE line left without final \n
+            line = buf.strip()
+            if line.startswith("data:"):
+                data = line[5:].strip()
+                if data and data != "[DONE]":
+                    try:
+                        obj = json.loads(data)
+                        delta = ((obj.get("choices") or [{}])[0].get("delta") or {}).get(
+                            "content"
+                        )
+                        if delta:
+                            yield str(delta)
+                    except json.JSONDecodeError:
+                        pass
 
     @staticmethod
     def _wrap_http_error(exc: Exception) -> LLMError:

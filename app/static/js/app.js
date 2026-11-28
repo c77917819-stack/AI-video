@@ -2930,6 +2930,14 @@
     });
   }
 
+  function cleanChatText(s) {
+    return String(s ?? "")
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .replace(/<\/?think>/gi, "")
+      .replace(/\uFFFD+/g, "")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  }
+
   function setChatSkills(skills, research, agents) {
     const el = $("chat-skills");
     if (!el) return;
@@ -2952,6 +2960,7 @@
       return;
     }
     el.hidden = false;
+    el.classList.remove("muted");
     el.textContent = bits.join(" ｜ ");
   }
 
@@ -2962,18 +2971,48 @@
     return "顾问";
   }
 
-  function renderChat() {
+  function renderChat(opts = {}) {
     const log = $("chat-log");
     const messages = chat?.messages || [];
+    const streamIdx = opts.streamIdx;
     log.innerHTML = messages
-      .map(
-        (m) => `
-      <div class="bubble ${m.role === "user" ? "user" : "assistant"}">
-        <span class="who">${m.role === "user" ? "你" : esc(assistantWho(m))}</span>
-        ${esc(m.content)}
-      </div>`
-      )
+      .map((m, i) => {
+        const role = m.role === "user" ? "user" : "assistant";
+        const who = m.role === "user" ? "你" : assistantWho(m);
+        const streaming = streamIdx === i ? " is-streaming" : "";
+        return `<div class="bubble ${role}${streaming}" data-idx="${i}">
+        <span class="who">${esc(who)}</span>
+        <div class="bubble-body"></div>
+      </div>`;
+      })
       .join("");
+    log.querySelectorAll(".bubble").forEach((node) => {
+      const i = Number(node.dataset.idx);
+      const m = messages[i];
+      const body = node.querySelector(".bubble-body");
+      if (body && m) {
+        const text = cleanChatText(m.content || "");
+        body.textContent = text || (streamIdx === i ? "…" : "");
+      }
+    });
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function paintChatStream(idx) {
+    const log = $("chat-log");
+    const m = chat?.messages?.[idx];
+    if (!log || !m) {
+      renderChat({ streamIdx: idx });
+      return;
+    }
+    let node = log.querySelector(`.bubble[data-idx="${idx}"] .bubble-body`);
+    if (!node) {
+      renderChat({ streamIdx: idx });
+      node = log.querySelector(`.bubble[data-idx="${idx}"] .bubble-body`);
+    }
+    const bubble = log.querySelector(`.bubble[data-idx="${idx}"]`);
+    if (bubble) bubble.classList.add("is-streaming");
+    if (node) node.textContent = cleanChatText(m.content) || "…";
     log.scrollTop = log.scrollHeight;
   }
 
@@ -4387,8 +4426,8 @@
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
     chat.messages.push({ role: "assistant", content: "" });
-    renderChat();
     const assistantIdx = chat.messages.length - 1;
+    renderChat({ streamIdx: assistantIdx });
     status("对话中（流式）…");
     setBusy(true);
     setChatSkills([]);
@@ -4408,7 +4447,7 @@
         );
       }
       const reader = res.body.getReader();
-      const decoder = new TextDecoder();
+      const decoder = new TextDecoder("utf-8");
       let buf = "";
       while (true) {
         const { value, done } = await reader.read();
@@ -4433,10 +4472,17 @@
           } else if (evt.event === "token" && evt.text) {
             gotToken = true;
             chat.messages[assistantIdx].content += evt.text;
-            renderChat();
+            paintChatStream(assistantIdx);
           } else if (evt.event === "done") {
             gotDone = true;
             if (evt.chat) chat = evt.chat;
+            // Strip any residual replacement chars from saved reply for display
+            const msgs = chat.messages || [];
+            for (const m of msgs) {
+              if (m?.role === "assistant" && typeof m.content === "string") {
+                m.content = cleanChatText(m.content);
+              }
+            }
             renderChat();
           } else if (evt.event === "error") {
             throw new Error(evt.message || "对话失败");
