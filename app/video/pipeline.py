@@ -403,92 +403,22 @@ class VideoPipeline:
 
     @staticmethod
     def _heal_inflated_episode_count(proj: dict) -> bool:
-        """Drop fake 60-empty shells. Real user locks (e.g. 2→8) kept; fake lock-60 cleared."""
-        import re
-
+        """Only align shells to locked/target count. Never shrink a user-locked plan."""
         eps = list(proj.get("episodes") or [])
-        if not eps:
-            return False
         plan = dict(proj.get("episode_plan") or {})
-        with_clips = [e for e in eps if (e.get("clips") or [])]
-        empty_n = sum(1 for e in eps if not (e.get("clips") or []))
-        thin_shells = len(with_clips) > 0 and all(len(e.get("clips") or []) <= 1 for e in with_clips)
-        empty_heavy = len(with_clips) == 0 and len(eps) >= 20
-        # 假 60：大量空壳/薄壳，即便误写成 locked=True 也要拆掉
-        fake_pad = len(eps) >= 20 and empty_n >= max(15, len(eps) - 3) and len(with_clips) <= 3
         locked = bool(proj.get("episode_count_locked") or plan.get("user_locked"))
         locked_n = int(proj.get("episode_count_target") or plan.get("episode_count") or 0)
-        if locked and locked_n > 0 and not (fake_pad and locked_n >= 20):
+        # 用户锁定：只把列表张数对齐到锁定值（可补空壳），禁止偷偷改成有片数
+        if locked and locked_n > 0:
+            locked_n = max(1, min(60, locked_n))
             if len(eps) != locked_n:
-                before = len(eps)
                 VideoPipeline._rebuild_episode_shells(proj, locked_n, strict=True)
-                return len(proj.get("episodes") or []) != before or before != locked_n
+                return True
             return False
-        if locked and fake_pad and locked_n >= 20:
-            proj["episode_count_locked"] = False
-            plan["user_locked"] = False
-            proj["episode_plan"] = plan
-
-        purify = proj.get("purify") or {}
-        suggest = int(
-            purify.get("episode_count_target")
-            or purify.get("episode_count_suggest")
-            or 0
-        )
-        rationale = str(plan.get("rationale") or "")
-        m = re.search(r"规划为\s*(\d+)\s*集", rationale)
-        if m:
-            rat_n = int(m.group(1))
-            # 理由里的真实规划优先于被污染成 60 的 suggest
-            if rat_n > 0 and (suggest <= 0 or suggest >= 20 or rat_n < suggest):
-                suggest = rat_n
-        # 假 60 时 suggest 也被写成 60：回落到有片集数
-        if fake_pad and (suggest <= 0 or suggest >= 20):
-            suggest = max(len(with_clips), 1)
-        stored = int(proj.get("episode_count_target") or proj.get("episode_count") or len(eps) or 0)
-        inflated_vs_suggest = (
-            (suggest > 0 and stored >= 20 and stored >= max(20, suggest * 5) and (thin_shells or empty_heavy or len(with_clips) > suggest * 3))
-            or fake_pad
-        )
-        if not inflated_vs_suggest:
+        # 未锁定且无壳列表：不强行改 target（等用户保存规划）
+        if not eps:
             return False
-        if len(with_clips) == 0 and suggest <= 0 and not fake_pad:
-            return False
-        keep_n = max(suggest or 0, len(with_clips), 1)
-        keep_n = max(1, min(60, keep_n))
-        kept = []
-        for e in eps:
-            idx = int(e.get("index") or 0)
-            nclips = len(e.get("clips") or [])
-            if 1 <= idx <= keep_n:
-                kept.append(e)
-            elif nclips > 1:
-                kept.append(e)
-        by_i = {int(e.get("index") or 0): e for e in kept}
-        rebuilt = []
-        for i in range(1, keep_n + 1):
-            if i in by_i:
-                rebuilt.append(by_i[i])
-            else:
-                rebuilt.append(
-                    {
-                        "index": i,
-                        "title": f"第{i}集",
-                        "clips": [],
-                        "status": "ready" if with_clips else "planned",
-                        "assemble": "",
-                    }
-                )
-        for e in kept:
-            idx = int(e.get("index") or 0)
-            if idx > keep_n and len(e.get("clips") or []) > 1:
-                rebuilt.append(e)
-        rebuilt.sort(key=lambda e: int(e.get("index") or 0))
-        proj["episodes"] = rebuilt
-        # 假 60 治好后重新锁定为真实集数，避免下次又被污染
-        VideoPipeline._sync_episode_count_fields(proj, keep_n, lock=True)
-        VideoPipeline._rebuild_episode_shells(proj, keep_n, strict=True)
-        return True
+        return False
 
     @staticmethod
     def _heal_ready_status(proj: dict) -> bool:
@@ -538,9 +468,11 @@ class VideoPipeline:
             proj = self.create_or_open(novel_id)
             runlog.bind(novel_id)
             director_note = (note or "").strip()
+            # 用户填数 / 已锁 target 优先；禁止 suggest 覆盖手动集数
+            user_ep = episode_count if episode_count is not None else proj.get("episode_count_target")
             plan = crew_mod.compute_episode_plan(
                 novel,
-                episode_count=episode_count or proj.get("episode_count_target"),
+                episode_count=user_ep,
                 episode_sec=episode_sec or proj.get("episode_sec"),
                 clip_sec=clip_sec,
             )
@@ -559,9 +491,11 @@ class VideoPipeline:
             )
             proj["status"] = "purifying"
             proj["phase"] = "director"
-            proj["episode_plan"] = plan
-            proj["episode_count_target"] = plan["episode_count"]
-            proj["episode_sec"] = plan["episode_sec"]
+            # 提纯一开始就锁定用户集数，避免中途 heal/刷新把数改掉
+            self._sync_episode_count_fields(
+                proj, int(plan["episode_count"]), ep_sec=int(plan["episode_sec"]), lock=True
+            )
+            proj["episode_plan"] = {**(proj.get("episode_plan") or {}), **plan, "user_locked": True}
             if director_note:
                 proj["director_note"] = director_note
             save_project(self._root(), proj)
@@ -654,9 +588,6 @@ class VideoPipeline:
 
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
-            # 先拆假 60，避免 confirm 把虚高再锁死
-            if self._heal_inflated_episode_count(proj):
-                save_project(self._root(), proj)
             if not accepted:
                 proj["status"] = "purifying"
                 proj["duration"]["confirmed"] = False
@@ -664,12 +595,18 @@ class VideoPipeline:
                 proj["reviews"]["script"]["notes"] = notes or "人驳回，请导演重跑"
                 save_project(self._root(), proj)
                 return proj
-            healed_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 0)
-            raw_ep = int(episode_count or healed_n or 1)
-            # 表单仍传 60 但项目已治到真实集数 → 用真实锁定值
-            if raw_ep >= 20 and 0 < healed_n < 20:
-                raw_ep = healed_n
-            ep_n = max(1, min(60, raw_ep))
+            # 严格用请求集数（用户填写）；无则沿用已锁 target
+            ep_n = max(
+                1,
+                min(
+                    60,
+                    int(
+                        episode_count
+                        if episode_count is not None
+                        else (proj.get("episode_count_target") or proj.get("episode_count") or 1)
+                    ),
+                ),
+            )
             ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
             # 若 confirm 带了 total_sec 且与集数不符，优先从 total 反推每集秒（前端传 epN×epMin×60）
             if total_sec and ep_n > 0:
@@ -2360,14 +2297,11 @@ class VideoPipeline:
                 rend["polish"] = cur
                 proj["render"] = rend
                 proj["polish"] = cur
-            healed_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 0)
+            # 用户填写的集数优先；保存即锁定，heal 不得改数
             if episode_count is not None:
                 ep_n = int(episode_count)
-                # 拒绝用假 60 覆盖已治好的真实集数
-                if ep_n >= 20 and 0 < healed_n < 20:
-                    ep_n = healed_n
             else:
-                ep_n = healed_n or 1
+                ep_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 1)
             ep_n = max(1, min(60, ep_n))
             if episode_min is not None:
                 mins = max(1, min(10, int(episode_min)))

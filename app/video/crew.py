@@ -59,10 +59,13 @@ def compute_episode_plan(
     规则提炼自 drama-skills / ai-short-film / ai-drama：
     先分集账本，再拆场；默认约 1 分/集；单片约 8–12s。
     """
-    ep_sec = max(30, min(180, int(episode_sec or DEFAULT_EPISODE_SEC)))
+    # 每集秒数与规划页一致：1–10 分钟；用户传入的集数严格采用，不因篇幅偷偷改小
+    ep_sec = max(30, min(600, int(episode_sec or DEFAULT_EPISODE_SEC)))
     c_sec = max(8, min(12, int(clip_sec or DEFAULT_CLIP_SEC)))
-    ep_n = int(episode_count or 0) or suggest_episode_count(novel, episode_sec=ep_sec)
-    ep_n = max(1, min(MAX_EPISODES, ep_n))
+    if episode_count is not None and int(episode_count) > 0:
+        ep_n = max(1, min(MAX_EPISODES, int(episode_count)))
+    else:
+        ep_n = max(1, min(MAX_EPISODES, suggest_episode_count(novel, episode_sec=ep_sec)))
     clips_per_ep = max(3, min(12, round(ep_sec / c_sec)))
     # snap clip_sec so clips_per_ep * clip_sec ≈ episode_sec
     clip_sec_final = max(8, min(12, round(ep_sec / clips_per_ep)))
