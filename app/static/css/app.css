@@ -1308,22 +1308,45 @@ pre {
   background: linear-gradient(180deg, #f8faf7, #eef3f0);
 }
 
-.video-detail-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 14px;
-  margin-bottom: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
+.video-detail-page {
+  max-width: 960px;
 }
-
-.video-detail-title {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1;
-  min-width: 140px;
+.video-detail-head {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 10px 16px;
+  margin: 0 0 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line, #d5dee4);
+}
+.video-detail-heading {
+  min-width: 0;
+}
+.video-detail-heading .video-page-title {
+  margin: 0;
+  line-height: 1.25;
+}
+.video-detail-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.video-detail-actions {
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+}
+.video-detail-back {
+  white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .video-detail-head {
+    grid-template-columns: 1fr;
+  }
+  .video-detail-actions {
+    justify-content: flex-start;
+  }
 }
 
 .ep-card-nav .ep-card-head {

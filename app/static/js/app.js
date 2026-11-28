@@ -709,42 +709,43 @@
         })
         .join("");
 
+      // 单导航：沿用顶栏 #video-top-nav；本页只留一条返回 + 一个标题 + 操作
+      const cleanTitle = String(title || "")
+        .replace(/^第\s*\d+\s*集\s*[·•\-—]?\s*/u, "")
+        .trim();
+      const statusLabel = prodEp?.status || (canGenerate ? "ready" : "剧本");
+      const actionBits = genEnabled
+        ? `<button type="button" class="primary" data-gen-ep="${epn}">一键生成本集</button>
+           <button type="button" class="ghost" data-gen-ep="${epn}" data-gen-force="1">强制重生成</button>`
+        : st === "awaiting_script_review" || st === "purifying"
+          ? `<span class="muted">先回「提纯」通过剧本</span>`
+          : !clips.length
+            ? `<span class="muted">本集尚无切片</span>`
+            : `<span class="muted">状态 ${esc(st || "—")}</span>`;
+      const assembleBit = prodEp?.assemble
+        ? `<a class="button-link ghost" href="${coverUrl(current.id, prodEp.assemble)}" target="_blank" rel="noopener">打开合集</a>`
+        : "";
+
       panel.innerHTML = `
-        ${videoPageTabs("episodes")}
-        ${videoPageHeader(`切片详情 · 第 ${epn} 集`, { backLabel: "返回集列表" })}
-        <div class="video-detail-bar">
-          <button type="button" class="ghost" data-video-back-list>← 返回集列表</button>
-          <div class="video-detail-title">
-            <strong>第 ${epn} 集 · 切片详情 · ${esc(title)}</strong>
-            <span class="muted">${nClips} 片 · ${esc(prodEp?.status || (canGenerate ? "ready" : "剧本"))}</span>
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            ${
-              genEnabled
-                ? `<button type="button" class="primary" data-gen-ep="${epn}">一键生成本集</button>
-                   <button type="button" class="ghost" data-gen-ep="${epn}" data-gen-force="1">强制重生成</button>`
-                : st === "awaiting_script_review" || st === "purifying"
-                  ? `<span class="muted">先回「提纯」页通过剧本→建集列表</span>`
-                  : !clips.length
-                    ? `<span class="muted">本集尚无切片——回提纯/通过剧本重建</span>`
-                    : `<span class="muted">状态 ${esc(st || "—")} · 可强制重生成或回定妆页补图</span>`
-            }
-            ${
-              prodEp?.assemble
-                ? `<a class="button-link ghost" href="${coverUrl(current.id, prodEp.assemble)}" target="_blank" rel="noopener">打开合集 MP4</a>`
-                : ""
-            }
-          </div>
-        </div>
-        <p class="muted video-flow-hint">本集切片详情：可改剧本片 → 一键生成整集 → 再对单片建议重绘。</p>
-        ${timeline}
-        ${
-          clips.length
-            ? `<div class="section-h">成片切片</div><div class="clip-grid">${clips.map((cl, i) => renderClipCard(cl, i + 1)).join("")}</div>`
-            : `<p class="muted">尚无生产切片——通过剧本后会出现，再点「一键生成本集」。</p>`
-        }
-        <div class="section-h">本集剧本片（可编辑）</div>
-        <div class="sp-ep-body">${spBody || "<p class='muted'>无剧本片</p>"}</div>`;
+        <div class="video-page video-detail-page">
+          <header class="video-detail-head">
+            <button type="button" class="ghost video-detail-back" data-video-back-list>← 返回集列表</button>
+            <div class="video-detail-heading">
+              <h2 class="video-page-title">第 ${epn} 集${cleanTitle ? ` · ${esc(cleanTitle)}` : ""}</h2>
+              <p class="muted video-detail-sub">${esc(nClips)} 片 · ${esc(statusLabel)} · 切片详情</p>
+            </div>
+            <div class="video-detail-actions row">${actionBits}${assembleBit}</div>
+          </header>
+          <p class="muted video-flow-hint">改剧本片 → 一键生成整集 → 单片建议重绘。</p>
+          ${timeline}
+          ${
+            clips.length
+              ? `<div class="section-h">成片切片</div><div class="clip-grid">${clips.map((cl, i) => renderClipCard(cl, i + 1)).join("")}</div>`
+              : `<p class="muted">尚无生产切片——通过剧本后会出现，再点「一键生成本集」。</p>`
+          }
+          <div class="section-h">本集剧本片（可编辑）</div>
+          <div class="sp-ep-body">${spBody || "<p class='muted'>无剧本片</p>"}</div>
+        </div>`;
 
       bindVideoDetailHandlers(panel, epn);
       return;
@@ -767,7 +768,8 @@
     const bgmVol = Number(polish0.bgm_volume != null ? polish0.bgm_volume : 0.22);
     const sfxVol = Number(polish0.sfx_volume != null ? polish0.sfx_volume : 0.35);
 
-    const pageNav = (active) => videoPageTabs(active);
+    // 顶栏 #video-top-nav 已是唯一分页导航，面板内不再重复 tabs
+    const pageNav = (_active) => "";
 
     const byProd = Object.fromEntries(
       (epList || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
