@@ -1911,3 +1911,38 @@ pre {
 .lib-audio { width: 100%; }
 .lib-meta strong { display: block; font-size: 13px; }
 .lib-actions { gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+
+.video-top-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line, #d5dee4);
+  background: linear-gradient(180deg, #fbfcfd, #f1f5f7);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.video-top-nav button {
+  min-width: 4.5rem;
+  font-weight: 550;
+}
+.video-top-nav button.is-on,
+.video-top-nav button.primary {
+  box-shadow: inset 0 -2px 0 #2f6f7e;
+}
+.video-page-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 12px;
+  flex-wrap: wrap;
+}
+.video-page-title {
+  margin: 0;
+  font-family: "Fraunces", "Source Serif 4", serif;
+  font-size: 1.25rem;
+  font-weight: 650;
+}
+.workspace-chrome .panel-title { display: none; }

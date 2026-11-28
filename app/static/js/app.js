@@ -15,6 +15,22 @@
   let videoSelectedEp = null; // 切片详情集号
   let videoStudioView = "purify"; // purify | cast | assets | episodes | detail | export
   let videoLibraryCache = null;
+  let videoPageHistory = []; // stack of prior pages for ← 返回
+  const VIDEO_PAGES = [
+    ["purify", "提纯"],
+    ["cast", "定妆"],
+    ["assets", "素材库"],
+    ["episodes", "集列表"],
+    ["export", "导出"],
+  ];
+  const VIDEO_PAGE_BACK = {
+    purify: null,
+    cast: "purify",
+    assets: "cast",
+    episodes: "assets",
+    export: "episodes",
+    detail: "episodes",
+  };
   let castRefPollTimer = null;
   let castRefRefreshing = false;
   const LONG_ACTS = new Set([
@@ -362,6 +378,10 @@
     }
     await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
     inVideoStudio = true;
+    videoPageHistory = [];
+    if (!["purify", "cast", "assets", "episodes", "export", "detail"].includes(videoStudioView)) {
+      videoStudioView = "purify";
+    }
     $("home").classList.add("hidden");
     $("desk").classList.remove("open");
     $("video-studio").hidden = false;
@@ -370,6 +390,7 @@
     $("video-title").textContent = current.meta.title || "未命名";
     if (syncHash) setHashQuiet(want);
     await refreshVideo();
+    syncVideoTopNav();
     maybeWatchRun();
   }
 
@@ -378,6 +399,71 @@
     videoState = await api(`/api/novels/${current.id}/video`);
     renderVideoStudio();
   }
+
+  function syncVideoTopNav() {
+    const nav = $("video-top-nav");
+    if (!nav) return;
+    const active = videoStudioView === "detail" ? "episodes" : videoStudioView;
+    nav.querySelectorAll("[data-vpage]").forEach((btn) => {
+      const on = btn.dataset.vpage === active;
+      btn.classList.toggle("is-on", on);
+      btn.classList.toggle("primary", on);
+      btn.classList.toggle("ghost", !on);
+      btn.setAttribute("aria-current", on ? "page" : "false");
+    });
+  }
+
+  function goVideoPage(page, { push = true, ep = null } = {}) {
+    const next = page || "purify";
+    if (push && videoStudioView && videoStudioView !== next) {
+      videoPageHistory.push({
+        view: videoStudioView,
+        ep: videoSelectedEp,
+      });
+      if (videoPageHistory.length > 40) videoPageHistory.shift();
+    }
+    videoStudioView = next;
+    videoSelectedEp = next === "detail" && ep != null ? Number(ep) : next === "detail" ? videoSelectedEp : null;
+    renderVideoStudio();
+  }
+
+  function videoPageBack() {
+    const prev = videoPageHistory.pop();
+    if (prev && prev.view) {
+      videoStudioView = prev.view;
+      videoSelectedEp = prev.view === "detail" ? prev.ep : null;
+      renderVideoStudio();
+      return;
+    }
+    const fallback = VIDEO_PAGE_BACK[videoStudioView];
+    if (fallback) {
+      goVideoPage(fallback, { push: false });
+      return;
+    }
+    // 提纯页：回书桌
+      $("video-top-nav")?.querySelectorAll("[data-vpage]").forEach((btn) => {
+    btn.addEventListener("click", () => goVideoPage(btn.dataset.vpage || "purify"));
+  });
+
+$("video-back")?.click();
+  }
+
+  function videoPageHeader(title, { backLabel = "返回" } = {}) {
+    return `<div class="video-page-head">
+      <button type="button" class="ghost" data-video-page-back>← ${backLabel}</button>
+      <h2 class="video-page-title">${title}</h2>
+    </div>`;
+  }
+
+  function videoPageTabs(active) {
+    return `<nav class="video-page-tabs" aria-label="本页分页">
+      ${VIDEO_PAGES.map(
+        ([id, label]) =>
+          `<button type="button" class="${id === active ? "primary is-on" : "ghost"}" data-vpage="${id}">${label}</button>`
+      ).join("")}
+    </nav>`;
+  }
+
 
   /** Sync #task-progress-video strip from project progress (queue / error / idle). */
   function syncVideoTaskBar(prog, proj, queueBusy) {
@@ -478,21 +564,18 @@
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
     });
     $("video-actions").querySelectorAll("[data-vpage]").forEach((btn) => {
-      btn.onclick = () => {
-        const page = btn.dataset.vpage || "purify";
-        videoStudioView = page;
-        if (page !== "detail") videoSelectedEp = null;
-        renderVideoStudio();
-      };
+      btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
     });
-    // highlight active page in side nav
+    // highlight active page in side nav + top nav
     $("video-actions").querySelectorAll("[data-vpage]").forEach((btn) => {
       const on =
         btn.dataset.vpage === videoStudioView ||
         (videoStudioView === "detail" && btn.dataset.vpage === "episodes");
       btn.classList.toggle("primary", on);
       btn.classList.toggle("ghost", !on);
+      btn.classList.toggle("is-on", on);
     });
+    syncVideoTopNav();
     syncVideoTaskBar(prog, proj, queueBusy);
 
     const panel = $("video-panel");
@@ -624,13 +707,8 @@
         .join("");
 
       panel.innerHTML = `
-        <nav class="video-page-tabs" aria-label="视频分页">
-          <button type="button" class="ghost" data-vpage="purify">①提纯</button>
-          <button type="button" class="ghost" data-vpage="cast">②定妆</button>
-          <button type="button" class="ghost" data-vpage="assets">③素材库</button>
-          <button type="button" class="primary" data-vpage="episodes">④集列表</button>
-          <button type="button" class="ghost" data-vpage="export">⑤导出</button>
-        </nav>
+        ${videoPageTabs("episodes")}
+        ${videoPageHeader(`切片详情 · 第 ${epn} 集`, { backLabel: "返回集列表" })}
         <div class="video-detail-bar">
           <button type="button" class="ghost" data-video-back-list>← 返回集列表</button>
           <div class="video-detail-title">
@@ -686,23 +764,7 @@
     const bgmVol = Number(polish0.bgm_volume != null ? polish0.bgm_volume : 0.22);
     const sfxVol = Number(polish0.sfx_volume != null ? polish0.sfx_volume : 0.35);
 
-    const pageNav = (active) => {
-      const items = [
-        ["purify", "①提纯"],
-        ["cast", "②定妆"],
-        ["assets", "③素材库"],
-        ["episodes", "④集列表"],
-        ["export", "⑤导出"],
-      ];
-      return `<nav class="video-page-tabs" aria-label="视频分页">
-        ${items
-          .map(
-            ([id, label]) =>
-              `<button type="button" class="${id === active ? "primary" : "ghost"}" data-vpage="${id}">${label}</button>`
-          )
-          .join("")}
-      </nav>`;
-    };
+    const pageNav = (active) => videoPageTabs(active);
 
     const byProd = Object.fromEntries(
       (epList || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
@@ -818,6 +880,7 @@
     if (page === "purify") {
       bodyHtml = `
         <div class="video-page video-purify-card">
+          ${videoPageHeader("提纯 · 规划", { backLabel: "回书桌" })}
           <div class="section-h">导演提纯 · 规划</div>
           <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
           <div class="video-plan-grid">
@@ -916,10 +979,11 @@
     } else if (page === "cast") {
       bodyHtml = `
         <div class="video-page video-cast-card">
+          ${videoPageHeader("定妆", { backLabel: "返回提纯" })}
           <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
             <div class="section-h" style="margin:0">定妆 / 场景 BG · ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</div>
             <div class="row" style="gap:8px">
-              <button type="button" class="ghost" data-vpage="purify">← 提纯</button>
+              <button type="button" class="ghost" data-vpage="assets">素材库 →</button>
               <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
             </div>
           </div>
@@ -932,10 +996,10 @@
         </div>`;
     } else if (page === "assets") {
       bodyHtml = `<div class="video-page" id="v-library-page">
+          ${videoPageHeader("素材库", { backLabel: "返回定妆" })}
         <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
-          <div class="section-h" style="margin:0">素材库</div>
+          <div class="section-h" style="margin:0">定妆图 · 场景BG · 分镜 · BGM</div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <button type="button" class="ghost" data-vpage="cast">← 定妆</button>
             <button type="button" class="ghost" data-lib-refresh>刷新</button>
             <button type="button" class="ghost" data-lib-make-bgm>生成轻底乐</button>
             <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
@@ -947,10 +1011,11 @@
     } else if (page === "episodes") {
       bodyHtml = listSource.length
         ? `<div class="video-page">
+            ${videoPageHeader("集列表", { backLabel: "返回素材库" })}
             <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
               <div class="section-h" style="margin:0">集列表 · ${esc(listSource.length)} 集</div>
               <div class="row" style="gap:8px">
-                <button type="button" class="ghost" data-vpage="cast">← 定妆</button>
+                <button type="button" class="ghost" data-vpage="assets">← 素材库</button>
                 <button type="button" class="ghost" data-vpage="export">导出 →</button>
               </div>
             </div>
@@ -969,12 +1034,14 @@
               .join("")}
             </div>
           </div>`
-        : `<div class="video-page"><p class="video-plan-lead">尚无集——先到「提纯」设集数并保存规划。</p>
+        : `<div class="video-page">${videoPageHeader("集列表", { backLabel: "返回" })}
+            <p class="video-plan-lead">尚无集——先到「提纯」设集数并保存规划。</p>
             <button type="button" class="primary" data-vpage="purify">← 去提纯</button></div>`;
     } else {
       // export
       bodyHtml = `
         <div class="video-page video-confirm-card">
+          ${videoPageHeader("导出", { backLabel: "返回集列表" })}
           <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
             <div class="section-h" style="margin:0">导出 · 精修 · 封面闸</div>
             <button type="button" class="ghost" data-vpage="episodes">← 集列表</button>
@@ -1038,11 +1105,10 @@
     $("v-confirm-ep-min")?.addEventListener("input", syncEpPlanHint);
 
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
-      btn.onclick = () => {
-        videoStudioView = btn.dataset.vpage || "purify";
-        videoSelectedEp = null;
-        renderVideoStudio();
-      };
+      btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
+    });
+    panel.querySelectorAll("[data-video-page-back]").forEach((btn) => {
+      btn.onclick = () => videoPageBack();
     });
     panel.querySelectorAll("[data-save-plan]").forEach((btn) => {
       btn.onclick = () => saveVideoPlan().catch((e) => status(e.message, "err"));
@@ -1054,11 +1120,7 @@
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
-      btn.onclick = () => {
-        videoSelectedEp = Number(btn.dataset.enterEp);
-        videoStudioView = "detail";
-        renderVideoStudio();
-      };
+      btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
     });
     panel.querySelectorAll("[data-cover-gate]").forEach((btn) => {
       btn.onclick = async () => {
@@ -1186,26 +1248,19 @@
       };
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
-      btn.onclick = () => {
-        videoSelectedEp = Number(btn.dataset.enterEp);
-        videoStudioView = "detail";
-        renderVideoStudio();
-      };
+      btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
     });
   }
 
   function bindVideoDetailHandlers(panel, epn) {
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
-      btn.onclick = () => {
-        videoStudioView = btn.dataset.vpage || "episodes";
-        videoSelectedEp = null;
-        renderVideoStudio();
-      };
+      btn.onclick = () => goVideoPage(btn.dataset.vpage || "episodes");
+    });
+    panel.querySelectorAll("[data-video-page-back]").forEach((btn) => {
+      btn.onclick = () => videoPageBack();
     });
     panel.querySelector("[data-video-back-list]")?.addEventListener("click", () => {
-      videoStudioView = "episodes";
-      videoSelectedEp = null;
-      renderVideoStudio();
+      goVideoPage("episodes", { push: false });
     });
 
     panel.querySelectorAll("[data-gen-ep]").forEach((btn) => {
