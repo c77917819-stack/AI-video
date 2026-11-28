@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """AI_VIDEO_LTX runner — CLI for ltx_worker._run_external.
 
+Default path: Unsloth Studio HTTP API (proven GGUF I2V). No Diffusers fallback.
+
 Usage:
   python -m app.video.ltx_runner --image in.png --out out.mp4 \\
       [--prompt ...] [--seed N] [--motion 0.3] [--gguf PATH]
 
-Requires verified Q5_K_M DiT GGUF + companion pack (text encoder / VAE / upsampler).
-Missing companions → JSON ok=false (caller falls back to Wan).
-motion_scale hard-clamped to 0.2–0.4; serial CUDA unload before/after.
+Env:
+  AI_VIDEO_LTX_UNSLOTH / UNSLOTH_URL  (default http://127.0.0.1:8888)
+  UNSLOTH_API_KEY or file AI_VIDEO_LTX_UNSLOTH_KEY / panel.api_key
+  AI_VIDEO_LTX_UNSLOTH_MODEL (default /mnt/models-extra/ltx-2.5/distilled)
+motion_scale hard-clamped to 0.2–0.4.
 """
 
 from __future__ import annotations
@@ -180,29 +184,103 @@ def _try_diffusers_fp8(
     return {"ok": False, "error": "fp8_no_output", "fp8": str(fp8), "companions": companions}
 
 
-def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: float) -> dict | None:
-    """Optional: if Unsloth Studio is up, use OpenAI-compatible /v1/videos."""
-    base = (os.environ.get("AI_VIDEO_LTX_UNSLOTH") or os.environ.get("UNSLOTH_URL") or "").rstrip("/")
-    key = (os.environ.get("UNSLOTH_API_KEY") or "local").strip()
-    if not base:
-        return None
+def resolve_unsloth_base() -> str:
+    return (
+        os.environ.get("AI_VIDEO_LTX_UNSLOTH")
+        or os.environ.get("UNSLOTH_URL")
+        or "http://127.0.0.1:8888"
+    ).rstrip("/")
+
+
+def resolve_unsloth_key() -> str:
+    key = (os.environ.get("UNSLOTH_API_KEY") or "").strip()
+    if key:
+        return key
+    for p in (
+        Path(os.environ.get("AI_VIDEO_LTX_UNSLOTH_KEY") or ""),
+        Path("/mnt/models-ltx/unsloth-studio/panel.api_key"),
+        Path.home() / ".unsloth" / "panel.api_key",
+    ):
+        if p and str(p) and p.is_file():
+            try:
+                k = p.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if k:
+                return k
+    return ""
+
+
+def resolve_unsloth_model() -> str:
+    return (
+        os.environ.get("AI_VIDEO_LTX_UNSLOTH_MODEL")
+        or "/mnt/models-extra/ltx-2.5/distilled"
+    ).strip()
+
+
+def unsloth_status() -> dict:
+    base = resolve_unsloth_base()
+    key = resolve_unsloth_key()
+    out: dict = {
+        "base": base,
+        "model": resolve_unsloth_model(),
+        "key_present": bool(key),
+        "ok": False,
+    }
+    if not key:
+        out["error"] = "unsloth_api_key_missing"
+        return out
     try:
         import urllib.request
 
+        req = urllib.request.Request(
+            f"{base}/api/health",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            out["health_status"] = resp.status
+            out["ok"] = resp.status == 200
+            return out
+    except Exception as exc:
+        out["error"] = f"unsloth_unreachable:{type(exc).__name__}:{str(exc)[:160]}"
+        return out
+
+
+def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: float) -> dict:
+    """Sole LTX path: Unsloth Studio OpenAI-compatible /v1/videos (GGUF I2V)."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    base = resolve_unsloth_base()
+    key = resolve_unsloth_key()
+    model = resolve_unsloth_model()
+    if not key:
+        return {
+            "ok": False,
+            "error": "unsloth_api_key_missing",
+            "hint": "set UNSLOTH_API_KEY or write /mnt/models-ltx/unsloth-studio/panel.api_key",
+            "base": base,
+            "model": model,
+        }
+
+    try:
         boundary = "----ltxrunner"
         body = bytearray()
         fields = {
-            "model": os.environ.get("AI_VIDEO_LTX_UNSLOTH_MODEL") or "Lightricks/LTX-2.5-Diffusers",
-            "prompt": prompt or "subtle cinematic motion",
-            "seconds": "2",
+            "model": model,
+            "prompt": (prompt or "subtle cinematic motion")[:800],
+            "seconds": os.environ.get("AI_VIDEO_LTX_SECONDS") or "2",
             "seed": str(int(seed or 0)),
+            "size": os.environ.get("AI_VIDEO_LTX_SIZE") or "768x512",
         }
         for k, v in fields.items():
             body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
         img_bytes = image.read_bytes()
+        ctype = "image/png" if image.suffix.lower() == ".png" else "application/octet-stream"
         body += (
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"input_reference\"; "
-            f"filename=\"{image.name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            f"filename=\"{image.name}\"\r\nContent-Type: {ctype}\r\n\r\n"
         ).encode()
         body += img_bytes + b"\r\n"
         body += f"--{boundary}--\r\n".encode()
@@ -219,11 +297,9 @@ def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: 
             meta = json.loads(resp.read().decode("utf-8", errors="replace"))
         vid = meta.get("id")
         if not vid:
-            return {"ok": False, "error": "unsloth_no_id", "raw": meta}
-        # poll
-        import time
-
-        for _ in range(120):
+            return {"ok": False, "error": "unsloth_no_id", "raw": meta, "base": base, "model": model}
+        poll_n = int(os.environ.get("AI_VIDEO_LTX_UNSLOTH_POLL") or "180")
+        for _ in range(max(12, poll_n)):
             with urllib.request.urlopen(
                 urllib.request.Request(
                     f"{base}/v1/videos/{vid}",
@@ -242,20 +318,58 @@ def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: 
                     timeout=300,
                 ) as resp:
                     out.write_bytes(resp.read())
+                if not out.is_file() or out.stat().st_size < 1000:
+                    return {
+                        "ok": False,
+                        "error": "unsloth_empty_mp4",
+                        "unsloth_id": vid,
+                        "base": base,
+                        "model": model,
+                    }
                 return {
                     "ok": True,
                     "provider": "ltx-2.5-unsloth-api",
                     "video_engine": "ltx-2.5-distilled-Q5_K_M",
                     "motion_scale": motion,
                     "unsloth_id": vid,
+                    "base": base,
+                    "model": model,
+                    "size": fields["size"],
+                    "seconds": fields["seconds"],
+                    "bytes": out.stat().st_size,
                 }
             if status == "failed":
-                return {"ok": False, "error": "unsloth_failed", "raw": st}
+                return {
+                    "ok": False,
+                    "error": "unsloth_failed",
+                    "raw": st,
+                    "unsloth_id": vid,
+                    "base": base,
+                    "model": model,
+                }
             time.sleep(5)
-        return {"ok": False, "error": "unsloth_timeout", "id": vid}
+        return {"ok": False, "error": "unsloth_timeout", "id": vid, "base": base, "model": model}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            detail = str(exc)[:300]
+        return {
+            "ok": False,
+            "error": f"unsloth_http:{exc.code}",
+            "detail": detail,
+            "base": base,
+            "model": model,
+        }
     except Exception as exc:
-        return {"ok": False, "error": f"unsloth_api:{type(exc).__name__}", "detail": str(exc)[:300]}
-
+        return {
+            "ok": False,
+            "error": f"unsloth_api:{type(exc).__name__}",
+            "detail": str(exc)[:300],
+            "base": base,
+            "model": model,
+        }
 
 def _try_diffusers_gguf(image: Path, out: Path, *, prompt: str, seed: int, motion: float, gguf: Path, companions: str) -> dict:
     """LTX-2.5 I2V via diffusers LTX2ImageToVideoPipeline + GGUF DiT."""
@@ -455,16 +569,14 @@ def run(image: Path, out: Path, *, prompt: str, seed: int, motion: float, gguf: 
     if not image.is_file():
         return {"ok": False, "error": "ltx_image_missing", "image": str(image)}
 
+    # Sole engine: Unsloth Studio. Diffusers/FP8/Wee paths disabled (hard-fail only).
     serial_unload("pre_ltx_runner")
     try:
         api = _try_unsloth_api(image, out, prompt=prompt, seed=seed, motion=motion_s)
-        if api is not None and api.get("ok"):
-            api["gguf"] = str(gguf_path)
-            return api
-        local = _try_local_pipeline(image, out, prompt=prompt, seed=seed, motion=motion_s, gguf=gguf_path)
-        if api is not None and not local.get("ok"):
-            local["unsloth_attempt"] = api
-        return local
+        api["gguf"] = str(gguf_path)
+        api["verify"] = ver
+        api["fallback_disabled"] = True
+        return api
     finally:
         serial_unload("post_ltx_runner")
 

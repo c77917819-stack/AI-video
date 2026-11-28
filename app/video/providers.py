@@ -672,13 +672,19 @@ def provider_status() -> dict:
             pass
     if st["ffmpeg"]:
         if st.get("ltx"):
-            st["video"] = "ltx-2.5-only (no Wan/SVD/KenBurns fallback)"
+            st["video"] = "ltx-2.5-unsloth (no Diffusers/Wan/SVD/KenBurns fallback)"
             try:
                 from app.video.ltx_worker import resolve_ltx_gguf
 
                 st["ltx_gguf"] = str(resolve_ltx_gguf() or "")
             except Exception:
                 st["ltx_gguf"] = ""
+            try:
+                from app.video.ltx_runner import unsloth_status
+
+                st["unsloth"] = unsloth_status()
+            except Exception as exc:
+                st["unsloth"] = {"ok": False, "error": str(exc)[:160]}
         else:
             st["video"] = "ltx-missing (成片硬失败，禁止回落 Wan)"
         if st.get("wan"):
@@ -699,5 +705,8 @@ def provider_status() -> dict:
         "AI_VIDEO_WAN_PREFER": os.environ.get("AI_VIDEO_WAN_PREFER") or "14b",
         "AI_VIDEO_LTX_GGUF": os.environ.get("AI_VIDEO_LTX_GGUF", ""),
         "AI_VIDEO_LTX": os.environ.get("AI_VIDEO_LTX", ""),
+        "AI_VIDEO_LTX_UNSLOTH": os.environ.get("AI_VIDEO_LTX_UNSLOTH", ""),
+        "AI_VIDEO_LTX_UNSLOTH_MODEL": os.environ.get("AI_VIDEO_LTX_UNSLOTH_MODEL", ""),
+        "UNSLOTH_API_KEY": "set" if os.environ.get("UNSLOTH_API_KEY") else "",
     }
     return st

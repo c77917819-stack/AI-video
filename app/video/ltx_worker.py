@@ -71,8 +71,15 @@ def ltx_ready() -> bool:
 
 
 def ltx_runnable() -> bool:
-    """Runnable when GGUF + runner exist. Companions checked inside runner at generate time."""
-    return bool(ltx_weights_ready() and resolve_ltx_runner())
+    """Runnable when GGUF + runner exist; Unsloth API is the sole generate path."""
+    if not (ltx_weights_ready() and resolve_ltx_runner()):
+        return False
+    try:
+        from app.video.ltx_runner import resolve_unsloth_key
+
+        return bool(resolve_unsloth_key())
+    except Exception:
+        return False
 
 
 def serial_unload(tag: str = "ltx") -> dict:
