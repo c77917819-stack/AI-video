@@ -607,13 +607,22 @@ def provider_status() -> dict:
             st["flux"] = bool(st.get("comfyui") and st["flux_weights"])
             st["flux_adapter"] = {"ready": False}
         try:
-            from app.video.local_video import svd_ready, wan_ready
+            from app.video.local_video import ltx_ready, ltx_runnable, svd_ready, wan_ready
 
+            st["ltx"] = ltx_ready()
+            st["ltx_runnable"] = ltx_runnable()
             st["svd"] = svd_ready()
             st["wan"] = wan_ready()
-            st["i2v"] = bool(st["svd"] or st["wan"])
+            st["i2v"] = bool(st["ltx"] or st["svd"] or st["wan"])
+            st["default_video_engine"] = "ltx-2.5-distilled-Q5_K_M"
             st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
             st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 24)
+            try:
+                from app.video.ltx_worker import verify_gguf
+
+                st["ltx_verify"] = verify_gguf()
+            except Exception:
+                st["ltx_verify"] = {"ok": False}
             try:
                 from app.video.lip_sync import lip_sync_status
 
@@ -623,6 +632,7 @@ def provider_status() -> dict:
             st["subtitles"] = True
             st["cover_gate"] = True
         except Exception:
+            st["ltx"] = False
             st["svd"] = False
             st["wan"] = False
             st["i2v"] = False
@@ -658,8 +668,17 @@ def provider_status() -> dict:
         except Exception:
             pass
     if st["ffmpeg"]:
+        if st.get("ltx"):
+            st["video"] = "ltx-2.5-Q5_K_M→wan→svd→kenburns"
+            try:
+                from app.video.ltx_worker import resolve_ltx_gguf
+
+                st["ltx_gguf"] = str(resolve_ltx_gguf() or "")
+            except Exception:
+                st["ltx_gguf"] = ""
         if st.get("wan"):
-            st["video"] = "wan2.1-t2v-1.3b→svd→kenburns"
+            if not st.get("ltx"):
+                st["video"] = "wan2.1-t2v-1.3b→svd→kenburns"
             try:
                 from app.video.wan_worker import detect_wan_task, resolve_wan_root
 
@@ -669,9 +688,9 @@ def provider_status() -> dict:
                 st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
             except Exception:
                 st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
-        elif st.get("i2v"):
+        elif st.get("i2v") and not st.get("ltx"):
             st["video"] = "svd-xt I2V (+Ken Burns fallback)"
-        else:
+        elif not st.get("ltx"):
             st["video"] = "ffmpeg_kenburns (still+audio; Wan/SVD downloading/missing)"
     st["env"] = {
         "AI_VIDEO_IMAGE": os.environ.get("AI_VIDEO_IMAGE", "auto"),
@@ -679,5 +698,7 @@ def provider_status() -> dict:
         "AI_VIDEO_VIDEO": os.environ.get("AI_VIDEO_VIDEO", "auto"),
         "AI_VIDEO_SD_MODEL": os.environ.get("AI_VIDEO_SD_MODEL", "stabilityai/sdxl-turbo"),
         "AI_VIDEO_WAN_PREFER": os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b",
+        "AI_VIDEO_LTX_GGUF": os.environ.get("AI_VIDEO_LTX_GGUF", ""),
+        "AI_VIDEO_LTX": os.environ.get("AI_VIDEO_LTX", ""),
     }
     return st

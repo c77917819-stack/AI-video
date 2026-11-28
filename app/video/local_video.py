@@ -45,6 +45,24 @@ def wan_ready() -> bool:
         return False
 
 
+def ltx_ready() -> bool:
+    try:
+        from app.video.ltx_worker import ltx_ready as _l
+
+        return bool(_l())
+    except Exception:
+        return False
+
+
+def ltx_runnable() -> bool:
+    try:
+        from app.video.ltx_worker import ltx_runnable as _l
+
+        return bool(_l())
+    except Exception:
+        return False
+
+
 def _run_wan_raw(
     image: Path,
     out_mp4: Path,
@@ -187,8 +205,9 @@ def render_still_motion_clip(
     seed: str | int = "",
     camera: dict | None = None,
 ) -> dict:
-    """Prefer Wan I2V → SVD I2V → Ken Burns + TTS. Lip-sync reserved."""
+    """Prefer LTX → Wan → SVD → Ken Burns + TTS. Lip-sync reserved."""
     from app.video.camera import kenburns_zoompan, normalize_camera
+    from app.video.ltx_worker import clamp_motion_scale, generate_i2v as ltx_generate_i2v, serial_unload
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,15 +221,60 @@ def render_still_motion_clip(
         "title": title,
         "lip_sync": "reserved",
         "i2v": "not_ready",
+        "ltx_ready": ltx_ready(),
+        "ltx_runnable": ltx_runnable(),
         "wan_ready": wan_ready(),
         "svd_ready": svd_ready(),
         "camera": cam,
+        "default_engine": "ltx-2.5-distilled-Q5_K_M",
     }
 
     seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
     intensity = float(cam.get("intensity") or 0.5)
+    motion = clamp_motion_scale(intensity)
 
-    # --- try Wan I2V first when weights complete ---
+    # --- LTX-2.5 default when GGUF verified (runner optional; soft-fail → Wan) ---
+    if ffmpeg and image and Path(image).exists() and ltx_ready():
+        raw = path.with_name(path.stem + ".ltx_raw.mp4")
+        try:
+            serial_unload("pre_ltx_clip")
+            ltx_meta = ltx_generate_i2v(
+                Path(image),
+                raw,
+                prompt=str((camera or {}).get("note") or title or ""),
+                seed=seed_i,
+                motion=motion,
+            )
+            if ltx_meta.get("ok") and raw.exists():
+                _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
+                try:
+                    raw.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                engine_id = "ltx-2.5-distilled-Q5_K_M"
+                meta.update(
+                    {
+                        "provider": "ltx-2.5-q5km",
+                        "i2v": engine_id,
+                        "video_engine": engine_id,
+                        "motion_scale": motion,
+                        "has_audio": bool(audio and Path(audio).exists()),
+                        "ltx": {
+                            k: ltx_meta[k]
+                            for k in ("gguf", "runner", "motion_scale", "provider", "verify")
+                            if k in ltx_meta
+                        },
+                    }
+                )
+                path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                return meta
+            meta["ltx_error"] = ltx_meta
+        except Exception as exc:
+            meta["ltx_error"] = str(exc)
+        finally:
+            serial_unload("post_ltx_clip")
+
+    # --- Wan fallback when LTX missing/unrunnable ---
     if ffmpeg and image and Path(image).exists() and wan_ready():
         raw = path.with_name(path.stem + ".wan_raw.mp4")
         try:
@@ -285,15 +349,20 @@ def render_still_motion_clip(
         except Exception as exc:
             meta["svd_error"] = str(exc)
 
-    # --- Ken Burns：仅 Wan/SVD 都失败（或未就绪）才兜底 ---
+    # --- Ken Burns：仅 LTX/Wan/SVD 都失败（或未就绪）才兜底 ---
     meta["i2v"] = (
         "fallback_kenburns"
-        if (meta.get("wan_ready") or meta.get("svd_ready"))
+        if (meta.get("ltx_ready") or meta.get("wan_ready") or meta.get("svd_ready"))
         else "not_ready"
     )
-    meta["fallback_reason"] = (
-        "wan_failed" if meta.get("wan_error") else ("svd_failed" if meta.get("svd_error") else "i2v_not_ready")
-    )
+    if meta.get("ltx_error"):
+        meta["fallback_reason"] = "ltx_failed"
+    elif meta.get("wan_error"):
+        meta["fallback_reason"] = "wan_failed"
+    elif meta.get("svd_error"):
+        meta["fallback_reason"] = "svd_failed"
+    else:
+        meta["fallback_reason"] = "i2v_not_ready"
     if not ffmpeg or not image or not Path(image).exists():
         meta["fallback"] = "placeholder"
         return write_placeholder_clip(path, image=image, audio=audio, seconds=sec, title=title)
