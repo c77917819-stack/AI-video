@@ -185,3 +185,76 @@ def per_chapter_words(target_words: int, chapter_count: int | None = None) -> in
     need = as_int(chapter_count, 0) or suggested_chapter_count(target_words)
     need = max(1, need)
     return max(CHAPTER_SOFT_MIN, min(CHAPTER_SOFT_MAX, normalize_short_target(target_words) // need))
+
+
+def clamp_chapter_words(raw: int | None, *, short: bool = True) -> int:
+    n = as_int(raw, 0)
+    if n <= 0:
+        n = 1000 if short else 1800
+    if short:
+        return max(CHAPTER_SOFT_MIN, min(CHAPTER_SOFT_MAX, n))
+    return max(800, min(5000, n))
+
+
+def resolve_book_scale(
+    *,
+    chapters: int | None = None,
+    words_per_chapter: int | None = None,
+    target_words: int | None = None,
+    settings: dict | None = None,
+    short: bool = True,
+) -> dict:
+    """Canonical scale: 全书字数 = 章数 × 每章字数.
+
+    Prefer explicit chapter count + per-chapter words (meta or panel settings).
+    Only fall back to target_words→suggested chapters when chapters/wpc missing.
+    """
+    cfg = settings if isinstance(settings, dict) else {}
+    need = as_int(chapters, 0) or as_int(cfg.get("book_chapters"), 0) or as_int(
+        cfg.get("target_chapters"), 0
+    )
+    wpc = as_int(words_per_chapter, 0) or as_int(cfg.get("words_per_chapter"), 0)
+    tw = as_int(target_words, 0)
+
+    if need >= 1 and wpc >= CHAPTER_SOFT_MIN:
+        wpc = clamp_chapter_words(wpc, short=short)
+        # 用户指定章数时：短篇也允许 1..5000（连载）；短篇规划下限仍由调用方决定
+        if short:
+            need = max(1, min(40, need))
+        else:
+            need = max(1, min(5000, need))
+        target = need * wpc
+        if short:
+            target = normalize_short_target(target)
+            # 若 normalize 抬/压了总字数，仍坚持「章×每章」：用章数反推每章或保留用户每章并抬总字
+            # 用户参数优先：总字数严格 = 章 × 每章（仅硬顶 HARD_MAX）
+            target = min(SHORT_STORY_HARD_MAX, need * wpc)
+            if target < SHORT_STORY_MIN:
+                # 太短则抬章数或保持每章并抬总到 MIN
+                target = SHORT_STORY_MIN
+                need = max(need, max(4, (target + wpc - 1) // wpc))
+                target = need * wpc
+        return {
+            "target_words": int(target),
+            "chapters": int(need),
+            "words_per_chapter": int(wpc),
+        }
+
+    # 无明确章数：从全书字数反推
+    target = coerce_book_target(tw if tw >= SHORT_STORY_MIN else None, fallback=DEFAULT_SHORT_TARGET)
+    if need < 1:
+        need = suggested_chapter_count(target)
+    if short:
+        need = max(4, min(40, need))
+    else:
+        need = max(1, min(5000, need))
+    if wpc < CHAPTER_SOFT_MIN:
+        wpc = per_chapter_words(target, need)
+    else:
+        wpc = clamp_chapter_words(wpc, short=short)
+        target = min(SHORT_STORY_HARD_MAX, need * wpc)
+    return {
+        "target_words": int(target),
+        "chapters": int(need),
+        "words_per_chapter": int(wpc),
+    }

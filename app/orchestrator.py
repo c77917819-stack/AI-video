@@ -118,14 +118,8 @@ class Orchestrator:
         return self.agents.architect.generate(novel_id)
 
     def sync_short_story_scale(self, novel_id: str, *, expand_chapters: bool = True) -> dict:
-        """抬升已有短篇的全书目标/章数到 ≥4，并同步 run.goal_chapters（不写正文）。"""
-        from app.fanqie_rules import (
-            DEFAULT_SHORT_TARGET,
-            as_int,
-            coerce_book_target,
-            per_chapter_words,
-            suggested_chapter_count,
-        )
+        """抬升已有短篇的全书目标/章数，公式：全书字数 = 章数 × 每章字数。"""
+        from app.fanqie_rules import as_int, resolve_book_scale
 
         novel = self.tools.call("get_novel", novel_id=novel_id)
         meta = dict(novel.get("meta") or {})
@@ -133,18 +127,25 @@ class Orchestrator:
         if fmt not in {"short", "short_story", "短篇"}:
             return novel
 
-        target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-        suggested = suggested_chapter_count(target)
-        # 模型偶发把目标章数写成 list；先收成标量再 int
-        need = as_int(meta.get("target_chapters"), 0) or as_int(meta.get("book_chapters"), 0)
-        if need < 4:
-            need = suggested
-        need = max(4, min(40, need))
-        # 若仍只有 1 章/goal 过小，强制抬到字数建议
+        try:
+            settings = self.store.load_settings() or {}
+        except Exception:
+            settings = {}
+        scale = resolve_book_scale(
+            chapters=as_int(meta.get("target_chapters"), 0)
+            or as_int(meta.get("book_chapters"), 0),
+            words_per_chapter=as_int(meta.get("words_per_chapter"), 0),
+            target_words=as_int(meta.get("target_words"), 0),
+            settings=settings,
+            short=True,
+        )
+        target = int(scale["target_words"])
+        need = max(4, int(scale["chapters"]))
+        per = int(scale["words_per_chapter"])
         have = len(novel.get("chapters") or [])
         if have < 4:
-            need = max(need, suggested)
-        per = per_chapter_words(target, need)
+            need = max(need, 4)
+            target = need * per
         meta["format"] = "short_story"
         meta["target_words"] = target
         meta["target_chapters"] = need
@@ -159,19 +160,20 @@ class Orchestrator:
             if (c.get("text") or c.get("draft") or "").strip()
         )
         old_goal = as_int(run.get("goal_chapters"), 0)
-        run["goal_chapters"] = max(need, old_goal if old_goal > need else need)
-        # 避免 1/1 → 100% 假完成：goal 抬高后 done 按已有正文章数
+        run["goal_chapters"] = need
+        run["words_per_chapter"] = per
+        run["words_goal"] = target
         run["done"] = min(done_now, run["goal_chapters"])
         if run.get("task") in {"", None}:
             run["task"] = "short_story"
-        if have < need or old_goal < 4:
+        if have < need or old_goal != need:
             run["status"] = run.get("status") if run.get("status") == "running" else "idle"
             run["interrupted"] = False
             if run.get("status") != "running":
                 run["error"] = ""
             run["message"] = (
-                f"短篇目标已同步为约 {target} 字 / {run['goal_chapters']} 章"
-                f"（现有 {have} 章，已写 {done_now} 章）。可点「按目标刷新分章」补大纲。"
+                f"短篇目标已同步为约 {target} 字 / {need} 章"
+                f"（{need}×{per}，现有 {have} 章，已写 {done_now} 章）。可点「按目标刷新分章」补大纲。"
             )
             if run.get("step") in {"short_done", "done"} and have < need:
                 run["step"] = "short_plan"
@@ -184,14 +186,25 @@ class Orchestrator:
         ss["target_words"] = target
         ss["chapter_count"] = need
         ss["chapter_note"] = (
-            f"短篇目标约 {target} 字，规划 {need} 章（约 {per} 字/章）；不是一章写完全书。"
+            f"短篇目标约 {target} 字，规划 {need} 章（{need}×{per}＝{target}）；不是一章写完全书。"
         )
+        plan = list(ss.get("chapter_plan") or [])
+        for item in plan:
+            if isinstance(item, dict):
+                item["approx_words"] = per
+        ss["chapter_plan"] = plan
         novel["short_story"] = ss
+        # 大纲 approx_words 与每章目标对齐
+        chapters = list(novel.get("chapters") or [])
+        for ch in chapters:
+            outline = dict(ch.get("outline") or {})
+            outline["approx_words"] = per
+            ch["outline"] = outline
+        novel["chapters"] = chapters
         self.tools.call("save_novel", novel=novel)
 
         if expand_chapters and have < need:
             novel = self.agents.short_story.expand_outlines(novel_id, count=need - have)
-            # expand 后再钉一次 goal
             novel = self.tools.call("get_novel", novel_id=novel_id)
             run = dict(novel.get("run") or {})
             meta = dict(novel.get("meta") or {})
@@ -200,10 +213,16 @@ class Orchestrator:
                 as_int(meta.get("target_chapters"), 0),
                 len(novel.get("chapters") or []),
             )
+            per2 = as_int(meta.get("words_per_chapter"), per) or per
+            target2 = need2 * per2
             meta["target_chapters"] = need2
             meta["book_chapters"] = need2
+            meta["target_words"] = target2
+            meta["words_per_chapter"] = per2
             novel["meta"] = meta
             run["goal_chapters"] = need2
+            run["words_per_chapter"] = per2
+            run["words_goal"] = target2
             run["done"] = min(
                 sum(
                     1
@@ -212,7 +231,20 @@ class Orchestrator:
                 ),
                 need2,
             )
+            run["message"] = (
+                f"短篇目标已同步为约 {target2} 字 / {need2} 章（{need2}×{per2}＝{target2}）。"
+            )
             novel["run"] = run
+            ss = dict(novel.get("short_story") or {})
+            ss["target_words"] = target2
+            ss["chapter_count"] = need2
+            ss["chapter_note"] = (
+                f"短篇目标约 {target2} 字，规划 {need2} 章（{need2}×{per2}＝{target2}）；不是一章写完全书。"
+            )
+            for item in list(ss.get("chapter_plan") or []):
+                if isinstance(item, dict):
+                    item["approx_words"] = per2
+            novel["short_story"] = ss
             novel = self.tools.call("save_novel", novel=novel)
         return novel
 

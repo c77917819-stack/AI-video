@@ -86,6 +86,8 @@ class LocalLLM:
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": token_budget,
             "messages": messages,
+            # Qwen3/Ollama: keep reply in content; avoid empty content + reasoning-only
+            "think": False,
         }
         url = f"{self.base_url}/chat/completions"
         req = urllib.request.Request(
@@ -129,8 +131,8 @@ class LocalLLM:
             raise self._wrap_http_error(result["error"])
         body = result["body"]
         try:
-            return body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
+            return self._message_text(body["choices"][0]["message"])
+        except (KeyError, IndexError, TypeError, LLMError) as exc:
             raise LLMError(f"模型响应格式无法识别：{body}") from exc
 
     def stream_chat_messages(
@@ -152,6 +154,7 @@ class LocalLLM:
             "max_tokens": self._token_budget(max_tokens),
             "messages": messages,
             "stream": True,
+            "think": False,
         }
         url = f"{self.base_url}/chat/completions"
         req = urllib.request.Request(
@@ -198,7 +201,10 @@ class LocalLLM:
                     choices = obj.get("choices") or []
                     if not choices:
                         continue
-                    delta = (choices[0].get("delta") or {}).get("content")
+                    delta_obj = choices[0].get("delta") or {}
+                    delta = delta_obj.get("content") or delta_obj.get("reasoning") or delta_obj.get(
+                        "reasoning_content"
+                    )
                     if delta:
                         yield str(delta)
             # Flush any trailing complete SSE line left without final \n
@@ -208,13 +214,29 @@ class LocalLLM:
                 if data and data != "[DONE]":
                     try:
                         obj = json.loads(data)
-                        delta = ((obj.get("choices") or [{}])[0].get("delta") or {}).get(
-                            "content"
+                        delta_obj = ((obj.get("choices") or [{}])[0].get("delta") or {})
+                        delta = (
+                            delta_obj.get("content")
+                            or delta_obj.get("reasoning")
+                            or delta_obj.get("reasoning_content")
                         )
                         if delta:
                             yield str(delta)
                     except json.JSONDecodeError:
                         pass
+
+    @staticmethod
+    def _message_text(message: dict | None) -> str:
+        """Ollama Qwen3 may fill reasoning and leave content empty — prefer content."""
+        msg = message or {}
+        content = str(msg.get("content") or "").strip()
+        if content:
+            return content
+        for key in ("reasoning", "reasoning_content"):
+            alt = str(msg.get(key) or "").strip()
+            if alt:
+                return alt
+        raise LLMError(f"模型返回空内容：{msg}")
 
     @staticmethod
     def _wrap_http_error(exc: Exception) -> LLMError:

@@ -627,18 +627,26 @@ class IdeationAgent(Agent):
             self.skill = old_skill
         topic = (data.get("topic") or "").strip() or fallback["topic"]
         if is_short:
-            from app.fanqie_rules import (
-                DEFAULT_SHORT_TARGET,
-                as_int,
-                coerce_book_target,
-                per_chapter_words,
-                suggested_chapter_count,
-            )
+            from app.fanqie_rules import as_int, resolve_book_scale
 
-            # 禁止用 words_per_chapter 冒充全书目标（否则常变成 1500 字/1 章）
-            target = coerce_book_target(data.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-            words = per_chapter_words(target)
-            meta_chapter_goal = suggested_chapter_count(target)
+            cfg = {}
+            try:
+                cfg = self.toolkit.store.load_settings() or {}
+            except Exception:
+                cfg = {}
+            scale = resolve_book_scale(
+                chapters=as_int(data.get("chapter_count") or data.get("target_chapters"), 0)
+                or as_int(cfg.get("book_chapters"), 0),
+                words_per_chapter=as_int(data.get("words_per_chapter"), 0)
+                or as_int(cfg.get("words_per_chapter"), 0)
+                or fallback["words_per_chapter"],
+                target_words=as_int(data.get("target_words"), 0),
+                settings=cfg,
+                short=True,
+            )
+            target = int(scale["target_words"])
+            words = int(scale["words_per_chapter"])
+            meta_chapter_goal = max(4, int(scale["chapters"]))
         else:
             from app.fanqie_rules import as_int
 
@@ -654,6 +662,7 @@ class IdeationAgent(Agent):
             "words_per_chapter": words,
             "target_words": target if is_short else 0,
             "target_chapters": meta_chapter_goal if is_short else 0,
+            "book_chapters": meta_chapter_goal if is_short else 0,
             "format": "short_story" if is_short else "serial",
             "idea": data.get("idea") if isinstance(data.get("idea"), dict) else {},
             "chat_id": chat_id,
@@ -1069,25 +1078,26 @@ class ShortStoryAgent(Agent):
         return out
 
     def plan(self, novel_id: str) -> dict:
-        from app.fanqie_rules import (
-            DEFAULT_SHORT_TARGET,
-            as_int,
-            coerce_book_target,
-            per_chapter_words,
-            suggested_chapter_count,
-        )
+        from app.fanqie_rules import as_int, resolve_book_scale
 
         novel = self.use("get_novel", novel_id=novel_id)
         meta0 = dict(novel.get("meta") or {})
-        # 只用全书 target_words；不要用 words_per_chapter 顶替
-        meta0["target_words"] = coerce_book_target(
-            meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET
+        try:
+            settings = self.toolkit.store.load_settings() or {}
+        except Exception:
+            settings = {}
+        scale0 = resolve_book_scale(
+            chapters=as_int(meta0.get("target_chapters"), 0)
+            or as_int(meta0.get("book_chapters"), 0),
+            words_per_chapter=as_int(meta0.get("words_per_chapter"), 0),
+            target_words=as_int(meta0.get("target_words"), 0),
+            settings=settings,
+            short=True,
         )
-        meta0["target_chapters"] = as_int(
-            meta0.get("target_chapters"), 0
-        ) or suggested_chapter_count(meta0["target_words"])
-        if meta0["target_chapters"] < 4:
-            meta0["target_chapters"] = suggested_chapter_count(meta0["target_words"])
+        meta0["target_words"] = int(scale0["target_words"])
+        meta0["target_chapters"] = max(4, int(scale0["chapters"]))
+        meta0["book_chapters"] = meta0["target_chapters"]
+        meta0["words_per_chapter"] = int(scale0["words_per_chapter"])
         novel["meta"] = meta0
         data = self.ask_json(short_story_plan_user(novel), temperature=0.75)
         if not isinstance(data, dict):
@@ -1095,19 +1105,22 @@ class ShortStoryAgent(Agent):
         meta = dict(novel.get("meta") or {})
         if data.get("title"):
             meta["title"] = data["title"]
-        llm_target = as_int(data.get("target_words"), 0)
-        target = coerce_book_target(
-            llm_target if llm_target >= 5000 else None,
-            fallback=meta.get("target_words") or DEFAULT_SHORT_TARGET,
+        # 用户章数×每章字数优先；模型不得改写规模
+        scale = resolve_book_scale(
+            chapters=as_int(meta.get("target_chapters"), 0)
+            or as_int(meta.get("book_chapters"), 0)
+            or as_int(data.get("chapter_count"), 0),
+            words_per_chapter=as_int(meta.get("words_per_chapter"), 0),
+            target_words=as_int(meta.get("target_words"), 0),
+            settings=settings,
+            short=True,
         )
-        # 设定页指定的目标章数优先（≥4）；未设则按总字数建议（默认必 >1）
-        need = as_int(meta.get("target_chapters"), 0) or as_int(data.get("chapter_count"), 0)
-        if need < 4:
-            need = suggested_chapter_count(target)
-        need = max(4, min(40, need))
-        per = per_chapter_words(target, need)
+        target = int(scale["target_words"])
+        need = max(4, int(scale["chapters"]))
+        per = int(scale["words_per_chapter"])
         meta["target_words"] = target
         meta["target_chapters"] = need
+        meta["book_chapters"] = need
         meta["words_per_chapter"] = per
         meta["format"] = "short_story"
         novel["meta"] = meta
@@ -1151,9 +1164,10 @@ class ShortStoryAgent(Agent):
         data["chapter_count"] = len(chapter_plan)
         data["chapter_note"] = (
             f"短篇目标约 {target} 字，拆为 {len(chapter_plan)} 章"
-            f"（约 {per} 字/章，单章建议 600–1500）；不是一章写完全书。"
+            f"（{len(chapter_plan)}×{per}＝{target}）；不是一章写完全书。"
         )
         novel["architecture"]["chapter_count"] = len(chapter_plan)
+        novel["architecture"]["target_words"] = target
         novel["short_story"] = data
 
         # 保留已有正文，仅补齐/刷新规划章
@@ -1197,24 +1211,29 @@ class ShortStoryAgent(Agent):
 
     def expand_outlines(self, novel_id: str, count: int = 3) -> dict:
         """短篇续细纲：在目标章数未达前继续扩章，不依赖分卷。"""
-        from app.fanqie_rules import (
-            DEFAULT_SHORT_TARGET,
-            as_int,
-            coerce_book_target,
-            per_chapter_words,
-            suggested_chapter_count,
-        )
+        from app.fanqie_rules import as_int, resolve_book_scale
 
         novel = self.use("get_novel", novel_id=novel_id)
         meta = dict(novel.get("meta") or {})
-        target = coerce_book_target(meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-        need = as_int(meta.get("target_chapters"), 0) or suggested_chapter_count(target)
-        need = max(4, min(40, need))
+        try:
+            settings = self.toolkit.store.load_settings() or {}
+        except Exception:
+            settings = {}
+        scale = resolve_book_scale(
+            chapters=as_int(meta.get("target_chapters"), 0)
+            or as_int(meta.get("book_chapters"), 0),
+            words_per_chapter=as_int(meta.get("words_per_chapter"), 0),
+            target_words=as_int(meta.get("target_words"), 0),
+            settings=settings,
+            short=True,
+        )
+        target = int(scale["target_words"])
+        need = max(4, int(scale["chapters"]))
+        per = int(scale["words_per_chapter"])
         meta["target_words"] = target
         meta["target_chapters"] = need
         meta["book_chapters"] = need
         meta["format"] = "short_story"
-        per = per_chapter_words(target, need)
         meta["words_per_chapter"] = per
         novel["meta"] = meta
 
@@ -1296,10 +1315,13 @@ class ShortStoryAgent(Agent):
         ss["chapter_plan"] = plan if len(plan) >= need else self._build_chapter_plan(
             raw_plan=plan, beats=beats, need=need, per=per
         )
+        for item in ss["chapter_plan"]:
+            if isinstance(item, dict):
+                item["approx_words"] = per
         ss["target_words"] = target
         ss["chapter_count"] = need
         ss["chapter_note"] = (
-            f"短篇目标约 {target} 字，规划 {need} 章（现有 {len(chapters)} 章，约 {per} 字/章）。"
+            f"短篇目标约 {target} 字，规划 {need} 章（{need}×{per}＝{target}；现有 {len(chapters)} 章）。"
         )
         novel["short_story"] = ss
         arch = dict(novel.get("architecture") or {})

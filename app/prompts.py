@@ -570,32 +570,25 @@ def batch_review_summary_user(novel: dict, chapter_reports: list[dict]) -> str:
 
 
 def short_story_plan_user(novel: dict) -> str:
-    from app.fanqie_rules import (
-        DEFAULT_SHORT_TARGET,
-        normalize_short_target,
-        rules_for_prompt,
-        suggested_chapter_count,
-    )
+    from app.fanqie_rules import as_int, resolve_book_scale, rules_for_prompt
 
     meta = novel["meta"]
-    target = normalize_short_target(
-        meta.get("target_words") or DEFAULT_SHORT_TARGET
+    scale = resolve_book_scale(
+        chapters=as_int(meta.get("target_chapters"), 0) or as_int(meta.get("book_chapters"), 0),
+        words_per_chapter=as_int(meta.get("words_per_chapter"), 0),
+        target_words=as_int(meta.get("target_words"), 0),
+        short=True,
     )
-    # 拒绝把每章字数误当全书目标
-    from app.fanqie_rules import coerce_book_target
-
-    target = coerce_book_target(target, fallback=DEFAULT_SHORT_TARGET)
-    from app.fanqie_rules import as_int
-
-    n_ch = max(as_int(meta.get("target_chapters"), 0), suggested_chapter_count(target))
-    n_ch = max(4, n_ch)
+    target = int(scale["target_words"])
+    n_ch = max(4, int(scale["chapters"]))
+    per = int(scale["words_per_chapter"])
     return f"""你在为「番茄小说」平台规划可上传的短篇/短故事（不是长连载）。
 必须遵守下列规范摘要（官方公告 + 标明的非官方摘要）：
 
 {rules_for_prompt()}
 
-本书目标约 {target} 字，**必须**拆成约 {n_ch} 章（单章约 600–1500 字，非虚构向单章尽量 ≤1200）。
-硬性：chapter_plan 长度必须 ≥ {n_ch}，禁止把全书塞进 1 章；chapter_count 填实际章数。
+本书目标约 {target} 字，**必须**拆成 {n_ch} 章（全书字数 = 章数 × 每章字数 = {n_ch}×{per}＝{target}）。
+硬性：chapter_plan 长度必须 = {n_ch}，每章 approx_words 必须 = {per}；禁止把全书塞进 1 章；chapter_count 填 {n_ch}。
 要求：人物少、单线主冲突、开篇100字内入题、第一章点明人物关系与主矛盾、强冲突与反转、**完结闭环**。
 不要分卷、不要多弧、不要「未完待续/下章预告」。
 章节标题本身 5–30 字、与情节相符；书名宜短。
@@ -619,12 +612,12 @@ def short_story_plan_user(novel: dict) -> str:
   ],
   "beats": ["开场钩子", "加压", "转折", "高潮", "收束"],
   "chapter_count": {n_ch},
-  "chapter_note": "约{target}字拆{n_ch}章，每章600-1500字",
+  "chapter_note": "约{target}字拆{n_ch}章（{n_ch}×{per}＝{target}）",
   "chapter_plan": [
-    {{"number": 1, "title": "开篇入题标题", "focus": "点明人物与主矛盾", "approx_words": 1000}},
-    {{"number": 2, "title": "加压标题", "focus": "冲突升级", "approx_words": 1000}},
-    {{"number": 3, "title": "转折标题", "focus": "反转", "approx_words": 1000}},
-    {{"number": 4, "title": "收束标题", "focus": "闭环结局", "approx_words": 1000}}
+    {{"number": 1, "title": "开篇入题标题", "focus": "点明人物与主矛盾", "approx_words": {per}}},
+    {{"number": 2, "title": "加压标题", "focus": "冲突升级", "approx_words": {per}}},
+    {{"number": 3, "title": "转折标题", "focus": "反转", "approx_words": {per}}},
+    {{"number": 4, "title": "收束标题", "focus": "闭环结局", "approx_words": {per}}}
   ],
   "paywall_hint": {{"chapter": 0, "rationale": "建议卡点（约六成至七成，非官方摘要）"}},
   "ending": "结局落点（必须闭环）",

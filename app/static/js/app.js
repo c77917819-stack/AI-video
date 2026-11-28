@@ -3691,34 +3691,41 @@
             `${c.name || "？"}（${c.role || ""}）：${c.identity || c.arc || ""} · 欲 ${c.desire || ""} · 缺 ${c.flaw || ""}`
         )
         .join("\n");
-      const tw =
-        Number(shortStory?.target_words || arch.target_words || current.meta?.target_words || 10000) || 10000;
+      const wpcArch = Number(current.meta?.words_per_chapter || 1000) || 1000;
       const tc =
         Number(
           current.meta?.target_chapters ||
+            current.meta?.book_chapters ||
             shortStory?.chapter_count ||
             (shortStory?.chapter_plan || []).length ||
             arch.chapter_count ||
             0
-        ) || Math.max(4, Math.round(tw / 1000));
+        ) || 0;
+      // 全书字数 = 章数 × 每章字数
+      const tw =
+        tc > 0
+          ? tc * wpcArch
+          : Number(shortStory?.target_words || arch.target_words || current.meta?.target_words || 10000) ||
+            10000;
+      const tcShow = tc > 0 ? tc : Math.max(4, Math.round(tw / wpcArch));
       const chapterHint = isShort
         ? `<div class="section-h">全书目标（可改）</div>
         <p class="muted">${esc(
           (shortStory && shortStory.chapter_note) ||
             arch.chapter_note ||
-            `短篇按总字数拆多章（约千字一章），不是一章写完全书。`
+            `全书字数 = 章数 × 每章字数（${tcShow}×${wpcArch}＝${tcShow * wpcArch}）。`
         )}</p>
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0">
           <label style="min-width:120px">全书目标字数
-            <input id="arch-target-words" type="number" min="5000" max="70000" step="1000" value="${tw}" />
+            <input id="arch-target-words" type="number" min="5000" max="70000" step="1000" value="${tcShow * wpcArch}" />
           </label>
           <label style="min-width:120px">目标章数
-            <input id="arch-target-chapters" type="number" min="4" max="40" step="1" value="${tc}" />
+            <input id="arch-target-chapters" type="number" min="4" max="40" step="1" value="${tcShow}" />
           </label>
           <button type="button" class="primary" id="arch-save-targets">保存目标</button>
           <button type="button" class="primary" id="arch-apply-plan">按目标刷新分章</button>
         </div>
-        <p class="muted">每章参考约 ${esc(String(current.meta?.words_per_chapter || Math.round(tw / tc)))} 字 · 现有 ${(current.chapters || []).length} 章</p>`
+        <p class="muted">每章参考约 ${esc(String(wpcArch))} 字 · ${tcShow}×${wpcArch}＝${tcShow * wpcArch} · 现有 ${(current.chapters || []).length} 章</p>`
         : "";
       const shortPlanBlock =
         shortStory
@@ -3757,13 +3764,18 @@
       if (saveTargets) {
         saveTargets.onclick = async () => {
           try {
-            let tw = Number($("arch-target-words")?.value || 10000);
             let tc = Number($("arch-target-chapters")?.value || 0);
-            if (!Number.isFinite(tw) || tw < 5000) tw = 10000;
-            if (tw > 70000) tw = 70000;
-            if (!Number.isFinite(tc) || tc < 4) tc = Math.max(4, Math.round(tw / 1000));
+            let twIn = Number($("arch-target-words")?.value || 0);
+            let wpc = Number(current.meta?.words_per_chapter || readWordsPerChapter() || 1000);
+            if (!Number.isFinite(wpc) || wpc < 600) wpc = 1000;
+            wpc = Math.max(600, Math.min(1500, wpc));
+            if (!Number.isFinite(tc) || tc < 4) {
+              tc = Number.isFinite(twIn) && twIn >= 5000 ? Math.max(4, Math.round(twIn / wpc)) : 4;
+            }
             if (tc > 40) tc = 40;
-            const wpc = Math.max(600, Math.min(1500, Math.round(tw / tc)));
+            // 全书字数 = 章数 × 每章字数（优先于手填总字数）
+            const tw = tc * wpc;
+            if ($("arch-target-words")) $("arch-target-words").value = String(tw);
             current = await api("/api/novels/" + current.id, {
               method: "PUT",
               body: JSON.stringify({
@@ -3777,10 +3789,10 @@
                 },
               }),
             });
-            // 立刻抬 run.goal 并扩章壳
             current = await api(`/api/novels/${current.id}/short-expand`, { method: "POST" });
             if ($("book-chapters")) $("book-chapters").value = String(tc);
-            status(`已保存并同步目标：${tw} 字 / ${tc} 章（run goal 已更新）`, "ok");
+            if ($("words-per-chapter")) $("words-per-chapter").value = String(wpc);
+            status(`已保存并同步目标：${tc}×${wpc}＝${tw} 字`, "ok");
             renderToolbar();
             renderChapters();
             renderPanel();
@@ -3795,13 +3807,13 @@
         applyPlan.onclick = async () => {
           try {
             setBusy(true);
-            // 先落盘输入框目标，再一键扩章同步 goal
-            let tw = Number($("arch-target-words")?.value || current.meta?.target_words || 10000);
             let tc = Number($("arch-target-chapters")?.value || 0);
-            if (!Number.isFinite(tw) || tw < 5000) tw = 10000;
-            if (tw > 70000) tw = 70000;
-            if (!Number.isFinite(tc) || tc < 4) tc = Math.max(4, Math.round(tw / 1000));
+            let wpc = Number(current.meta?.words_per_chapter || readWordsPerChapter() || 1000);
+            if (!Number.isFinite(wpc) || wpc < 600) wpc = 1000;
+            wpc = Math.max(600, Math.min(1500, wpc));
+            if (!Number.isFinite(tc) || tc < 4) tc = 4;
             if (tc > 40) tc = 40;
+            const tw = tc * wpc;
             await api("/api/novels/" + current.id, {
               method: "PUT",
               body: JSON.stringify({
@@ -3810,7 +3822,7 @@
                   target_words: tw,
                   target_chapters: tc,
                   book_chapters: tc,
-                  words_per_chapter: Math.max(600, Math.min(1500, Math.round(tw / tc))),
+                  words_per_chapter: wpc,
                   format: "short_story",
                 },
               }),
@@ -3819,7 +3831,7 @@
             const goal = current.run?.goal_chapters || tc;
             const n = (current.chapters || []).length;
             if ($("book-chapters")) $("book-chapters").value = String(goal);
-            status(`已按目标刷新分章：${n} 章 · goal ${current.run?.done || 0}/${goal}`, "ok");
+            status(`已按目标刷新分章：${n} 章 · ${goal}×${wpc}＝${goal * wpc}`, "ok");
             tab = "plan";
             syncTabs();
             renderToolbar();
@@ -4713,6 +4725,7 @@
       const wpc = readWordsPerChapter();
       const bookCh = Number($("book-chapters").value) || 20;
       const autoCh = Number($("auto-count").value) || 3;
+      const wordsGoal = bookCh * wpc;
       fillWritePrefs(
         await api("/api/settings", {
           method: "PUT",
@@ -4725,16 +4738,33 @@
           }),
         })
       );
-      // Sync current book's meta so the gate uses the new target immediately.
+      // Sync current book: 全书字数 = 章数 × 每章字数
       if (current?.id && current?.meta) {
+        const isShort = ["short", "short_story", "短篇"].includes(
+          String(current.meta.format || "").toLowerCase()
+        );
         current = await api(`/api/novels/${current.id}`, {
           method: "PUT",
-          body: JSON.stringify({ meta: { ...current.meta, words_per_chapter: wpc } }),
+          body: JSON.stringify({
+            meta: {
+              ...current.meta,
+              words_per_chapter: wpc,
+              book_chapters: bookCh,
+              target_chapters: bookCh,
+              ...(isShort ? { target_words: wordsGoal } : {}),
+            },
+          }),
         });
+        if (isShort) {
+          current = await api(`/api/novels/${current.id}/short-expand`, { method: "POST" });
+        }
         renderContext();
+        renderProgress(current.run);
+        renderChapters();
+        renderPanel();
       }
       closeDeskModals();
-      status(`写作参数已保存（每章 ${wpc} 字 · 全书 ${bookCh} 章）`, "ok");
+      status(`写作参数已保存（${bookCh}×${wpc}＝${wordsGoal} 字）`, "ok");
     } catch (err) {
       status(err.message, "err");
     }
