@@ -1387,8 +1387,9 @@ pre {
   font-size: 12px;
 }
 .detail-split {
-  display: grid;
-  grid-template-columns: 148px minmax(200px, 0.9fr) minmax(0, 1.35fr);
+  display: grid !important;
+  grid-template-columns: 148px minmax(0, 1fr) !important;
+  grid-template-rows: minmax(0, 1fr);
   gap: 8px 10px;
   align-items: stretch;
   min-height: 0;
@@ -1399,7 +1400,18 @@ pre {
   max-height: inherit;
   display: flex;
   flex-direction: column;
-  grid-column: 1;
+}
+/* 强制：左预览 | 右编辑，禁止上下叠 */
+.detail-work {
+  display: grid !important;
+  grid-template-columns: minmax(220px, 40%) minmax(0, 1fr) !important;
+  grid-template-rows: minmax(0, 1fr) !important;
+  grid-template-areas: "preview edit" !important;
+  gap: 8px 10px;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 0;
+  max-height: inherit;
 }
 .clip-rail {
   display: flex;
@@ -1483,10 +1495,11 @@ pre {
   white-space: nowrap;
 }
 .detail-preview-pane {
-  grid-column: 2;
+  grid-area: preview !important;
   min-width: 0;
+  min-height: 0;
   max-height: inherit;
-  display: grid;
+  display: grid !important;
   align-content: stretch;
 }
 .detail-preview {
@@ -1529,7 +1542,7 @@ pre {
   display: grid;
   place-content: center;
   gap: 2px;
-  min-height: 120px;
+  min-height: 160px;
   height: 100%;
   padding: 8px;
   text-align: center;
@@ -1543,8 +1556,9 @@ pre {
   font-size: var(--detail-label);
 }
 .detail-right {
-  grid-column: 3;
+  grid-area: edit !important;
   min-width: 0;
+  min-height: 0;
   max-height: inherit;
   overflow: auto;
   display: flex;
@@ -1674,27 +1688,20 @@ pre {
   margin-top: 0;
 }
 
-@media (max-width: 1100px) {
-  .detail-split {
-    grid-template-columns: 120px minmax(160px, 0.8fr) minmax(0, 1.4fr);
-  }
-}
 @media (max-width: 960px) {
   .detail-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: 1fr !important;
     max-height: none;
   }
-  .detail-left,
-  .detail-preview-pane,
-  .detail-right {
-    grid-column: auto;
-  }
   .detail-left {
-    max-height: 140px;
+    max-height: 120px;
   }
-  .detail-preview-pane {
-    min-height: 160px;
-    max-height: 220px;
+  /* 窄屏仍保持左预览右编辑，不上下叠 */
+  .detail-work {
+    display: grid !important;
+    grid-template-columns: minmax(160px, 38%) minmax(0, 1fr) !important;
+    grid-template-areas: "preview edit" !important;
+    min-height: 220px;
   }
   .clip-rail-list {
     flex-direction: row;

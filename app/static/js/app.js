@@ -1077,12 +1077,14 @@
             <aside class="detail-left" aria-label="全部切片">
               ${clipRailHtml}
             </aside>
-            <section class="detail-preview-pane" aria-label="预览">
-              <div class="detail-preview">${previewHtml}</div>
-            </section>
-            <section class="detail-right" aria-label="画面台词建议">
-              ${editorHtml}
-            </section>
+            <div class="detail-work" style="display:grid;grid-template-columns:minmax(220px,40%) minmax(0,1fr);grid-template-areas:'preview edit';align-items:stretch;min-width:0;min-height:0">
+              <section class="detail-preview-pane" style="grid-area:preview;min-width:0;min-height:0" aria-label="预览">
+                <div class="detail-preview">${previewHtml}</div>
+              </section>
+              <section class="detail-right" style="grid-area:edit;min-width:0;min-height:0" aria-label="画面台词建议">
+                ${editorHtml}
+              </section>
+            </div>
           </div>
         </div>`;
 
