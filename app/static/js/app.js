@@ -647,6 +647,46 @@
           .filter(Boolean)
           .join(" · ") || "待命";
     }
+    // 右侧：剩余队列条目
+    const qN = $("video-task-queue-n");
+    const qList = $("video-task-queue-list");
+    if (qN || qList) {
+      const queue = Array.isArray(proj?.queue) ? proj.queue : [];
+      const cursor = Math.max(0, Number(prog.queue_cursor || proj?.queue_cursor || 0) || 0);
+      const rest = queue.slice(cursor);
+      if (qN) qN.textContent = String(rest.length);
+      if (qList) {
+        const STEP_LABEL = {
+          storyboard: "分镜图",
+          image_review: "分镜审",
+          tts: "配音",
+          tts_review: "配音审",
+          render: "成片视频",
+          clip_review: "片审",
+          assemble: "合集",
+          episode_review: "集审",
+        };
+        const maxShow = 40;
+        const rows = rest.slice(0, maxShow).map((it, i) => {
+          const step = STEP_LABEL[it.step] || it.step || "—";
+          const clip = it.clip === "*" ? "整集" : it.clip || "—";
+          const on = i === 0 ? " is-on" : "";
+          return `<li class="video-task-qitem${on}"><span class="vq-i">${cursor + i + 1}</span><span class="vq-body">集${esc(
+            it.ep
+          )} · ${esc(clip)} · ${esc(step)}</span></li>`;
+        });
+        if (rest.length > maxShow) {
+          rows.push(`<li class="video-task-qitem muted">…还有 ${rest.length - maxShow} 步</li>`);
+        }
+        qList.innerHTML = rows.length ? rows.join("") : `<li class="video-task-qitem muted">队列空</li>`;
+      }
+    }
+    // 输出流默认收起（用户可点开）
+    const streamWrap = $("video-task-stream-wrap");
+    if (streamWrap && !streamWrap.dataset.inited) {
+      streamWrap.dataset.inited = "1";
+      streamWrap.open = false;
+    }
   }
 
   function renderVideoStudio() {

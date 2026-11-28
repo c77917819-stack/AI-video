@@ -655,6 +655,110 @@ label {
   word-break: break-word;
 }
 
+/* 视频任务：左进度/可收缩日志 · 右队列剩余 */
+.video-task-panel {
+  margin: 8px 0 10px;
+}
+.video-task-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(180px, 0.85fr);
+  gap: 10px 12px;
+  align-items: start;
+}
+.video-task-main {
+  min-width: 0;
+}
+.video-task-stream-wrap {
+  margin-top: 6px;
+}
+.video-task-stream-sum {
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: #5a6a74;
+}
+.video-task-stream-sum::-webkit-details-marker {
+  display: none;
+}
+.video-task-stream-sum::before {
+  content: "▸";
+  font-size: 11px;
+  color: #8a9aa3;
+}
+.video-task-stream-wrap[open] > .video-task-stream-sum::before {
+  content: "▾";
+}
+.video-task-stream-wrap:not([open]) #video-task-stream {
+  display: none;
+}
+.video-task-stream-wrap[open] #video-task-stream {
+  max-height: min(22vh, 220px);
+}
+.video-task-queue {
+  min-width: 0;
+  max-height: min(28vh, 260px);
+  overflow: auto;
+  border: 1px solid var(--line, #d5dee4);
+  border-radius: 8px;
+  background: #f7fafb;
+  padding: 6px 8px 8px;
+}
+.video-task-queue-h {
+  font-size: 11px;
+  font-weight: 700;
+  color: #31414c;
+  margin-bottom: 4px;
+  position: sticky;
+  top: 0;
+  background: #f7fafb;
+  z-index: 1;
+}
+.video-task-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.video-task-qitem {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 4px;
+  align-items: baseline;
+  font-size: 11px;
+  line-height: 1.3;
+  padding: 3px 4px;
+  border-radius: 4px;
+  color: #31414c;
+}
+.video-task-qitem.is-on {
+  background: #e4f2f3;
+  color: #0f5c66;
+  font-weight: 650;
+}
+.video-task-qitem .vq-i {
+  font-variant-numeric: tabular-nums;
+  color: #8a9aa3;
+  text-align: right;
+}
+.video-task-qitem.is-on .vq-i {
+  color: #0f5c66;
+}
+@media (max-width: 860px) {
+  .video-task-grid {
+    grid-template-columns: 1fr;
+  }
+  .video-task-queue {
+    max-height: 160px;
+  }
+}
+
 .task-stream-side {
   max-height: min(42vh, 420px);
 }
