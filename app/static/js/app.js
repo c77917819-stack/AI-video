@@ -905,22 +905,21 @@
       let tAcc = 0;
       const timelineHtml = unified.length
         ? `<div class="clip-timeline clip-timeline-vert">
-            <div class="clip-timeline-label muted">时间线 · ${unified.length} 片</div>
+            <div class="clip-timeline-label muted">时间线 · ${unified.length}</div>
             <div class="clip-timeline-track clip-timeline-track-vert">${unified
               .map((cl) => {
                 const sec = Number(cl.target_sec || 10) || 10;
                 const start = tAcc;
                 tAcc += sec;
                 const on = selected && cl.id === selected.id;
-                return `<button type="button" class="tl-cell${on ? " is-on" : ""}${cl.storyboard || cl.clip ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}">
+                return `<button type="button" class="tl-cell${on ? " is-on" : ""}${cl.storyboard || cl.clip ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}" title="${esc(cl.id)} · ${start.toFixed(0)}–${tAcc.toFixed(0)}s">
                   <span class="tl-idx">${cl.ord}</span>
-                  <span class="tl-id">${esc(cl.id)}</span>
-                  <span class="tl-sec">${start.toFixed(0)}–${tAcc.toFixed(0)}s</span>
+                  <span class="tl-sec">${sec}s</span>
                 </button>`;
               })
               .join("")}</div>
           </div>`
-        : `<p class="muted">本集尚无切片</p>`;
+        : `<p class="muted detail-empty">本集尚无切片</p>`;
 
       const previewHtml = (() => {
         if (!selected) {
@@ -962,28 +961,29 @@
         return `<article class="detail-editor sp-clip clip-card" data-ep="${epn}" data-clip="${esc(selected.id)}" data-sp-ep="${epn}" data-sp-clip="${esc(selected.id)}">
           <header class="detail-editor-head">
             <span class="clip-ord">#${selected.ord}</span>
-            <strong>${esc(selected.id)}</strong>
-            <span class="muted">${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
+            <strong class="clip-id">${esc(selected.id)}</strong>
+            <span class="muted clip-status">${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
           </header>
           <div class="clip-lr">
-            <div class="clip-lr-left" aria-label="画面台词片长">
-              <label class="sp-field muted">画面<textarea class="sp-visual detail-visual" rows="6">${esc(selected.visual)}</textarea></label>
-              <label class="sp-field muted">台词<textarea class="sp-dialogue detail-dialogue" rows="4">${esc(selected.dialogue)}</textarea></label>
-              <div class="detail-editor-meta clip-lr-dur">
-                <label class="muted">片长(秒)<input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" /></label>
-                <span class="muted">≈${esc(sec)}s</span>
+            <div class="clip-lr-main" aria-label="画面台词片长">
+              <label class="sp-field"><span class="sp-label">画面</span><textarea class="sp-visual detail-visual" rows="5">${esc(selected.visual)}</textarea></label>
+              <label class="sp-field"><span class="sp-label">台词</span><textarea class="sp-dialogue detail-dialogue" rows="3">${esc(selected.dialogue)}</textarea></label>
+              <div class="clip-lr-dur">
+                <span class="sp-label">片长</span>
+                <input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" aria-label="片长秒" />
+                <span class="muted">秒</span>
               </div>
             </div>
-            <div class="clip-lr-right" aria-label="建议与操作">
-              <label class="sp-field muted">重写 / 重绘建议<textarea class="sp-note clip-note" rows="6" placeholder="改台词、构图、光线、动作…">${esc(selected.note)}</textarea></label>
-              <div class="sp-clip-actions detail-edit-actions clip-lr-actions">
+            <aside class="clip-lr-side" aria-label="建议与操作">
+              <label class="sp-field"><span class="sp-label">建议</span><textarea class="sp-note clip-note" rows="5" placeholder="构图、光线、动作、台词…">${esc(selected.note)}</textarea></label>
+              <div class="clip-lr-actions">
                 <button type="button" class="primary" data-sp-act="save">保存</button>
                 <button type="button" class="ghost" data-sp-act="expand">扩写提示</button>
                 <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
                 ${genEnabled || selected.hasProd ? `<button type="button" class="ghost" data-sp-act="regen">再生成本片</button>` : ""}
               </div>
               ${prodBits}
-            </div>
+            </aside>
           </div>
         </article>`;
       })();
@@ -1075,8 +1075,7 @@
               <div class="detail-preview">${previewHtml}</div>
               ${timelineHtml}
             </aside>
-            <section class="detail-right" aria-label="画面与台词编辑">
-              <div class="section-h" style="margin-top:0">画面 · 台词</div>
+            <section class="detail-right" aria-label="切片编辑">
               ${editorHtml}
             </section>
           </div>
