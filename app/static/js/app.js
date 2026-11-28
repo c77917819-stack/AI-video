@@ -378,6 +378,40 @@
     renderVideoStudio();
   }
 
+  /** Sync #task-progress-video strip from project progress (queue / error / idle). */
+  function syncVideoTaskBar(prog, proj, queueBusy) {
+    const bar = $("task-progress-video");
+    if (!bar) return;
+    prog = prog || {};
+    const st = (proj && proj.status) || prog.status || "";
+    const done = Number(prog.clips_done || 0) || 0;
+    const total = Number(prog.clips_total || 0) || 0;
+    const left = Number(prog.queue_remaining || 0) || 0;
+    const busy = !!queueBusy || ["queued", "running_queue"].includes(st);
+    const err = !!(prog.error || st === "error");
+    const pct =
+      total > 0 ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : busy ? 8 : st === "done" ? 100 : 0;
+    const show = busy || err || left > 0 || done > 0 || !!prog.current;
+    bar.hidden = !show;
+    bar.classList.toggle("is-running", busy && !err);
+    bar.classList.toggle("is-error", err);
+    const title = $("video-task-title");
+    const pctEl = $("video-task-pct");
+    const fill = $("video-task-fill");
+    const meta = $("video-task-meta");
+    if (title) title.textContent = err ? "视频队列 · 出错" : busy ? "视频队列进行中" : "视频队列";
+    if (pctEl) pctEl.textContent = total > 0 ? `${pct}% · ${done}/${total}` : busy ? "进行中" : err ? "错误" : "—";
+    if (fill) fill.style.width = `${pct}%`;
+    if (meta) {
+      const cur = prog.current
+        ? `当前：集${prog.current.ep} 片${prog.current.clip} · ${prog.current.step}`
+        : "";
+      meta.textContent = [prog.error || "", cur, left ? `队列剩余 ${left}` : "", st ? `状态 ${st}` : ""]
+        .filter(Boolean)
+        .join(" · ") || "待命";
+    }
+  }
+
   function renderVideoStudio() {
     if (!videoState || !current) return;
     const prog = videoState.progress || {};
@@ -407,20 +441,53 @@
 
     const st = proj?.status || "";
     const canGenerate = ["ready", "queued", "running_queue", "done", "error"].includes(st) && epList.length > 0;
-    const actions = [];
-    actions.push(["导演提纯", "director", "primary"]);
-    if (st === "awaiting_script_review") actions.push(["通过剧本→建集列表", "confirm", "primary"]);
-    if (["queued", "running_queue"].includes(st) || (prog.queue_remaining || 0) > 0) {
-      actions.push(["继续跑队列", "drain", "ghost"]);
-      actions.push(["只跑 1 步", "step", "ghost"]);
-    }
-    if (videoState.exists) actions.push(["导出视频包", "export", "ghost"]);
-    $("video-actions").innerHTML = actions
-      .map(([label, act, cls]) => `<button type="button" class="${cls}" data-vact="${act}">${label}</button>`)
-      .join("");
-    $("video-actions").querySelectorAll("button").forEach((btn) => {
+    const qLeft = Number(prog.queue_remaining || 0) || 0;
+    const queueBusy = ["queued", "running_queue"].includes(st) || qLeft > 0;
+    // 侧栏全集流程按钮常显，避免阶段切换后「消失」
+    const actions = [
+      ["导演提纯", "director", st && st !== "awaiting_script_review" ? "ghost" : "primary", false],
+      [
+        st === "awaiting_script_review" ? "通过剧本→建集列表" : "通过剧本（已确认可再点）",
+        "confirm",
+        st === "awaiting_script_review" ? "primary" : "ghost",
+        !videoState.exists,
+      ],
+      ["继续跑队列", "drain", queueBusy ? "primary" : "ghost", !videoState.exists],
+      ["只跑 1 步", "step", "ghost", !videoState.exists],
+      ["导出视频包", "export", "ghost", !videoState.exists],
+    ];
+    $("video-actions").innerHTML =
+      actions
+        .map(
+          ([label, act, cls, dis]) =>
+            `<button type="button" class="${cls}" data-vact="${act}" ${dis ? "disabled" : ""}>${label}</button>`
+        )
+        .join("") +
+      `<div class="video-side-jumps muted">
+         <button type="button" class="ghost" data-jump="purify">①提纯</button>
+         <button type="button" class="ghost" data-jump="cast">定妆</button>
+         <button type="button" class="ghost" data-jump="bg">场景BG</button>
+         <button type="button" class="ghost" data-jump="eps">集列表</button>
+         <button type="button" class="ghost" data-jump="queue">队列</button>
+         <button type="button" class="ghost" data-jump="cover">封面闸</button>
+       </div>`;
+    $("video-actions").querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
     });
+    $("video-actions").querySelectorAll("[data-jump]").forEach((btn) => {
+      btn.onclick = () => {
+        if (videoStudioView !== "list") {
+          videoStudioView = "list";
+          videoSelectedEp = null;
+          renderVideoStudio();
+        }
+        requestAnimationFrame(() => {
+          const el = document.getElementById(`v-sec-${btn.dataset.jump}`);
+          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      };
+    });
+    syncVideoTaskBar(prog, proj, queueBusy);
 
     const panel = $("video-panel");
     if (!proj) {
@@ -600,8 +667,12 @@
       })
       .join("");
 
+    const aspectDef = rend0.aspect || proj.aspect || "16:9";
+    const resDef = rend0.resolution || "720p";
+    const styleDef = rend0.style || "live";
+    const kindDef = rend0.video_kind || "short_drama";
     const planBlock = `
-      <div class="video-purify-card">
+      <div class="video-purify-card" id="v-sec-purify">
         <div class="section-h">① 导演提纯 · 规划</div>
         <p class="muted">集数与每集分钟分开设置；默认每集 1 分钟。提纯后得到视频剧本，通过后进集列表。</p>
         <div class="video-plan-grid">
@@ -618,6 +689,9 @@
         <label class="cast-note-label muted">提纯意见（可选）
           <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次…">${directorNotePrev}</textarea>
         </label>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
+          <button type="button" class="primary" data-vact="director">运行导演提纯</button>
+        </div>
         <p class="video-ep-stats">
           <strong>${esc(epSuggest)} 集</strong>
           · 每集 ${esc(epMinDef)} 分钟
@@ -627,64 +701,75 @@
         </p>
         ${purify.logline || screenplay.logline ? `<p class="muted">Logline：${esc(String(purify.logline || screenplay.logline).slice(0, 160))}</p>` : ""}
         ${review.notes ? `<p class="muted">审注：${esc(review.notes)}</p>` : ""}
+        ${
+          scenes.length
+            ? `<ul class="video-scene-list">${scenes
+                .slice(0, 12)
+                .map(
+                  (s) =>
+                    `<li>${esc(s.id || s.beat_id || "")} ${esc(s.title || s.summary || s.location || "").slice(0, 80)}</li>`
+                )
+                .join("")}</ul>`
+            : ""
+        }
       </div>`;
 
-    let confirmBlock = "";
-    if (st === "awaiting_script_review") {
-      const aspectDef = rend0.aspect || proj.aspect || "16:9";
-      const resDef = rend0.resolution || "720p";
-      const styleDef = rend0.style || "live";
-      const kindDef = rend0.video_kind || "short_drama";
-      confirmBlock = `
-        <div class="video-confirm-card">
-          <div class="section-h">② 通过剧本</div>
-          <p class="muted">确认后生成定妆、场景 BG 与集列表；不会自动开拍全部——请点集进入再「一键生成本集」。</p>
-          <div class="video-plan-grid">
-            <label class="video-plan-field">集数
-              <input id="v-ep-count" name="confirm_episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
-              <span class="muted plan-unit">集</span>
-            </label>
-            <label class="video-plan-field">每集
-              <input id="v-confirm-ep-min" name="confirm_episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
-              <span class="muted plan-unit">分钟</span>
-            </label>
-            <span class="muted" id="v-confirm-total-hint">总时长约 ${esc(epSuggest * epMinDef)} 分钟（自动换算秒）</span>
-          </div>
-          <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
-            <label>片种
-              <select id="v-video-kind" style="margin-left:6px">
-                <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
-                <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
-                <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
-                <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
-              </select>
-            </label>
-            <label>风格
-              <select id="v-style" style="margin-left:6px">
-                <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
-                <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
-                <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
-                <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
-                <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
-              </select>
-            </label>
-            <label>画幅
-              <select id="v-aspect" style="margin-left:6px">
-                <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9</option>
-                <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16</option>
-                <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1</option>
-                <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
-              </select>
-            </label>
-            <label>分辨率
-              <select id="v-resolution" style="margin-left:6px">
-                <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
-                <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
-              </select>
-            </label>
-          </div>
-        </div>`;
-    }
+    const confirmBlock = `
+      <div class="video-confirm-card" id="v-sec-confirm">
+        <div class="section-h">② 通过剧本 · 片种/风格/画幅</div>
+        <p class="muted">${
+          st === "awaiting_script_review"
+            ? "确认后生成定妆、场景 BG 与集列表；不会自动开拍全部——请点集进入再「一键生成本集」。"
+            : `当前状态 <strong>${esc(st || "—")}</strong> · 可改参数后再次确认（会重建锁与集骨架）。`
+        }</p>
+        <div class="video-plan-grid">
+          <label class="video-plan-field">集数
+            <input id="v-ep-count" name="confirm_episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
+            <span class="muted plan-unit">集</span>
+          </label>
+          <label class="video-plan-field">每集
+            <input id="v-confirm-ep-min" name="confirm_episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
+            <span class="muted plan-unit">分钟</span>
+          </label>
+          <span class="muted" id="v-confirm-total-hint">总时长约 ${esc(epSuggest * epMinDef)} 分钟（自动换算秒）</span>
+        </div>
+        <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+          <label>片种
+            <select id="v-video-kind" style="margin-left:6px">
+              <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
+              <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
+              <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
+              <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
+            </select>
+          </label>
+          <label>风格
+            <select id="v-style" style="margin-left:6px">
+              <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
+              <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
+              <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
+              <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
+              <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
+            </select>
+          </label>
+          <label>画幅
+            <select id="v-aspect" style="margin-left:6px">
+              <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9</option>
+              <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16</option>
+              <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1</option>
+              <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
+            </select>
+          </label>
+          <label>分辨率
+            <select id="v-resolution" style="margin-left:6px">
+              <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
+              <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
+            </select>
+          </label>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button type="button" class="${st === "awaiting_script_review" ? "primary" : "ghost"}" data-vact="confirm">通过剧本→建集列表</button>
+        </div>
+      </div>`;
 
     // Episode list: prefer production episodes; else screenplay episodes
     const listSource = epList.length
@@ -835,6 +920,10 @@
     $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-count")?.addEventListener("input", syncEpPlanHint);
     $("v-confirm-ep-min")?.addEventListener("input", syncEpPlanHint);
+
+    panel.querySelectorAll("[data-vact]").forEach((btn) => {
+      btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
+    });
 
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => {
