@@ -202,6 +202,12 @@
     $("model-chip").textContent = review && review !== model ? `${model} / 审校:${review}` : model;
   }
 
+  function setHashQuiet(next) {
+    const want = next || "#/";
+    if (location.hash === want) return;
+    location.hash = want;
+  }
+
   function showHome() {
     stopWatchRun();
     stopStream();
@@ -219,10 +225,10 @@
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
     renderChat();
-    location.hash = "#/";
+    setHashQuiet("#/");
   }
 
-  function showDesk() {
+  function showDesk({ syncHash = true } = {}) {
     inVideoStudio = false;
     $("home").classList.add("hidden");
     $("desk").classList.add("open");
@@ -243,7 +249,7 @@
     renderContext();
     renderProgress(current.run);
     maybeWatchRun();
-    location.hash = `#/book/${current.id}`;
+    if (syncHash && current?.id) setHashQuiet(`#/book/${current.id}`);
   }
 
   function syncBookTitleUI(title) {
@@ -335,8 +341,14 @@
     if (btn) btn.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
   }
 
-  async function openVideoStudio() {
+  async function openVideoStudio({ syncHash = true } = {}) {
     if (!current) return;
+    const want = `#/book/${current.id}/video`;
+    // 已在本工作室：勿再写 hash，避免 hashchange→route→openNovel→showDesk 自跳循环
+    if (inVideoStudio && !$("video-studio")?.hidden && location.hash === want) {
+      await refreshVideo();
+      return;
+    }
     await api(`/api/novels/${current.id}/video/open`, { method: "POST" });
     inVideoStudio = true;
     $("home").classList.add("hidden");
@@ -345,7 +357,7 @@
     $("video-studio").classList.add("open");
     $("view-tag").textContent = "视频工作室";
     $("video-title").textContent = current.meta.title || "未命名";
-    location.hash = `#/book/${current.id}/video`;
+    if (syncHash) setHashQuiet(want);
     await refreshVideo();
     maybeWatchRun();
   }
@@ -1949,13 +1961,13 @@
     renderChat();
   }
 
-  async function openNovel(id) {
+  async function openNovel(id, { syncHash = true } = {}) {
     current = await api("/api/novels/" + id);
     selectedChapter = current.chapters?.[0]?.number ?? null;
     tab = "status";
     syncTabs();
     await loadBundle(selectedChapter);
-    showDesk();
+    showDesk({ syncHash });
     status("已打开《" + (current.meta.title || "未命名") + "》", "ok");
   }
 
@@ -2832,23 +2844,37 @@
   };
 
   async function routeFromHash() {
-    const videoMatch = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/video$/);
+    const videoMatch = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/video\/?$/);
     if (videoMatch) {
-      await openNovel(videoMatch[1]);
-      await openVideoStudio();
+      const id = videoMatch[1];
+      if (inVideoStudio && current?.id === id && !$("video-studio")?.hidden) return;
+      // 勿经 showDesk 改写 hash，否则会 #/book/id ↔ #/book/id/video 来回跳
+      if (!current || current.id !== id) await openNovel(id, { syncHash: false });
+      else {
+        // 已加载该书：只关书桌 UI，不碰 hash
+        inVideoStudio = false;
+        $("desk").classList.remove("open");
+      }
+      await openVideoStudio({ syncHash: false });
       return;
     }
-    const match = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)/);
+    // 仅书桌：不要用前缀匹配，否则会吃掉 /video
+    const match = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/?$/);
     if (match) {
-      await openNovel(match[1]);
+      const id = match[1];
+      if (!inVideoStudio && current?.id === id && $("desk")?.classList.contains("open")) return;
+      await openNovel(id, { syncHash: false });
       return;
     }
-    showHome();
+    if (!location.hash || location.hash === "#" || location.hash === "#/") {
+      showHome();
+      return;
+    }
   }
 
   if ($("video-back")) {
     $("video-back").onclick = () => {
-      if (current) showDesk();
+      if (current) showDesk({ syncHash: true });
       else showHome();
     };
   }
