@@ -443,38 +443,104 @@ class VideoPipeline:
         return True
 
     def _heal_clip_assets_from_disk(self, proj: dict, novel_id: str) -> bool:
-        """Rewrite/sync 后 assets 清空但磁盘仍有 storyboard/clip → 挂回，UI 才能看见分镜。"""
+        """磁盘资产 → project status/assets 同步（避免步骤条勾完但 0/N、队列仍 render）。"""
         root = video_dir(self._root(), novel_id)
+        rank = {
+            "": 0,
+            "planned": 0,
+            "ready": 1,
+            "requeued": 1,
+            "storyboarded": 2,
+            "voiced": 3,
+            "tts_approved": 3,
+            "rendered": 4,
+            "approved": 5,
+            "assembled": 6,
+            "done": 6,
+        }
         changed = False
         for ep in proj.get("episodes") or []:
             epi = int(ep.get("index") or 0)
             if epi <= 0:
                 continue
-            for cl in ep.get("clips") or []:
+            filmed = 0
+            clips = ep.get("clips") or []
+            for cl in clips:
                 cid = str(cl.get("id") or "")
                 if not cid:
                     continue
                 folder = clip_dir(self._root(), novel_id, epi, cid)
                 assets = cl.setdefault("assets", {})
+                st = str(cl.get("status") or "")
+                # 暂停/驳回态不自动升级，避免掩盖人工闸
+                paused = st in {
+                    "face_paused",
+                    "review_paused",
+                    "image_rejected",
+                    "tts_rejected",
+                    "clip_rejected",
+                    "episode_paused",
+                }
+
                 sb = folder / "storyboard.png"
                 if sb.is_file():
                     rel = str(sb.relative_to(root))
                     if assets.get("storyboard") != rel:
                         assets["storyboard"] = rel
                         changed = True
-                    if cl.get("status") in {None, "", "ready", "requeued", "planned"}:
+                    if not paused and rank.get(st, 0) < rank["storyboarded"]:
                         cl["status"] = "storyboarded"
+                        st = "storyboarded"
                         changed = True
+
+                voice = folder / "voice.wav"
+                if voice.is_file() and voice.stat().st_size > 44:
+                    rel_v = str(voice.relative_to(root))
+                    if assets.get("tts") != rel_v:
+                        assets["tts"] = rel_v
+                        changed = True
+                    if not paused and rank.get(st, 0) < rank["tts_approved"]:
+                        cl["status"] = "tts_approved"
+                        st = "tts_approved"
+                        changed = True
+
                 mp4 = folder / "clip.mp4"
-                if mp4.is_file():
+                if mp4.is_file() and mp4.stat().st_size > 1024:
                     rel = str(mp4.relative_to(root))
                     if assets.get("clip") != rel:
                         assets["clip"] = rel
                         changed = True
+                    filmed += 1
+                    if not paused and rank.get(st, 0) < rank["rendered"]:
+                        cl["status"] = "rendered"
+                        st = "rendered"
+                        changed = True
+
                 bg = folder / "bg.png"
-                if bg.is_file() and not assets.get("bg_file"):
-                    assets["bg_file"] = str(bg.relative_to(root))
+                if bg.is_file():
+                    rel_bg = str(bg.relative_to(root))
+                    if assets.get("bg_file") != rel_bg:
+                        assets["bg_file"] = rel_bg
+                        changed = True
+
+            # 合集：仅当本集片全部有成片时才挂回（旧 episode.mp4 不致误勾「通过」）
+            ep_mp4 = root / "episodes" / f"E{epi:02d}" / "episode.mp4"
+            if (
+                ep_mp4.is_file()
+                and ep_mp4.stat().st_size > 1024
+                and clips
+                and filmed >= len(clips)
+            ):
+                rel_ep = str(ep_mp4.relative_to(root))
+                if ep.get("assemble") != rel_ep:
+                    ep["assemble"] = rel_ep
                     changed = True
+                if ep.get("status") in {None, "", "ready", "planned", "queued", "generating"}:
+                    ep["status"] = "assembled"
+                    changed = True
+            elif ep.get("assemble") and not (root / str(ep.get("assemble"))).is_file():
+                ep["assemble"] = ""
+                changed = True
         return changed
 
     def _sync_novel_pointer(self, novel_id: str, proj: dict) -> None:
@@ -1620,6 +1686,21 @@ class VideoPipeline:
             cl["rework_feedback"] = ""
             cl["status"] = "tts_approved"
         elif step == "render":
+            path = folder / "clip.mp4"
+            force_render = str(cl.get("status") or "") in {
+                "requeued",
+                "requeued_review",
+                "requeued_face",
+                "clip_rejected",
+            } or bool(item.get("force"))
+            # 磁盘已有成片视频且非强制重跑 → 同步状态并跳过，避免队列卡在重复 render
+            if path.is_file() and path.stat().st_size > 1024 and not force_render:
+                rel = str(path.relative_to(video_dir(self._root(), novel_id)))
+                cl.setdefault("assets", {})["clip"] = rel
+                if str(cl.get("status") or "") not in {"approved", "assembled", "done"}:
+                    cl["status"] = "rendered"
+                runlog.log(f"⏭ 已有成片视频，跳过 render {clip_id}", kind="video")
+                return
             # 腾显存给 Wan/SVD（写作模型常占 10G+）
             try:
                 import urllib.request as _ur
@@ -1637,7 +1718,6 @@ class VideoPipeline:
                 pass
             sb = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("storyboard", "")
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
-            path = folder / "clip.mp4"
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
             cam = dict(shot.get("camera") or {}) if isinstance(shot.get("camera"), dict) else {}
             # 人工建议 / 审查反馈 → Wan I2V prompt

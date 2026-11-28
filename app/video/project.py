@@ -151,18 +151,42 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
     episodes = project.get("episodes") or []
     total_clips = sum(len(ep.get("clips") or []) for ep in episodes)
     done_clips = 0
+    filmed_clips = 0
+    storyboarded_clips = 0
     for ep in episodes:
         for cl in ep.get("clips") or []:
-            if cl.get("status") in {"approved", "assembled", "done"}:
+            assets = cl.get("assets") or {}
+            st = str(cl.get("status") or "")
+            has_sb = bool(assets.get("storyboard")) or st in {
+                "storyboarded",
+                "voiced",
+                "tts_approved",
+                "rendered",
+                "approved",
+                "assembled",
+                "done",
+            }
+            has_film = bool(assets.get("clip")) or st in {"rendered", "approved", "assembled", "done"}
+            if has_sb:
+                storyboarded_clips += 1
+            if has_film:
+                filmed_clips += 1
+            # 有成片即计入进度（与磁盘同步）；approved 也算
+            if has_film or st in {"approved", "assembled", "done"}:
                 done_clips += 1
+    qlen = len(queue)
+    queue_pct = int(100 * cursor / qlen) if qlen else (100 if project.get("status") == "done" else 0)
     return {
         "status": project.get("status"),
         "phase": project.get("phase"),
         "episodes": len(episodes),
         "clips_total": total_clips,
         "clips_done": done_clips,
+        "clips_filmed": filmed_clips,
+        "clips_storyboarded": storyboarded_clips,
         "queue_remaining": remaining,
         "queue_cursor": cursor,
+        "queue_pct": queue_pct,
         "current": current,
         "duration": project.get("duration"),
         "error": project.get("error") or "",

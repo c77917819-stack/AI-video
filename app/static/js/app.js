@@ -456,6 +456,12 @@
   async function refreshVideo() {
     if (!current) return;
     videoState = await api(`/api/novels/${current.id}/video`);
+    const st = videoState?.project?.status || videoState?.progress?.status || "";
+    const left = Number(videoState?.progress?.queue_remaining || 0) || 0;
+    if (["queued", "running_queue", "purifying"].includes(st) || left > 0 || current?.run?.job_alive) {
+      connectStream(current.id);
+      maybeWatchRun();
+    }
     renderVideoStudio();
   }
 
@@ -587,16 +593,25 @@
     if (!bar) return;
     prog = prog || {};
     const st = (proj && proj.status) || prog.status || "";
-    const done = Number(prog.clips_done || 0) || 0;
+    const done = Number(prog.clips_done || prog.clips_filmed || 0) || 0;
     const total = Number(prog.clips_total || 0) || 0;
     const left = Number(prog.queue_remaining || 0) || 0;
+    const qPct = Number(prog.queue_pct);
     const run = (current && current.run) || {};
     const runBusy = !!(extra.forceBusy || (run.job_alive && ["running", "purifying"].includes(run.status || st)));
     const purifying = st === "purifying" || run.step === "director" || extra.phase === "director";
     const busy = !!queueBusy || ["queued", "running_queue", "purifying"].includes(st) || runBusy || purifying && run.job_alive;
     const err = !!(prog.error || st === "error" || run.status === "error" || extra.error);
     const pct =
-      total > 0 ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : busy ? 12 : st === "done" ? 100 : 0;
+      Number.isFinite(qPct) && left > 0
+        ? Math.min(100, Math.max(0, Math.round(qPct)))
+        : total > 0
+          ? Math.min(100, Math.round((Math.min(done, total) / total) * 100))
+          : busy
+            ? 12
+            : st === "done"
+              ? 100
+              : 0;
     const show = busy || err || left > 0 || done > 0 || !!prog.current || !!extra.forceShow;
     bar.hidden = !show;
     bar.classList.toggle("is-running", busy && !err);
@@ -776,7 +791,7 @@
       videoPlanDraft && videoPlanDraft.note != null ? String(videoPlanDraft.note) : String(proj.director_note || "");
     const directorNotePrev = esc(directorNoteDraft);
 
-    const EP_STEPS = ["规划", "剧本", "分镜", "成片", "通过"];
+    const EP_STEPS = ["规划", "剧本", "分镜图", "成片视频", "通过"];
     const epPipelineSteps = (prod, sp) => {
       const clips = (prod && prod.clips) || [];
       const spScenes = (sp && sp.scenes) || [];
@@ -792,19 +807,23 @@
       const sbN = clips.filter(
         (c) =>
           c.assets?.storyboard ||
-          ["storyboarded", "queued", "tts", "rendered", "approved"].includes(c.status)
+          ["storyboarded", "voiced", "tts_approved", "queued", "tts", "rendered", "approved", "assembled"].includes(
+            c.status
+          )
       ).length;
       const filmN = clips.filter(
         (c) => c.assets?.clip || ["rendered", "approved", "assembled"].includes(c.status)
       ).length;
       const passN = clips.filter((c) => ["approved", "assembled"].includes(c.status)).length;
       const assembled = !!(prod && prod.assemble);
+      const n = clips.length;
+      // 须整集齐套才勾，禁止「有1片成片就勾成片/通过」
       const done = [
         true,
         hasScript,
-        sbN > 0,
-        filmN > 0 || assembled,
-        assembled || (clips.length > 0 && passN === clips.length),
+        n > 0 && sbN >= n,
+        n > 0 && (filmN >= n || assembled),
+        assembled || (n > 0 && passN >= n),
       ];
       let currentIdx = done.findIndex((d) => !d);
       if (currentIdx < 0) currentIdx = EP_STEPS.length - 1;
@@ -902,6 +921,17 @@
       const title = (prodEp && prodEp.title) || (spEp && spEp.title) || `第 ${epn} 集`;
       const genEnabled = canGenerate && prodClips.length > 0;
 
+      const isVideoAsset = (p) => !!p && /\.(mp4|webm|mov)(\?|$)/i.test(String(p));
+      const isImageAsset = (p) => !!p && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(String(p));
+      const clipMediaLabel = (cl) => {
+        const hasVid = isVideoAsset(cl.clip);
+        const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
+        if (hasVid && hasSb) return "分镜图+成片视频";
+        if (hasVid) return "成片视频";
+        if (hasSb) return "分镜图";
+        return cl.status || "无素材";
+      };
+
       let tAcc = 0;
       const clipRailHtml = unified.length
         ? `<nav class="clip-rail" aria-label="本集全部切片">
@@ -912,8 +942,9 @@
                 const start = tAcc;
                 tAcc += sec;
                 const on = selected && cl.id === selected.id;
-                const mark = cl.clip ? "成片" : cl.storyboard ? "分镜" : cl.status || "—";
-                return `<button type="button" class="clip-rail-item${on ? " is-on" : ""}${cl.storyboard || cl.clip ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}">
+                const mark = clipMediaLabel(cl);
+                const art = isVideoAsset(cl.clip) || isImageAsset(cl.storyboard) || !!cl.storyboard;
+                return `<button type="button" class="clip-rail-item${on ? " is-on" : ""}${art ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}">
                   <span class="cr-ord">${cl.ord}</span>
                   <span class="cr-body">
                     <span class="cr-id">${esc(cl.id)}</span>
@@ -929,24 +960,24 @@
         if (!selected) {
           return `<div class="detail-preview-empty muted">选择左侧时间线中的切片</div>`;
         }
-        const clipPath = selected.clip;
-        const sbPath = selected.storyboard;
+        const clipPath = isVideoAsset(selected.clip) ? selected.clip : "";
+        const sbPath = selected.storyboard || (!clipPath && isImageAsset(selected.clip) ? selected.clip : "");
         const prov = selected.provider;
         if (clipPath) {
           return `<figure class="detail-preview-media">
             <video src="${coverUrl(current.id, clipPath)}" controls playsinline preload="metadata"></video>
-            <figcaption>成片${prov ? ` · ${esc(prov)}` : ""} · ${esc(selected.id)}</figcaption>
+            <figcaption>成片视频${prov ? ` · ${esc(prov)}` : ""} · ${esc(selected.id)}</figcaption>
           </figure>`;
         }
         if (sbPath) {
           return `<figure class="detail-preview-media">
-            <img src="${coverUrl(current.id, sbPath)}" alt="分镜" />
-            <figcaption>分镜 · ${esc(selected.id)}</figcaption>
+            <img src="${coverUrl(current.id, sbPath)}" alt="分镜图" />
+            <figcaption>分镜图 · ${esc(selected.id)}</figcaption>
           </figure>`;
         }
         return `<div class="detail-preview-empty">
           <strong>${esc(selected.id)}</strong>
-          <span class="muted">暂无分镜/成片预览</span>
+          <span class="muted">暂无分镜图 / 成片视频</span>
         </div>`;
       })();
 
@@ -966,7 +997,7 @@
           <header class="detail-editor-head">
             <span class="clip-ord">#${selected.ord}</span>
             <strong class="clip-id">${esc(selected.id)}</strong>
-            <span class="muted clip-status">${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
+            <span class="muted clip-status">${esc(clipMediaLabel(selected))} · ${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
           </header>
           <div class="clip-lr">
             <div class="clip-lr-main" aria-label="画面台词">
@@ -1769,6 +1800,8 @@
         const force = btn.dataset.genForce === "1";
         try {
           setBusy(true);
+          connectStream(current.id, { reset: true });
+          maybeWatchRun();
           const data = await api(`/api/novels/${current.id}/video/generate-episode`, {
             method: "POST",
             body: JSON.stringify({ ep, force, drain: true }),
@@ -1865,11 +1898,18 @@
         const note = (row?.querySelector(".clip-note")?.value || "").trim();
         try {
           setBusy(true);
-          await api(`/api/novels/${current.id}/video/retry`, {
+          connectStream(current.id, { reset: true });
+          maybeWatchRun();
+          const data = await api(`/api/novels/${current.id}/video/retry`, {
             method: "POST",
             body: JSON.stringify({ ep: Number(ep), clip_id: clip, from_step: step, note }),
           });
           status(note ? `已按建议重跑：${clip}` : `已重跑入队：${clip}`, "ok");
+          if (data?.run || data?.job_alive) {
+            current = { ...current, run: data.run || current.run };
+            await waitForJob(current.id);
+            current = await api("/api/novels/" + current.id);
+          }
           videoStudioView = "detail";
           videoSelectedEp = Number(ep);
           await refreshVideo();
@@ -2328,6 +2368,8 @@
     } else return;
 
     try {
+      connectStream(current.id, { reset: true });
+      maybeWatchRun();
       const data = await run(label, path, { method: "POST", body: JSON.stringify(body) });
       if (data?.run || data?.job_alive !== undefined) {
         current = { ...current, ...(data.id ? data : {}), run: data.run || current.run };
@@ -2408,34 +2450,52 @@
     }
   }
 
+  function streamBoxes() {
+    return [$("task-stream"), $("video-task-stream")].filter(Boolean);
+  }
+
   function appendStreamRow(row) {
-    const box = $("task-stream");
-    if (!box || !row) return;
+    const boxes = streamBoxes();
+    if (!boxes.length || !row) return;
     const seq = Number(row.seq || 0);
+    // 后台 runlog.clear 后 seq 从 1 重计；若不重置会把新日志全部丢掉 → 输出流空白
+    if (seq > 0 && streamSeq > 0 && seq + 2 < streamSeq) {
+      streamSeq = 0;
+      boxes.forEach((b) => {
+        b.textContent = "";
+      });
+    }
     if (seq && seq <= streamSeq && row.kind !== "end") return;
     if (seq) streamSeq = Math.max(streamSeq, seq);
     const kind = row.kind || "info";
-    const at = (row.at || "").replace("T", " ").replace("+00:00", "Z");
-    const line = document.createElement("div");
-    line.className = `stream-line kind-${kind}`;
-    line.textContent = `${at ? at + " " : ""}${row.text || ""}`;
-    box.appendChild(line);
-    while (box.childNodes.length > 800) box.removeChild(box.firstChild);
-    box.scrollTop = box.scrollHeight;
+    const at = (row.at || "").replace("T", " ").replace(/\+00:00$/, "Z");
+    const text = `${at ? at + " " : ""}${row.text || ""}`;
+    for (const box of boxes) {
+      const line = document.createElement("div");
+      line.className = `stream-line kind-${kind}`;
+      line.textContent = text;
+      box.appendChild(line);
+      while (box.childNodes.length > 800) box.removeChild(box.firstChild);
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   function connectStream(novelId, { reset = false } = {}) {
     if (!novelId) return;
     if (reset) {
       streamSeq = 0;
-      const box = $("task-stream");
-      if (box) box.textContent = "";
+      streamBoxes().forEach((b) => {
+        b.textContent = "";
+      });
+      stopStream();
     }
     if (streamEs && streamNovelId === novelId) return;
     stopStream();
     streamNovelId = novelId;
     const panel = $("task-progress");
     if (panel) panel.hidden = false;
+    const vbar = $("task-progress-video");
+    if (vbar) vbar.hidden = false;
     const url = `/api/novels/${novelId}/stream?after=${streamSeq}`;
     streamEs = new EventSource(url);
     streamEs.onmessage = (ev) => {
