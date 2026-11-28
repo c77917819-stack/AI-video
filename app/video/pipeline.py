@@ -2129,7 +2129,7 @@ class VideoPipeline:
             return proj
 
     def rewrite_episode(self, novel_id: str, *, ep: int, note: str = "") -> dict:
-        """重写单集剧本切片（画面+台词），写回 screenplay 并同步生产 shot。"""
+        """导演按本集时长重规划片数/秒数/提示词，写回 screenplay 并重建本集生产切片。"""
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             self._ensure_screenplay(proj, save=False)
@@ -2143,43 +2143,90 @@ class VideoPipeline:
                     break
             if target is None:
                 raise RuntimeError(f"剧本中找不到第 {ep} 集")
-            rewritten = crew_mod.rewrite_screenplay_episode(self._crew(), target, note=note or "")
+            plan = dict(proj.get("episode_plan") or {})
+            ep_sec = int(
+                proj.get("episode_sec")
+                or plan.get("episode_sec")
+                or (proj.get("duration") or {}).get("episode_sec")
+                or target.get("target_sec")
+                or 60
+            )
+            clip_sec = int(plan.get("clip_sec") or sp.get("clip_sec") or 10)
+            # 参考建议可传；真正片数由导演 Agent 按 ep_sec 定
+            clips_hint = plan.get("clips_per_episode_suggest") or plan.get("clips_per_episode")
+            try:
+                clips_hint = int(clips_hint) if clips_hint is not None else None
+            except (TypeError, ValueError):
+                clips_hint = None
+            rewritten = crew_mod.rewrite_screenplay_episode(
+                self._crew(),
+                target,
+                note=note or "",
+                clips_target=clips_hint,
+                clip_sec=clip_sec,
+                episode_sec=ep_sec,
+                densify=True,
+            )
             episodes[idx] = rewritten
             sp["episodes"] = episodes
             sp["clip_count"] = sum(int(e.get("clip_count") or 0) for e in episodes)
+            sp["episode_sec"] = ep_sec
             proj["screenplay"] = sp
-            # sync into live episode clips' shot fields
+            # 重建本集生产 clips（片数可能变多，不能只按旧 id 对齐）
             live = next((e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == int(ep)), None)
-            if live:
-                by_id = {}
-                for sc in rewritten.get("scenes") or []:
-                    for cl in sc.get("clips") or []:
-                        if cl.get("id"):
-                            by_id[str(cl["id"])] = cl
-                for cl in live.get("clips") or []:
-                    src = by_id.get(str(cl.get("id") or ""))
-                    if not src:
-                        continue
-                    shot = dict(cl.get("shot") or {})
-                    for k in ("visual", "dialogue", "framing", "emotion", "target_sec"):
+            if live is None:
+                live = {"index": int(ep), "title": rewritten.get("title") or f"第{ep}集", "clips": []}
+                proj.setdefault("episodes", []).append(live)
+            prev_by_id = {str(c.get("id") or ""): c for c in (live.get("clips") or [])}
+            new_clips = []
+            for sc in rewritten.get("scenes") or []:
+                for src in sc.get("clips") or []:
+                    cid = str(src.get("id") or "")
+                    old = prev_by_id.get(cid) or {}
+                    shot = dict(old.get("shot") or {})
+                    for k in ("visual", "dialogue", "framing", "emotion", "target_sec", "cast", "location", "suggested_move"):
                         if src.get(k) is not None:
                             shot[k] = src.get(k)
-                    prompt = (src.get("visual") or shot.get("prompt") or "").strip()
+                    prompt = (src.get("prompt") or src.get("visual") or shot.get("prompt") or "").strip()
                     dlg = (src.get("dialogue") or "").strip()
                     if dlg and dlg not in prompt:
                         prompt = f"{prompt}. Dialogue: {dlg}" if prompt else f"Dialogue: {dlg}"
                     shot["prompt"] = prompt
+                    shot["scene_id"] = sc.get("id")
+                    shot["shot_id"] = cid
+                    shot["episode"] = int(ep)
                     if src.get("note"):
                         shot["screenplay_note"] = src.get("note")
-                        cl["manual_rework_note"] = src.get("note")
-                    cl["shot"] = shot
-                live.setdefault("reviews", {})["rewrite"] = {
-                    "note": rewritten.get("rewrite_note") or note,
-                    "clips": rewritten.get("rewrite_clips") or 0,
-                }
+                    assets = dict(old.get("assets") or {})
+                    if src.get("bg_image"):
+                        assets["bg"] = src.get("bg_image")
+                    new_clips.append(
+                        {
+                            "id": cid,
+                            "scene_id": sc.get("id"),
+                            "beat_id": sc.get("id"),
+                            "shot": shot,
+                            "status": old.get("status") if (old.get("assets") or {}).get("clip") else "ready",
+                            "locked": bool(old.get("locked")),
+                            "face_fail_count": int(old.get("face_fail_count") or 0),
+                            "review_fail_count": int(old.get("review_fail_count") or 0),
+                            "assets": assets,
+                            "reviews": old.get("reviews") or {},
+                            "rework_feedback": old.get("rework_feedback") or "",
+                            "manual_rework_note": src.get("note") or old.get("manual_rework_note") or "",
+                        }
+                    )
+            live["clips"] = new_clips
+            live["title"] = rewritten.get("title") or live.get("title") or f"第{ep}集"
+            live["target_sec"] = rewritten.get("target_sec") or ep_sec
+            live.setdefault("reviews", {})["rewrite"] = {
+                "note": rewritten.get("rewrite_note") or note,
+                "clips": rewritten.get("clip_count") or len(new_clips),
+                "planned_by": rewritten.get("planned_by") or "director_agent",
+            }
             save_project(self._root(), proj)
             runlog.log(
-                f"集重写：第{ep}集 · {rewritten.get('rewrite_clips') or 0} 片"
+                f"集重写：第{ep}集 · {len(new_clips)} 片 · 时长{ep_sec}s"
                 + (f" · 建议：{(note or '')[:60]}" if note else ""),
                 kind="video",
             )

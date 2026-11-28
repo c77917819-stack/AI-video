@@ -66,24 +66,24 @@ def compute_episode_plan(
         ep_n = max(1, min(MAX_EPISODES, int(episode_count)))
     else:
         ep_n = max(1, min(MAX_EPISODES, suggest_episode_count(novel, episode_sec=ep_sec)))
-    clips_per_ep = max(3, min(12, round(ep_sec / c_sec)))
-    # snap clip_sec so clips_per_ep * clip_sec ≈ episode_sec
-    clip_sec_final = max(8, min(12, round(ep_sec / clips_per_ep)))
+    # 仅作导演参考建议，真正片数/秒数/提示词由导演 Agent 按集时长决定
+    clips_suggest = max(2, min(12, round(ep_sec / c_sec)))
+    clip_sec_final = max(8, min(12, round(ep_sec / max(1, clips_suggest))))
     total_sec = ep_n * ep_sec
-    total_clips = ep_n * clips_per_ep
     n_ch = chapter_count(novel)
     return {
         "episode_count": ep_n,
         "episode_sec": ep_sec,
         "clip_sec": clip_sec_final,
-        "clips_per_episode": clips_per_ep,
+        "clips_per_episode": clips_suggest,  # suggest only
+        "clips_per_episode_suggest": clips_suggest,
         "total_sec": total_sec,
-        "total_clips_suggest": total_clips,
+        "total_clips_suggest": ep_n * clips_suggest,
         "chapter_count": n_ch,
         "word_count": _novel_word_count(novel),
         "rationale": (
-            f"全书 {n_ch} 章规划为 {ep_n} 集；默认每集约 {ep_sec}s，"
-            f"每集约 {clips_per_ep} 片×{clip_sec_final}s；总时长约 {total_sec}s"
+            f"全书 {n_ch} 章规划为 {ep_n} 集；每集约 {ep_sec}s；"
+            f"片数/单片秒数/提示词由导演按集时长规划（参考约 {clips_suggest} 片×{clip_sec_final}s，勿写死）"
         ),
     }
 
@@ -427,11 +427,13 @@ def director_purify(
         if director_note
         else ""
     )
-    prompt = f"""你是导演。按【整部小说】规划可拍短剧——先定集数/每集时长，再分集分场（禁止整部糊成 1 集）。
-硬性规划：
+    prompt = f"""你是导演。按【整部小说】规划可拍短剧——先定集数/每集时长，再由你决定每集场次、片数、单片秒数与画面提示（禁止整部糊成 1 集，也禁止每集只 1 场 1 片敷衍）。
+硬性：
 - 目标集数 episode_count_suggest = {ep_n}（正文 {n_ch} 章）
-- 每集约 {ep_sec} 秒；每集约 {clips_ep} 片；单片约 {c_sec} 秒；总时长约 {total_sec} 秒
-- 每集场景的 target_sec 之和应接近 {ep_sec}；场景 shot_count×单片≈该场时长
+- 每集时长 episode_sec = {ep_sec} 秒（用户规划）；总时长约 {total_sec} 秒
+- 【你规划】每集拆几场、每场 shot_count、每片 target_sec（单片宜 8～12 秒）：使「该集所有场 target_sec 之和 ≈ {ep_sec}」
+- 参考（非写死）：单片约 {c_sec}s 时大约 {clips_ep} 片/集——你可按节奏增减，但不得整集只留 1 片
+- 每场 action / dialogue_beats 要够厚，便于后拆成多镜画面+台词
 每个 scene 必须带 "episode": 1..{ep_n}，并给稳定 location（同地点可复用场景背景图）。
 同一集场景连续推进；章与场对应 source_refs.chapter。
 规则：地点变/时间跳/人物组合变/冲突节拍变 → 新场景。人物宜少；开篇入题；必须完结闭环。
@@ -447,7 +449,7 @@ suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|
   "style_brief": "",
   "episode_count_suggest": {ep_n},
   "episode_sec": {ep_sec},
-  "clips_per_episode": {clips_ep},
+  "clips_per_episode": "由你按集时长自定（整数）",
   "scenes": [
     {{
       "id": "SC01",
@@ -456,13 +458,13 @@ suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|
       "location": "办公室",
       "bg_key": "办公室",
       "cast": ["角色"],
-      "action": "本场可见动作",
-      "dialogue_beats": ["对白要点"],
+      "action": "本场可见动作（构图/光影/姿态写清）",
+      "dialogue_beats": ["对白1", "对白2"],
       "emotion": "",
       "framing": "中景",
       "suggested_move": "push_in",
-      "shot_count": 1,
-      "target_sec": {c_sec},
+      "shot_count": 3,
+      "target_sec": 30,
       "source_refs": [{{"chapter": 1, "quote_hint": ""}}]
     }}
   ],
@@ -473,9 +475,9 @@ suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|
     "episode_sec": {ep_sec},
     "avg_beat_sec": {c_sec},
     "clip_sec_default": {c_sec},
-    "clips_per_episode": {clips_ep},
+    "clips_per_episode": "导演自定",
     "tts_pace": "normal",
-    "rationale": "{plan['rationale']}"
+    "rationale": "片数与秒数由导演按每集 {ep_sec}s 规划"
   }},
   "payoff": ""
 }}"""
@@ -508,22 +510,56 @@ suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|
     data["episode_count_suggest"] = ep_n
     data["episode_count_target"] = ep_n
     data["episode_sec"] = ep_sec
-    data["clips_per_episode"] = clips_ep
+    data["clips_per_episode_suggest"] = clips_ep
     data["episode_plan"] = plan
     data["episode_ledger"] = build_episode_ledger(novel, plan)
     dur = dict(data.get("duration") or {})
     dur["total_sec_suggest"] = int(dur.get("total_sec_suggest") or total_sec)
     dur["episode_sec"] = ep_sec
     dur["clip_sec_default"] = c_sec
-    dur["clips_per_episode"] = clips_ep
+    dur["clips_per_episode_suggest"] = clips_ep
     dur["rationale"] = dur.get("rationale") or plan["rationale"]
     data["duration"] = dur
-    # ensure location/bg_key for BG library reuse
+    # ensure location/bg_key；按场时长补 shot_count（导演未填或仍为 1 时）
     for sc in data.get("scenes") or []:
         loc = (sc.get("location") or sc.get("bg_key") or "主场景").strip() or "主场景"
         sc["location"] = loc
         sc["bg_key"] = normalize_bg_key(sc.get("bg_key") or loc)
+        try:
+            sc_sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
+        except (TypeError, ValueError):
+            sc_sec = 0.0
+        try:
+            n = int(sc.get("shot_count") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if sc_sec > 0 and n < 2:
+            # 场够长却只有 1 镜 → 按场时长拆镜数（仍服从导演已给的更大 shot_count）
+            n2 = max(1, min(12, round(sc_sec / max(8, c_sec))))
+            sc["shot_count"] = max(n, n2)
+        elif n <= 0:
+            sc["shot_count"] = 1
     out = normalize_purify_scenes(data, episode_target=ep_n, novel=novel)
+    # 汇总导演实际规划片数（按 episode 分组）
+    by_ep_shots: dict[int, int] = {}
+    for sc in out.get("scenes") or []:
+        try:
+            ei = int(sc.get("episode") or 1)
+        except (TypeError, ValueError):
+            ei = 1
+        try:
+            sn = max(1, int(sc.get("shot_count") or 1))
+        except (TypeError, ValueError):
+            sn = 1
+        by_ep_shots[ei] = by_ep_shots.get(ei, 0) + sn
+    if by_ep_shots:
+        avg = max(1, round(sum(by_ep_shots.values()) / max(1, len(by_ep_shots))))
+        out["clips_per_episode"] = avg
+        out["clips_per_episode_suggest"] = clips_ep
+        out.setdefault("duration", {})["clips_per_episode"] = avg
+    else:
+        out["clips_per_episode"] = clips_ep
+        out["clips_per_episode_suggest"] = clips_ep
     # hard guarantee: multi-chapter novels never collapse to 1 episode after normalize
     used = {int(s.get("episode") or 1) for s in (out.get("scenes") or [])}
     if ep_n > 1 and len(used) < 2 and (out.get("scenes") or []):
@@ -589,8 +625,14 @@ def build_screenplay(
         ep_sec = 0.0
         for sc in by_ep.get(ei) or []:
             sid = sc.get("id") or f"SC{len(ep_scenes)+1:02d}"
-            n = max(1, min(3, int(sc.get("shot_count") or 1)))
-            scene_sec = float(sc.get("target_sec") or sc.get("approx_sec") or (n * clip_sec_default))
+            # 片数跟导演 shot_count / 场时长走，不写死 3
+            n = max(1, min(12, int(sc.get("shot_count") or 0)))
+            scene_sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
+            if n <= 0 and scene_sec > 0:
+                n = max(1, min(12, round(scene_sec / max(8, clip_sec_default))))
+            n = max(1, n)
+            if scene_sec <= 0:
+                scene_sec = float(n * clip_sec_default)
             per = normalize_clip_sec(scene_sec / n)
             dialogues = list(sc.get("dialogue_beats") or [])
             action = str(sc.get("action") or "")
@@ -730,24 +772,325 @@ def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict
     return base
 
 
+def densify_screenplay_episode(
+    episode: dict,
+    *,
+    clips_target: int | None = None,
+    clip_sec: float | int | None = None,
+    episode_sec: float | int | None = None,
+    crew: CrewLLM | None = None,
+    note: str = "",
+) -> dict:
+    """按本集时长请导演 Agent 重规划场次/片数/秒数/提示词（不写死片数）。"""
+    from app.video.face_lock import normalize_clip_sec
+    from app.video.prompt_expand import expand_shot_inplace, prompt_needs_cinematic
+
+    ep = dict(episode)
+    ep_sec = int(episode_sec or ep.get("target_sec") or 60)
+    ep_sec = max(30, min(600, ep_sec))
+    c_sec = normalize_clip_sec(clip_sec or 10)
+    # clips_target 仅参考；真正片数由导演 Agent 按 ep_sec 决定
+    hint_n = int(clips_target or 0) or None
+    suggestion = (note or "").strip() or (
+        f"按本集时长 {ep_sec} 秒，由你决定场次数、片数、每片秒数与画面/台词提示词；"
+        "单片宜 8～12 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
+    )
+
+    flat: list[tuple[dict, dict]] = []
+    for sc in ep.get("scenes") or []:
+        for cl in sc.get("clips") or []:
+            flat.append((sc, cl))
+
+    if crew is not None:
+        try:
+            densified = _llm_densify_episode(
+                crew,
+                ep,
+                clips_hint=hint_n,
+                clip_sec=c_sec,
+                episode_sec=ep_sec,
+                note=suggestion,
+            )
+            got = sum(len(s.get("clips") or []) for s in (densified or {}).get("scenes") or [])
+            if densified and got >= 2:
+                densified["rewrite_note"] = suggestion
+                densified["rewrite_clips"] = got
+                densified["densified"] = True
+                densified["planned_by"] = "director_agent"
+                return densified
+        except Exception:
+            pass
+
+    # 规则兜底：仅当导演不可用；片数随集时长估算（仍非写死 6）
+    n_fallback = max(2, min(12, round(ep_sec / max(8, c_sec))))
+    base_sc = dict((ep.get("scenes") or [{}])[0] or {})
+    base_cl = dict(flat[0][1]) if flat else {}
+    action = str(
+        base_cl.get("visual") or base_cl.get("action") or base_sc.get("title") or ep.get("title") or "推进主线"
+    ).strip()
+    dlg = str(base_cl.get("dialogue") or "").strip()
+    import re
+
+    dlg_bits = [x.strip() for x in re.split(r"[。！？!?；;\n]+", dlg) if x.strip()]
+    if not dlg_bits and dlg:
+        dlg_bits = [dlg]
+    cast = list(base_cl.get("cast") or base_sc.get("cast") or [])
+    loc = base_cl.get("location") or base_sc.get("location") or ""
+    framing_cycle = ["远景", "中景", "中近景", "近景", "中景", "特写"]
+    move_cycle = ["static", "push_in", "static", "pan_right", "pull_out", "orbit_slow"]
+
+    n_scenes = 2 if n_fallback >= 4 else 1
+    per_scene = [n_fallback // n_scenes] * n_scenes
+    for i in range(n_fallback % n_scenes):
+        per_scene[i] += 1
+
+    scenes_out: list[dict] = []
+    ord_global = 0
+    for si, n_clips in enumerate(per_scene):
+        sid = f"SC{si+1:02d}"
+        clips_out = []
+        for i in range(n_clips):
+            ord_global += 1
+            phase = f"节拍{ord_global}/{n_fallback}"
+            vis = (
+                f"{action} · {phase}。"
+                f"构图以{framing_cycle[(ord_global-1) % len(framing_cycle)]}为主，"
+                f"人物站位清晰，动作可读，自然光影层次。"
+            )
+            bit = dlg_bits[(ord_global - 1) % len(dlg_bits)] if dlg_bits else ""
+            dlg_i = bit or (f"（{phase}，动作推进）" if ord_global > 1 else "")
+            cl = {
+                "id": f"{sid}_{i+1:02d}",
+                "ord": i + 1,
+                "dialogue": dlg_i,
+                "visual": vis,
+                "action": action if i == 0 else "",
+                "emotion": base_cl.get("emotion") or base_sc.get("emotion") or "",
+                "framing": framing_cycle[(ord_global - 1) % len(framing_cycle)],
+                "suggested_move": move_cycle[(ord_global - 1) % len(move_cycle)],
+                "cast": cast,
+                "location": loc,
+                "bg_key": base_cl.get("bg_key") or base_sc.get("bg_key") or normalize_bg_key(loc),
+                "bg_image": base_cl.get("bg_image") or base_sc.get("bg_image") or "",
+                "target_sec": c_sec,
+                "note": suggestion[:120],
+            }
+            if prompt_needs_cinematic(cl.get("visual")):
+                shot = {
+                    "visual": cl["visual"],
+                    "dialogue": cl["dialogue"],
+                    "framing": cl["framing"],
+                    "suggested_move": cl["suggested_move"],
+                    "cast": cast,
+                    "location": loc,
+                    "emotion": cl.get("emotion"),
+                }
+                expand_shot_inplace(shot, force=True)
+                cl["visual"] = shot.get("visual") or cl["visual"]
+                cl["prompt"] = shot.get("prompt") or ""
+            clips_out.append(cl)
+        scenes_out.append(
+            {
+                "id": sid,
+                "title": base_sc.get("title") or ep.get("title") or f"场{si+1}",
+                "location": loc,
+                "cast": cast,
+                "emotion": base_sc.get("emotion") or "",
+                "target_sec": float(c_sec) * n_clips,
+                "clips": clips_out,
+            }
+        )
+
+    ep["scenes"] = scenes_out
+    ep["clip_count"] = sum(len(s.get("clips") or []) for s in scenes_out)
+    ep["target_sec"] = float(ep_sec)
+    ep["rewrite_note"] = suggestion
+    ep["rewrite_clips"] = ep["clip_count"]
+    ep["densified"] = True
+    ep["planned_by"] = "rule_fallback"
+    return ep
+
+
+def _llm_densify_episode(
+    crew: CrewLLM,
+    episode: dict,
+    *,
+    clips_hint: int | None,
+    clip_sec: float,
+    episode_sec: int,
+    note: str = "",
+) -> dict | None:
+    """导演 Agent：按集时长自定场次/片数/秒数/提示词（参考 hint，不写死）。"""
+    from app.video.face_lock import normalize_clip_sec
+
+    brief = {
+        "index": episode.get("index"),
+        "title": episode.get("title"),
+        "goal": episode.get("goal"),
+        "hook": episode.get("hook"),
+        "scenes": [],
+    }
+    for sc in episode.get("scenes") or []:
+        brief["scenes"].append(
+            {
+                "id": sc.get("id"),
+                "title": sc.get("title"),
+                "location": sc.get("location"),
+                "cast": sc.get("cast"),
+                "clips": [
+                    {
+                        "id": cl.get("id"),
+                        "visual": (cl.get("visual") or "")[:160],
+                        "dialogue": (cl.get("dialogue") or "")[:120],
+                        "target_sec": cl.get("target_sec"),
+                    }
+                    for cl in (sc.get("clips") or [])[:8]
+                ],
+            }
+        )
+    hint_line = (
+        f"- 参考（非写死）：若单片约 {int(clip_sec)}s，大约 {clips_hint} 片/集——你可按节奏增减\n"
+        if clips_hint
+        else f"- 参考单片约 {int(clip_sec)} 秒（8～12），片数由你定\n"
+    )
+    prompt = f"""你是本集导演。按「集时长」规划本集场次、片数、每片秒数与画面/台词提示词。
+硬性：
+- 本集总时长 ≈ {episode_sec} 秒（所有场 target_sec 之和、所有片 target_sec 之和都应接近此值）
+- 片数、场次数、每片秒数由你决定；禁止整集只有 1 场 1 片
+{hint_line}- 每片 visual ≥60 字，含构图/景别、光影、人物姿态或动作、环境
+- 台词加厚：对话/反应/潜台词；不要整集一句敷衍
+人工意见：{note or "无"}
+原集摘要：{json.dumps(brief, ensure_ascii=False)[:4500]}
+
+输出 JSON：
+{{
+  "index": {int(episode.get("index") or 1)},
+  "title": {json.dumps(episode.get("title") or f"第{episode.get('index') or 1}集", ensure_ascii=False)},
+  "goal": {json.dumps(episode.get("goal") or "", ensure_ascii=False)},
+  "hook": {json.dumps(episode.get("hook") or "", ensure_ascii=False)},
+  "target_sec": {episode_sec},
+  "clips_planned": 0,
+  "scenes": [
+    {{
+      "id": "SC01",
+      "title": "",
+      "location": "",
+      "cast": [],
+      "target_sec": 0,
+      "clips": [
+        {{
+          "id": "SC01_01",
+          "ord": 1,
+          "visual": "",
+          "dialogue": "",
+          "framing": "中景",
+          "suggested_move": "static",
+          "emotion": "",
+          "cast": [],
+          "location": "",
+          "target_sec": {int(clip_sec)}
+        }}
+      ]
+    }}
+  ]
+}}"""
+    data = crew.ask_json(prompt, temperature=0.55) or {}
+    scenes = data.get("scenes") if isinstance(data, dict) else None
+    if not isinstance(scenes, list) or not scenes:
+        return None
+    out = dict(episode)
+    out["title"] = data.get("title") or out.get("title")
+    out["goal"] = data.get("goal") or out.get("goal")
+    out["hook"] = data.get("hook") or out.get("hook")
+    out["target_sec"] = float(data.get("target_sec") or episode_sec)
+    scenes_out = []
+    total = 0
+    for si, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        clips_in = sc.get("clips") if isinstance(sc.get("clips"), list) else []
+        if not clips_in:
+            continue
+        sid = str(sc.get("id") or f"SC{si+1:02d}")
+        clips_out = []
+        for i, cl in enumerate(clips_in):
+            if not isinstance(cl, dict):
+                continue
+            cid = str(cl.get("id") or f"{sid}_{i+1:02d}")
+            clips_out.append(
+                {
+                    "id": cid,
+                    "ord": int(cl.get("ord") or i + 1),
+                    "visual": str(cl.get("visual") or "").strip(),
+                    "dialogue": str(cl.get("dialogue") or "").strip(),
+                    "framing": cl.get("framing") or "中景",
+                    "suggested_move": cl.get("suggested_move") or "static",
+                    "emotion": cl.get("emotion") or "",
+                    "cast": list(cl.get("cast") or sc.get("cast") or []),
+                    "location": cl.get("location") or sc.get("location") or "",
+                    "bg_key": normalize_bg_key(cl.get("location") or sc.get("location")),
+                    "bg_image": "",
+                    "target_sec": normalize_clip_sec(cl.get("target_sec") or clip_sec),
+                    "note": note[:120] if note else "",
+                }
+            )
+            total += 1
+        if not clips_out:
+            continue
+        scenes_out.append(
+            {
+                "id": sid,
+                "title": sc.get("title") or sid,
+                "location": sc.get("location") or "",
+                "cast": list(sc.get("cast") or []),
+                "emotion": sc.get("emotion") or "",
+                "target_sec": float(sc.get("target_sec") or sum(float(c["target_sec"]) for c in clips_out)),
+                "clips": clips_out,
+            }
+        )
+    if total < 2:
+        return None
+    out["scenes"] = scenes_out
+    out["clip_count"] = total
+    out["clips_planned"] = data.get("clips_planned") or total
+    return out
+
+
 def rewrite_screenplay_episode(
     crew: CrewLLM,
     episode: dict,
     *,
     note: str = "",
+    clips_target: int | None = None,
+    clip_sec: float | int | None = None,
+    episode_sec: float | int | None = None,
+    densify: bool = True,
 ) -> dict:
-    """Rewrite all clips in one screenplay episode (画面+台词结构); return mutated episode."""
+    """重写本集：导演按集时长重规划片数/秒数/提示词，再必要时润色偏短片。"""
     suggestion = (note or "").strip() or (
-        "请润色本集各镜：画面更可拍、台词自然、人物外貌/站位一致、时长 8～12 秒合理；不要无故增删场次与片数。"
+        "按本集时长规划场次与片数；画面可拍（构图光影动作人物）、台词加厚；单片 8～12 秒。"
     )
     ep = dict(episode)
+    if densify:
+        ep = densify_screenplay_episode(
+            ep,
+            clips_target=clips_target,
+            clip_sec=clip_sec,
+            episode_sec=episode_sec or ep.get("target_sec"),
+            crew=crew,
+            note=suggestion,
+        )
     scenes_out = []
     rewritten = 0
     for sc in ep.get("scenes") or []:
         sc2 = dict(sc)
         clips_out = []
         for cl in sc2.get("clips") or []:
-            clips_out.append(rewrite_screenplay_clip(crew, cl, note=suggestion, scene=sc2))
+            vis = str(cl.get("visual") or "")
+            if densify and ep.get("densified") and len(vis) >= 60 and (cl.get("dialogue") or "").strip():
+                clips_out.append(cl)
+            else:
+                clips_out.append(rewrite_screenplay_clip(crew, cl, note=suggestion, scene=sc2))
             rewritten += 1
         sc2["clips"] = clips_out
         scenes_out.append(sc2)
