@@ -1438,10 +1438,77 @@ pre {
   white-space: nowrap;
 }
 
+.cast-note-label {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.cast-note {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  resize: vertical;
+  min-height: 40px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.9);
+  font: inherit;
+  color: inherit;
+}
+
+.cast-note:disabled {
+  opacity: 0.65;
+}
+
 .cast-actions {
   margin-top: 4px;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.cast-card.is-casting {
+  border-color: rgba(15, 92, 102, 0.45);
+  box-shadow: inset 0 0 0 1px rgba(15, 92, 102, 0.12);
+}
+
+.cast-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.cast-progress[hidden] { display: none; }
+
+.cast-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(15, 92, 102, 0.12);
+  overflow: hidden;
+}
+
+.cast-progress-bar {
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #0f5c66, #3a9aa6);
+  transition: width 0.35s ease;
+}
+
+.cast-progress.is-error .cast-progress-bar {
+  background: #b42318;
+}
+
+.cast-progress-label {
+  font-size: 11px;
+  color: #5a6a72;
+  line-height: 1.3;
+}
+
+.cast-progress.is-error .cast-progress-label {
+  color: #b42318;
 }
 
 .cast-toolbar .muted {

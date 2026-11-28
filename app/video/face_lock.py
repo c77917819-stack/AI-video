@@ -25,10 +25,15 @@ def normalize_clip_sec(value: Any, default: float = DEFAULT_CLIP_SEC) -> float:
 def ensure_character_face_lock(ch: dict) -> dict:
     """Force face-lock fields on a character lock entry."""
     name = (ch.get("name") or "主角").strip() or "主角"
-    face_id = ch.get("face_id") or f"face_{name}"
+    face_id = str(ch.get("face_id") or "") or f"face_{name}"
+    # never allow shared placeholders like face_xxx (causes gender/hair bleed)
+    if ("xxx" in face_id.lower()) or face_id in {"face_", "face"} or not face_id.startswith("face_"):
+        face_id = f"face_{name}"
+    elif face_id != f"face_{name}" and not face_id.endswith(name):
+        face_id = f"face_{name}"
     refs = list(ch.get("ref_images") or [])
     do_not = list(ch.get("do_not") or [])
-    for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换种族外貌"):
+    for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换发型串人", "复用他人参考图", "换种族外貌", "改性别漂移"):
         if rule not in do_not:
             do_not.append(rule)
     ip = dict(ch.get("ip_adapter") or {})
@@ -47,6 +52,8 @@ def ensure_character_face_lock(ch: dict) -> dict:
             "face_lock": True,
         }
     )
+    if ch.get("gender") or ch.get("age") or ch.get("hair"):
+        ch["traits_locked"] = True
     return ch
 
 
@@ -134,9 +141,12 @@ def ensure_all_cast_locked(locks: dict, cast_names: list[str]) -> dict:
             {
                 "name": name,
                 "face_id": f"face_{name}",
-                "ref_prompt": f"character face reference sheet, {name}, consistent face, no identity drift",
-                "do_not": ["随意改脸", "换脸"],
-                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-faceid"},
+                "ref_prompt": (
+                    f"solo character face reference sheet of {name}, "
+                    "distinct unique face, do not reuse another character, consistent identity"
+                ),
+                "do_not": ["随意改脸", "换脸", "换发型串人", "复用他人参考图"],
+                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
             }
         )
         locks.setdefault("characters", []).append(ch)

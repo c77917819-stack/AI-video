@@ -13,6 +13,8 @@
   let videoState = null;
   let inVideoStudio = false;
   let videoSelectedEp = null; // 展开中的集号；null 时有集则默认展开第 1 集
+  let castRefPollTimer = null;
+  let castRefRefreshing = false;
   const LONG_ACTS = new Set([
     "autorun",
     "resume",
@@ -212,6 +214,7 @@
   function showHome() {
     stopWatchRun();
     stopStream();
+    stopCastRefPoll();
     current = null;
     selectedChapter = null;
     inVideoStudio = false;
@@ -230,6 +233,7 @@
   }
 
   function showDesk({ syncHash = true } = {}) {
+    stopCastRefPoll();
     inVideoStudio = false;
     $("home").classList.add("hidden");
     $("desk").classList.add("open");
@@ -310,7 +314,11 @@
 
   function coverUrl(novelId, cover) {
     if (!cover) return "";
-    return `/api/novels/${novelId}/video/asset/${cover}?t=${Date.now()}`;
+    const enc = String(cover)
+      .split("/")
+      .map((p) => encodeURIComponent(p))
+      .join("/");
+    return `/api/novels/${novelId}/video/asset/${enc}?t=${Date.now()}`;
   }
 
   function renderBookCover() {
@@ -426,11 +434,24 @@
 
     const purify = proj.purify || {};
     const scenes = purify.scenes || purify.beats || [];
-    const epSuggest = Number(proj.episode_count || purify.episode_count_suggest || 1) || 1;
+    const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
+    const epSuggest =
+      Number(
+        proj.episode_count_target ||
+          proj.episode_count ||
+          purify.episode_count_suggest ||
+          plan0.episode_count ||
+          1
+      ) || 1;
+    const epSecDef = Number(proj.episode_sec || plan0.episode_sec || durSug.episode_sec || 60) || 60;
+    const clipsEpDef =
+      Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
+    const clipSecDef = Number(plan0.clip_sec || durSug.clip_sec_default || 10) || 10;
     const review = proj.reviews?.script || {};
     const rend0 = proj.render || {};
+    const directorNotePrev = esc(proj.director_note || "");
 
     if (videoSelectedEp == null && epList.length) {
       videoSelectedEp = Number(epList[0].index || 1);
@@ -494,12 +515,21 @@
         : `<p class="muted">尚无场次——先点「导演提纯」</p>`;
     const purifyBlock = `
       <div class="video-purify-card">
-        <div class="section-h">导演提纯 · 集数与场次</div>
+        <div class="section-h">导演提纯 · 全书拆集</div>
+        <p class="muted">默认约 1 分/集；可改目标集数与每集时长后再点「导演提纯」。同地点场景 BG 可复用。</p>
+        <div class="row video-director-plan" style="flex-wrap:wrap;gap:8px;margin:8px 0">
+          <label>目标集数<input id="v-ep-target" type="number" min="1" max="12" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
+          <label>每集时长(秒)<input id="v-ep-sec" type="number" min="30" max="180" value="${esc(epSecDef)}" style="width:72px;margin-left:6px" /></label>
+          <span class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)}s · 总约 ${esc(epSuggest * epSecDef)}s</span>
+        </div>
+        <label class="cast-note-label muted">提纯意见（可选）
+          <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次/集数侧重点/不要某支线…">${directorNotePrev}</textarea>
+        </label>
         <p class="video-ep-stats">
           <strong>建议 ${esc(epSuggest)} 集</strong>
           · 场次 ${esc(scenes.length)}
           · 成片队列 ${esc(epList.length)} 集 / ${esc(clipTotal)} 片
-          · 时长约 ${esc(dur.total_sec || durSug.total_sec_suggest || "—")}s
+          · 时长约 ${esc(dur.total_sec || durSug.total_sec_suggest || epSuggest * epSecDef || "—")}s
           ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
         </p>
         ${purify.logline ? `<p class="muted">Logline：${esc(String(purify.logline).slice(0, 160))}</p>` : ""}
@@ -518,7 +548,7 @@
         <p class="muted">将按上方「建议集数」建队列；可改集数/片种/画幅。确认后剧组定妆锁脸并生成每集切片。</p>
         <div class="row" style="flex-wrap:wrap;gap:8px">
           <label>总时长(秒)<input id="v-total-sec" type="number" min="15" max="600" value="${esc(dur.total_sec || 60)}" style="width:88px;margin-left:6px" /></label>
-          <label>集数<input id="v-ep-count" type="number" min="1" max="8" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
+          <label>集数<input id="v-ep-count" type="number" min="1" max="12" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
           <label>片种
             <select id="v-video-kind" style="margin-left:6px">
               <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
@@ -657,8 +687,8 @@
       : `<p class="muted">确认提纯并开拍后出现「集列表」；点集展开时间线与片网格（分镜图+成片），可对每片写建议重绘。</p>`;
 
     const castChars = proj.locks?.characters || [];
+    const castJobs = videoState.cast_ref_jobs || {};
     const castMissing = castChars.filter((c) => {
-      const readyList = c.ref_images_ready || [];
       if (c.ref_ready != null) return !c.ref_ready;
       return !(c.ref_images || []).length;
     });
@@ -666,6 +696,8 @@
       ? castChars
           .map((c) => {
             const name = c.name || "角色";
+            const job = castJobs[name] || {};
+            const jobBusy = job.status === "running" || job.status === "queued";
             const refs =
               Array.isArray(c.ref_images_ready) && c.ref_images_ready.length
                 ? c.ref_images_ready
@@ -676,20 +708,35 @@
             const src = ready ? coverUrl(current.id, refs[0]) : "";
             const voice = (c.tts_voice || "").split("-").pop() || "";
             const media = src
-              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="点击放大">
+              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="点击放大" ${jobBusy ? "disabled" : ""}>
                    <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" />
                  </button>`
-              : `<div class="cast-thumb cast-thumb-empty"><span>缺定妆图</span></div>`;
-            return `<article class="cast-card" data-cast-name="${esc(name)}">
+              : `<div class="cast-thumb cast-thumb-empty"><span>${jobBusy ? "绘制中…" : "缺定妆图"}</span></div>`;
+            const pct = Math.max(0, Math.min(100, Number(job.pct) || (jobBusy ? 8 : 0)));
+            const progress = jobBusy || job.status === "error"
+              ? `<div class="cast-progress ${job.status === "error" ? "is-error" : "is-busy"}" data-cast-progress="${esc(name)}">
+                   <div class="cast-progress-track"><div class="cast-progress-bar" style="width:${pct}%"></div></div>
+                   <span class="cast-progress-label">${esc(job.message || (jobBusy ? "定妆中…" : ""))}${job.error ? ` · ${esc(job.error)}` : ""}</span>
+                 </div>`
+              : `<div class="cast-progress" data-cast-progress="${esc(name)}" hidden>
+                   <div class="cast-progress-track"><div class="cast-progress-bar" style="width:0%"></div></div>
+                   <span class="cast-progress-label"></span>
+                 </div>`;
+            const notePrev = esc(c.rework_note || job.note || "");
+            return `<article class="cast-card ${jobBusy ? "is-casting" : ""}" data-cast-name="${esc(name)}">
               ${media}
               <div class="cast-meta">
                 <strong>${esc(name)}</strong>
                 <span class="muted">${esc(c.face_id || "")}${voice ? ` · ${esc(voice)}` : ""}</span>
+                <label class="cast-note-label muted">重绘建议（可选）
+                  <textarea class="cast-note" rows="2" placeholder="发型/年龄感/妆面/表情/服饰…" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea>
+                </label>
+                ${progress}
                 <div class="row cast-actions">
                   ${
                     ready
-                      ? `<button type="button" class="ghost" data-cast-ref="${esc(name)}" data-cast-force="1">重绘定妆</button>`
-                      : `<button type="button" class="primary" data-cast-ref="${esc(name)}" data-cast-force="1">生成定妆图</button>`
+                      ? `<button type="button" class="ghost" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>重绘定妆</button>`
+                      : `<button type="button" class="primary" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>生成定妆图</button>`
                   }
                 </div>
               </div>
@@ -700,7 +747,7 @@
     const castBlock = `
       <div class="video-cast-card">
         <div class="section-h">人物定妆 · 参考图</div>
-        <p class="muted">locks/cast 脸卡；点击图片放大。缺图可生成，已有可重绘。</p>
+        <p class="muted">locks/cast 脸卡；点击放大。可写可选建议再重绘（异步，其它角色/侧栏仍可点）。</p>
         <div class="cast-grid">${castCards}</div>
         <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
           <button type="button" class="primary" data-cast-ref-all-missing>生成全部缺失定妆</button>
@@ -731,6 +778,17 @@
       ${confirmBlock}
       ${castBlock}
       ${epAccordion}`;
+
+    const syncEpPlanHint = () => {
+      const hint = $("v-ep-plan-hint");
+      const n = Math.max(1, Math.min(12, Number($("v-ep-target")?.value || epSuggest) || 1));
+      const sec = Math.max(30, Math.min(180, Number($("v-ep-sec")?.value || epSecDef) || 60));
+      const clip = 10;
+      const per = Math.max(3, Math.min(12, Math.round(sec / clip)));
+      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)}s · 总约 ${n * sec}s`;
+    };
+    $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
+    $("v-ep-sec")?.addEventListener("input", syncEpPlanHint);
 
     panel.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
       btn.onclick = () => {
@@ -799,46 +857,206 @@
       };
     });
 
-    const runCastRef = async (payload, okMsg) => {
-      try {
-        setBusy(true);
-        const res = await api(`/api/novels/${current.id}/video/cast-ref`, {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        const n = (res.generated || []).length;
-        const s = (res.skipped || []).length;
-        status(okMsg || `定妆完成：生成 ${n} · 跳过 ${s}`, "ok");
-        await refreshVideo();
-      } catch (err) {
-        status(err.message, "err");
-      } finally {
-        setBusy(false);
-      }
-    };
-
     panel.querySelectorAll("[data-cast-ref]").forEach((btn) => {
-      btn.onclick = () =>
-        runCastRef(
+      btn.onclick = () => {
+        const card = btn.closest(".cast-card");
+        const note = (card?.querySelector(".cast-note")?.value || "").trim();
+        enqueueCastRef(
           {
             name: btn.dataset.castRef,
             force: btn.dataset.castForce === "1",
             missing_only: btn.dataset.castForce !== "1",
+            note,
           },
-          `定妆：${btn.dataset.castRef}`
+          note ? `已排队定妆：${btn.dataset.castRef}（含建议）` : `已排队定妆：${btn.dataset.castRef}`
         );
+      };
     });
     const missBtn = panel.querySelector("[data-cast-ref-all-missing]");
     if (missBtn) {
       missBtn.onclick = () =>
-        runCastRef({ force: false, missing_only: true }, "已补全缺失定妆");
+        enqueueCastRef({ force: false, missing_only: true, note: "" }, "已排队：补全缺失定妆");
     }
     const forceAll = panel.querySelector("[data-cast-ref-all-force]");
     if (forceAll) {
       forceAll.onclick = () => {
-        if (!window.confirm("全部角色重绘定妆？可能较慢。")) return;
-        runCastRef({ force: true, missing_only: false }, "已全部重绘定妆");
+        if (!window.confirm("全部角色重绘定妆？将逐个排队，其它操作仍可点。")) return;
+        enqueueCastRef({ force: true, missing_only: false, note: "" }, "已排队：全部重绘定妆");
       };
+    }
+
+    if (Object.values(castJobs).some((j) => j && (j.status === "running" || j.status === "queued"))) {
+      ensureCastRefPoll();
+    }
+  }
+
+  async function enqueueCastRef(payload, okMsg) {
+    if (!current) return;
+    try {
+      // Do NOT setBusy — only the target card shows progress; sidebar stays clickable.
+      const res = await api(`/api/novels/${current.id}/video/cast-ref`, {
+        method: "POST",
+        body: JSON.stringify({ ...payload, wait: false }),
+      });
+      const jobs = res.cast_ref_jobs || {};
+      if (videoState) videoState.cast_ref_jobs = jobs;
+      const q = res.queued || [];
+      const already = res.already_running || [];
+      status(
+        okMsg ||
+          (q.length
+            ? `定妆已排队：${q.join("、")}`
+            : already.length
+              ? `已在进行：${already.join("、")}`
+              : "定妆任务已受理"),
+        "ok"
+      );
+      patchCastJobUI(jobs);
+      ensureCastRefPoll();
+    } catch (err) {
+      status(err.message, "err");
+    }
+  }
+
+  function patchCastJobUI(jobs) {
+    const panel = $("video-panel");
+    if (!panel || !jobs) return;
+    Object.entries(jobs).forEach(([name, job]) => {
+      const card = [...panel.querySelectorAll(".cast-card")].find((el) => el.dataset.castName === name);
+      if (!card) return;
+      const busy = job.status === "running" || job.status === "queued";
+      card.classList.toggle("is-casting", busy);
+      const prog = card.querySelector("[data-cast-progress]");
+      if (prog) {
+        if (busy || job.status === "error") {
+          prog.hidden = false;
+          prog.classList.toggle("is-busy", busy);
+          prog.classList.toggle("is-error", job.status === "error");
+          const bar = prog.querySelector(".cast-progress-bar");
+          const label = prog.querySelector(".cast-progress-label");
+          const pct = Math.max(0, Math.min(100, Number(job.pct) || (busy ? 8 : 0)));
+          if (bar) bar.style.width = `${pct}%`;
+          if (label) {
+            label.textContent = `${job.message || (busy ? "定妆中…" : "")}${job.error ? ` · ${job.error}` : ""}`;
+          }
+        } else if (job.status === "done" || job.status === "skipped") {
+          prog.hidden = false;
+          prog.classList.remove("is-error");
+          prog.classList.add("is-busy");
+          const bar = prog.querySelector(".cast-progress-bar");
+          const label = prog.querySelector(".cast-progress-label");
+          if (bar) bar.style.width = "100%";
+          if (label) label.textContent = job.message || "完成";
+        }
+      }
+      card.querySelectorAll("[data-cast-ref]").forEach((b) => {
+        b.disabled = busy;
+      });
+      const thumb = card.querySelector(".cast-thumb");
+      if (thumb && thumb.tagName === "BUTTON") thumb.disabled = busy;
+    });
+  }
+
+  async function refreshOneCastCard(name) {
+    if (!current || !name || !videoState?.project) return;
+    const panel = $("video-panel");
+    if (!panel) return;
+    const card = [...panel.querySelectorAll(".cast-card")].find((el) => el.dataset.castName === name);
+    if (!card) return;
+    const ch = (videoState.project.locks?.characters || []).find((c) => c.name === name);
+    if (!ch) return;
+    const refs =
+      Array.isArray(ch.ref_images_ready) && ch.ref_images_ready.length
+        ? ch.ref_images_ready
+        : (ch.ref_images || []).filter(Boolean);
+    if (!refs.length) return;
+    const src = coverUrl(current.id, refs[0]);
+    let thumb = card.querySelector(".cast-thumb");
+    if (!thumb || thumb.classList.contains("cast-thumb-empty")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cast-thumb";
+      btn.dataset.castZoom = refs[0];
+      btn.dataset.castName = name;
+      btn.title = "点击放大";
+      btn.innerHTML = `<img alt="定妆 ${esc(name)}" loading="lazy" />`;
+      if (thumb) thumb.replaceWith(btn);
+      else card.insertBefore(btn, card.firstChild);
+      thumb = btn;
+      btn.onclick = () => openCastLightbox(coverUrl(current.id, refs[0]), name);
+    } else {
+      thumb.dataset.castZoom = refs[0];
+    }
+    const img = thumb.querySelector("img");
+    if (img) img.src = src;
+    const prog = card.querySelector("[data-cast-progress]");
+    if (prog) {
+      setTimeout(() => {
+        prog.hidden = true;
+        prog.classList.remove("is-busy", "is-error");
+      }, 800);
+    }
+    card.classList.remove("is-casting");
+    card.querySelectorAll("[data-cast-ref]").forEach((b) => {
+      b.disabled = false;
+      if (b.classList.contains("primary")) {
+        b.classList.remove("primary");
+        b.classList.add("ghost");
+        b.textContent = "重绘定妆";
+      }
+    });
+  }
+
+  function ensureCastRefPoll() {
+    if (castRefPollTimer) return;
+    castRefPollTimer = setInterval(() => {
+      pollCastRefJobs().catch(() => {});
+    }, 1200);
+    pollCastRefJobs().catch(() => {});
+  }
+
+  function stopCastRefPoll() {
+    if (castRefPollTimer) {
+      clearInterval(castRefPollTimer);
+      castRefPollTimer = null;
+    }
+  }
+
+  async function pollCastRefJobs() {
+    if (!current || !inVideoStudio || castRefRefreshing) return;
+    castRefRefreshing = true;
+    try {
+      const prev = { ...(videoState?.cast_ref_jobs || {}) };
+      const data = await api(`/api/novels/${current.id}/video`);
+      videoState = data;
+      const jobs = data.cast_ref_jobs || {};
+      patchCastJobUI(jobs);
+      const finished = Object.keys(prev).filter((name) => {
+        const was = prev[name];
+        const now = jobs[name];
+        const wasBusy = was && (was.status === "running" || was.status === "queued");
+        const nowBusy = now && (now.status === "running" || now.status === "queued");
+        return wasBusy && !nowBusy;
+      });
+      for (const name of finished) {
+        const st = (jobs[name] || prev[name] || {}).status;
+        if (st === "done" || st === "skipped" || !jobs[name]) {
+          await refreshOneCastCard(name);
+        } else if (st === "error") {
+          status(`定妆失败：${name}`, "err");
+        }
+      }
+      const active = Object.values(jobs).some((j) => j && (j.status === "running" || j.status === "queued"));
+      if (!active) {
+        stopCastRefPoll();
+        // soft reconcile project locks without locking the whole desk
+        if (finished.length) status(`定妆完成：${finished.join("、")}`, "ok");
+      }
+    } catch (err) {
+      // keep polling; transient errors shouldn't freeze the desk
+      console.warn("cast-ref poll", err);
+    } finally {
+      castRefRefreshing = false;
     }
   }
 
@@ -900,13 +1118,21 @@
     if (act === "director") {
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
+      const epN = Number($("v-ep-target")?.value || $("v-ep-count")?.value || 0) || undefined;
+      const epSec = Number($("v-ep-sec")?.value || 0) || undefined;
+      const note = ($("v-director-note")?.value || "").trim();
+      body = {
+        episode_count: epN,
+        episode_sec: epSec,
+        note,
+      };
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
       label = "确认集数风格画幅并开拍";
       body = {
         accepted: true,
         total_sec: Number($("v-total-sec")?.value || 60),
-        episode_count: Number($("v-ep-count")?.value || 1),
+        episode_count: Number($("v-ep-count")?.value || $("v-ep-target")?.value || 1),
         aspect: $("v-aspect")?.value || "16:9",
         resolution: $("v-resolution")?.value || "720p",
         style: $("v-style")?.value || "live",

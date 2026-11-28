@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,6 +48,11 @@ class VideoPipeline:
         self.store = store
         self.llm_factory = llm_factory
         self._locks: dict[str, threading.Lock] = {}
+        # Per-novel定妆 jobs: UI stays interactive; only the card shows progress.
+        self._cast_lock = threading.Lock()
+        self._cast_jobs: dict[str, dict[str, dict[str, Any]]] = {}  # novel_id -> name -> job
+        self._cast_queues: dict[str, deque[dict[str, Any]]] = {}
+        self._cast_workers: dict[str, threading.Thread] = {}
 
     def _lock(self, novel_id: str) -> threading.Lock:
         if novel_id not in self._locks:
@@ -75,6 +82,7 @@ class VideoPipeline:
             "eligible": True,
             "project": proj,
             "progress": progress_snapshot(proj),
+            "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
         }
 
     def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
@@ -114,28 +122,68 @@ class VideoPipeline:
         novel["meta"] = meta
         self.store.save_novel(novel)
 
-    def run_director(self, novel_id: str) -> dict:
+    def run_director(
+        self,
+        novel_id: str,
+        *,
+        episode_count: int | None = None,
+        episode_sec: int | None = None,
+        clip_sec: int | None = None,
+        note: str = "",
+    ) -> dict:
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = self.create_or_open(novel_id)
             runlog.bind(novel_id)
-            runlog.log("🎬 导演：开始提纯短篇 + 时长建议", kind="video")
+            director_note = (note or "").strip()
+            plan = crew_mod.compute_episode_plan(
+                novel,
+                episode_count=episode_count or proj.get("episode_count_target"),
+                episode_sec=episode_sec or proj.get("episode_sec"),
+                clip_sec=clip_sec,
+            )
+            tip = f" · 意见：{director_note[:80]}" if director_note else ""
+            runlog.log(
+                f"🎬 导演：全书拆集 · 目标 {plan['episode_count']} 集 × {plan['episode_sec']}s"
+                f" · 每集约 {plan['clips_per_episode']} 片×{plan['clip_sec']}s{tip}",
+                kind="video",
+            )
             self._set_run(
                 novel_id,
                 status="running",
                 step="director",
-                message="导演提纯 + 时长建议",
+                message=f"导演提纯 · {plan['episode_count']}集×{plan['episode_sec']}s",
                 progress=5,
             )
             proj["status"] = "purifying"
             proj["phase"] = "director"
+            proj["episode_plan"] = plan
+            proj["episode_count_target"] = plan["episode_count"]
+            proj["episode_sec"] = plan["episode_sec"]
+            if director_note:
+                proj["director_note"] = director_note
             save_project(self._root(), proj)
-            purify = crew_mod.director_purify(self._crew(), novel)
+            purify = crew_mod.director_purify(
+                self._crew(),
+                novel,
+                episode_target=plan["episode_count"],
+                episode_sec=plan["episode_sec"],
+                clip_sec=plan["clip_sec"],
+                note=director_note,
+            )
+            if director_note:
+                purify["director_note"] = director_note
             proj["purify"] = purify
+            proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
+            ep_suggest = int(purify.get("episode_count_suggest") or plan["episode_count"])
+            proj["episode_count"] = max(1, ep_suggest)
             dur = purify.get("duration") or {}
             proj["duration"] = {
                 "status": "suggested",
-                "total_sec": int(dur.get("total_sec_suggest") or 60),
+                "total_sec": int(dur.get("total_sec_suggest") or plan["total_sec"]),
+                "episode_sec": plan["episode_sec"],
+                "clip_sec": plan["clip_sec"],
+                "clips_per_episode": plan["clips_per_episode"],
                 "suggest": dur,
                 "confirmed": False,
             }
@@ -150,8 +198,17 @@ class VideoPipeline:
                 "raw": review,
             }
             save_project(self._root(), proj)
+            used_eps = sorted(
+                {
+                    int(s.get("episode") or 0)
+                    for s in (purify.get("scenes") or purify.get("beats") or [])
+                    if int(s.get("episode") or 0) > 0
+                }
+            )
             runlog.log(
-                f"提纯完成：{len(purify.get('beats') or [])} 场 · 建议 {proj['duration']['total_sec']}s · AI审={'过' if review.get('pass') else '驳'}",
+                f"提纯完成：{len(purify.get('scenes') or purify.get('beats') or [])} 场 · "
+                f"{proj['episode_count']} 集{used_eps} · 建议 {proj['duration']['total_sec']}s · "
+                f"AI审={'过' if review.get('pass') else '驳'}",
                 kind="video",
             )
             self._sync_novel_pointer(novel_id, proj)
@@ -279,48 +336,109 @@ class VideoPipeline:
         img, _, _ = get_providers(proj.get("providers"))
         vroot = video_dir(self._root(), novel_id)
         refs_dir = vroot / "locks" / "refs"
+        from app.video.novel_cast import (
+            face_file_is_duplicate,
+            face_seed_key,
+            prepare_character_lock,
+        )
+
+        novel_for_cast = novel
         for ch in locks.get("characters") or []:
+            ch.update(
+                prepare_character_lock(ch, novel_for_cast, style_label=style_label, aspect=aspect)
+            )
             name = ch.get("name") or "char"
             face_id = ch.get("face_id") or f"face_{name}"
+            seed_key = ch.get("seed") or face_seed_key(ch)
             safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
             path = refs_dir / f"{safe}_face.png"
             ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
                 ch, style_label=style_label, aspect=aspect
             )
-            img.generate(
-                path,
-                title=name,
-                subtitle=compose_image_prompt(
-                    ref_prompt,
-                    style=render.get("style"),
-                    aspect=aspect,
-                    video_kind=render.get("video_kind"),
-                ),
-                seed=face_id,
-                face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
-                ip_adapter=ch.get("ip_adapter"),
-                video_root=vroot,
-            )
+            for attempt in range(3):
+                seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
+                img.generate(
+                    path,
+                    title=name,
+                    subtitle=compose_image_prompt(
+                        ref_prompt,
+                        style=render.get("style"),
+                        aspect=aspect,
+                        video_kind=render.get("video_kind"),
+                    ),
+                    seed=seed_try,
+                    face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
+                    ip_adapter={"enabled": False},
+                    video_root=vroot,
+                )
+                dup, other = face_file_is_duplicate(path, refs_dir)
+                if not dup:
+                    break
+                runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
             ch["ref_images"] = [str(path.relative_to(vroot))]
             ch["face_id"] = face_id
-        for loc in locks.get("locations") or []:
-            lid = loc.get("id") or "L1"
-            path = refs_dir / f"{lid}.png"
-            loc_prompt = loc.get("ref_prompt") or f"location establishing shot, {loc.get('name') or lid}"
-            img.generate(
-                path,
-                title=loc.get("name") or lid,
-                subtitle=compose_image_prompt(
-                    loc_prompt,
-                    style=render.get("style"),
-                    aspect=aspect,
-                    video_kind=render.get("video_kind"),
-                ),
-                seed=lid,
-                video_root=vroot,
-            )
-            loc["ref_images"] = [str(path.relative_to(vroot))]
+            ch["seed"] = seed_key
+        # Scene BG library: dedupe by bg_key / location (reuse across episodes)
+        bg_dir = vroot / "locks" / "bgs"
+        bg_dir.mkdir(parents=True, exist_ok=True)
+        bg_index: dict[str, str] = {}
+        scene_locs = []
+        for sc in (purify.get("scenes") or purify.get("beats") or []):
+            loc_name = (sc.get("location") or sc.get("bg_key") or "").strip()
+            if loc_name:
+                scene_locs.append(loc_name)
+        for loc in list(locks.get("locations") or []):
+            if loc.get("name"):
+                scene_locs.append(str(loc.get("name")))
+        # ensure location entries cover purify scenes
+        by_loc_name = {(l.get("name") or l.get("id") or ""): l for l in (locks.get("locations") or [])}
+        for loc_name in dict.fromkeys(scene_locs):
+            key = crew_mod.normalize_bg_key(loc_name)
+            if key in bg_index:
+                continue
+            path = bg_dir / f"{key}.png"
+            rel = str(path.relative_to(vroot))
+            if not path.is_file():
+                loc_prompt = f"empty establishing background plate, {loc_name}, no people, cinematic set, reusable scene library"
+                existing = by_loc_name.get(loc_name) or {}
+                if existing.get("ref_prompt"):
+                    loc_prompt = existing["ref_prompt"]
+                img.generate(
+                    path,
+                    title=loc_name,
+                    subtitle=compose_image_prompt(
+                        loc_prompt,
+                        style=render.get("style"),
+                        aspect=aspect,
+                        video_kind=render.get("video_kind"),
+                    ),
+                    seed=f"bg::{key}",
+                    video_root=vroot,
+                )
+                runlog.log(f"🏞 场景BG：{loc_name} → {rel}", kind="video")
+            else:
+                runlog.log(f"🏞 场景BG复用：{loc_name} → {rel}", kind="video")
+            bg_index[key] = rel
+            if loc_name in by_loc_name:
+                by_loc_name[loc_name]["ref_images"] = [rel]
+                by_loc_name[loc_name]["bg_key"] = key
+            else:
+                locks.setdefault("locations", []).append(
+                    {
+                        "id": f"L{len(locks.get('locations') or []) + 1}",
+                        "name": loc_name,
+                        "bg_key": key,
+                        "ref_images": [rel],
+                        "ref_prompt": f"location establishing shot, {loc_name}",
+                    }
+                )
+        for sc in (purify.get("scenes") or []):
+            key = crew_mod.normalize_bg_key(sc.get("bg_key") or sc.get("location"))
+            if key in bg_index:
+                sc["bg_image"] = bg_index[key]
+        proj["bg_library"] = bg_index
         proj["locks"] = harden_locks(locks)
+        proj["purify"] = purify
         # AI cover (bind primary face)
         cover_path = vroot / "cover.png"
         primary = (proj["locks"].get("characters") or [None])[0]
@@ -361,15 +479,50 @@ class VideoPipeline:
         for sh in shots:
             sh["target_sec"] = normalize_clip_sec(sh.get("target_sec") or DEFAULT_CLIP_SEC)
         ep_n = int(proj.get("episode_count") or 1)
-        # distribute shots across episodes
-        chunks: list[list[dict]] = [[] for _ in range(ep_n)]
-        for i, sh in enumerate(shots):
-            chunks[i % ep_n].append(sh)
+        # distribute shots by scene.episode (not round-robin) — 开源短剧惯例：先分集再拆镜
+        scenes_for_ep = list((proj.get("purify") or {}).get("scenes") or [])
+        sc_ep = {
+            str(s.get("id") or ""): int(s.get("episode") or 0)
+            for s in scenes_for_ep
+            if s.get("id")
+        }
+        for sh in shots:
+            sid = str(sh.get("scene_id") or sh.get("beat_id") or "")
+            if not sh.get("episode"):
+                sh["episode"] = sc_ep.get(sid) or 0
+            if sh.get("bg_image"):
+                continue
+            sc = next((s for s in scenes_for_ep if str(s.get("id")) == sid), None)
+            if sc and sc.get("bg_image"):
+                sh["bg_image"] = sc["bg_image"]
+        buckets: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
+        orphan: list[dict] = []
+        for sh in shots:
+            try:
+                ep = int(sh.get("episode") or 0)
+            except (TypeError, ValueError):
+                ep = 0
+            if 1 <= ep <= ep_n:
+                buckets[ep].append(sh)
+            else:
+                orphan.append(sh)
+        # sprinkle orphans across episodes contiguously
+        for i, sh in enumerate(orphan):
+            buckets[(i % ep_n) + 1].append(sh)
+        # if some episode empty, rebalance from fullest
+        empty = [i for i, v in buckets.items() if not v]
+        if empty and shots:
+            flat = [sh for i in range(1, ep_n + 1) for sh in buckets[i]]
+            buckets = {i: [] for i in range(1, ep_n + 1)}
+            for i, sh in enumerate(flat):
+                buckets[(i % ep_n) + 1].append(sh)
+        ledger = {int(e.get("index") or 0): e for e in (proj.get("episode_ledger") or [])}
         episodes = []
-        for ei, chunk in enumerate(chunks, start=1):
+        for ei in range(1, ep_n + 1):
+            chunk = buckets.get(ei) or []
             clips = []
             for sh in chunk:
-                cid = sh.get("shot_id") or f"S{len(clips)+1:02d}"
+                cid = sh.get("shot_id") or f"E{ei:02d}_{len(clips)+1:02d}"
                 clips.append(
                     {
                         "id": cid,
@@ -380,15 +533,18 @@ class VideoPipeline:
                         "locked": False,
                         "face_fail_count": 0,
                         "review_fail_count": 0,
-                        "assets": {},
+                        "assets": {"bg": sh.get("bg_image") or ""},
                         "reviews": {},
                         "rework_feedback": "",
                     }
                 )
+            meta = ledger.get(ei) or {}
             episodes.append(
                 {
                     "index": ei,
-                    "title": f"第{ei}集",
+                    "title": meta.get("title") or f"第{ei}集",
+                    "goal": meta.get("goal") or "",
+                    "target_sec": meta.get("target_sec") or proj.get("episode_sec") or 60,
                     "clips": clips,
                     "assemble": "",
                     "status": "queued",
@@ -1047,23 +1203,39 @@ class VideoPipeline:
         zpath = export_video_zip(self._root(), novel_id)
         return {"zip": str(zpath), "zip_name": zpath.name, "progress": progress_snapshot(proj)}
 
-    def ensure_cast_refs(
+    def cast_ref_jobs_snapshot(self, novel_id: str) -> dict[str, dict[str, Any]]:
+        with self._cast_lock:
+            jobs = dict(self._cast_jobs.get(novel_id) or {})
+        # drop stale done/error after a short window so UI can clear
+        now = time.time()
+        out: dict[str, dict[str, Any]] = {}
+        for name, job in jobs.items():
+            st = job.get("status")
+            if st in {"done", "error", "skipped"} and now - float(job.get("updated_at") or 0) > 12:
+                continue
+            out[name] = dict(job)
+        return out
+
+    def _set_cast_job(self, novel_id: str, name: str, **fields: Any) -> None:
+        with self._cast_lock:
+            bucket = self._cast_jobs.setdefault(novel_id, {})
+            cur = dict(bucket.get(name) or {})
+            cur.update(fields)
+            cur["name"] = name
+            cur["updated_at"] = time.time()
+            bucket[name] = cur
+
+    def enqueue_cast_refs(
         self,
         novel_id: str,
         *,
         name: str | None = None,
         force: bool = False,
         missing_only: bool = True,
+        note: str = "",
     ) -> dict:
-        """Generate or refresh character定妆参考图 under locks/refs.
-
-        - name: one character; omit = all characters in locks
-        - force: regenerate even if file exists
-        - missing_only: when not force, only fill gaps (default True)
-        """
-        from app.video.novel_cast import ref_prompt_for_character
-        from app.video.render_spec import compose_image_prompt
-
+        """Queue定妆 generation asynchronously; does not block the desk UI."""
+        suggestion = (note or "").strip()
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             locks = proj.get("locks") or {}
@@ -1072,65 +1244,304 @@ class VideoPipeline:
                 raise RuntimeError("尚无角色 lock——请先「确认开拍」让剧组定妆，或先跑导演提纯后再确认")
             target = (name or "").strip()
             if target:
-                chars = [c for c in chars if (c.get("name") or "") == target]
-                if not chars:
+                names = [c.get("name") or "" for c in chars if (c.get("name") or "") == target]
+                if not names:
                     raise RuntimeError(f"locks 中找不到角色：{target}")
+            else:
+                names = [c.get("name") or "char" for c in chars]
 
-            render = proj.get("render") or {}
+        queued: list[str] = []
+        already: list[str] = []
+        with self._cast_lock:
+            q = self._cast_queues.setdefault(novel_id, deque())
+            jobs = self._cast_jobs.setdefault(novel_id, {})
+            for n in names:
+                cur = jobs.get(n) or {}
+                if cur.get("status") in {"queued", "running"}:
+                    already.append(n)
+                    continue
+                item = {
+                    "name": n,
+                    "force": bool(force),
+                    "missing_only": bool(missing_only) and not force,
+                    "note": suggestion,
+                }
+                jobs[n] = {
+                    "name": n,
+                    "status": "queued",
+                    "pct": 4,
+                    "message": "排队中…" + (f" · 建议：{suggestion[:40]}" if suggestion else ""),
+                    "force": item["force"],
+                    "note": suggestion,
+                    "error": "",
+                    "updated_at": time.time(),
+                }
+                q.append(item)
+                queued.append(n)
+            worker = self._cast_workers.get(novel_id)
+            need_start = queued and not (worker and worker.is_alive())
+            if need_start:
+                th = threading.Thread(
+                    target=self._cast_ref_worker,
+                    args=(novel_id,),
+                    name=f"cast-ref-{novel_id[:8]}",
+                    daemon=True,
+                )
+                self._cast_workers[novel_id] = th
+                th.start()
+
+        return {
+            "accepted": True,
+            "async": True,
+            "queued": queued,
+            "already_running": already,
+            "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+        }
+
+    def _cast_ref_worker(self, novel_id: str) -> None:
+        token = runlog.bind(novel_id)
+        try:
+            while True:
+                with self._cast_lock:
+                    q = self._cast_queues.get(novel_id) or deque()
+                    if not q:
+                        self._cast_workers.pop(novel_id, None)
+                        break
+                    item = q.popleft()
+                name = item["name"]
+                try:
+                    self._set_cast_job(
+                        novel_id,
+                        name,
+                        status="running",
+                        pct=12,
+                        message="定妆绘制中…",
+                        error="",
+                    )
+                    result = self._generate_one_cast_ref(
+                        novel_id,
+                        name=name,
+                        force=bool(item.get("force")),
+                        missing_only=bool(item.get("missing_only", True)),
+                        note=str(item.get("note") or ""),
+                    )
+                    if result.get("skipped"):
+                        self._set_cast_job(
+                            novel_id,
+                            name,
+                            status="skipped",
+                            pct=100,
+                            message="已有定妆，已跳过",
+                        )
+                    else:
+                        self._set_cast_job(
+                            novel_id,
+                            name,
+                            status="done",
+                            pct=100,
+                            message="定妆完成",
+                            rel=result.get("rel") or "",
+                        )
+                except Exception as exc:
+                    runlog.log(f"定妆失败：{name} · {exc}", kind="error")
+                    self._set_cast_job(
+                        novel_id,
+                        name,
+                        status="error",
+                        pct=100,
+                        message="定妆失败",
+                        error=str(exc),
+                    )
+        finally:
+            runlog.unbind(token)
+
+    def _generate_one_cast_ref(
+        self,
+        novel_id: str,
+        *,
+        name: str,
+        force: bool = False,
+        missing_only: bool = True,
+        note: str = "",
+    ) -> dict:
+        """Generate one character ref; lock only around project IO, not GPU."""
+        from app.video.novel_cast import (
+            face_file_is_duplicate,
+            face_seed_key,
+            note_changes_identity,
+            prepare_character_lock,
+            ref_prompt_for_character,
+        )
+        from app.video.render_spec import compose_image_prompt
+
+        suggestion = (note or "").strip()
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            locks = proj.get("locks") or {}
+            chars = list(locks.get("characters") or [])
+            ch = next((c for c in chars if (c.get("name") or "") == name), None)
+            if not ch:
+                raise RuntimeError(f"locks 中找不到角色：{name}")
+            render = dict(proj.get("render") or {})
             style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
             aspect = render.get("aspect") or proj.get("aspect") or "16:9"
-            img, _, _ = get_providers(proj.get("providers"))
+            providers = proj.get("providers")
+            ch = prepare_character_lock(
+                ch, novel, style_label=style_label, aspect=aspect, note=suggestion
+            )
+            face_id = ch.get("face_id") or f"face_{name}"
+            seed_key = ch.get("seed") or face_seed_key(ch)
+            ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
+                ch, style_label=style_label, aspect=aspect, note=suggestion
+            )
             vroot = video_dir(self._root(), novel_id)
             refs_dir = vroot / "locks" / "refs"
             refs_dir.mkdir(parents=True, exist_ok=True)
-
-            generated: list[str] = []
-            skipped: list[str] = []
-            for ch in chars:
-                cname = ch.get("name") or "char"
-                face_id = ch.get("face_id") or f"face_{cname}"
-                safe = "".join(c for c in cname if c.isalnum() or c in "_-") or "char"
-                path = refs_dir / f"{safe}_face.png"
-                rel = str(path.relative_to(vroot))
-                exists = path.is_file()
-                if exists and not force and missing_only:
-                    ch["ref_images"] = [rel]
-                    ch["face_id"] = face_id
-                    skipped.append(cname)
-                    continue
-                ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
-                    ch, style_label=style_label, aspect=aspect
-                )
-                runlog.log(f"🎨 定妆参考：{cname}{'（重绘）' if exists and force else ''}", kind="video")
-                img.generate(
-                    path,
-                    title=cname,
-                    subtitle=compose_image_prompt(
-                        ref_prompt,
-                        style=render.get("style"),
-                        aspect=aspect,
-                        video_kind=render.get("video_kind"),
-                    ),
-                    seed=face_id,
-                    face_refs=[{"face_id": face_id, "name": cname, "ref_images": []}],
-                    ip_adapter=ch.get("ip_adapter"),
-                    video_root=vroot,
-                )
+            safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
+            path = refs_dir / f"{safe}_face.png"
+            rel = str(path.relative_to(vroot))
+            exists = path.is_file()
+            if exists and not force and missing_only:
                 ch["ref_images"] = [rel]
                 ch["face_id"] = face_id
-                generated.append(cname)
+                for i, c in enumerate(chars):
+                    if (c.get("name") or "") == name:
+                        chars[i] = ch
+                        break
+                locks["characters"] = chars
+                proj["locks"] = harden_locks(locks)
+                save_project(self._root(), proj)
+                return {"skipped": True, "rel": rel, "name": name}
 
-            # write back into full locks list (chars may be a filtered subset)
-            by_name = {c.get("name"): c for c in (locks.get("characters") or [])}
-            for ch in chars:
-                by_name[ch.get("name")] = ch
-            locks["characters"] = list(by_name.values())
+        self._set_cast_job(
+            novel_id,
+            name,
+            status="running",
+            pct=35,
+            message="生图中…" + (f" · 建议：{suggestion[:36]}" if suggestion else ""),
+            note=suggestion,
+        )
+        img, _, _ = get_providers(providers)
+        tip = f" · 建议：{suggestion[:60]}" if suggestion else ""
+        runlog.log(
+            f"🎨 定妆参考：{name} · {ch.get('gender')}/{ch.get('age')}岁/{ch.get('hair')}"
+            f"{'（重绘）' if exists and force else ''}{tip}",
+            kind="video",
+        )
+        # identity-changing note → no self-IP (avoid locking wrong gender/hair)
+        use_self_ip = bool(exists and force and not note_changes_identity(suggestion))
+        for attempt in range(3):
+            seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
+            img.generate(
+                path,
+                title=name,
+                subtitle=compose_image_prompt(
+                    ref_prompt,
+                    style=render.get("style"),
+                    aspect=aspect,
+                    video_kind=render.get("video_kind"),
+                ),
+                seed=seed_try,
+                face_refs=[
+                    {
+                        "face_id": face_id,
+                        "name": name,
+                        "ref_images": [rel] if use_self_ip and attempt == 0 else [],
+                    }
+                ],
+                ip_adapter={"enabled": use_self_ip and attempt == 0, "weight": 0.55},
+                video_root=vroot,
+            )
+            dup, other = face_file_is_duplicate(path, refs_dir)
+            if not dup:
+                break
+            runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
+            use_self_ip = False
+        self._set_cast_job(novel_id, name, status="running", pct=88, message="写入项目…")
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            locks = proj.get("locks") or {}
+            chars = list(locks.get("characters") or [])
+            for i, c in enumerate(chars):
+                if (c.get("name") or "") == name:
+                    merged = dict(c)
+                    merged.update(ch)
+                    merged["ref_images"] = [rel]
+                    merged["face_id"] = face_id
+                    merged["seed"] = seed_key
+                    if suggestion:
+                        merged["rework_note"] = suggestion
+                    chars[i] = merged
+                    break
+            locks["characters"] = chars
             proj["locks"] = harden_locks(locks)
             save_project(self._root(), proj)
             self._annotate_cast_refs(novel_id, proj)
-            return {
-                "project": proj,
-                "generated": generated,
-                "skipped": skipped,
-                "progress": progress_snapshot(proj),
-            }
+        return {
+            "skipped": False,
+            "rel": rel,
+            "name": name,
+            "generated": True,
+            "note": suggestion,
+            "gender": ch.get("gender"),
+            "hair": ch.get("hair"),
+        }
+
+    def ensure_cast_refs(
+        self,
+        novel_id: str,
+        *,
+        name: str | None = None,
+        force: bool = False,
+        missing_only: bool = True,
+        wait: bool = False,
+        note: str = "",
+    ) -> dict:
+        """Queue定妆 refs (default async). wait=True runs until the requested names finish."""
+        if not wait:
+            return self.enqueue_cast_refs(
+                novel_id, name=name, force=force, missing_only=missing_only, note=note
+            )
+        started = self.enqueue_cast_refs(
+            novel_id, name=name, force=force, missing_only=missing_only, note=note
+        )
+        watch = list(dict.fromkeys(
+            list(started.get("queued") or []) + list(started.get("already_running") or [])
+        ))
+        if name:
+            watch = [name]
+        elif not watch:
+            with self._lock(novel_id):
+                proj = load_project(self._root(), novel_id)
+                watch = [
+                    c.get("name")
+                    for c in (proj.get("locks") or {}).get("characters") or []
+                    if c.get("name")
+                ]
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            with self._cast_lock:
+                raw = dict((self._cast_jobs.get(novel_id) or {}))
+            unfinished = [
+                n for n in watch if (raw.get(n) or {}).get("status") in {"queued", "running"}
+            ]
+            if not unfinished:
+                break
+            time.sleep(0.4)
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            self._annotate_cast_refs(novel_id, proj)
+        with self._cast_lock:
+            raw = dict((self._cast_jobs.get(novel_id) or {}))
+        generated = [n for n in watch if (raw.get(n) or {}).get("status") == "done"]
+        skipped = [n for n in watch if (raw.get(n) or {}).get("status") == "skipped"]
+        return {
+            "accepted": True,
+            "async": False,
+            "project": proj,
+            "generated": generated,
+            "skipped": skipped,
+            "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+            "progress": progress_snapshot(proj),
+        }

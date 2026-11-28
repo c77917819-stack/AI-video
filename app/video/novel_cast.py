@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+from pathlib import Path
 from typing import Any
 
 
@@ -89,13 +92,26 @@ def format_character_block(chars: list[dict] | None, *, limit: int = 12) -> str:
         name = c.get("name") or "?"
         role = c.get("role") or ""
         appearance = c.get("appearance") or c.get("identity") or ""
+        gender = c.get("gender") or ""
+        age = c.get("age") or ""
+        hair = c.get("hair") or ""
         desire = c.get("desire") or ""
         flaw = c.get("flaw") or ""
         state = c.get("state") or ""
         arc = c.get("arc") or ""
+        trait = "｜".join(
+            x
+            for x in (
+                f"性别:{gender}" if gender else "",
+                f"年龄:{age}" if age else "",
+                f"发型:{hair}" if hair else "",
+            )
+            if x
+        )
         lines.append(
             f"- {name}"
             + (f"（{role}）" if role else "")
+            + (f"｜{trait}" if trait else "")
             + (f"｜外貌/身份：{appearance}" if appearance else "")
             + (f"｜欲望：{desire}" if desire else "")
             + (f"｜缺陷：{flaw}" if flaw else "")
@@ -103,6 +119,221 @@ def format_character_block(chars: list[dict] | None, *, limit: int = 12) -> str:
             + (f"｜弧光：{arc}" if arc else "")
         )
     return "\n".join(lines) if lines else "- （尚无人设，请从正文推断并固定姓名）"
+
+
+_GENDER_MALE = re.compile(r"(男性|男人|男子|男生|小伙|大叔|少年|男主|先生|男孩|男员工|男同事|他是|他的)")
+_GENDER_FEMALE = re.compile(r"(女性|女人|女子|女生|姑娘|少女|女主|女士|小姐|女孩|女员工|女同事|她是|她的)")
+_AGE_RE = re.compile(r"(\d{1,2})\s*岁")
+_HAIR_RE = re.compile(
+    r"((?:短|长|中长|齐肩|及腰|微卷|卷发|直|马尾|丸子|披肩|寸头|光头|爆炸)[^，。；,\s]{0,6}发"
+    r"|短发|长发|卷发|直发|马尾|丸子头|披肩发|寸头|光头|齐肩发|中长发)"
+)
+_NOTE_MALE = re.compile(r"(改成?男|性别\s*[:=：]?\s*男|男性|男人)")
+_NOTE_FEMALE = re.compile(r"(改成?女|性别\s*[:=：]?\s*女|女性|女人)")
+_FEMALE_NAME_CHARS = set("芳娟敏静丽艳红霞玲婷燕萍娜雪梅慧颖芬芝蓉霞琳")
+_MALE_NAME_CHARS = set("刚强伟勇军峰磊斌涛超明辉鹏龙杰")
+
+
+def _parse_traits_from_text(text: str) -> dict[str, Any]:
+    t = text or ""
+    out: dict[str, Any] = {}
+    if _GENDER_FEMALE.search(t) and not _GENDER_MALE.search(t):
+        out["gender"] = "女"
+    elif _GENDER_MALE.search(t) and not _GENDER_FEMALE.search(t):
+        out["gender"] = "男"
+    m = _AGE_RE.search(t)
+    if m:
+        try:
+            out["age"] = int(m.group(1))
+        except ValueError:
+            pass
+    hm = _HAIR_RE.search(t)
+    if hm:
+        out["hair"] = hm.group(1)
+    return out
+
+
+def _infer_gender_from_name(name: str) -> str:
+    given = (name or "").strip()
+    if not given:
+        return ""
+    # strip common surnames (1 char) for heuristic
+    body = given[1:] if len(given) >= 2 else given
+    f = sum(1 for ch in body if ch in _FEMALE_NAME_CHARS)
+    m = sum(1 for ch in body if ch in _MALE_NAME_CHARS)
+    if "姐" in given or "妹" in given or given.endswith("女"):
+        return "女"
+    if "哥" in given or "弟" in given or given.endswith("男"):
+        return "男"
+    if f > m:
+        return "女"
+    if m > f:
+        return "男"
+    return ""
+
+
+def _infer_gender_from_novel(name: str, novel: dict | None) -> str:
+    if not name or not novel:
+        return ""
+    parts = []
+    for ch in novel.get("chapters") or []:
+        body = (ch.get("text") or ch.get("draft") or "").strip()
+        if body:
+            parts.append(body)
+    blob = "\n".join(parts)
+    if not blob or name not in blob:
+        return ""
+    male = female = 0
+    for m in re.finditer(re.escape(name), blob):
+        window = blob[max(0, m.start() - 12) : m.end() + 24]
+        male += len(re.findall(r"他", window))
+        female += len(re.findall(r"她", window))
+    if male > female + 1:
+        return "男"
+    if female > male + 1:
+        return "女"
+    return ""
+
+
+def apply_redraw_note_traits(ch: dict, note: str) -> dict:
+    """Optional redraw note may override gender / age / hair."""
+    suggestion = (note or "").strip()
+    if not suggestion:
+        return ch
+    out = dict(ch)
+    if _NOTE_FEMALE.search(suggestion):
+        out["gender"] = "女"
+    elif _NOTE_MALE.search(suggestion):
+        out["gender"] = "男"
+    parsed = _parse_traits_from_text(suggestion)
+    if parsed.get("age"):
+        out["age"] = parsed["age"]
+    if parsed.get("hair"):
+        out["hair"] = parsed["hair"]
+    out["rework_note"] = suggestion
+    return out
+
+
+def note_changes_identity(note: str) -> bool:
+    suggestion = (note or "").strip()
+    if not suggestion:
+        return False
+    if _NOTE_FEMALE.search(suggestion) or _NOTE_MALE.search(suggestion):
+        return True
+    if _HAIR_RE.search(suggestion) or _AGE_RE.search(suggestion):
+        return True
+    return any(k in suggestion for k in ("发型", "性别", "年龄", "长发", "短发", "换脸", "改成"))
+
+
+def enrich_character_traits(
+    ch: dict,
+    novel: dict | None = None,
+    *,
+    note: str = "",
+) -> dict:
+    """Force structured gender/age/hair from novel setting (+ optional redraw note)."""
+    out = dict(ch or {})
+    name = (out.get("name") or "").strip() or "角色"
+    out["name"] = name
+    text_blob = " ".join(
+        str(out.get(k) or "")
+        for k in ("appearance", "identity", "look", "visual", "description", "ref_prompt", "role")
+    )
+    parsed = _parse_traits_from_text(text_blob)
+    gender = (out.get("gender") or parsed.get("gender") or "").strip()
+    age = out.get("age") or parsed.get("age")
+    hair = (out.get("hair") or parsed.get("hair") or "").strip()
+    if not gender:
+        gender = _infer_gender_from_novel(name, novel) or _infer_gender_from_name(name)
+    # role-based soft hints
+    role = str(out.get("role") or "")
+    if not gender:
+        if any(x in role for x in ("女主", "女配", "女士")):
+            gender = "女"
+        elif any(x in role for x in ("男主", "男配", "先生")):
+            gender = "男"
+    if not hair:
+        # workplace short-drama defaults by gender once known
+        if gender == "女":
+            hair = "齐肩直发"
+        elif gender == "男":
+            hair = "短发"
+    if not age:
+        age = 28 if (out.get("role") or "") else 30
+    try:
+        age = int(age)
+    except (TypeError, ValueError):
+        age = 30
+    out["gender"] = gender or "男"
+    out["age"] = age
+    out["hair"] = hair or "短发"
+    # keep appearance string enriched
+    ap = (out.get("appearance") or "").strip()
+    lock_line = f"{out['gender']}性，{out['age']}岁，发型{out['hair']}"
+    if lock_line not in ap:
+        out["appearance"] = f"{lock_line}" + (f"；{ap}" if ap else "")
+    # stable unique face_id — never face_xxx / shared placeholders
+    fid = str(out.get("face_id") or "")
+    if (not fid) or ("xxx" in fid.lower()) or fid in {"face_", "face"}:
+        out["face_id"] = f"face_{name}"
+    else:
+        # still bind to this name to avoid cross-character seed collision
+        if not fid.endswith(name) and f"face_{name}" != fid:
+            out["face_id"] = f"face_{name}"
+    out = apply_redraw_note_traits(out, note)
+    # re-sync appearance after note overrides
+    lock_line = f"{out.get('gender')}性，{out.get('age')}岁，发型{out.get('hair')}"
+    ap2 = (out.get("appearance") or "").strip()
+    if lock_line.split("，")[0] not in ap2:
+        out["appearance"] = f"{lock_line}" + (f"；{ap2}" if ap2 else "")
+    out["seed"] = face_seed_key(out)
+    out["traits_locked"] = True
+    return out
+
+
+def face_seed_key(ch: dict, *, nonce: str = "") -> str:
+    """Per-character independent seed string (never shared across cast)."""
+    name = (ch.get("name") or "char").strip()
+    face_id = ch.get("face_id") or f"face_{name}"
+    raw = "|".join(
+        [
+            str(face_id),
+            name,
+            str(ch.get("gender") or ""),
+            str(ch.get("age") or ""),
+            str(ch.get("hair") or ""),
+            str(ch.get("appearance") or "")[:96],
+            str(ch.get("rework_note") or "")[:64],
+            nonce,
+        ]
+    )
+    # include digest so tiny trait diffs still diverge seeds strongly
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{face_id}::{digest}::{nonce or '0'}"
+
+
+def file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def face_file_is_duplicate(path: Path, refs_dir: Path) -> tuple[bool, str]:
+    """True if another *_face.png shares the same bytes."""
+    if not path.is_file():
+        return False, ""
+    mine = file_md5(path)
+    for other in refs_dir.glob("*_face.png"):
+        if other.resolve() == path.resolve():
+            continue
+        try:
+            if other.is_file() and file_md5(other) == mine:
+                return True, other.name
+        except OSError:
+            continue
+    return False, ""
 
 
 def format_setting_block(setting: dict | None) -> str:
@@ -142,21 +373,64 @@ def novel_bible_text(novel: dict | None) -> str:
     )
 
 
-def ref_prompt_for_character(ch: dict, *, style_label: str = "真人", aspect: str = "16:9") -> str:
-    name = ch.get("name") or "角色"
-    appearance = ch.get("appearance") or ch.get("identity") or ""
-    role = ch.get("role") or ""
-    wardrobe = "、".join(ch.get("wardrobe") or []) if isinstance(ch.get("wardrobe"), list) else (ch.get("wardrobe") or "")
+def ref_prompt_for_character(
+    ch: dict,
+    *,
+    style_label: str = "真人",
+    aspect: str = "16:9",
+    note: str = "",
+) -> str:
+    enriched = enrich_character_traits(ch, note=note)
+    name = enriched.get("name") or "角色"
+    gender = enriched.get("gender") or "男"
+    age = enriched.get("age") or 30
+    hair = enriched.get("hair") or "短发"
+    appearance = enriched.get("appearance") or enriched.get("identity") or ""
+    role = enriched.get("role") or ""
+    wardrobe = (
+        "、".join(enriched.get("wardrobe") or [])
+        if isinstance(enriched.get("wardrobe"), list)
+        else (enriched.get("wardrobe") or "")
+    )
+    gender_en = "female woman" if gender == "女" else "male man"
     bits = [
-        f"character face reference sheet of {name}",
+        f"solo character face reference sheet of {name}",
+        f"MUST be {gender_en}, {gender}性",
+        f"{age} years old",
+        f"hairstyle: {hair}",
         appearance,
         role,
         wardrobe,
         f"{style_label} style",
         f"{aspect} frame",
-        "consistent face, front three-quarter view, same identity always",
+        "one person only, distinct unique face identity",
+        "do not reuse another character's face or hairstyle",
+        "front three-quarter portrait, consistent face always",
     ]
+    suggestion = (note or enriched.get("rework_note") or "").strip()
+    if suggestion:
+        bits.append(f"user redraw note: {suggestion}")
     return ", ".join(str(b) for b in bits if b)
+
+
+def prepare_character_lock(
+    ch: dict,
+    novel: dict | None = None,
+    *,
+    style_label: str = "真人",
+    aspect: str = "16:9",
+    note: str = "",
+) -> dict:
+    """Enrich traits from novel, force unique face_id/seed, rebuild ref_prompt."""
+    out = enrich_character_traits(ch, novel, note=note)
+    out["ref_prompt"] = ref_prompt_for_character(out, style_label=style_label, aspect=aspect, note=note)
+    out["seed"] = face_seed_key(out)
+    do_not = list(out.get("do_not") or [])
+    for rule in ("随意改脸", "换脸", "换发型串人", "复用他人参考图", "改性别漂移"):
+        if rule not in do_not:
+            do_not.append(rule)
+    out["do_not"] = do_not
+    return out
 
 
 def shot_cast_prompt_suffix(shot: dict, locks: dict) -> str:
@@ -188,22 +462,27 @@ def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: st
         name = c.get("name") or ""
         if not name:
             continue
-        entry = {
-            "name": name,
-            "face_id": f"face_{name}",
-            "role": c.get("role") or "",
-            "appearance": c.get("appearance") or c.get("identity") or "",
-            "identity": c.get("identity") or "",
-            "desire": c.get("desire") or "",
-            "flaw": c.get("flaw") or "",
-            "state": c.get("state") or "",
-            "wardrobe": c.get("wardrobe") or [],
-            "props": c.get("props") or [],
-            "do_not": ["随意改脸", "换脸", "换发型到无法辨认"],
-            "ref_prompt": ref_prompt_for_character(c, style_label=label, aspect=aspect_n),
-            "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
-            "source": "novel_setting",
-        }
+        entry = prepare_character_lock(
+            {
+                "name": name,
+                "role": c.get("role") or "",
+                "appearance": c.get("appearance") or c.get("identity") or "",
+                "identity": c.get("identity") or "",
+                "desire": c.get("desire") or "",
+                "flaw": c.get("flaw") or "",
+                "state": c.get("state") or "",
+                "wardrobe": c.get("wardrobe") or [],
+                "props": c.get("props") or [],
+                "gender": c.get("gender") or "",
+                "age": c.get("age") or "",
+                "hair": c.get("hair") or "",
+                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
+                "source": "novel_setting",
+            },
+            novel,
+            style_label=label,
+            aspect=aspect_n,
+        )
         chars.append(entry)
     setting = setting_bible(novel)
     locs = []

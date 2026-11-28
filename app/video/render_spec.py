@@ -135,7 +135,7 @@ def apply_confirm_to_project(
     kind_n = normalize_video_kind(video_kind or (proj.get("render") or {}).get("video_kind"))
     w, h = resolve_size(aspect_n, res_n)
     ep_n = int(episode_count or proj.get("episode_count") or (proj.get("purify") or {}).get("episode_count_suggest") or 1)
-    ep_n = max(1, min(ep_n, 8))
+    ep_n = max(1, min(ep_n, 12))
 
     proj["aspect"] = aspect_n
     proj["episode_count"] = ep_n

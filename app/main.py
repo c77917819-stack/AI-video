@@ -258,13 +258,20 @@ class CreateFromChatIn(BaseModel):
 
 class VideoConfirmIn(BaseModel):
     accepted: bool = True
-    total_sec: int | None = Field(default=None, ge=15, le=600)
-    episode_count: int | None = Field(default=None, ge=1, le=8)
+    total_sec: int | None = Field(default=None, ge=15, le=1200)
+    episode_count: int | None = Field(default=None, ge=1, le=12)
     aspect: str | None = None  # 16:9 | 9:16 | 1:1 | 4:3
     resolution: str | None = None  # 720p | 1080p
     style: str | None = None  # live | 3d | anime | comic | ink
     video_kind: str | None = None  # short_drama | trailer | recap | highlight
     notes: str = ""
+
+
+class VideoDirectorIn(BaseModel):
+    episode_count: int | None = Field(default=None, ge=1, le=12)
+    episode_sec: int | None = Field(default=None, ge=30, le=180)
+    clip_sec: int | None = Field(default=None, ge=8, le=12)
+    note: str = ""  # optional director opinion fed into导演 Agent
 
 
 class VideoQueueIn(BaseModel):
@@ -283,6 +290,8 @@ class VideoCastRefIn(BaseModel):
     name: str | None = None  # omit = all characters in locks
     force: bool = False  # True = regenerate even if file exists
     missing_only: bool = True  # when not force, only fill gaps
+    wait: bool = False  # True = block until done (scripts/selftest); UI uses async default
+    note: str = ""  # optional redraw suggestion fed into image prompt
 
 
 def _fail(exc: Exception) -> HTTPException:
@@ -1193,14 +1202,20 @@ def video_open(novel_id: str) -> dict:
 
 
 @app.post("/api/novels/{novel_id}/video/director")
-def video_director(novel_id: str) -> dict:
+def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> dict:
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
     def worker() -> None:
-        video_pipe.run_director(novel_id)
+        video_pipe.run_director(
+            novel_id,
+            episode_count=body.episode_count,
+            episode_sec=body.episode_sec,
+            clip_sec=body.clip_sec,
+            note=body.note or "",
+        )
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)
@@ -1281,7 +1296,7 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/cast-ref")
 def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
-    """Generate or refresh character定妆/locks reference images."""
+    """Queue character定妆 ref generation (async by default; wait=True for sync)."""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
@@ -1292,6 +1307,8 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
             name=body.name,
             force=body.force,
             missing_only=body.missing_only if not body.force else False,
+            wait=body.wait,
+            note=body.note or "",
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc

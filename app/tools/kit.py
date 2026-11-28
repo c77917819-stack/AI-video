@@ -610,8 +610,19 @@ class ToolKit:
     def video_open(self, novel_id: str) -> dict:
         return self._require_video().create_or_open(novel_id)
 
-    def video_run_director(self, novel_id: str) -> dict:
-        return self._require_video().run_director(novel_id)
+    def video_run_director(
+        self,
+        novel_id: str,
+        episode_count: int | None = None,
+        episode_sec: int | None = None,
+        note: str = "",
+    ) -> dict:
+        return self._require_video().run_director(
+            novel_id,
+            episode_count=episode_count,
+            episode_sec=episode_sec,
+            note=note or "",
+        )
 
     def video_confirm(
         self,
