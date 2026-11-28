@@ -13,14 +13,19 @@ from typing import Any
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 INTEL_PATH = Path(__file__).resolve().parent / "data" / "creative_intel.md"
 
-# Triggers: hot short-story / 漫剧 craft, market, why readers stay
+# Triggers: hot short-story / 漫剧 craft, market, why readers stay, explicit web ask
 _SEARCH_KEYS = (
     "搜索",
     "查一下",
     "联网",
     "检索",
     "搜一下",
+    "搜一搜",
+    "百度",
+    "谷歌",
     "资料",
+    "新闻",
+    "最新",
     "爆款",
     "为什么火",
     "为什么好看",
@@ -42,11 +47,18 @@ _SEARCH_KEYS = (
     "特性",
     "钩子",
     "开篇",
+    "查查",
+    "帮我查",
 )
 
 
 def needs_research(text: str) -> bool:
+    from app.contextkit import needs_clock
+
     t = text or ""
+    # 纯问时钟：用系统时间，不走 Bing（易跑偏且乱码）
+    if needs_clock(t) and not any(k in t for k in ("搜索", "查一下", "联网", "检索", "新闻", "最新")):
+        return False
     if any(k in t for k in _SEARCH_KEYS):
         return True
     # question about craft/market
@@ -57,8 +69,41 @@ def needs_research(text: str) -> bool:
     return False
 
 
+def fix_mojibake(text: str) -> str:
+    """Repair common UTF-8-as-latin1 / mixed garble from HTML scrapes."""
+    s = text or ""
+    if not s:
+        return s
+
+    def _looks_garble(t: str) -> bool:
+        if re.search(r"(Ã.|Â.|ï¿½|�)", t):
+            return True
+        # UTF-8 Chinese misread as latin-1 often leaves ä/å/æ + high bytes
+        return bool(re.search(r"[à-ÿ]{2,}", t)) and not re.search(r"[\u4e00-\u9fff]", t)
+
+    for _ in range(2):
+        if not _looks_garble(s):
+            break
+        progressed = False
+        for enc in ("latin-1", "cp1252"):
+            try:
+                fixed = s.encode(enc).decode("utf-8")
+            except Exception:
+                continue
+            if fixed and fixed != s:
+                s = fixed
+                progressed = True
+                break
+        if not progressed:
+            break
+    return s
+
+
 def _clean(text: str) -> str:
     text = html_lib.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    text = fix_mojibake(text)
+    # drop leftover replacement chars / control noise
+    text = text.replace("\ufffd", "").replace("�", "")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -200,12 +245,18 @@ def search_web(query: str, *, limit: int = 5) -> list[dict]:
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             ),
-            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
+            "Accept-Charset": "utf-8",
         },
     )
     try:
         ctx = ssl.create_default_context()
-        raw = urllib.request.urlopen(req, timeout=10, context=ctx).read().decode("utf-8", "ignore")
+        blob = urllib.request.urlopen(req, timeout=10, context=ctx).read()
+        # Prefer UTF-8; fall back with ignore — then mojibake-fix fields
+        raw = blob.decode("utf-8", "ignore")
+        if not raw.strip():
+            raw = blob.decode("gb18030", "ignore")
     except Exception as exc:
         return [{"source": "web_error", "title": "联网检索暂不可用", "snippet": str(exc)[:200], "url": "", "score": 0}]
 
@@ -221,7 +272,10 @@ def search_web(query: str, *, limit: int = 5) -> list[dict]:
             r"<p>([\s\S]*?)</p>", b
         )
         snip = _clean(snip_m.group(1) if snip_m else "")
-        if not title:
+        if not title or len(title) < 2:
+            continue
+        # drop obviously garbled titles
+        if title.count("Ã") >= 2 or title.count("�") >= 2:
             continue
         out.append(
             {
@@ -255,32 +309,68 @@ def format_research_brief(hits: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def research_for_chat(store: Any | None, user_text: str) -> dict:
-    """Run local + web research when needed; always returns a dict."""
+def research_for_chat(store: Any | None, user_text: str, *, force: bool = False) -> dict:
+    """Run local + web research when needed; always returns a dict.
+
+    Clock-only questions: inject Asia/Shanghai system time (no Bing).
+    """
+    from app.contextkit import clock_block, needs_clock
+
     text = (user_text or "").strip()
-    if not needs_research(text):
-        return {"used": False, "query": "", "hits": [], "brief": "", "skills": []}
+    clock_only = needs_clock(text) and not needs_research(text)
+    if clock_only:
+        brief = clock_block() + "\n（本机系统时钟，可直接回答作者「几点了」。）"
+        return {
+            "used": True,
+            "query": "system_clock_Asia/Shanghai",
+            "hits": [
+                {
+                    "source": "system_clock",
+                    "title": "Asia/Shanghai 系统时钟",
+                    "snippet": clock_block(),
+                    "url": "",
+                    "score": 99,
+                }
+            ],
+            "brief": brief,
+            "skills": [],
+            "clock": True,
+        }
+    if not force and not needs_research(text):
+        # still attach clock so model never invents wall time
+        return {
+            "used": False,
+            "query": "",
+            "hits": [],
+            "brief": clock_block(),
+            "skills": [],
+            "clock": True,
+        }
     query = rewrite_query(text)
     local = search_local(store, query, limit=6)
-    web = search_web(query, limit=5)
+    web = search_web(text if force else query, limit=5)
     # prefer intel/skills first, then web
     hits = [h for h in local if h.get("source") in {"local_intel", "skill"}][:4]
     hits += web[:4]
     hits += [h for h in local if h.get("source") == "novel"][:2]
-    # unique
+    # unique + mojibake-scrubbed
     seen = set()
     merged = []
     for h in hits:
+        h = dict(h)
+        h["title"] = fix_mojibake(str(h.get("title") or ""))
+        h["snippet"] = fix_mojibake(str(h.get("snippet") or ""))
         key = (h.get("source"), h.get("title"))
         if key in seen:
             continue
         seen.add(key)
         merged.append(h)
-    brief = format_research_brief(merged)
+    brief = clock_block() + "\n\n" + (format_research_brief(merged) if merged else "【检索】暂无可用摘要。")
     return {
         "used": bool(merged),
         "query": query,
         "hits": merged,
         "brief": brief,
-        "skills": ["research.md"],
+        "skills": ["research.md"] if merged else [],
+        "clock": True,
     }

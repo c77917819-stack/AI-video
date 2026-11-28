@@ -36,6 +36,9 @@ _CHAT_SKILL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "查一下",
             "联网",
             "检索",
+            "搜一下",
+            "新闻",
+            "最新",
             "爆款",
             "漫剧",
             "短剧",
@@ -46,6 +49,9 @@ _CHAT_SKILL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "特性",
             "市场",
             "流行",
+            "几点",
+            "现在时间",
+            "今天几号",
         ),
         "research.md",
     ),
@@ -75,8 +81,10 @@ class IdeationAgent(Agent):
         return path.read_text(encoding="utf-8") if path.is_file() else ""
 
     def _chat_system(self, user_text: str) -> tuple[str, list[str]]:
-        """闲聊：轻量 ideation；关键意图再挂对应 Skill。"""
-        parts = [CHAT_SYSTEM, self.skill or self._read_skill("ideation.md")]
+        """闲聊：轻量 ideation；关键意图再挂对应 Skill；始终挂系统时钟说明。"""
+        from app.contextkit import clock_block
+
+        parts = [CHAT_SYSTEM, clock_block(), self.skill or self._read_skill("ideation.md")]
         used = ["ideation.md"]
         text = user_text or ""
         for keys, skill_name in _CHAT_SKILL_RULES:
@@ -95,38 +103,35 @@ class IdeationAgent(Agent):
         return messages
 
     def _research_context(self, user_text: str) -> dict:
+        from app.contextkit import clock_block
         from app.searchkit import research_for_chat
 
         store = getattr(self.toolkit, "store", None)
         try:
             return research_for_chat(store, user_text)
         except Exception as exc:
-            # Never break chat on search failures
+            # Never break chat on search failures — still expose real clock
             return {
                 "used": False,
                 "query": "",
                 "hits": [],
-                "brief": "",
+                "brief": clock_block(),
                 "skills": [],
+                "clock": True,
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
     def _messages_with_research(self, chat: dict, *, system: str, research: dict) -> list[dict]:
+        from app.contextkit import clock_block
+
         messages = self._chat_messages(chat, system=system)
-        brief = (research or {}).get("brief") or ""
+        brief = (research or {}).get("brief") or clock_block()
         if brief:
-            # Inject as an extra system note so the model grounds the next reply
-            messages.insert(
-                1,
-                {
-                    "role": "system",
-                    "content": (
-                        "下面是按需检索结果（本地技能/情报 + 联网摘要）。"
-                        "请消化后用自己的话给出可执行创意建议，勿整段照抄。\n"
-                        + brief
-                    ),
-                },
+            tip = (
+                "下面是系统时钟与按需检索（本地情报 + 联网 search_web）。"
+                "问几点/日期请用时钟；检索仅作参考，用自己的话给建议，勿整段照抄，勿输出乱码。\n"
             )
+            messages.insert(1, {"role": "system", "content": tip + brief})
         return messages
 
     def reply(self, chat_id: str, user_text: str) -> dict:
@@ -294,12 +299,24 @@ class IdeationAgent(Agent):
         return novel
 
     def analyze_idea(self, novel_id: str, note: str = "") -> dict:
+        from app.contextkit import with_clock
+        from app.searchkit import needs_research, research_for_chat
+
         novel = self.use("get_novel", novel_id=novel_id)
         # 分析创意：叠架构 + 人设 + 世界观（短篇再叠番茄规范）
         extras = ["architecture.md", "characters.md", "worldbuilding.md"]
         fmt = ((novel.get("meta") or {}).get("format") or "").lower()
         if fmt in {"short", "short_story", "短篇"}:
             extras.append("short_story.md")
+        tip = (note or "").strip()
+        topic = ((novel.get("meta") or {}).get("topic") or "") + " " + tip
+        research = research_for_chat(
+            getattr(self.toolkit, "store", None),
+            topic or tip or "短篇爆款写法",
+            force=needs_research(topic) or bool(tip),
+        )
+        if research.get("used") or research.get("brief"):
+            extras.append("research.md")
         old = self.skill
         bundle = [old or self._read_skill("ideation.md")]
         for name in extras:
@@ -307,15 +324,19 @@ class IdeationAgent(Agent):
             if body:
                 bundle.append(f"【{name}】\n{body}")
         self.skill = "\n\n".join(bundle)
+        prompt = with_clock(idea_user(novel, note=note or ""))
+        if research.get("brief"):
+            prompt = research["brief"] + "\n\n" + prompt
         try:
-            data = self.ask_json(idea_user(novel, note=note or ""), temperature=0.7)
+            data = self.ask_json(prompt, temperature=0.7)
         finally:
             self.skill = old
         if not isinstance(data, dict):
             data = {}
-        tip = (note or "").strip()
         if tip:
             data["author_note"] = tip
+        if research.get("query"):
+            data["research_query"] = research.get("query")
         novel["idea"] = data
         return self.use("save_novel", novel=novel)
 
@@ -457,7 +478,16 @@ class WriterAgent(Agent):
     name = "writer"
     skill_file = "writing.md"
     model_role = "write"
-    allowed_tools = ("get_novel", "get_chapter", "get_chapter_bundle", "save_draft", "save_revision")
+    allowed_tools = (
+        "get_novel",
+        "get_chapter",
+        "get_chapter_bundle",
+        "save_draft",
+        "save_revision",
+        "search_web",
+        "search_local",
+        "research_creative",
+    )
 
     @staticmethod
     def _chapter_token_budget(novel: dict, *, shorter: bool = False) -> int:
@@ -468,12 +498,37 @@ class WriterAgent(Agent):
         raw = int(words * (1.6 if shorter else 2.6)) + 1024
         return max(3072, min(16384, raw))
 
+    def _ground_prompt(self, prompt: str, *, note: str = "", novel: dict | None = None) -> str:
+        """Inject Asia/Shanghai clock + optional web research into Writer prompts."""
+        from app.contextkit import with_clock
+        from app.searchkit import needs_research, research_for_chat
+
+        tip = (note or "").strip()
+        meta = (novel or {}).get("meta") or {}
+        seed = " ".join(
+            x for x in (tip, meta.get("topic") or "", meta.get("user_guide") or "") if x
+        ).strip()
+        prompt = with_clock(prompt)
+        if tip and needs_research(seed):
+            try:
+                research = research_for_chat(
+                    getattr(self.toolkit, "store", None), seed, force=True
+                )
+                if research.get("brief"):
+                    prompt = research["brief"] + "\n\n" + prompt
+            except Exception:
+                pass
+        return prompt
+
     def draft(self, novel_id: str, number: int) -> dict:
         bundle = self.use("get_chapter_bundle", novel_id=novel_id, number=number)
         novel = self.use("get_novel", novel_id=novel_id)
         chapter = bundle["chapter"]
+        note = ((novel.get("meta") or {}).get("user_guide") or "") + " " + str(
+            (chapter.get("outline") or {}).get("note") or ""
+        )
         data = self.ask_json(
-            draft_user(novel, chapter, bundle),
+            self._ground_prompt(draft_user(novel, chapter, bundle), note=note, novel=novel),
             temperature=0.9,
             max_tokens=self._chapter_token_budget(novel),
             retries=2,
@@ -501,7 +556,7 @@ class WriterAgent(Agent):
                 f"本章过短（约{length.get('chars')}字），请补写到至少{length.get('floor')}字。"
             )
             data = self.ask_json(
-                revise_user(novel, chapter, note),
+                self._ground_prompt(revise_user(novel, chapter, note), note=note, novel=novel),
                 temperature=0.7,
                 max_tokens=self._chapter_token_budget(novel),
                 retries=2,
@@ -517,7 +572,7 @@ class WriterAgent(Agent):
             raise RuntimeError("这一章还没有正文。")
         novel = packed["novel"]
         data = self.ask_json(
-            revise_user(novel, chapter, note),
+            self._ground_prompt(revise_user(novel, chapter, note), note=note or "", novel=novel),
             temperature=0.7,
             max_tokens=self._chapter_token_budget(novel),
             retries=2,
