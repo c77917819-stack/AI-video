@@ -166,13 +166,18 @@ class CrewLLM:
         self._llm_factory = llm_factory
 
     def ask_json(self, prompt: str, *, role: str = "write", temperature: float = 0.4) -> dict:
+        from app.contextkit import clock_block
+
         llm = self._llm_factory(role)
         messages = [
             {
                 "role": "system",
                 "content": (
                     "你是短剧视频剧组中的专职成员。只输出一个 JSON 对象，不要 Markdown。"
-                    "画幅固定 16:9。内容简体中文。"
+                    "内容简体中文；禁止乱码。"
+                    "【今天】以【今天 = Asia/Shanghai 真实日期】为准；禁止把当前年说成 2023。"
+                    "涉及时事/趋势/外部事实必须依据【检索摘要】/search_web，勿整段照抄。"
+                    f"\n{clock_block()}"
                 ),
             },
             {"role": "user", "content": prompt},
@@ -181,6 +186,14 @@ class CrewLLM:
             return llm.chat_json(messages, temperature=temperature)
         except (LLMError, RuntimeError, Exception):
             return {}
+
+
+def _ground(prompt: str, novel: dict | None, *, kind: str, note: str = "") -> str:
+    """Attach clock + search_web brief for video crew prompts."""
+    from app.searchkit import ground_prompt, novel_research_query
+
+    q = novel_research_query(novel, kind=kind, note=note)
+    return ground_prompt(prompt, query=q, store=None, force_web=True)
 
 
 def _fallback_scenes(novel: dict, *, episode_target: int = 1) -> list[dict]:
@@ -462,7 +475,10 @@ suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|
   }},
   "payoff": ""
 }}"""
-    data = crew.ask_json(prompt, temperature=0.5)
+    data = crew.ask_json(
+        _ground(prompt, novel, kind="director", note=director_note),
+        temperature=0.5,
+    )
     if not data.get("scenes") and not data.get("beats"):
         title = (novel.get("meta") or {}).get("title") or "短篇"
         data = {
@@ -818,7 +834,7 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
     }}
   ]
 }}"""
-    data = crew.ask_json(prompt, temperature=0.55)
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55)
     if not data.get("shots"):
         shots = _fallback_shots_from_scenes(scenes, aspect=aspect, style_label=style_label)
         data = {
@@ -924,7 +940,7 @@ logline：{purify.get('logline') or ''}
   "highlight_shot_ids": [],
   "platform_notes": ""
 }}"""
-    data = crew.ask_json(prompt, temperature=0.55)
+    data = crew.ask_json(_ground(prompt, novel, kind="creative"), temperature=0.55)
     if not data:
         title = (novel.get("meta") or {}).get("title") or "短篇"
         data = {
@@ -980,7 +996,7 @@ def plan_aesthetic(
   "consistency_rules": [],
   "per_shot": []
 }}"""
-    data = crew.ask_json(prompt, temperature=0.35)
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.35)
     if not data:
         data = {
             "palette": {"primary": "amber", "secondary": "teal", "accent": "skin", "avoid": ["neon purple"]},
@@ -1036,7 +1052,7 @@ def build_locks(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None
 }}
 硬约束：每个角色必须有稳定且互不相同的 face_id（格式 face_姓名，禁止 face_xxx）；
 ref_prompt 必须强制写出性别/年龄/发型（从人设推断）；禁止变脸/改名/发型串人/复用同图。"""
-    data = crew.ask_json(prompt, temperature=0.45)
+    data = crew.ask_json(_ground(prompt, novel, kind="cast"), temperature=0.45)
     from app.video.novel_cast import prepare_character_lock
 
     if not data.get("characters"):

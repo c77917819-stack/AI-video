@@ -76,6 +76,9 @@ class LocalLLM:
     ) -> str:
         if not self.model:
             raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
+        from app.contextkit import inject_system_messages
+
+        messages = inject_system_messages(list(messages or []))
         token_budget = self._token_budget(max_tokens)
         payload = {
             "model": self.model,
@@ -139,6 +142,9 @@ class LocalLLM:
         """Yield content token deltas from an OpenAI-compatible streaming chat API."""
         if not self.model:
             raise LLMError("还没有选择模型。先在设置里填写，或点击「获取模型」。")
+        from app.contextkit import inject_system_messages
+
+        messages = inject_system_messages(list(messages or []))
         payload = {
             "model": self.model,
             "temperature": self.temperature if temperature is None else temperature,

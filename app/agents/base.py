@@ -50,9 +50,11 @@ class Agent:
         """Call model and parse JSON. Retries with larger budget / shorter ask on truncate."""
         from app import runlog
 
-        system = SYSTEM
+        from app.contextkit import clock_block
+
+        system = SYSTEM + "\n\n" + clock_block()
         if self.skill:
-            system = SYSTEM + "\n\n你必须遵守下列技能说明：\n" + self.skill
+            system = system + "\n\n你必须遵守下列技能说明：\n" + self.skill
 
         llm = self.llm()
         base_budget = int(max_tokens) if max_tokens is not None else int(llm.max_tokens or 4096)

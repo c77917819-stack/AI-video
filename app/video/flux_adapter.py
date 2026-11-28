@@ -29,11 +29,12 @@ def flux_ready() -> bool:
 
 def flux_status() -> dict:
     root = resolve_flux_root()
+    mode = (os.environ.get("AI_VIDEO_IMAGE") or "auto").lower()
     return {
         "ready": bool(root),
         "root": str(root) if root else "",
-        "prefer": (os.environ.get("AI_VIDEO_IMAGE") or "").lower() in {"flux", "comfyui"},
-        "note": "P1：diffusers Flux.1-schnell 可直跑；ComfyUI 在线则优先探测。定妆仍默认 SDXL+IP 锁脸。",
+        "prefer": mode in {"flux", "auto", "flux-first", "comfyui", ""},
+        "note": "定妆/分镜主路径直调 Flux.1-schnell（不经 Comfy）；有人脸 ref 时才 SDXL+IP 锁脸。",
     }
 
 

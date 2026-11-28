@@ -311,6 +311,60 @@ def format_research_brief(hits: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def ground_prompt(
+    prompt: str,
+    *,
+    query: str = "",
+    store: Any | None = None,
+    force_web: bool = True,
+) -> str:
+    """Prefix any LLM user prompt with Asia/Shanghai clock + optional search_web brief."""
+    from app.contextkit import clock_block
+
+    parts = [clock_block()]
+    q = (query or "").strip()
+    if q:
+        try:
+            research = research_for_chat(store, q, force=force_web)
+            brief = (research or {}).get("brief") or ""
+            if (research or {}).get("used") or ("【检索摘要" in brief):
+                parts.append(
+                    "下面是联网/本地检索（search_web），仅作参考趋势与视觉灵感，勿整段照抄，禁止乱码。\n"
+                    + brief
+                )
+            elif brief:
+                parts.append(brief)
+        except Exception as exc:
+            parts.append(f"（检索暂不可用：{type(exc).__name__}）")
+    parts.append(prompt)
+    return "\n\n".join(p for p in parts if p)
+
+
+def novel_research_query(novel: dict | None, *, kind: str = "general", note: str = "") -> str:
+    """Build a focused web query for rename / director / cast / storyboard."""
+    meta = (novel or {}).get("meta") or {}
+    title = (meta.get("title") or "").strip()
+    topic = (meta.get("topic") or "").strip()
+    genre = (meta.get("genre") or "").strip()
+    style = (meta.get("style") or "").strip()
+    tip = (note or "").strip()
+    if kind == "rename":
+        bits = ["网文书名", "爆款命名", "番茄短篇书名" if "短" in str(meta.get("format") or "") else "连载书名"]
+        bits += [genre, topic, tip, "趋势"]
+    elif kind == "director":
+        bits = ["短剧分镜", "竖屏短剧节奏", "场次拆分", genre, title or topic, tip]
+    elif kind == "cast":
+        bits = ["角色定妆", "服化道", "人物造型参考", genre, style, tip]
+    elif kind == "storyboard":
+        bits = ["短剧分镜构图", "运镜参考", style, genre, tip]
+    elif kind == "creative":
+        bits = ["短视频钩子", "爆款开场", "卖点包装", genre, title or topic, tip]
+    else:
+        bits = [genre, topic, title, tip, "写作参考"]
+    q = " ".join(dict.fromkeys(b for b in bits if b)).strip()
+    return q[:120] or "短剧创作 参考"
+
+
 def research_for_chat(store: Any | None, user_text: str, *, force: bool = False) -> dict:
     """Run local + web research when needed; always returns a dict.
 

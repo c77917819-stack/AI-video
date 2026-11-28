@@ -1810,3 +1810,64 @@ pre {
   .clip-grid { grid-template-columns: 1fr; }
   .clip-card .clip-thumbs { grid-template-columns: 1fr; }
 }
+
+
+/* —— Paged video studio + writing modals —— */
+.video-page-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line, #d5dee4);
+}
+.video-page {
+  max-width: 920px;
+}
+.video-side-jumps.video-page-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.write-page-hint {
+  font-size: 12px;
+  margin: 0 0 6px;
+}
+.desk-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(12, 22, 28, 0.72);
+}
+.desk-modal[hidden] {
+  display: none !important;
+}
+.desk-modal-panel {
+  width: min(520px, 96vw);
+  max-height: min(88vh, 820px);
+  overflow: auto;
+  padding: 16px 18px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(201, 211, 219, 0.95);
+  background: linear-gradient(180deg, #fbfcfd, #eef3f6);
+  box-shadow: 0 18px 48px rgba(8, 18, 24, 0.35);
+}
+.desk-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.desk-modal-head strong {
+  font-family: "Fraunces", "Source Serif 4", serif;
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+.modal-prefs .pref-item {
+  margin-bottom: 8px;
+}

@@ -279,6 +279,12 @@ class VideoPlanIn(BaseModel):
     episode_count: int | None = Field(default=None, ge=1, le=60)
     episode_min: int | None = Field(default=None, ge=1, le=10)
     episode_sec: int | None = Field(default=None, ge=30, le=600)
+    # 精修：BGM / 音效 / 字幕样式（合集时生效）
+    bgm_enabled: bool | None = None
+    bgm_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    sfx_enabled: bool | None = None
+    sfx_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    subtitle_preset: str | None = None  # plain | highlight | hero
 
 
 class VideoQueueIn(BaseModel):
@@ -1239,14 +1245,28 @@ def video_open(novel_id: str) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/plan")
 def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
-    """Save episode_count + per-episode minutes; total = count × minutes."""
+    """Save episode_count + per-episode minutes + polish (BGM/字幕); total = count × minutes."""
     try:
         store.load_novel(novel_id)
+        polish = None
+        if any(
+            x is not None
+            for x in (body.bgm_enabled, body.bgm_volume, body.sfx_enabled, body.sfx_volume, body.subtitle_preset)
+        ):
+            polish = {
+                "bgm_enabled": body.bgm_enabled,
+                "bgm_volume": body.bgm_volume,
+                "sfx_enabled": body.sfx_enabled,
+                "sfx_volume": body.sfx_volume,
+                "subtitle_preset": body.subtitle_preset,
+            }
+            polish = {k: v for k, v in polish.items() if v is not None}
         return video_pipe.update_plan(
             novel_id,
             episode_count=body.episode_count,
             episode_min=body.episode_min,
             episode_sec=body.episode_sec,
+            polish=polish,
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc

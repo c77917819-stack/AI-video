@@ -343,5 +343,5 @@ class LocalVideoProvider:
             camera=camera,
         )
 
-    def assemble(self, path: Path, clips: list[Path], srt_path: Path | None = None) -> dict:
-        return assemble_episode(path, clips, srt_path=srt_path)
+    def assemble(self, path: Path, clips: list[Path], srt_path: Path | None = None, **kwargs) -> dict:
+        return assemble_episode(path, clips, srt_path=srt_path, **kwargs)

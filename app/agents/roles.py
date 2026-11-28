@@ -129,17 +129,30 @@ class IdeationAgent(Agent):
         if brief:
             tip = (
                 "下面是系统时钟与按需检索（本地情报 + 联网 search_web）。"
-                "问几点/日期请用时钟；检索仅作参考，用自己的话给建议，勿整段照抄，勿输出乱码。\n"
+                "【今天】以时钟为准，禁止说现在是2023年；问几点/几号直接用时钟；"
+                "外部事实必须依据检索，没有就说不确定；用自己的话给建议，勿整段照抄，勿输出乱码。\n"
             )
             messages.insert(1, {"role": "system", "content": tip + brief})
         return messages
 
     def reply(self, chat_id: str, user_text: str) -> dict:
+        from app.contextkit import answer_clock_plain, is_pure_clock_question
+
         text = (user_text or "").strip()
         if not text:
             raise RuntimeError("先说一句你的想法。")
         chat = self.use("load_chat", chat_id=chat_id)
         chat["messages"].append({"role": "user", "content": text})
+        # Pure wall-clock asks: answer from system clock — never trust model cutoff (e.g. 2023)
+        if is_pure_clock_question(text):
+            reply = answer_clock_plain()
+            chat["messages"].append({"role": "assistant", "content": reply})
+            chat["last_research"] = {
+                "used": True,
+                "query": "system_clock_Asia/Shanghai",
+                "clock": True,
+            }
+            return self.use("save_chat", chat=chat)
         system, used = self._chat_system(text)
         research = self._research_context(text)
         if research.get("used") and "research.md" not in used:
@@ -162,6 +175,8 @@ class IdeationAgent(Agent):
 
     def reply_stream(self, chat_id: str, user_text: str) -> Iterator[dict]:
         """Yield SSE-style dicts: meta → token* → done(chat) | error."""
+        from app.contextkit import answer_clock_plain, is_pure_clock_question
+
         text = (user_text or "").strip()
         if not text:
             yield {"event": "error", "message": "先说一句你的想法。"}
@@ -170,6 +185,27 @@ class IdeationAgent(Agent):
         chat["messages"].append({"role": "user", "content": text})
         # Persist user turn immediately so refresh mid-stream keeps it
         self.use("save_chat", chat=chat)
+        if is_pure_clock_question(text):
+            reply = answer_clock_plain()
+            yield {
+                "event": "meta",
+                "skills": [],
+                "research": {
+                    "used": True,
+                    "query": "system_clock_Asia/Shanghai",
+                    "sources": ["system_clock:Asia/Shanghai"],
+                },
+            }
+            yield {"event": "token", "text": reply}
+            chat["messages"].append({"role": "assistant", "content": reply})
+            chat["last_research"] = {
+                "query": "system_clock_Asia/Shanghai",
+                "sources": ["Asia/Shanghai 系统时钟"],
+                "clock": True,
+            }
+            saved = self.use("save_chat", chat=chat)
+            yield {"event": "done", "chat": saved}
+            return
         system, used = self._chat_system(text)
         research = self._research_context(text)
         if research.get("used") and "research.md" not in used:
@@ -358,8 +394,17 @@ class IdeationAgent(Agent):
         return self.use("save_novel", novel=novel)
 
     def rename_title_ai(self, novel_id: str, *, note: str = "", apply: bool = True) -> dict:
+        from app.searchkit import ground_prompt, novel_research_query
+
         novel = self.use("get_novel", novel_id=novel_id)
-        data = self.ask_json(rename_title_user(novel, note=note), temperature=0.85)
+        q = novel_research_query(novel, kind="rename", note=note)
+        prompt = ground_prompt(
+            rename_title_user(novel, note=note),
+            query=q,
+            store=getattr(self.toolkit, "store", None),
+            force_web=True,
+        )
+        data = self.ask_json(prompt, temperature=0.85)
         if not isinstance(data, dict):
             data = {}
         title = str(data.get("title") or "").strip().strip("《》\"'“”")
@@ -499,26 +544,23 @@ class WriterAgent(Agent):
         return max(3072, min(16384, raw))
 
     def _ground_prompt(self, prompt: str, *, note: str = "", novel: dict | None = None) -> str:
-        """Inject Asia/Shanghai clock + optional web research into Writer prompts."""
-        from app.contextkit import with_clock
-        from app.searchkit import needs_research, research_for_chat
+        """Inject Asia/Shanghai clock + search_web when facts/trends are needed."""
+        from app.searchkit import ground_prompt, needs_research, novel_research_query
 
         tip = (note or "").strip()
         meta = (novel or {}).get("meta") or {}
         seed = " ".join(
             x for x in (tip, meta.get("topic") or "", meta.get("user_guide") or "") if x
         ).strip()
-        prompt = with_clock(prompt)
+        query = ""
         if tip and needs_research(seed):
-            try:
-                research = research_for_chat(
-                    getattr(self.toolkit, "store", None), seed, force=True
-                )
-                if research.get("brief"):
-                    prompt = research["brief"] + "\n\n" + prompt
-            except Exception:
-                pass
-        return prompt
+            query = novel_research_query(novel, kind="general", note=tip) or seed[:120]
+        return ground_prompt(
+            prompt,
+            query=query,
+            store=getattr(self.toolkit, "store", None),
+            force_web=bool(query),
+        )
 
     def draft(self, novel_id: str, number: int) -> dict:
         bundle = self.use("get_chapter_bundle", novel_id=novel_id, number=number)

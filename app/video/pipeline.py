@@ -1534,20 +1534,35 @@ class VideoPipeline:
             )
             return
         out = root / "episodes" / f"E{ep:02d}" / "episode.mp4"
-        # P2: dialogue → SRT → burn-in
+        polish = dict((proj.get("render") or {}).get("polish") or proj.get("polish") or {})
+        sub_style = dict(polish.get("subtitle") or {"preset": polish.get("subtitle_preset") or "plain"})
+        # P2: dialogue → SRT/ASS → burn-in + optional BGM
         srt_path = root / "episodes" / f"E{ep:02d}" / "episode.srt"
         try:
             from app.video.subtitles import build_episode_srt
 
-            srt_meta = build_episode_srt(episode, out_path=srt_path)
+            srt_meta = build_episode_srt(episode, out_path=srt_path, style=sub_style)
         except Exception as exc:
             srt_meta = {"ok": False, "error": str(exc)[:200]}
             srt_path = None  # type: ignore
+        assemble_kw = {
+            "srt_path": srt_path if srt_path and Path(srt_path).is_file() else None,
+            "subtitle_style": sub_style,
+            "polish": {
+                "bgm_enabled": polish.get("bgm_enabled", True),
+                "bgm_volume": float(polish.get("bgm_volume") or 0.22),
+                "sfx_enabled": bool(polish.get("sfx_enabled")),
+                "sfx_volume": float(polish.get("sfx_volume") or 0.35),
+            },
+        }
         if hasattr(vid, "assemble"):
             try:
-                meta = vid.assemble(out, paths, srt_path=srt_path if srt_path and Path(srt_path).is_file() else None)
+                meta = vid.assemble(out, paths, **assemble_kw)
             except TypeError:
-                meta = vid.assemble(out, paths)
+                try:
+                    meta = vid.assemble(out, paths, srt_path=assemble_kw["srt_path"])
+                except TypeError:
+                    meta = vid.assemble(out, paths)
         else:
             meta = vid.assemble(out, paths)
         meta["missing_clips"] = missing
@@ -1787,10 +1802,35 @@ class VideoPipeline:
         episode_count: int | None = None,
         episode_min: int | None = None,
         episode_sec: int | None = None,
+        polish: dict | None = None,
     ) -> dict:
-        """Persist 集数 / 每集分钟；总时长 = 集数 × 每集分钟。驱动列表骨架。"""
+        """Persist 集数 / 每集分钟 / 精修（BGM·字幕）；总时长 = 集数 × 每集分钟。"""
         with self._lock(novel_id):
             proj = self.create_or_open(novel_id)
+            if polish is not None and isinstance(polish, dict):
+                rend = dict(proj.get("render") or {})
+                cur = dict(rend.get("polish") or {})
+                if "bgm_enabled" in polish:
+                    cur["bgm_enabled"] = bool(polish["bgm_enabled"])
+                if "bgm_volume" in polish:
+                    try:
+                        cur["bgm_volume"] = max(0.0, min(1.0, float(polish["bgm_volume"])))
+                    except (TypeError, ValueError):
+                        pass
+                if "sfx_enabled" in polish:
+                    cur["sfx_enabled"] = bool(polish["sfx_enabled"])
+                if "sfx_volume" in polish:
+                    try:
+                        cur["sfx_volume"] = max(0.0, min(1.0, float(polish["sfx_volume"])))
+                    except (TypeError, ValueError):
+                        pass
+                preset = str(polish.get("subtitle_preset") or (polish.get("subtitle") or {}).get("preset") or "").strip()
+                if preset in {"plain", "highlight", "hero"}:
+                    cur["subtitle_preset"] = preset
+                    cur["subtitle"] = {"preset": preset}
+                rend["polish"] = cur
+                proj["render"] = rend
+                proj["polish"] = cur
             ep_n = int(episode_count) if episode_count is not None else int(
                 proj.get("episode_count_target") or proj.get("episode_count") or 1
             )
