@@ -38,6 +38,7 @@ COMPANION_MARKERS = (
 def resolve_companions_root() -> Path | None:
     cands = [
         Path(os.environ.get("AI_VIDEO_LTX_COMPANIONS") or ""),
+        Path("/mnt/models-ltx/companions"),
         Path.home() / "Models" / "ltx-2.5" / "companions",
         Path.home() / "Models" / "ltx-2.5-diffusers",
         Path("/mnt/models-extra/ltx-2.5/companions"),
