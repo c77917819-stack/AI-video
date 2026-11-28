@@ -656,30 +656,81 @@
         </div>`
       : `<p class="muted">确认提纯并开拍后出现「集列表」；点集展开时间线与片网格（分镜图+成片），可对每片写建议重绘。</p>`;
 
-    const locksBrief = `
-      <details class="video-locks-details">
-        <summary>Lock / 角色（可展开）</summary>
-        <pre>${esc(JSON.stringify(proj.locks?.style || {}, null, 2))}</pre>
-        <pre>${esc(
-          JSON.stringify(
-            (proj.locks?.characters || []).map((c) => ({
-              name: c.name,
-              face_id: c.face_id,
-              tts_voice: c.tts_voice,
-              refs: (c.ref_images || []).length,
-            })),
-            null,
-            2
-          )
-        )}</pre>
-      </details>`;
+    const castChars = proj.locks?.characters || [];
+    const castMissing = castChars.filter((c) => {
+      const readyList = c.ref_images_ready || [];
+      if (c.ref_ready != null) return !c.ref_ready;
+      return !(c.ref_images || []).length;
+    });
+    const castCards = castChars.length
+      ? castChars
+          .map((c) => {
+            const name = c.name || "角色";
+            const refs =
+              Array.isArray(c.ref_images_ready) && c.ref_images_ready.length
+                ? c.ref_images_ready
+                : c.ref_ready === false
+                  ? []
+                  : (c.ref_images || []).filter(Boolean);
+            const ready = refs.length > 0;
+            const src = ready ? coverUrl(current.id, refs[0]) : "";
+            const voice = (c.tts_voice || "").split("-").pop() || "";
+            const media = src
+              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="点击放大">
+                   <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" />
+                 </button>`
+              : `<div class="cast-thumb cast-thumb-empty"><span>缺定妆图</span></div>`;
+            return `<article class="cast-card" data-cast-name="${esc(name)}">
+              ${media}
+              <div class="cast-meta">
+                <strong>${esc(name)}</strong>
+                <span class="muted">${esc(c.face_id || "")}${voice ? ` · ${esc(voice)}` : ""}</span>
+                <div class="row cast-actions">
+                  ${
+                    ready
+                      ? `<button type="button" class="ghost" data-cast-ref="${esc(name)}" data-cast-force="1">重绘定妆</button>`
+                      : `<button type="button" class="primary" data-cast-ref="${esc(name)}" data-cast-force="1">生成定妆图</button>`
+                  }
+                </div>
+              </div>
+            </article>`;
+          })
+          .join("")
+      : `<p class="muted">尚无角色 lock——确认开拍后剧组会定妆锁脸；若已开拍仍为空，点「生成全部缺失定妆」。</p>`;
+    const castBlock = `
+      <div class="video-cast-card">
+        <div class="section-h">人物定妆 · 参考图</div>
+        <p class="muted">locks/cast 脸卡；点击图片放大。缺图可生成，已有可重绘。</p>
+        <div class="cast-grid">${castCards}</div>
+        <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button type="button" class="primary" data-cast-ref-all-missing>生成全部缺失定妆</button>
+          <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
+          <span class="muted">${esc(castChars.length)} 人 · 缺图 ${esc(castMissing.length)}</span>
+        </div>
+        <details class="video-locks-details">
+          <summary>风格 / 场景 lock（可展开）</summary>
+          <pre>${esc(JSON.stringify(proj.locks?.style || {}, null, 2))}</pre>
+          <pre>${esc(
+            JSON.stringify(
+              (proj.locks?.locations || []).map((l) => ({
+                id: l.id,
+                name: l.name,
+                refs: (l.ref_images || []).length,
+                ready: !!l.ref_ready,
+              })),
+              null,
+              2
+            )
+          )}</pre>
+        </details>
+      </div>`;
 
     panel.innerHTML = `
       <div class="video-phase-row">${phaseHtml}</div>
       ${purifyBlock}
       ${confirmBlock}
-      ${epAccordion}
-      ${locksBrief}`;
+      ${castBlock}
+      ${epAccordion}`;
 
     panel.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
       btn.onclick = () => {
@@ -739,6 +790,86 @@
         }
       };
     });
+
+    panel.querySelectorAll("[data-cast-zoom]").forEach((btn) => {
+      btn.onclick = () => {
+        const path = btn.dataset.castZoom;
+        const name = btn.dataset.castName || "";
+        if (path) openCastLightbox(coverUrl(current.id, path), name);
+      };
+    });
+
+    const runCastRef = async (payload, okMsg) => {
+      try {
+        setBusy(true);
+        const res = await api(`/api/novels/${current.id}/video/cast-ref`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const n = (res.generated || []).length;
+        const s = (res.skipped || []).length;
+        status(okMsg || `定妆完成：生成 ${n} · 跳过 ${s}`, "ok");
+        await refreshVideo();
+      } catch (err) {
+        status(err.message, "err");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    panel.querySelectorAll("[data-cast-ref]").forEach((btn) => {
+      btn.onclick = () =>
+        runCastRef(
+          {
+            name: btn.dataset.castRef,
+            force: btn.dataset.castForce === "1",
+            missing_only: btn.dataset.castForce !== "1",
+          },
+          `定妆：${btn.dataset.castRef}`
+        );
+    });
+    const missBtn = panel.querySelector("[data-cast-ref-all-missing]");
+    if (missBtn) {
+      missBtn.onclick = () =>
+        runCastRef({ force: false, missing_only: true }, "已补全缺失定妆");
+    }
+    const forceAll = panel.querySelector("[data-cast-ref-all-force]");
+    if (forceAll) {
+      forceAll.onclick = () => {
+        if (!window.confirm("全部角色重绘定妆？可能较慢。")) return;
+        runCastRef({ force: true, missing_only: false }, "已全部重绘定妆");
+      };
+    }
+  }
+
+  function openCastLightbox(src, title) {
+    if (!src) return;
+    let box = document.getElementById("cast-lightbox");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "cast-lightbox";
+      box.className = "cast-lightbox";
+      box.innerHTML = `<button type="button" class="cast-lightbox-close" aria-label="关闭">×</button>
+        <figure><img alt="" /><figcaption></figcaption></figure>`;
+      document.body.appendChild(box);
+      const close = () => {
+        box.hidden = true;
+        box.classList.remove("on");
+      };
+      box.addEventListener("click", (e) => {
+        if (e.target === box || e.target.classList.contains("cast-lightbox-close")) close();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && box.classList.contains("on")) close();
+      });
+    }
+    const img = box.querySelector("img");
+    const cap = box.querySelector("figcaption");
+    img.src = src;
+    img.alt = title || "定妆";
+    cap.textContent = title || "";
+    box.hidden = false;
+    box.classList.add("on");
   }
 
   async function runVideoAction(act) {

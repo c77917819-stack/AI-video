@@ -1370,14 +1370,146 @@ pre {
   flex-wrap: wrap;
 }
 
+.video-cast-card {
+  padding: 12px 14px;
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, #fbfcfd, #f0f5f7);
+}
+
+.cast-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.cast-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.cast-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #1c2a3a;
+  cursor: zoom-in;
+}
+
+.cast-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cast-thumb-empty {
+  display: grid;
+  place-items: center;
+  cursor: default;
+  color: #9aa8b0;
+  font-size: 12px;
+  background: #eef2f4;
+}
+
+.cast-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.cast-meta .muted {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cast-actions {
+  margin-top: 4px;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cast-toolbar .muted {
+  align-self: center;
+  font-size: 12px;
+}
+
 .video-locks-details {
-  margin-top: 16px;
+  margin-top: 12px;
   font-size: 13px;
 }
 
 .video-locks-details pre {
   max-height: 180px;
   overflow: auto;
+}
+
+.cast-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(12, 22, 28, 0.78);
+}
+
+.cast-lightbox[hidden] { display: none; }
+
+.cast-lightbox figure {
+  margin: 0;
+  max-width: min(920px, 96vw);
+  max-height: 90vh;
+}
+
+.cast-lightbox img {
+  display: block;
+  max-width: 100%;
+  max-height: 82vh;
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  background: #111;
+}
+
+.cast-lightbox figcaption {
+  margin-top: 10px;
+  text-align: center;
+  color: #f4f7f8;
+  font-size: 14px;
+}
+
+.cast-lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 18px;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@media (max-width: 720px) {
+  .cast-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
 }
 
 /* legacy clip-row still ok if any leftover */

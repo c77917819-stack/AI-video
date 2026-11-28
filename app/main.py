@@ -279,6 +279,12 @@ class VideoRetryIn(BaseModel):
     note: str = ""  # 人工建议，写入 rework_feedback 再重绘/重录
 
 
+class VideoCastRefIn(BaseModel):
+    name: str | None = None  # omit = all characters in locks
+    force: bool = False  # True = regenerate even if file exists
+    missing_only: bool = True  # when not force, only fill gaps
+
+
 def _fail(exc: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
@@ -1268,6 +1274,24 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
             clip_id=body.clip_id,
             from_step=body.from_step,
             note=body.note or "",
+        )
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/cast-ref")
+def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
+    """Generate or refresh character定妆/locks reference images."""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    try:
+        return video_pipe.ensure_cast_refs(
+            novel_id,
+            name=body.name,
+            force=body.force,
+            missing_only=body.missing_only if not body.force else False,
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc

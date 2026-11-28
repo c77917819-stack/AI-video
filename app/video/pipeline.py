@@ -69,12 +69,26 @@ class VideoPipeline:
                 "progress": None,
             }
         proj = load_project(self._root(), novel_id)
+        self._annotate_cast_refs(novel_id, proj)
         return {
             "exists": True,
             "eligible": True,
             "project": proj,
             "progress": progress_snapshot(proj),
         }
+
+    def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
+        """Mark which character/location lock refs exist on disk (for UI)."""
+        vroot = video_dir(self._root(), novel_id)
+        locks = proj.get("locks") or {}
+        for ch in locks.get("characters") or []:
+            ready = [r for r in (ch.get("ref_images") or []) if r and (vroot / r).is_file()]
+            ch["ref_ready"] = bool(ready)
+            ch["ref_images_ready"] = ready
+        for loc in locks.get("locations") or []:
+            ready = [r for r in (loc.get("ref_images") or []) if r and (vroot / r).is_file()]
+            loc["ref_ready"] = bool(ready)
+            loc["ref_images_ready"] = ready
 
     def create_or_open(self, novel_id: str) -> dict:
         novel = self.store.load_novel(novel_id)
@@ -1032,3 +1046,91 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id)
         zpath = export_video_zip(self._root(), novel_id)
         return {"zip": str(zpath), "zip_name": zpath.name, "progress": progress_snapshot(proj)}
+
+    def ensure_cast_refs(
+        self,
+        novel_id: str,
+        *,
+        name: str | None = None,
+        force: bool = False,
+        missing_only: bool = True,
+    ) -> dict:
+        """Generate or refresh character定妆参考图 under locks/refs.
+
+        - name: one character; omit = all characters in locks
+        - force: regenerate even if file exists
+        - missing_only: when not force, only fill gaps (default True)
+        """
+        from app.video.novel_cast import ref_prompt_for_character
+        from app.video.render_spec import compose_image_prompt
+
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            locks = proj.get("locks") or {}
+            chars = list(locks.get("characters") or [])
+            if not chars:
+                raise RuntimeError("尚无角色 lock——请先「确认开拍」让剧组定妆，或先跑导演提纯后再确认")
+            target = (name or "").strip()
+            if target:
+                chars = [c for c in chars if (c.get("name") or "") == target]
+                if not chars:
+                    raise RuntimeError(f"locks 中找不到角色：{target}")
+
+            render = proj.get("render") or {}
+            style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
+            aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+            img, _, _ = get_providers(proj.get("providers"))
+            vroot = video_dir(self._root(), novel_id)
+            refs_dir = vroot / "locks" / "refs"
+            refs_dir.mkdir(parents=True, exist_ok=True)
+
+            generated: list[str] = []
+            skipped: list[str] = []
+            for ch in chars:
+                cname = ch.get("name") or "char"
+                face_id = ch.get("face_id") or f"face_{cname}"
+                safe = "".join(c for c in cname if c.isalnum() or c in "_-") or "char"
+                path = refs_dir / f"{safe}_face.png"
+                rel = str(path.relative_to(vroot))
+                exists = path.is_file()
+                if exists and not force and missing_only:
+                    ch["ref_images"] = [rel]
+                    ch["face_id"] = face_id
+                    skipped.append(cname)
+                    continue
+                ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
+                    ch, style_label=style_label, aspect=aspect
+                )
+                runlog.log(f"🎨 定妆参考：{cname}{'（重绘）' if exists and force else ''}", kind="video")
+                img.generate(
+                    path,
+                    title=cname,
+                    subtitle=compose_image_prompt(
+                        ref_prompt,
+                        style=render.get("style"),
+                        aspect=aspect,
+                        video_kind=render.get("video_kind"),
+                    ),
+                    seed=face_id,
+                    face_refs=[{"face_id": face_id, "name": cname, "ref_images": []}],
+                    ip_adapter=ch.get("ip_adapter"),
+                    video_root=vroot,
+                )
+                ch["ref_images"] = [rel]
+                ch["face_id"] = face_id
+                generated.append(cname)
+
+            # write back into full locks list (chars may be a filtered subset)
+            by_name = {c.get("name"): c for c in (locks.get("characters") or [])}
+            for ch in chars:
+                by_name[ch.get("name")] = ch
+            locks["characters"] = list(by_name.values())
+            proj["locks"] = harden_locks(locks)
+            save_project(self._root(), proj)
+            self._annotate_cast_refs(novel_id, proj)
+            return {
+                "project": proj,
+                "generated": generated,
+                "skipped": skipped,
+                "progress": progress_snapshot(proj),
+            }
