@@ -1,0 +1,42 @@
+{
+  "passed": 7,
+  "total": 7,
+  "results": [
+    {
+      "ok": true,
+      "name": "cache",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "enter-ep",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "gen-ep",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "plan sep",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "MPT hint",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "has episodes or screenplay",
+      "detail": "status=crew eps=1"
+    },
+    {
+      "ok": true,
+      "name": "generate enqueue",
+      "detail": "{'status': 'queued', 'gen': 1, 'q': 24}"
+    }
+  ],
+  "mpt": "script→materials(cast+BG)→tts→render/assemble"
+}

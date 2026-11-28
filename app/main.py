@@ -280,6 +280,12 @@ class VideoQueueIn(BaseModel):
     drain: bool = False
 
 
+class VideoGenerateEpisodeIn(BaseModel):
+    ep: int = Field(ge=1, le=32)
+    force: bool = False  # re-run clips even if already rendered
+    drain: bool = True  # start queue after enqueue
+
+
 class VideoRetryIn(BaseModel):
     ep: int = Field(ge=1, le=32)
     clip_id: str
@@ -1270,6 +1276,32 @@ def video_confirm(novel_id: str, body: VideoConfirmIn) -> dict:
             video_kind=body.video_kind,
             notes=body.notes,
         )
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/generate-episode")
+def video_generate_episode(novel_id: str, body: VideoGenerateEpisodeIn) -> dict:
+    """Enqueue one episode and optionally drain queue (一键生成本集)."""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    try:
+        video_pipe.generate_episode(novel_id, ep=body.ep, force=body.force)
+    except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+    if not body.drain:
+        return video_pipe.status(novel_id)
+
+    def worker() -> None:
+        try:
+            video_pipe.drain_queue(novel_id)
+        except StopJob:
+            runlog.log("视频队列已停止", kind="system")
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)

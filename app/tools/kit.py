@@ -97,6 +97,7 @@ class ToolKit:
         self._add("video_confirm", "人确认提纯并建剧组队列", "write", self.video_confirm)
         self._add("video_queue_step", "推进视频队列若干步", "write", self.video_queue_step)
         self._add("video_retry_clip", "单片从某步重跑入队", "write", self.video_retry_clip)
+        self._add("video_generate_episode", "一键生成某一集", "write", self.video_generate_episode)
         self._add("video_save_screenplay", "保存可编辑视频剧本", "write", self.video_save_screenplay)
         self._add("video_screenplay_clip", "改写/再生成剧本片", "write", self.video_screenplay_clip)
         self._add("video_export", "打包视频导出 zip", "write", self.video_export)
@@ -666,6 +667,11 @@ class ToolKit:
         return self._require_video().retry_clip(
             novel_id, ep=ep, clip_id=clip_id, from_step=from_step, note=note or ""
         )
+
+    def video_generate_episode(
+        self, novel_id: str, *, ep: int, force: bool = False
+    ) -> dict:
+        return self._require_video().generate_episode(novel_id, ep=ep, force=force)
 
     def video_save_screenplay(self, novel_id: str, screenplay: dict) -> dict:
         return self._require_video().save_screenplay(novel_id, screenplay)

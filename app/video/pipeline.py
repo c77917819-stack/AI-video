@@ -591,41 +591,31 @@ class VideoPipeline:
                     "reviews": {},
                 }
             )
-        proj["episodes"] = episodes
-        # queue: per clip (含逐步审查) → 自动合集 → 合集审
-        clip_steps = (
-            "storyboard",
-            "image_review",
-            "tts",
-            "tts_review",
-            "render",
-            "clip_review",
-        )
-        queue: list[dict] = []
+        # Clips ready; do NOT enqueue all episodes — UI: 点集 → 一键生成该集
         for ep in episodes:
+            ep["status"] = "ready"
             for cl in ep["clips"]:
-                for step in clip_steps:
-                    queue.append({"ep": ep["index"], "clip": cl["id"], "step": step})
-            queue.append({"ep": ep["index"], "clip": "*", "step": "assemble"})
-            queue.append({"ep": ep["index"], "clip": "*", "step": "episode_review"})
-        proj["queue"] = queue
+                cl["status"] = "ready"
+        proj["episodes"] = episodes
+        proj["queue"] = []
         proj["queue_cursor"] = 0
-        proj["status"] = "queued"
-        proj["phase"] = "queue"
+        proj["status"] = "ready"
+        proj["phase"] = "episodes"
         save_project(self._root(), proj)
+        n_clips = sum(len(e["clips"]) for e in episodes)
         runlog.log(
-            f"队列已建：{ep_n} 集 · {n_scenes} 场景 · {sum(len(e['clips']) for e in episodes)} 片 · "
-            f"{len(queue)} 步（审不过回修；每集自动合片）",
+            f"剧本已通过：{ep_n} 集 · {n_scenes} 场 · {n_clips} 片就绪；"
+            f"点集进入切片详情，再一键生成该集（定妆+场景BG）",
             kind="video",
         )
         self._sync_novel_pointer(novel_id, proj)
         self._set_run(
             novel_id,
             status="idle",
-            step="queued",
-            message=f"队列就绪：{len(queue)} 步，可点「跑队列」",
+            step="ready",
+            message=f"集列表就绪：{ep_n} 集 · 点集→一键生成",
             progress=40,
-            queue_remaining=len(queue),
+            queue_remaining=0,
         )
         return proj
 
@@ -637,12 +627,102 @@ class VideoPipeline:
         novel["run"] = run
         self.store.save_novel(novel)
 
+    def generate_episode(self, novel_id: str, *, ep: int, force: bool = False) -> dict:
+        """Enqueue one episode (storyboard→…→assemble) using cast locks + scene BG; ready to drain."""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            episode = None
+            for e in proj.get("episodes") or []:
+                if int(e.get("index") or 0) == int(ep):
+                    episode = e
+                    break
+            # Allow generate when episode shells already exist (even if confirm/crew was interrupted)
+            if not episode:
+                if proj.get("status") in {"purifying", "awaiting_script_review"}:
+                    raise RuntimeError("请先通过剧本（确认风格画幅）再建集列表")
+                raise RuntimeError(f"找不到第 {ep} 集")
+            clips = list(episode.get("clips") or [])
+            if not clips:
+                raise RuntimeError(f"第 {ep} 集尚无切片")
+            if proj.get("status") == "crew" and not (proj.get("locks") or {}).get("characters"):
+                raise RuntimeError("剧组定妆尚未完成，请稍候或重新「通过剧本」")
+            missing_cast = [
+                c.get("name")
+                for c in (proj.get("locks") or {}).get("characters") or []
+                if c.get("name") and not (c.get("ref_images") or [])
+            ]
+        if missing_cast:
+            runlog.log(f"第{ep}集生成前补定妆：{missing_cast[:8]}", kind="video")
+            try:
+                self.ensure_cast_refs(novel_id, missing_only=True, wait=True)
+            except Exception as exc:
+                runlog.log(f"补定妆未完成（继续生成）：{exc}", kind="video")
+
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            episode = None
+            for e in proj.get("episodes") or []:
+                if int(e.get("index") or 0) == int(ep):
+                    episode = e
+                    break
+            if not episode:
+                raise RuntimeError(f"找不到第 {ep} 集")
+            clips = list(episode.get("clips") or [])
+            extra: list[dict] = []
+            n_queued = 0
+            for cl in clips:
+                has_art = bool((cl.get("assets") or {}).get("clip") or (cl.get("assets") or {}).get("storyboard"))
+                if not force and cl.get("status") in {"approved", "rendered"} and has_art:
+                    continue
+                cid = cl.get("id")
+                if not cid:
+                    continue
+                for step in CLIP_STEPS:
+                    extra.append({"ep": int(ep), "clip": cid, "step": step})
+                cl["status"] = "queued"
+                n_queued += 1
+            extra.append({"ep": int(ep), "clip": "*", "step": "assemble"})
+            extra.append({"ep": int(ep), "clip": "*", "step": "episode_review"})
+            if n_queued == 0 and not force:
+                # only assemble/review
+                pass
+            cursor = int(proj.get("queue_cursor") or 0)
+            queue = list(proj.get("queue") or [])
+            if cursor > 0 and cursor <= len(queue):
+                queue = queue[cursor:]
+                cursor = 0
+            queue.extend(extra)
+            proj["queue"] = queue
+            proj["queue_cursor"] = cursor
+            episode["status"] = "generating"
+            proj["status"] = "queued"
+            proj["phase"] = "queue"
+            proj["generating_ep"] = int(ep)
+            save_project(self._root(), proj)
+            runlog.log(
+                f"一键生成第{ep}集：{n_queued}/{len(clips)} 片入队 · {len(extra)} 步"
+                f"{' · 强制重跑' if force else ''}",
+                kind="video",
+            )
+            self._sync_novel_pointer(novel_id, proj)
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="queued",
+                message=f"第{ep}集已入队，开始生成",
+                progress=45,
+                queue_remaining=len(queue) - cursor,
+            )
+            return proj
+
     def process_queue(self, novel_id: str, *, max_steps: int = 1) -> dict:
         """Process up to max_steps queue items (default 1 = 一步步)."""
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
-            if proj.get("status") not in {"queued", "running_queue", "done", "error"}:
+            if proj.get("status") not in {"queued", "running_queue", "done", "error", "ready"}:
                 raise RuntimeError(f"当前状态 {proj.get('status')} 不能跑队列（需先确认提纯）")
+            if proj.get("status") == "ready" and not (proj.get("queue") or []):
+                raise RuntimeError("队列为空：请先在集详情点「一键生成本集」")
             if proj.get("status") == "done" and int(proj.get("queue_cursor") or 0) >= len(proj.get("queue") or []):
                 return proj
             if proj.get("status") == "error":

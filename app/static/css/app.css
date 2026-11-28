@@ -1249,6 +1249,70 @@ pre {
   margin-top: 6px;
 }
 
+.video-flow-hint {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+
+.video-plan-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 16px;
+  margin: 10px 0;
+}
+
+.video-plan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  min-width: 120px;
+}
+
+.video-plan-field input {
+  width: 72px;
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.video-plan-field .plan-unit {
+  font-size: 12px;
+}
+
+.video-confirm-card {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f8faf7, #eef3f0);
+}
+
+.video-detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.video-detail-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 140px;
+}
+
+.ep-card-nav .ep-card-head {
+  width: 100%;
+}
+
 .video-ep-list { display: flex; flex-direction: column; gap: 10px; }
 
 .ep-card {

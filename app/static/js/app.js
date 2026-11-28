@@ -12,7 +12,8 @@
   let streamNovelId = null;
   let videoState = null;
   let inVideoStudio = false;
-  let videoSelectedEp = null; // 展开中的集号；null 时有集则默认展开第 1 集
+  let videoSelectedEp = null; // 详情页集号
+  let videoStudioView = "list"; // list | detail
   let castRefPollTimer = null;
   let castRefRefreshing = false;
   const LONG_ACTS = new Set([
@@ -402,25 +403,20 @@
          队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}
          ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
          ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
-      : "点「导演提纯」开始";
+      : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
 
     const st = proj?.status || "";
+    const canGenerate = ["ready", "queued", "running_queue", "done", "error"].includes(st) && epList.length > 0;
     const actions = [];
-    actions.push(["导演提纯+时长", "director", "primary"]);
-    if (st === "awaiting_script_review") actions.push(["确认集数风格画幅→开拍", "confirm", "primary"]);
-    if (["queued", "running_queue", "error", "done", "awaiting_script_review"].includes(st) && clipTotal > 0) {
-      actions.push(["跑队列（一片片）", "drain", "primary"]);
-      actions.push(["只跑 1 步", "step", "ghost"]);
-    } else if (["queued", "running_queue", "error", "done"].includes(st)) {
-      actions.push(["跑队列（一片片）", "drain", "primary"]);
+    actions.push(["导演提纯", "director", "primary"]);
+    if (st === "awaiting_script_review") actions.push(["通过剧本→建集列表", "confirm", "primary"]);
+    if (["queued", "running_queue"].includes(st) || (prog.queue_remaining || 0) > 0) {
+      actions.push(["继续跑队列", "drain", "ghost"]);
       actions.push(["只跑 1 步", "step", "ghost"]);
     }
     if (videoState.exists) actions.push(["导出视频包", "export", "ghost"]);
     $("video-actions").innerHTML = actions
-      .map(
-        ([label, act, cls]) =>
-          `<button type="button" class="${cls}" data-vact="${act}">${label}</button>`
-      )
+      .map(([label, act, cls]) => `<button type="button" class="${cls}" data-vact="${act}">${label}</button>`)
       .join("");
     $("video-actions").querySelectorAll("button").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -428,7 +424,7 @@
 
     const panel = $("video-panel");
     if (!proj) {
-      panel.innerHTML = `<p class="lede">短篇 → 导演提纯出视频剧本（集→场→片）→ 可改台词/画面 → 确认开拍 → 片级重写再生成。</p>`;
+      panel.innerHTML = `<p class="lede">对照短视频流水线：脚本(提纯)→素材(定妆/BG/分镜)→配音→合成。操作：通过剧本 → 点第 N 集进详情 → 一键生成本集 → 单片改/重写。</p>`;
       return;
     }
 
@@ -453,115 +449,183 @@
     const clipsEpDef =
       Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
     const clipSecDef = Number(plan0.clip_sec || screenplay.clip_sec || durSug.clip_sec_default || 10) || 10;
-    const spClipTotal = Number(screenplay.clip_count || 0) || spEps.reduce((n, e) => n + Number(e.clip_count || 0), 0);
+    const spClipTotal =
+      Number(screenplay.clip_count || 0) ||
+      spEps.reduce((n, e) => n + Number(e.clip_count || 0), 0);
     const review = proj.reviews?.script || {};
     const rend0 = proj.render || {};
     const directorNotePrev = esc(proj.director_note || "");
+    const totalMinHint = epSuggest * epMinDef;
 
-    if (videoSelectedEp == null && (epList.length || spEps.length)) {
-      videoSelectedEp = Number((epList[0] || spEps[0])?.index || 1);
+    // Detail view: one episode's clips
+    if (videoStudioView === "detail" && videoSelectedEp != null && videoSelectedEp > 0) {
+      const epn = Number(videoSelectedEp);
+      const prodEp = epList.find((e) => Number(e.index) === epn);
+      const spEp = spEps.find((e) => Number(e.index) === epn);
+      const clips = (prodEp && prodEp.clips) || [];
+      const nClips =
+        clips.length ||
+        Number(spEp?.clip_count || 0) ||
+        (spEp?.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
+      const title = (prodEp && prodEp.title) || (spEp && spEp.title) || `第 ${epn} 集`;
+      const genEnabled = canGenerate && clips.length > 0;
+
+      const renderSpClip = (sc, cl) => {
+        const cid = cl.id || "";
+        const sec = Number(cl.target_sec || clipSecDef) || 10;
+        return `<article class="sp-clip" data-sp-ep="${epn}" data-sp-clip="${esc(cid)}">
+          <header class="sp-clip-head"><strong>${esc(cid)}</strong><span class="muted">${esc(cl.framing || "")}</span></header>
+          <label class="sp-field muted">画面<textarea class="sp-visual" rows="2">${esc(cl.visual || cl.action || "")}</textarea></label>
+          <label class="sp-field muted">台词<textarea class="sp-dialogue" rows="2">${esc(cl.dialogue || "")}</textarea></label>
+          <label class="muted">片长(秒)<input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" style="width:64px;margin-left:6px" /></label>
+          <label class="sp-field muted">重写建议<textarea class="sp-note" rows="2" placeholder="改台词/构图…">${esc(cl.note || "")}</textarea></label>
+          <div class="row sp-clip-actions" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="ghost" data-sp-act="save">保存</button>
+            <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
+            ${genEnabled ? `<button type="button" class="primary" data-sp-act="regen">再生成本片</button>` : ""}
+          </div>
+        </article>`;
+      };
+
+      const renderClipCard = (cl, ord) => {
+        const sbPath = cl.assets?.storyboard || "";
+        const clipPath = cl.assets?.clip || "";
+        const prov = (cl.assets?.render_meta || {}).provider || "";
+        const sb = sbPath
+          ? `<figure class="clip-media"><img src="${coverUrl(current.id, sbPath)}" alt="分镜" loading="lazy" /><figcaption>分镜</figcaption></figure>`
+          : `<figure class="clip-media clip-media-empty"><span>暂无分镜</span><figcaption>分镜</figcaption></figure>`;
+        const clipMp4 = clipPath
+          ? `<figure class="clip-media"><video src="${coverUrl(current.id, clipPath)}" controls muted playsinline preload="metadata"></video><figcaption>成片${prov ? ` · ${esc(prov)}` : ""}</figcaption></figure>`
+          : `<figure class="clip-media clip-media-empty"><span>暂无成片</span><figcaption>成片</figcaption></figure>`;
+        const sec = cl.shot?.target_sec || 10;
+        const notePrev = esc(cl.manual_rework_note || cl.rework_feedback || "");
+        const prompt = String(cl.shot?.prompt || cl.shot?.dialogue || "").slice(0, 120);
+        return `<article class="clip-card" data-ep="${epn}" data-clip="${esc(cl.id)}" data-ord="${ord}">
+          <header class="clip-card-head">
+            <span class="clip-ord">#${ord}</span>
+            <strong>${esc(cl.id)}</strong>
+            <span class="muted">${esc(cl.status)}</span>
+          </header>
+          <div class="clip-thumbs">${sb}${clipMp4}</div>
+          <div class="clip-main">
+            <div class="muted">≈${esc(sec)}s</div>
+            ${prompt ? `<div class="muted clip-prompt">${esc(prompt)}</div>` : ""}
+            <label class="clip-note-label muted">重绘建议<textarea class="clip-note" rows="2" placeholder="构图/光线/动作…">${notePrev}</textarea></label>
+            <div class="row clip-actions">
+              <button type="button" class="primary" data-retry="${epn}:${esc(cl.id)}:storyboard">建议再重绘</button>
+              <button type="button" class="ghost" data-retry="${epn}:${esc(cl.id)}:tts">重录TTS</button>
+              <button type="button" class="ghost" data-retry="${epn}:${esc(cl.id)}:render">重跑成片</button>
+            </div>
+          </div>
+        </article>`;
+      };
+
+      let t = 0;
+      const timeline = clips.length
+        ? `<div class="clip-timeline"><div class="clip-timeline-label muted">时间线 · ${clips.length} 片</div>
+           <div class="clip-timeline-track">${clips
+             .map((cl, i) => {
+               const sec = Number(cl.shot?.target_sec || 10) || 10;
+               const start = t;
+               t += sec;
+               return `<button type="button" class="tl-cell" data-tl-clip="${esc(cl.id)}"><span class="tl-idx">${i + 1}</span><span class="tl-id">${esc(cl.id)}</span><span class="tl-sec">${start.toFixed(0)}–${t.toFixed(0)}s</span></button>`;
+             })
+             .join("")}</div></div>`
+        : "";
+
+      const spBody = (spEp?.scenes || [])
+        .map((sc) => {
+          const scClips = sc.clips || [];
+          return `<section class="sp-scene">
+            <div class="sp-scene-head"><strong>${esc(sc.id || "")}</strong> · ${esc(sc.title || "")}
+              <span class="muted"> · ${esc(sc.location || "")} · ${scClips.length} 片</span></div>
+            <div class="sp-clip-list">${scClips.map((cl) => renderSpClip(sc, cl)).join("") || "<p class='muted'>无片</p>"}</div>
+          </section>`;
+        })
+        .join("");
+
+      panel.innerHTML = `
+        <div class="video-detail-bar">
+          <button type="button" class="ghost" data-video-back-list>← 集列表</button>
+          <div class="video-detail-title">
+            <strong>第 ${epn} 集 · ${esc(title)}</strong>
+            <span class="muted">${nClips} 片 · ${esc(prodEp?.status || (canGenerate ? "ready" : "剧本"))}</span>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            ${
+              genEnabled
+                ? `<button type="button" class="primary" data-gen-ep="${epn}">一键生成本集</button>
+                   <button type="button" class="ghost" data-gen-ep="${epn}" data-gen-force="1">强制重生成</button>`
+                : st === "awaiting_script_review"
+                  ? `<span class="muted">先点左侧「通过剧本→建集列表」</span>`
+                  : `<span class="muted">通过剧本后可一键生成（自动用定妆+场景BG）</span>`
+            }
+            ${
+              prodEp?.assemble
+                ? `<a class="button-link ghost" href="${coverUrl(current.id, prodEp.assemble)}" target="_blank" rel="noopener">打开合集 MP4</a>`
+                : ""
+            }
+          </div>
+        </div>
+        <p class="muted video-flow-hint">本集切片详情：可改剧本片 → 一键生成整集 → 再对单片建议重绘。</p>
+        ${timeline}
+        ${
+          clips.length
+            ? `<div class="section-h">成片切片</div><div class="clip-grid">${clips.map((cl, i) => renderClipCard(cl, i + 1)).join("")}</div>`
+            : `<p class="muted">尚无生产切片——通过剧本后会出现，再点「一键生成本集」。</p>`
+        }
+        <div class="section-h">本集剧本片（可编辑）</div>
+        <div class="sp-ep-body">${spBody || "<p class='muted'>无剧本片</p>"}</div>`;
+
+      bindVideoDetailHandlers(panel, epn);
+      return;
     }
 
+    // —— List / overview ——
     const phases = [
-      ["director", "①导演"],
-      ["script_review", "②剧本审"],
-      ["crew_pack", "③剧组"],
-      ["queue", "⑤–⑨队列"],
-      ["done", "⑩导出"],
+      ["director", "①脚本"],
+      ["script_review", "②过审"],
+      ["episodes", "③素材就绪"],
+      ["queue", "④配音合成"],
+      ["done", "⑤导出"],
     ];
     const phaseHtml = phases
       .map(([p, label]) => {
-        const on = proj.phase === p || (p === "queue" && ["queued", "running_queue"].includes(st));
+        const on =
+          proj.phase === p ||
+          (p === "episodes" && st === "ready") ||
+          (p === "queue" && ["queued", "running_queue"].includes(st)) ||
+          (p === "script_review" && st === "awaiting_script_review");
         return `<span class="video-phase ${on ? "on" : ""}">${label}</span>`;
       })
       .join("");
 
-    // —— 视频剧本：集 → 场 → 片（可编辑台词/画面/时长） ——
-    const renderSpClip = (epn, sc, cl) => {
-      const cid = cl.id || "";
-      const sec = Number(cl.target_sec || clipSecDef) || 10;
-      const cast = (cl.cast || sc.cast || []).join("、") || "—";
-      return `<article class="sp-clip" data-sp-ep="${epn}" data-sp-clip="${esc(cid)}">
-        <header class="sp-clip-head">
-          <strong>${esc(cid)}</strong>
-          <span class="muted">${esc(cl.framing || "")} · ${esc(cast)}</span>
-        </header>
-        <label class="sp-field muted">画面
-          <textarea class="sp-visual" rows="2">${esc(cl.visual || cl.action || "")}</textarea>
-        </label>
-        <label class="sp-field muted">台词
-          <textarea class="sp-dialogue" rows="2">${esc(cl.dialogue || "")}</textarea>
-        </label>
-        <div class="row sp-clip-meta" style="flex-wrap:wrap;gap:8px">
-          <label class="muted">时长(秒)<input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" style="width:64px;margin-left:6px" /></label>
-        </div>
-        <label class="sp-field muted">重写建议（可选）
-          <textarea class="sp-note" rows="2" placeholder="改台词/换构图/强调情绪…">${esc(cl.note || "")}</textarea>
-        </label>
-        <div class="row sp-clip-actions" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="ghost" data-sp-act="save">保存</button>
-          <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
-          <button type="button" class="primary" data-sp-act="regen">再生成视频</button>
-        </div>
-      </article>`;
-    };
-    const purifyEpHtml = spEps.length
-      ? spEps
-          .map((ep) => {
-            const epn = Number(ep.index || 0);
-            const open = videoSelectedEp === epn || (!epList.length && epn === Number(spEps[0]?.index || 1));
-            const nClips = Number(ep.clip_count || 0) || (ep.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
-            const nScenes = (ep.scenes || []).length;
-            const body = open
-              ? `<div class="sp-ep-body">
-                  ${ep.goal ? `<p class="muted">目标：${esc(String(ep.goal).slice(0, 120))}</p>` : ""}
-                  ${(ep.scenes || [])
-                    .map((sc) => {
-                      const clips = sc.clips || [];
-                      return `<section class="sp-scene">
-                        <div class="sp-scene-head"><strong>${esc(sc.id || "")}</strong> · ${esc(sc.title || "")}
-                          <span class="muted"> · ${esc(sc.location || "")} · ${clips.length} 片</span>
-                        </div>
-                        <div class="sp-clip-list">${clips.map((cl) => renderSpClip(epn, sc, cl)).join("") || "<p class='muted'>无片</p>"}</div>
-                      </section>`;
-                    })
-                    .join("") || "<p class='muted'>无场次</p>"}
-                </div>`
-              : "";
-            return `<div class="purify-ep sp-ep ${open ? "on" : ""}">
-              <button type="button" class="purify-ep-head" data-purify-ep="${epn}">
-                <span>剧本 · 第 ${epn} 集 · ${esc(ep.title || "")} · ${nScenes} 场 · ${nClips} 片</span>
-                <span class="muted">${open ? "▾" : "▸"}</span>
-              </button>
-              ${body}
-            </div>`;
-          })
-          .join("")
-      : scenes.length
-        ? `<p class="muted">已有场次 ${esc(scenes.length)}，打开视频状态时会回填剧本；或再点「导演提纯」。</p>`
-        : `<p class="muted">尚无视频剧本——先点「导演提纯」</p>`;
-    const purifyBlock = `
+    const planBlock = `
       <div class="video-purify-card">
-        <div class="section-h">视频剧本 · 集 → 场 → 片</div>
-        <p class="muted">提纯产出可编辑剧本；每片可改画面/台词，或写建议重写后再生成视频。默认每集 1 分钟。</p>
-        <div class="row video-director-plan" style="flex-wrap:wrap;gap:8px;margin:8px 0">
-          <label>目标集数<input id="v-ep-target" type="number" min="1" max="12" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
-          <label>每集时长(分钟)<input id="v-ep-min" type="number" min="1" max="3" value="${esc(epMinDef)}" style="width:64px;margin-left:6px" /></label>
-          <span class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)}s · 总约 ${esc(epSuggest * epMinDef)} 分钟</span>
+        <div class="section-h">① 导演提纯 · 规划</div>
+        <p class="muted">集数与每集分钟分开设置；默认每集 1 分钟。提纯后得到视频剧本，通过后进集列表。</p>
+        <div class="video-plan-grid">
+          <label class="video-plan-field">目标集数
+            <input id="v-ep-target" name="episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
+            <span class="muted plan-unit">集</span>
+          </label>
+          <label class="video-plan-field">每集时长
+            <input id="v-ep-min" name="episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
+            <span class="muted plan-unit">分钟</span>
+          </label>
+          <p class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)} 秒 · 总约 ${esc(totalMinHint)} 分钟</p>
         </div>
         <label class="cast-note-label muted">提纯意见（可选）
-          <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次/集数侧重点/不要某支线…">${directorNotePrev}</textarea>
+          <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次…">${directorNotePrev}</textarea>
         </label>
         <p class="video-ep-stats">
-          <strong>建议 ${esc(epSuggest)} 集</strong>
+          <strong>${esc(epSuggest)} 集</strong>
+          · 每集 ${esc(epMinDef)} 分钟
           · 剧本 ${esc(spClipTotal || "—")} 片
           · 场次 ${esc(scenes.length)}
-          · 成片队列 ${esc(epList.length)} 集 / ${esc(clipTotal)} 片
-          · 时长约 ${esc(dur.total_sec || durSug.total_sec_suggest || epSuggest * epSecDef || "—")}s
           ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
         </p>
         ${purify.logline || screenplay.logline ? `<p class="muted">Logline：${esc(String(purify.logline || screenplay.logline).slice(0, 160))}</p>` : ""}
-        <div class="purify-ep-list">${purifyEpHtml}</div>
         ${review.notes ? `<p class="muted">审注：${esc(review.notes)}</p>` : ""}
       </div>`;
 
@@ -572,147 +636,105 @@
       const styleDef = rend0.style || "live";
       const kindDef = rend0.video_kind || "short_drama";
       confirmBlock = `
-        <div class="section-h">确认后再自动化</div>
-        <p class="muted">将按上方「建议集数」建队列；可改集数/片种/画幅。确认后剧组定妆锁脸并生成每集切片。</p>
-        <div class="row" style="flex-wrap:wrap;gap:8px">
-          <label>总时长(秒)<input id="v-total-sec" type="number" min="15" max="600" value="${esc(dur.total_sec || 60)}" style="width:88px;margin-left:6px" /></label>
-          <label>集数<input id="v-ep-count" type="number" min="1" max="12" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
-          <label>片种
-            <select id="v-video-kind" style="margin-left:6px">
-              <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
-              <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
-              <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
-              <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
-            </select>
-          </label>
-          <label>风格
-            <select id="v-style" style="margin-left:6px">
-              <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
-              <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
-              <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
-              <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
-              <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
-            </select>
-          </label>
-          <label>画幅
-            <select id="v-aspect" style="margin-left:6px">
-              <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9 横屏</option>
-              <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16 竖屏</option>
-              <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1 方形</option>
-              <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
-            </select>
-          </label>
-          <label>分辨率
-            <select id="v-resolution" style="margin-left:6px">
-              <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
-              <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
-            </select>
-          </label>
+        <div class="video-confirm-card">
+          <div class="section-h">② 通过剧本</div>
+          <p class="muted">确认后生成定妆、场景 BG 与集列表；不会自动开拍全部——请点集进入再「一键生成本集」。</p>
+          <div class="video-plan-grid">
+            <label class="video-plan-field">集数
+              <input id="v-ep-count" name="confirm_episode_count" type="number" min="1" max="12" value="${esc(epSuggest)}" />
+              <span class="muted plan-unit">集</span>
+            </label>
+            <label class="video-plan-field">每集
+              <input id="v-confirm-ep-min" name="confirm_episode_min" type="number" min="1" max="3" value="${esc(epMinDef)}" />
+              <span class="muted plan-unit">分钟</span>
+            </label>
+            <span class="muted" id="v-confirm-total-hint">总时长约 ${esc(epSuggest * epMinDef)} 分钟（自动换算秒）</span>
+          </div>
+          <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+            <label>片种
+              <select id="v-video-kind" style="margin-left:6px">
+                <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
+                <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
+                <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
+                <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
+              </select>
+            </label>
+            <label>风格
+              <select id="v-style" style="margin-left:6px">
+                <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
+                <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
+                <option value="anime"${styleDef === "anime" ? " selected" : ""}>动漫</option>
+                <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
+                <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
+              </select>
+            </label>
+            <label>画幅
+              <select id="v-aspect" style="margin-left:6px">
+                <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9</option>
+                <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16</option>
+                <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1</option>
+                <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
+              </select>
+            </label>
+            <label>分辨率
+              <select id="v-resolution" style="margin-left:6px">
+                <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
+                <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
+              </select>
+            </label>
+          </div>
         </div>`;
     }
 
-    const renderClipCard = (ep, cl, ord) => {
-      const sbPath = cl.assets?.storyboard || "";
-      const clipPath = cl.assets?.clip || "";
-      const prov = (cl.assets?.render_meta || {}).provider || "";
-      const sb = sbPath
-        ? `<figure class="clip-media"><img src="${coverUrl(current.id, sbPath)}" alt="分镜 ${esc(cl.id)}" loading="lazy" /><figcaption>分镜</figcaption></figure>`
-        : `<figure class="clip-media clip-media-empty"><span>暂无分镜图</span><figcaption>分镜</figcaption></figure>`;
-      const clipMp4 = clipPath
-        ? `<figure class="clip-media"><video src="${coverUrl(current.id, clipPath)}" controls muted playsinline preload="metadata"></video><figcaption>成片${prov ? ` · ${esc(prov)}` : ""}</figcaption></figure>`
-        : `<figure class="clip-media clip-media-empty"><span>暂无成片</span><figcaption>成片</figcaption></figure>`;
-      const sec = cl.shot?.target_sec || 10;
-      const faceFail = cl.face_fail_count ? ` · 变脸×${cl.face_fail_count}` : "";
-      const paused =
-        cl.status === "face_paused" || cl.status === "review_paused"
-          ? ` · ⚠ ${esc(cl.paused_reason || "暂停")}`
-          : "";
-      const notePrev = esc(cl.manual_rework_note || cl.rework_feedback || "");
-      const prompt = String(cl.shot?.prompt || cl.shot?.framing || cl.shot?.camera?.note || "").slice(0, 100);
-      const voice = (cl.assets?.tts_meta || {}).voice || cl.shot?.tts_voice || "";
-      return `<article class="clip-card" data-ep="${ep.index}" data-clip="${esc(cl.id)}" data-ord="${ord}">
-        <header class="clip-card-head">
-          <span class="clip-ord">#${ord}</span>
-          <strong>${esc(cl.id)}</strong>
-          <span class="muted">${esc(cl.status)}${faceFail}${paused}</span>
-        </header>
-        <div class="clip-thumbs">${sb}${clipMp4}</div>
-        <div class="clip-main">
-          <div class="muted">≈${esc(sec)}s${voice ? ` · ${esc(voice)}` : ""}</div>
-          ${prompt ? `<div class="muted clip-prompt">${esc(prompt)}</div>` : ""}
-          <label class="clip-note-label muted">重绘建议
-            <textarea class="clip-note" rows="2" placeholder="构图/光线/动作/表情…">${notePrev}</textarea>
-          </label>
-          <div class="row clip-actions">
-            <button type="button" class="primary" data-retry="${ep.index}:${cl.id}:storyboard">建议再重绘</button>
-            <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:tts">重录TTS</button>
-            <button type="button" class="ghost" data-retry="${ep.index}:${cl.id}:render">重跑成片</button>
-          </div>
-        </div>
-      </article>`;
-    };
-
-    const renderTimeline = (ep) => {
-      const clips = ep.clips || [];
-      if (!clips.length) return "";
-      let t = 0;
-      const cells = clips
-        .map((cl, i) => {
-          const sec = Number(cl.shot?.target_sec || 10) || 10;
-          const start = t;
-          t += sec;
-          const hasArt = !!(cl.assets?.storyboard || cl.assets?.clip);
-          return `<button type="button" class="tl-cell ${hasArt ? "has-art" : ""}" data-tl-clip="${esc(cl.id)}" title="${esc(cl.id)} · ${esc(cl.status)}">
-            <span class="tl-idx">${i + 1}</span>
-            <span class="tl-id">${esc(cl.id)}</span>
-            <span class="tl-sec">${start.toFixed(0)}–${t.toFixed(0)}s</span>
-          </button>`;
+    // Episode list: prefer production episodes; else screenplay episodes
+    const listSource = epList.length
+      ? epList.map((ep) => {
+          const idx = Number(ep.index || 0);
+          const n = (ep.clips || []).length;
+          const done = (ep.clips || []).filter((c) => ["approved", "rendered"].includes(c.status)).length;
+          return {
+            idx,
+            title: ep.title || `第${idx}集`,
+            n,
+            done,
+            status: ep.status || "—",
+            assemble: ep.assemble,
+            ready: true,
+          };
         })
-        .join("");
-      return `<div class="clip-timeline" aria-label="片序时间线">
-        <div class="clip-timeline-label muted">时间线 · 片序（共约 ${t.toFixed(0)}s）</div>
-        <div class="clip-timeline-track">${cells}</div>
-      </div>`;
-    };
+      : spEps.map((ep) => {
+          const idx = Number(ep.index || 0);
+          const n =
+            Number(ep.clip_count || 0) ||
+            (ep.scenes || []).reduce((a, s) => a + (s.clips || []).length, 0);
+          return {
+            idx,
+            title: ep.title || `第${idx}集`,
+            n,
+            done: 0,
+            status: "剧本",
+            assemble: "",
+            ready: false,
+          };
+        });
 
-    // —— 集列表：点集展开时间线 + 片网格 ——
-    const epAccordion = epList.length
-      ? `<div class="section-h">集列表 · 点开看该集全部切片</div>
-        <div class="video-ep-list">
-        ${epList
-          .map((ep) => {
-            const idx = Number(ep.index || 0);
-            const open = videoSelectedEp === idx;
-            const n = (ep.clips || []).length;
-            const done = (ep.clips || []).filter((c) =>
-              ["approved", "rendered"].includes(c.status)
-            ).length;
-            const head = `<button type="button" class="ep-card-head ${open ? "on" : ""}" data-ep-toggle="${idx}">
-              <span>第 ${idx} 集 · ${esc(ep.status || "—")}${ep.assemble ? " · 已合集" : ""}</span>
-              <span class="muted">${done}/${n} 片 ${open ? "▾" : "▸"}</span>
-            </button>`;
-            const exportRow = `<div class="ep-export-row row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
-                ${
-                  ep.assemble
-                    ? `<a class="button-link primary" href="${coverUrl(current.id, ep.assemble)}" target="_blank" rel="noopener">打开本集合集 MP4</a>`
-                    : `<span class="muted">本集尚未合集</span>`
-                }
-                <button type="button" class="ghost" data-vact-panel="export">导出视频包 ZIP</button>
-              </div>`;
-            const body = open
-              ? `<div class="ep-card-body">
-                  ${exportRow}
-                  ${renderTimeline(ep)}
-                  <div class="clip-grid">
-                    ${(ep.clips || []).map((cl, i) => renderClipCard(ep, cl, i + 1)).join("") || "<p class='empty'>本集尚无切片</p>"}
-                  </div>
-                </div>`
-              : "";
-            return `<div class="ep-card" data-ep-card="${idx}">${head}${body}</div>`;
-          })
-          .join("")}
-        </div>`
-      : `<p class="muted">确认提纯并开拍后出现「集列表」；点集展开时间线与片网格（分镜图+成片），可对每片写建议重绘。</p>`;
+    const epListHtml = listSource.length
+      ? `<div class="section-h">③ 集列表 · 点进切片详情</div>
+         <p class="muted">每集都可进入；通过剧本后可在详情里一键生成本集（定妆+场景BG）。</p>
+         <div class="video-ep-list">
+         ${listSource
+           .map((ep) => {
+             const doneLabel = ep.ready ? `${ep.done}/${ep.n} 片` : `${ep.n} 片`;
+             return `<div class="ep-card ep-card-nav" data-ep-card="${ep.idx}">
+               <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}">
+                 <span>第 ${ep.idx} 集 · ${esc(ep.title)} · ${esc(ep.status)}${ep.assemble ? " · 已合集" : ""}</span>
+                 <span class="muted">${doneLabel} · 进入切片 →</span>
+               </button>
+             </div>`;
+           })
+           .join("")}
+         </div>`
+      : `<p class="muted">尚无集——先点「导演提纯」。</p>`;
 
     const castChars = proj.locks?.characters || [];
     const castJobs = videoState.cast_ref_jobs || {};
@@ -734,104 +756,111 @@
                   : (c.ref_images || []).filter(Boolean);
             const ready = refs.length > 0;
             const src = ready ? coverUrl(current.id, refs[0]) : "";
-            const voice = (c.tts_voice || "").split("-").pop() || "";
             const media = src
-              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="点击放大" ${jobBusy ? "disabled" : ""}>
-                   <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" />
-                 </button>`
-              : `<div class="cast-thumb cast-thumb-empty"><span>${jobBusy ? "绘制中…" : "缺定妆图"}</span></div>`;
+              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="放大" ${jobBusy ? "disabled" : ""}>
+                   <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" /></button>`
+              : `<div class="cast-thumb cast-thumb-empty"><span>${jobBusy ? "绘制中…" : "缺定妆"}</span></div>`;
             const pct = Math.max(0, Math.min(100, Number(job.pct) || (jobBusy ? 8 : 0)));
-            const progress = jobBusy || job.status === "error"
-              ? `<div class="cast-progress ${job.status === "error" ? "is-error" : "is-busy"}" data-cast-progress="${esc(name)}">
-                   <div class="cast-progress-track"><div class="cast-progress-bar" style="width:${pct}%"></div></div>
-                   <span class="cast-progress-label">${esc(job.message || (jobBusy ? "定妆中…" : ""))}${job.error ? ` · ${esc(job.error)}` : ""}</span>
-                 </div>`
-              : `<div class="cast-progress" data-cast-progress="${esc(name)}" hidden>
-                   <div class="cast-progress-track"><div class="cast-progress-bar" style="width:0%"></div></div>
-                   <span class="cast-progress-label"></span>
-                 </div>`;
+            const progress =
+              jobBusy || job.status === "error"
+                ? `<div class="cast-progress ${job.status === "error" ? "is-error" : "is-busy"}" data-cast-progress="${esc(name)}">
+                     <div class="cast-progress-track"><div class="cast-progress-bar" style="width:${pct}%"></div></div>
+                     <span class="cast-progress-label">${esc(job.message || "")}${job.error ? ` · ${esc(job.error)}` : ""}</span></div>`
+                : `<div class="cast-progress" data-cast-progress="${esc(name)}" hidden>
+                     <div class="cast-progress-track"><div class="cast-progress-bar" style="width:0%"></div></div>
+                     <span class="cast-progress-label"></span></div>`;
             const notePrev = esc(c.rework_note || job.note || "");
             return `<article class="cast-card ${jobBusy ? "is-casting" : ""}" data-cast-name="${esc(name)}">
               ${media}
               <div class="cast-meta">
                 <strong>${esc(name)}</strong>
-                <span class="muted">${esc(c.face_id || "")}${voice ? ` · ${esc(voice)}` : ""}</span>
-                <label class="cast-note-label muted">重绘建议（可选）
-                  <textarea class="cast-note" rows="2" placeholder="发型/年龄感/妆面/表情/服饰…" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea>
-                </label>
+                <label class="cast-note-label muted">重绘建议<textarea class="cast-note" rows="2" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea></label>
                 ${progress}
                 <div class="row cast-actions">
-                  ${
-                    ready
-                      ? `<button type="button" class="ghost" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>重绘定妆</button>`
-                      : `<button type="button" class="primary" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>生成定妆图</button>`
-                  }
+                  <button type="button" class="${ready ? "ghost" : "primary"}" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>${ready ? "重绘定妆" : "生成定妆图"}</button>
                 </div>
               </div>
             </article>`;
           })
           .join("")
-      : `<p class="muted">尚无角色 lock——确认开拍后剧组会定妆锁脸；若已开拍仍为空，点「生成全部缺失定妆」。</p>`;
+      : `<p class="muted">通过剧本后出现定妆；生成集时会自动使用。</p>`;
     const castBlock = `
-      <div class="video-cast-card">
-        <div class="section-h">人物定妆 · 参考图</div>
-        <p class="muted">locks/cast 脸卡；点击放大。可写可选建议再重绘（异步，其它角色/侧栏仍可点）。</p>
+      <details class="video-cast-card" ${castChars.length ? "" : ""}>
+        <summary class="section-h" style="cursor:pointer">定妆 / 场景 BG（生成时自动用）· ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</summary>
         <div class="cast-grid">${castCards}</div>
         <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
-          <button type="button" class="primary" data-cast-ref-all-missing>生成全部缺失定妆</button>
+          <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
           <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
-          <span class="muted">${esc(castChars.length)} 人 · 缺图 ${esc(castMissing.length)}</span>
         </div>
-        <details class="video-locks-details">
-          <summary>风格 / 场景 lock（可展开）</summary>
-          <pre>${esc(JSON.stringify(proj.locks?.style || {}, null, 2))}</pre>
-          <pre>${esc(
-            JSON.stringify(
-              (proj.locks?.locations || []).map((l) => ({
-                id: l.id,
-                name: l.name,
-                refs: (l.ref_images || []).length,
-                ready: !!l.ref_ready,
-              })),
-              null,
-              2
-            )
-          )}</pre>
-        </details>
-      </div>`;
+      </details>`;
 
     panel.innerHTML = `
       <div class="video-phase-row">${phaseHtml}</div>
-      ${purifyBlock}
+      <p class="muted video-flow-hint">MoneyPrinter 式链路落地：脚本→素材(定妆+BG)→配音→合成。提纯通过后点集进详情，一键生成本集，再单片重写。</p>
+      ${planBlock}
       ${confirmBlock}
-      ${castBlock}
-      ${epAccordion}`;
+      ${epListHtml}
+      ${castBlock}`;
 
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
       const n = Math.max(1, Math.min(12, Number($("v-ep-target")?.value || epSuggest) || 1));
       const mins = Math.max(1, Math.min(3, Number($("v-ep-min")?.value || epMinDef) || 1));
       const sec = mins * 60;
-      const clip = 10;
-      const per = Math.max(3, Math.min(12, Math.round(sec / clip)));
-      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)}s · 总约 ${n * mins} 分钟`;
+      const per = Math.max(3, Math.min(12, Math.round(sec / 10)));
+      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)} 秒 · 总约 ${n * mins} 分钟`;
+      const ch = $("v-confirm-total-hint");
+      const cn = Math.max(1, Math.min(12, Number($("v-ep-count")?.value || n) || 1));
+      const cm = Math.max(1, Math.min(3, Number($("v-confirm-ep-min")?.value || mins) || 1));
+      if (ch) ch.textContent = `总时长约 ${cn * cm} 分钟（自动换算秒）`;
     };
     $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
+    $("v-ep-count")?.addEventListener("input", syncEpPlanHint);
+    $("v-confirm-ep-min")?.addEventListener("input", syncEpPlanHint);
 
-    panel.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
+    panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => {
-        const idx = Number(btn.dataset.epToggle);
-        videoSelectedEp = videoSelectedEp === idx ? -1 : idx;
+        videoSelectedEp = Number(btn.dataset.enterEp);
+        videoStudioView = "detail";
         renderVideoStudio();
       };
     });
 
-    panel.querySelectorAll("[data-purify-ep]").forEach((btn) => {
-      btn.onclick = () => {
-        const idx = Number(btn.dataset.purifyEp);
-        videoSelectedEp = videoSelectedEp === idx ? -1 : idx;
-        renderVideoStudio();
+    bindCastHandlers(panel, castJobs);
+  }
+
+  function bindVideoDetailHandlers(panel, epn) {
+    panel.querySelector("[data-video-back-list]")?.addEventListener("click", () => {
+      videoStudioView = "list";
+      videoSelectedEp = null;
+      renderVideoStudio();
+    });
+
+    panel.querySelectorAll("[data-gen-ep]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = Number(btn.dataset.genEp);
+        const force = btn.dataset.genForce === "1";
+        try {
+          setBusy(true);
+          const data = await api(`/api/novels/${current.id}/video/generate-episode`, {
+            method: "POST",
+            body: JSON.stringify({ ep, force, drain: true }),
+          });
+          status(force ? `第 ${ep} 集强制重生成中…` : `第 ${ep} 集生成中…`, "ok");
+          if (data?.run || data?.job_alive !== undefined) {
+            current = { ...current, run: data.run || current.run };
+            await waitForJob(current.id);
+            current = await api("/api/novels/" + current.id);
+          }
+          videoStudioView = "detail";
+          videoSelectedEp = ep;
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
       };
     });
 
@@ -866,14 +895,16 @@
               from_step: "storyboard",
             }),
           });
+          videoStudioView = "detail";
           videoSelectedEp = ep;
-          const msg =
+          status(
             act === "rewrite"
-              ? `已按建议重写：${clipId}`
+              ? `已重写：${clipId}`
               : act === "regen"
-                ? `已保存并入队再生成：${clipId}`
-                : `已保存剧本片：${clipId}`;
-          status(msg, "ok");
+                ? `已入队再生成：${clipId}`
+                : `已保存：${clipId}`,
+            "ok"
+          );
           await refreshVideo();
         } catch (err) {
           status(err.message, "err");
@@ -881,10 +912,6 @@
           setBusy(false);
         }
       };
-    });
-
-    panel.querySelectorAll("[data-vact-panel]").forEach((btn) => {
-      btn.onclick = () => runVideoAction(btn.dataset.vactPanel).catch((e) => status(e.message, "err"));
     });
 
     panel.querySelectorAll("[data-tl-clip]").forEach((btn) => {
@@ -902,20 +929,16 @@
     panel.querySelectorAll("[data-retry]").forEach((btn) => {
       btn.onclick = async () => {
         const [ep, clip, step] = btn.dataset.retry.split(":");
-        const row = btn.closest(".clip-card") || btn.closest(".clip-row");
+        const row = btn.closest(".clip-card");
         const note = (row?.querySelector(".clip-note")?.value || "").trim();
         try {
           setBusy(true);
           await api(`/api/novels/${current.id}/video/retry`, {
             method: "POST",
-            body: JSON.stringify({
-              ep: Number(ep),
-              clip_id: clip,
-              from_step: step,
-              note,
-            }),
+            body: JSON.stringify({ ep: Number(ep), clip_id: clip, from_step: step, note }),
           });
-          status(note ? `已按建议重跑：${clip} ← ${step}` : `已重跑入队：${clip} ← ${step}`, "ok");
+          status(note ? `已按建议重跑：${clip}` : `已重跑入队：${clip}`, "ok");
+          videoStudioView = "detail";
           videoSelectedEp = Number(ep);
           await refreshVideo();
         } catch (err) {
@@ -925,7 +948,9 @@
         }
       };
     });
+  }
 
+  function bindCastHandlers(panel, castJobs) {
     panel.querySelectorAll("[data-cast-zoom]").forEach((btn) => {
       btn.onclick = () => {
         const path = btn.dataset.castZoom;
@@ -933,7 +958,6 @@
         if (path) openCastLightbox(coverUrl(current.id, path), name);
       };
     });
-
     panel.querySelectorAll("[data-cast-ref]").forEach((btn) => {
       btn.onclick = () => {
         const card = btn.closest(".cast-card");
@@ -961,8 +985,7 @@
         enqueueCastRef({ force: true, missing_only: false, note: "" }, "已排队：全部重绘定妆");
       };
     }
-
-    if (Object.values(castJobs).some((j) => j && (j.status === "running" || j.status === "queued"))) {
+    if (Object.values(castJobs || {}).some((j) => j && (j.status === "running" || j.status === "queued"))) {
       ensureCastRefPoll();
     }
   }
@@ -1205,16 +1228,23 @@
       };
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
-      label = "确认集数风格画幅并开拍";
+      label = "通过剧本→建集列表";
+      const epN = Math.max(1, Math.min(12, Number($("v-ep-count")?.value || $("v-ep-target")?.value || 1) || 1));
+      const epMin = Math.max(
+        1,
+        Math.min(3, Number($("v-confirm-ep-min")?.value || $("v-ep-min")?.value || 1) || 1)
+      );
       body = {
         accepted: true,
-        total_sec: Number($("v-total-sec")?.value || 60),
-        episode_count: Number($("v-ep-count")?.value || $("v-ep-target")?.value || 1),
+        episode_count: epN,
+        total_sec: epN * epMin * 60,
         aspect: $("v-aspect")?.value || "16:9",
         resolution: $("v-resolution")?.value || "720p",
         style: $("v-style")?.value || "live",
         video_kind: $("v-video-kind")?.value || "short_drama",
       };
+      videoStudioView = "list";
+      videoSelectedEp = null;
     } else if (act === "drain") {
       path = `/api/novels/${current.id}/video/queue`;
       label = "跑视频队列";
