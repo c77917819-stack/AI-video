@@ -293,7 +293,7 @@ class VideoQueueIn(BaseModel):
 
 
 class VideoGenerateEpisodeIn(BaseModel):
-    ep: int = Field(ge=1, le=32)
+    ep: int = Field(ge=1, le=60)
     force: bool = False  # re-run clips even if already rendered
     drain: bool = True  # start queue after enqueue
 
@@ -316,7 +316,7 @@ class VideoScreenplayIn(BaseModel):
 
 
 class VideoScreenplayClipIn(BaseModel):
-    ep: int = Field(ge=1, le=32)
+    ep: int = Field(ge=1, le=60)
     clip_id: str
     visual: str | None = None
     dialogue: str | None = None
@@ -326,6 +326,17 @@ class VideoScreenplayClipIn(BaseModel):
     expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
     regenerate: bool = False  # enqueue video regen after save/rewrite
     from_step: str = "storyboard"
+
+
+class VideoEpisodeRewriteIn(BaseModel):
+    ep: int = Field(ge=1, le=60)
+    note: str = ""  # optional director/user suggestion
+
+
+class VideoEpisodeReviewIn(BaseModel):
+    ep: int | None = Field(default=None, ge=1, le=60)  # omit = 全集审查
+    note: str = ""
+    all: bool = False  # True = review every episode
 
 
 class VideoCastRefIn(BaseModel):
@@ -1436,6 +1447,32 @@ def video_screenplay_clip(novel_id: str, body: VideoScreenplayClipIn) -> dict:
             regenerate=body.regenerate,
             from_step=body.from_step or "storyboard",
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/episode/rewrite")
+def video_episode_rewrite(novel_id: str, body: VideoEpisodeRewriteIn) -> dict:
+    """Rewrite one episode's screenplay clips (visual + dialogue)."""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.rewrite_episode(novel_id, ep=body.ep, note=body.note or "")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/episode/review")
+def video_episode_review(novel_id: str, body: VideoEpisodeReviewIn = VideoEpisodeReviewIn()) -> dict:
+    """Review one episode (or all) screenplay quality."""
+    try:
+        store.load_novel(novel_id)
+        if body.all or body.ep is None:
+            return video_pipe.review_all_episodes(novel_id, note=body.note or "")
+        return video_pipe.review_episode(novel_id, ep=int(body.ep), note=body.note or "")
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except (RuntimeError, ValueError) as exc:

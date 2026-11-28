@@ -623,7 +623,7 @@
     const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
-    // 真实规划集数：锁定后严格用 target（规划 1 集绝不当成 2）
+    // 真实规划集数：锁定后用 target；假 60 空壳（含误锁）一律压回有片/理由集数
     const epsWithClips = (epList || []).filter((e) => ((e.clips || []).length || 0) > 0).length;
     const purifySuggest = Number(purify.episode_count_target || purify.episode_count_suggest || 0) || 0;
     const userLocked = !!(proj.episode_count_locked || plan0.user_locked);
@@ -636,15 +636,20 @@
     const rawStored = Number(
       proj.episode_count_target || plan0.episode_count || screenplay.episode_count || proj.episode_count || 0
     ) || 0;
-    let epSuggest = userLocked && lockedN > 0 ? lockedN : rawStored;
-    if (
-      !userLocked &&
-      epSuggest >= 20 &&
-      (purifySuggest > 0 || planFromRationale > 0 || epsWithClips > 0)
-    ) {
-      epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, 1);
+    const emptyHeavy =
+      (epList || []).length >= 20 &&
+      epsWithClips <= 3 &&
+      (epList || []).filter((e) => !((e.clips || []).length || 0)).length >= Math.max(15, (epList || []).length - 3);
+    let epSuggest = userLocked && lockedN > 0 && !(emptyHeavy && lockedN >= 20) ? lockedN : rawStored;
+    const smallHint = Math.max(
+      purifySuggest > 0 && purifySuggest < 20 ? purifySuggest : 0,
+      planFromRationale > 0 && planFromRationale < 20 ? planFromRationale : 0,
+      epsWithClips
+    );
+    if (epSuggest >= 20 && (smallHint > 0 || emptyHeavy)) {
+      epSuggest = Math.max(smallHint, 1);
     }
-    if (!epSuggest) epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, epList.length || 1, 1);
+    if (!epSuggest) epSuggest = Math.max(purifySuggest < 20 ? purifySuggest : 0, planFromRationale, epsWithClips, 1);
     epSuggest = Math.max(1, Math.min(60, epSuggest));
     $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · ${epSuggest}集 · ${clipTotal || prog.clips_total || 0}片 · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
     $("video-progress").innerHTML = videoState.exists
@@ -1188,26 +1193,56 @@
         <div id="v-library-body" class="lib-loading muted">加载素材库…</div>
       </div>`;
     } else if (page === "episodes") {
+      const reviewAll = proj.reviews?.episodes_all;
+      const reviewAllHint = reviewAll
+        ? `<p class="muted">全集审查：${esc(reviewAll.passed || 0)}/${esc(reviewAll.total || 0)} 通过${
+            reviewAll.pass ? " · 全过" : ""
+          }</p>`
+        : "";
       bodyHtml = listSource.length
         ? `<div class="video-page">
             ${videoPageHeader("集列表", { backLabel: "返回素材库" })}
             <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
               <div class="section-h" style="margin:0">集列表 · 规划 ${esc(epSuggest)} 集 · 展示 ${esc(listSource.length)}</div>
-              <div class="row" style="gap:8px">
+              <div class="row" style="gap:8px;flex-wrap:wrap">
+                <button type="button" class="ghost" data-ep-review-all>全集审查</button>
                 <button type="button" class="ghost" data-vpage="assets">← 素材库</button>
                 <button type="button" class="ghost" data-vpage="export">导出 →</button>
               </div>
             </div>
-            <p class="video-plan-lead">点进某一集查看切片详情；通过剧本后可「一键生成本集」。</p>
+            <p class="video-plan-lead">点进某一集看切片；可用「重写 / 审查」（建议可选）。通过剧本后可一键生成本集。</p>
+            ${reviewAllHint}
             <div class="video-ep-list">
             ${listSource
               .map((ep) => {
                 const doneLabel = ep.n ? `${ep.done}/${ep.n} 片` : "0 片";
+                const prod = byProd[ep.idx] || {};
+                const rev = (prod.reviews || {}).screenplay || (bySp[ep.idx] || {}).review || null;
+                const revLine = rev
+                  ? `<div class="ep-review-out ${rev.pass ? "ok" : "bad"}">${rev.pass ? "审过" : "审驳"} · 分${esc(
+                      rev.score ?? "—"
+                    )} · ${esc(String(rev.notes || "").slice(0, 120))}${
+                      (rev.issues || []).length
+                        ? ` · 问题${(rev.issues || []).length}：${esc(
+                            (rev.issues || [])
+                              .slice(0, 3)
+                              .map((i) => (i.clip_id || "") + (i.severity ? "/" + i.severity : ""))
+                              .join("；")
+                          )}`
+                        : ""
+                    }</div>`
+                  : `<div class="ep-review-out muted" data-ep-review-slot="${ep.idx}"></div>`;
                 return `<div class="ep-card ep-card-nav" data-ep-card="${ep.idx}">
                   <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}" title="进入第 ${ep.idx} 集">
                     <span class="ep-card-title">第 ${ep.idx} 集 · ${esc((ep.title || "").replace(/^第\d+集\s*[·•]?\s*/, "") || ep.title)} · ${esc(ep.status)}</span>
                     <span class="ep-card-meta">${doneLabel} · ${esc(ep.hint)} →</span>
                   </button>
+                  <div class="ep-card-tools">
+                    <input type="text" class="ep-note-input" data-ep-note="${ep.idx}" placeholder="可选建议（重写/审查）" />
+                    <button type="button" class="ghost" data-ep-rewrite="${ep.idx}">重写</button>
+                    <button type="button" class="ghost" data-ep-review="${ep.idx}">审查</button>
+                  </div>
+                  ${revLine}
                 </div>`;
               })
               .join("")}
@@ -1300,6 +1335,69 @@
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
+    });
+    panel.querySelectorAll("[data-ep-rewrite]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = Number(btn.dataset.epRewrite);
+        const card = btn.closest("[data-ep-card]");
+        const note = (card?.querySelector(`[data-ep-note="${ep}"]`)?.value || "").trim();
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/video/episode/rewrite`, {
+            method: "POST",
+            body: JSON.stringify({ ep, note }),
+          });
+          status(`第 ${ep} 集已重写${note ? "（含建议）" : ""}`, "ok");
+          videoStudioView = "episodes";
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
+      };
+    });
+    panel.querySelectorAll("[data-ep-review]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = Number(btn.dataset.epReview);
+        const card = btn.closest("[data-ep-card]");
+        const note = (card?.querySelector(`[data-ep-note="${ep}"]`)?.value || "").trim();
+        try {
+          setBusy(true);
+          const data = await api(`/api/novels/${current.id}/video/episode/review`, {
+            method: "POST",
+            body: JSON.stringify({ ep, note }),
+          });
+          const rev = data.review || {};
+          status(
+            `第 ${ep} 集审查：${rev.pass ? "通过" : "未过"} · 分${rev.score ?? "—"}`,
+            rev.pass ? "ok" : "err"
+          );
+          videoStudioView = "episodes";
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
+      };
+    });
+    panel.querySelector("[data-ep-review-all]")?.addEventListener("click", async () => {
+      try {
+        setBusy(true);
+        const data = await api(`/api/novels/${current.id}/video/episode/review`, {
+          method: "POST",
+          body: JSON.stringify({ all: true }),
+        });
+        const s = data.summary || {};
+        status(`全集审查：${s.passed || 0}/${s.total || 0} 通过`, s.pass ? "ok" : "err");
+        videoStudioView = "episodes";
+        await refreshVideo();
+      } catch (err) {
+        status(err.message, "err");
+      } finally {
+        setBusy(false);
+      }
     });
     panel.querySelectorAll("[data-cover-gate]").forEach((btn) => {
       btn.onclick = async () => {

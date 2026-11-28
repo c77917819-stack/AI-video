@@ -1500,6 +1500,33 @@ pre {
   width: 100%;
 }
 
+.ep-card-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line, #d5dee4);
+  background: rgba(251, 252, 253, 0.92);
+}
+.ep-card-tools .ep-note-input {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #d5dee4);
+  border-radius: 8px;
+  font: inherit;
+  background: #fff;
+}
+.ep-review-out {
+  padding: 6px 12px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  border-top: 1px dashed rgba(183, 196, 205, 0.7);
+}
+.ep-review-out.ok { color: #0f5c66; }
+.ep-review-out.bad { color: #8a3b2a; }
+
 .video-ep-list { display: flex; flex-direction: column; gap: 10px; }
 
 .ep-card {

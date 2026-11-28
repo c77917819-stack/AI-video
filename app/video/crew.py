@@ -699,10 +699,8 @@ def shots_from_screenplay(screenplay: dict) -> list[dict]:
 
 def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict | None = None) -> dict:
     """Apply optional human note to rewrite one screenplay clip's visual/dialogue."""
-    suggestion = (note or "").strip()
+    suggestion = (note or "").strip() or "请润色本镜画面与台词，使更可拍、人物一致、时长合理。"
     base = dict(clip)
-    if not suggestion:
-        return base
     sc = scene or {}
     prompt = f"""你是短剧编剧。按人工意见改写这一镜的画面与台词（保持可拍、时长合理）。
 场次：{sc.get('id') or ''} {sc.get('title') or ''} · 地点 {sc.get('location') or ''}
@@ -716,8 +714,7 @@ def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict
     data = crew.ask_json(prompt, temperature=0.55)
     if not data:
         base["note"] = suggestion
-        if suggestion:
-            base["visual"] = f"{base.get('visual') or ''}（改：{suggestion[:80]}）".strip()
+        base["visual"] = f"{base.get('visual') or ''}（改：{suggestion[:80]}）".strip()
         return base
     for k in ("visual", "dialogue", "emotion", "framing"):
         if data.get(k):
@@ -728,6 +725,99 @@ def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict
         base["target_sec"] = normalize_clip_sec(data.get("target_sec"))
     base["note"] = suggestion
     return base
+
+
+def rewrite_screenplay_episode(
+    crew: CrewLLM,
+    episode: dict,
+    *,
+    note: str = "",
+) -> dict:
+    """Rewrite all clips in one screenplay episode (画面+台词结构); return mutated episode."""
+    suggestion = (note or "").strip() or (
+        "请润色本集各镜：画面更可拍、台词自然、人物外貌/站位一致、时长 8～12 秒合理；不要无故增删场次与片数。"
+    )
+    ep = dict(episode)
+    scenes_out = []
+    rewritten = 0
+    for sc in ep.get("scenes") or []:
+        sc2 = dict(sc)
+        clips_out = []
+        for cl in sc2.get("clips") or []:
+            clips_out.append(rewrite_screenplay_clip(crew, cl, note=suggestion, scene=sc2))
+            rewritten += 1
+        sc2["clips"] = clips_out
+        scenes_out.append(sc2)
+    ep["scenes"] = scenes_out
+    ep["clip_count"] = sum(len(s.get("clips") or []) for s in scenes_out)
+    ep["rewrite_note"] = suggestion
+    ep["rewrite_clips"] = rewritten
+    return ep
+
+
+def review_screenplay_episode(
+    crew: CrewLLM,
+    episode_sp: dict,
+    *,
+    prod_episode: dict | None = None,
+    note: str = "",
+) -> dict:
+    """审查单集剧本切片：可拍性、时长、人物一致性；可顺带对照生产状态。"""
+    prod = prod_episode or {}
+    clips_sp = []
+    for sc in episode_sp.get("scenes") or []:
+        for cl in sc.get("clips") or []:
+            clips_sp.append(
+                {
+                    "id": cl.get("id"),
+                    "scene": sc.get("id"),
+                    "visual": (cl.get("visual") or "")[:120],
+                    "dialogue": (cl.get("dialogue") or "")[:80],
+                    "target_sec": cl.get("target_sec"),
+                    "cast": cl.get("cast") or sc.get("cast") or [],
+                    "framing": cl.get("framing"),
+                }
+            )
+    prod_sum = [
+        {
+            "id": c.get("id"),
+            "status": c.get("status"),
+            "sec": (c.get("shot") or {}).get("target_sec"),
+        }
+        for c in (prod.get("clips") or [])
+    ]
+    hint = (note or "").strip()
+    prompt = f"""你是短剧分集审查。评本集剧本切片质量：
+1) 画面是否可拍（构图/动作/光影是否具体）
+2) 时长是否合理（单片约 8～12s，整集节奏）
+3) 人物一致性（出场角色是否连贯）
+4) 台词与画面是否匹配
+集：{json.dumps({"index": episode_sp.get("index"), "title": episode_sp.get("title"), "clip_count": episode_sp.get("clip_count")}, ensure_ascii=False)}
+剧本片：{json.dumps(clips_sp, ensure_ascii=False)[:5000]}
+生产状态：{json.dumps(prod_sum, ensure_ascii=False)[:1500]}
+人工关注：{hint or "无"}
+输出 JSON：{{"pass": true, "score": 0, "notes": "", "issues": [{{"clip_id":"", "severity":"", "severity":""}}], "fix_clips": []}}"""
+    data = crew.ask_json(prompt, role="review", temperature=0.2) or {}
+    if not data:
+        short = [c["id"] for c in clips_sp if len(str(c.get("visual") or "")) < 24]
+        data = {
+            "pass": len(short) == 0 and len(clips_sp) > 0,
+            "score": 60 if clips_sp and not short else 40,
+            "notes": "规则审：模型不可用" + (f"；画面过短 {short[:6]}" if short else ""),
+            "issues": [{"clip_id": cid, "severity": "画面过短", "severity": "high"} for cid in short[:8]],
+            "fix_clips": short,
+        }
+    data["pass"] = bool(data.get("pass", False))
+    try:
+        data["score"] = max(0, min(100, int(data.get("score") or 0)))
+    except (TypeError, ValueError):
+        data["score"] = 50 if data["pass"] else 40
+    if not isinstance(data.get("issues"), list):
+        data["issues"] = []
+    if not isinstance(data.get("fix_clips"), list):
+        data["fix_clips"] = [i.get("clip_id") for i in data["issues"] if isinstance(i, dict) and i.get("clip_id")]
+    data["by"] = "episode_screenplay_review"
+    return data
 
 
 def _scenes_from_purify(purify: dict) -> list[dict]:
