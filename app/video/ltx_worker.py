@@ -54,11 +54,15 @@ def ltx_weights_ready() -> bool:
 
 
 def resolve_ltx_runner() -> Path | None:
-    raw = (os.environ.get("AI_VIDEO_LTX") or "").strip()
-    if not raw:
-        return None
-    p = Path(raw)
-    return p if p.is_file() else None
+    """Prefer AI_VIDEO_LTX; else built-in app/video/ltx_runner.py."""
+    cands = [
+        Path(os.environ.get("AI_VIDEO_LTX") or ""),
+        Path(__file__).resolve().parent / "ltx_runner.py",
+    ]
+    for p in cands:
+        if p and str(p) and p.is_file():
+            return p.resolve()
+    return None
 
 
 def ltx_ready() -> bool:
@@ -67,6 +71,7 @@ def ltx_ready() -> bool:
 
 
 def ltx_runnable() -> bool:
+    """Runnable when GGUF + runner exist. Companions checked inside runner at generate time."""
     return bool(ltx_weights_ready() and resolve_ltx_runner())
 
 
@@ -123,13 +128,14 @@ def _run_external(
     if not runner:
         return {"ok": False, "error": "ltx_runner_missing", "hint": "set AI_VIDEO_LTX=runner.py"}
     gguf = resolve_ltx_gguf()
+    # Prefer repo venv python (has app package); conda only if explicitly requested
     py = Path(sys.executable)
-    conda = Path.home() / "miniconda3" / "bin" / "python"
-    if conda.exists():
-        py = conda
-    cmd = [
-        str(py),
-        str(runner),
+    repo_root = Path(__file__).resolve().parents[2]
+    if runner.name == "ltx_runner.py" and (runner.parent / "__init__.py").exists():
+        cmd = [str(py), "-m", "app.video.ltx_runner"]
+    else:
+        cmd = [str(py), str(runner)]
+    cmd += [
         "--image",
         str(image),
         "--out",
@@ -145,9 +151,14 @@ def _run_external(
         cmd += ["--gguf", str(gguf)]
     env = os.environ.copy()
     env.setdefault("AI_VIDEO_LTX_GGUF", str(gguf) if gguf else "")
+    env.setdefault("AI_VIDEO_LTX", str(runner))
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + pp if pp else "")
     serial_unload("pre_ltx_external")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2400, env=env)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=2400, env=env, cwd=str(repo_root)
+        )
     finally:
         serial_unload("post_ltx_external")
     meta: dict = {}
@@ -197,16 +208,16 @@ def generate_i2v(
     if resolve_ltx_runner():
         return _run_external(image, out, prompt=prompt, seed=seed, motion=motion_s)
 
-    # Weights verified; inference runner not configured yet → soft fail for Wan fallback
+    # Should not reach here when built-in runner resolves; keep soft-fail for Wan
     serial_unload("ltx_skip_no_runner")
     return {
         "ok": False,
-        "error": "ltx_runner_or_companions_pending",
+        "error": "ltx_runner_missing",
         "verify": ver,
         "motion_scale": motion_s,
         "provider": "ltx-2.5-q5km",
         "video_engine": "ltx-2.5-distilled-Q5_K_M",
-        "hint": "GGUF OK; set AI_VIDEO_LTX runner or install Unsloth/Comfy companions to execute",
+        "hint": "GGUF OK but AI_VIDEO_LTX runner path missing",
         "default_engine": True,
     }
 
