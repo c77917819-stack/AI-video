@@ -17,6 +17,8 @@
   let videoStudioView = "purify"; // purify | cast | assets | episodes | detail | export
   let videoLibraryCache = null;
   let videoPageHistory = []; // stack of prior pages for ← 返回
+  /** 提纯页未保存草稿：避免重渲染把输入冲回旧锁定值 */
+  let videoPlanDraft = null; // { episode_count, episode_min, note } | null
   const VIDEO_PAGES = [
     ["purify", "提纯"],
     ["cast", "定妆"],
@@ -580,7 +582,7 @@
 
 
   /** Sync #task-progress-video strip from project progress (queue / error / idle). */
-  function syncVideoTaskBar(prog, proj, queueBusy) {
+  function syncVideoTaskBar(prog, proj, queueBusy, extra = {}) {
     const bar = $("task-progress-video");
     if (!bar) return;
     prog = prog || {};
@@ -588,11 +590,14 @@
     const done = Number(prog.clips_done || 0) || 0;
     const total = Number(prog.clips_total || 0) || 0;
     const left = Number(prog.queue_remaining || 0) || 0;
-    const busy = !!queueBusy || ["queued", "running_queue"].includes(st);
-    const err = !!(prog.error || st === "error");
+    const run = (current && current.run) || {};
+    const runBusy = !!(extra.forceBusy || (run.job_alive && ["running", "purifying"].includes(run.status || st)));
+    const purifying = st === "purifying" || run.step === "director" || extra.phase === "director";
+    const busy = !!queueBusy || ["queued", "running_queue", "purifying"].includes(st) || runBusy || purifying && run.job_alive;
+    const err = !!(prog.error || st === "error" || run.status === "error" || extra.error);
     const pct =
-      total > 0 ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : busy ? 8 : st === "done" ? 100 : 0;
-    const show = busy || err || left > 0 || done > 0 || !!prog.current;
+      total > 0 ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : busy ? 12 : st === "done" ? 100 : 0;
+    const show = busy || err || left > 0 || done > 0 || !!prog.current || !!extra.forceShow;
     bar.hidden = !show;
     bar.classList.toggle("is-running", busy && !err);
     bar.classList.toggle("is-error", err);
@@ -600,16 +605,32 @@
     const pctEl = $("video-task-pct");
     const fill = $("video-task-fill");
     const meta = $("video-task-meta");
-    if (title) title.textContent = err ? "视频队列 · 出错" : busy ? "视频队列进行中" : "视频队列";
+    if (title) {
+      title.textContent = err
+        ? "视频任务 · 出错"
+        : purifying || extra.phase === "director"
+          ? "导演提纯进行中"
+          : busy
+            ? "视频队列进行中"
+            : "视频队列";
+    }
     if (pctEl) pctEl.textContent = total > 0 ? `${pct}% · ${done}/${total}` : busy ? "进行中" : err ? "错误" : "—";
     if (fill) fill.style.width = `${pct}%`;
     if (meta) {
       const cur = prog.current
         ? `当前：集${prog.current.ep} 片${prog.current.clip} · ${prog.current.step}`
         : "";
-      meta.textContent = [prog.error || "", cur, left ? `队列剩余 ${left}` : "", st ? `状态 ${st}` : ""]
-        .filter(Boolean)
-        .join(" · ") || "待命";
+      meta.textContent =
+        [
+          extra.message || "",
+          prog.error || run.error || "",
+          run.message || "",
+          cur,
+          left ? `队列剩余 ${left}` : "",
+          st ? `状态 ${st}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ") || "待命";
     }
   }
 
@@ -742,8 +763,18 @@
       spEps.reduce((n, e) => n + Number(e.clip_count || 0), 0);
     const review = proj.reviews?.script || {};
     const rend0 = proj.render || {};
-    const directorNotePrev = esc(proj.director_note || "");
-    const totalMinHint = epSuggest * epMinDef;
+    const epInputVal =
+      videoPlanDraft && videoPlanDraft.episode_count != null
+        ? Math.max(1, Math.min(60, Number(videoPlanDraft.episode_count) || 1))
+        : epSuggest;
+    const epMinInputVal =
+      videoPlanDraft && videoPlanDraft.episode_min != null
+        ? Math.max(1, Math.min(10, Number(videoPlanDraft.episode_min) || 1))
+        : epMinDef;
+    const totalMinHint = epInputVal * epMinInputVal;
+    const directorNoteDraft =
+      videoPlanDraft && videoPlanDraft.note != null ? String(videoPlanDraft.note) : String(proj.director_note || "");
+    const directorNotePrev = esc(directorNoteDraft);
 
     // Detail view: L/R — left preview+timeline, right 画面/台词编辑
     if (videoStudioView === "detail" && videoSelectedEp != null && videoSelectedEp > 0) {
@@ -1143,24 +1174,24 @@
           <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
           <div class="video-plan-grid">
             <label class="video-plan-field">目标集数
-              <input id="v-ep-target" name="episode_count" type="number" min="1" max="60" value="${esc(epSuggest)}" />
+              <input id="v-ep-target" name="episode_count" type="number" min="1" max="60" value="${esc(epInputVal)}" />
               <span class="plan-unit">集</span>
             </label>
             <label class="video-plan-field">每集时长
-              <input id="v-ep-min" name="episode_min" type="number" min="1" max="10" value="${esc(epMinDef)}" />
+              <input id="v-ep-min" name="episode_min" type="number" min="1" max="10" value="${esc(epMinInputVal)}" />
               <span class="plan-unit">分钟</span>
             </label>
-            <p class="video-plan-total" id="v-ep-plan-hint">总时长 <strong>${esc(totalMinHint)}</strong> 分钟（${esc(epSuggest)}×${esc(epMinDef)}）· 约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)} 秒</p>
+            <p class="video-plan-total" id="v-ep-plan-hint">总时长 <strong>${esc(totalMinHint)}</strong> 分钟（${esc(epInputVal)}×${esc(epMinInputVal)}）· 约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)} 秒</p>
           </div>
           <label class="cast-note-label muted">提纯意见（可选）
             <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次…">${directorNotePrev}</textarea>
           </label>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
-            <button type="button" class="primary" data-save-plan>保存规划</button>
-            <button type="button" class="ghost" data-vact="director">运行导演提纯</button>
+            <button type="button" class="primary" data-save-plan id="v-btn-save-plan">保存规划</button>
+            <button type="button" class="ghost" data-vact="director" id="v-btn-director">运行导演提纯</button>
           </div>
           <p class="video-ep-stats">
-            <strong>${esc(epSuggest)} 集</strong> · 每集 ${esc(epMinDef)} 分钟 · 总 ${esc(totalMinHint)} 分钟
+            <strong>${esc(epSuggest)} 集</strong>（已存） · 输入 <strong>${esc(epInputVal)}</strong> 集 · 每集 ${esc(epMinInputVal)} 分钟 · 总 ${esc(totalMinHint)} 分钟
             · 剧本 ${esc(spClipTotal || "—")} 片 · 场次 ${esc(scenes.length)}
             ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
           </p>
@@ -1184,7 +1215,7 @@
                 ? "确认后生成定妆与集列表；不会自动开拍——请到「集列表」进集再生。"
                 : `当前状态 <strong>${esc(st || "—")}</strong> · 可改参数后再次确认。`
             }</p>
-            <p class="video-plan-total" id="v-confirm-plan-sync">将按上方规划：<strong id="v-confirm-ep-ro">${esc(epSuggest)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinDef)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epSuggest * epMinDef)}</strong> 分钟（只读同步，改集数请改上方）</p>
+            <p class="video-plan-total" id="v-confirm-plan-sync">将按上方规划：<strong id="v-confirm-ep-ro">${esc(epInputVal)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinInputVal)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epInputVal * epMinInputVal)}</strong> 分钟（只读同步，改集数请改上方）</p>
             ${shortSpanHint ? `<p class="muted">${esc(shortSpanHint)}</p>` : ""}
             <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
               <label>片种
@@ -1366,6 +1397,8 @@
       const hint = $("v-ep-plan-hint");
       const n = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || epSuggest) || 1));
       const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 1));
+      const note = ($("v-director-note")?.value || "").trim();
+      videoPlanDraft = { episode_count: n, episode_min: mins, note };
       const sec = mins * 60;
       const per = Math.max(3, Math.min(12, Math.round(sec / 10)));
       if (hint)
@@ -1379,6 +1412,7 @@
     };
     $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
+    $("v-director-note")?.addEventListener("input", syncEpPlanHint);
 
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
       btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
@@ -1958,21 +1992,72 @@
     box.classList.add("on");
   }
 
+  function readVideoPlanInputs() {
+    const fromDraft = videoPlanDraft || {};
+    const epN = Math.max(
+      1,
+      Math.min(
+        60,
+        Number($("v-ep-target")?.value || fromDraft.episode_count || 1) || 1
+      )
+    );
+    const epMin = Math.max(
+      1,
+      Math.min(10, Number($("v-ep-min")?.value || fromDraft.episode_min || 1) || 1)
+    );
+    const note = String($("v-director-note")?.value ?? fromDraft.note ?? "").trim();
+    return { epN, epMin, note };
+  }
+
   async function saveVideoPlan() {
-    if (!current) return;
-    const epN = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || 1) || 1));
-    const epMin = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || 1) || 1));
+    if (!current) {
+      status("请先打开一本书", "err");
+      return null;
+    }
+    const { epN, epMin } = readVideoPlanInputs();
+    const btn = $("v-btn-save-plan");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+    }
     setBusy(true);
+    status(`正在保存规划：${epN} 集…`);
     try {
-      await api(`/api/novels/${current.id}/video/plan`, {
+      const saved = await api(`/api/novels/${current.id}/video/plan`, {
         method: "POST",
         body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
       });
-      status(`规划已保存并锁定：${epN} 集 × ${epMin} 分钟 = 总 ${epN * epMin} 分钟`, "ok");
-      videoStudioView = "purify";
+      const got = Number(saved?.episode_count_target || saved?.episode_count || 0) || 0;
+      const epsN = (saved?.episodes || []).length;
+      if (got !== epN) {
+        throw new Error(`保存后服务端集数为 ${got || "?"}，不是你填的 ${epN}`);
+      }
+      videoPlanDraft = null;
+      videoState = {
+        ...(videoState || {}),
+        exists: true,
+        project: saved,
+        progress: videoState?.progress || {},
+      };
+      status(`规划已锁定：${epN} 集 × ${epMin} 分钟（列表 ${epsN}）`, "ok");
+      videoStudioView = "episodes";
+      videoSelectedEp = null;
+      syncVideoHash({ push: true });
       await refreshVideo();
+      const shown = Number(videoState?.project?.episode_count_target || 0) || 0;
+      if (shown !== epN) {
+        status(`已保存 ${epN} 集，但刷新仍显示 ${shown}——请强刷后再试`, "err");
+      }
+      return saved;
+    } catch (err) {
+      status(err.message || "保存规划失败", "err");
+      return null;
     } finally {
       setBusy(false);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "保存规划";
+      }
     }
   }
 
@@ -2028,27 +2113,57 @@
     if (act === "director") {
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
-      const epN = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || 1) || 1));
-      const epMin = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || 1) || 1));
-      const note = ($("v-director-note")?.value || "").trim();
-      // 提纯前先落盘并锁定用户填写的集数
+      const { epN, epMin, note } = readVideoPlanInputs();
+      const dirBtns = document.querySelectorAll('[data-vact="director"]');
+      dirBtns.forEach((b) => {
+        if (!b.dataset.label) b.dataset.label = b.textContent;
+        b.disabled = true;
+        b.textContent = "提纯中…";
+      });
+      syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
+        forceBusy: true,
+        forceShow: true,
+        phase: "director",
+        message: `先保存规划 ${epN} 集…`,
+      });
+      status(`导演提纯：先保存 ${epN} 集规划…`);
       try {
-        await api(`/api/novels/${current.id}/video/plan`, {
+        const saved = await api(`/api/novels/${current.id}/video/plan`, {
           method: "POST",
           body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
         });
-      } catch (_) {}
-      body = {
-        episode_count: epN,
-        episode_min: epMin,
-        note,
-      };
+        videoPlanDraft = null;
+        videoState = {
+          ...(videoState || {}),
+          exists: true,
+          project: saved,
+          progress: videoState?.progress || {},
+        };
+        status(`规划已锁定 ${epN} 集，启动导演提纯…`, "ok");
+        syncVideoTaskBar(videoState?.progress, saved, false, {
+          forceBusy: true,
+          forceShow: true,
+          phase: "director",
+          message: `导演提纯 · ${epN} 集`,
+        });
+      } catch (err) {
+        dirBtns.forEach((b) => {
+          b.disabled = false;
+          b.textContent = b.dataset.label || "运行导演提纯";
+        });
+        syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
+          forceShow: true,
+          error: true,
+          message: err.message || "保存规划失败",
+        });
+        status(err.message || "保存规划失败，提纯未启动", "err");
+        return;
+      }
+      body = { episode_count: epN, episode_min: epMin, note };
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
       label = "通过剧本→建集列表";
-      // 严格用上方规划输入；下方仅为只读同步
-      const epN = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || 1) || 1));
-      const epMin = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || 1) || 1));
+      const { epN, epMin } = readVideoPlanInputs();
       body = {
         accepted: true,
         episode_count: epN,
@@ -2059,11 +2174,21 @@
         video_kind: $("v-video-kind")?.value || "short_drama",
       };
       try {
-        await api(`/api/novels/${current.id}/video/plan`, {
+        const saved = await api(`/api/novels/${current.id}/video/plan`, {
           method: "POST",
           body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
         });
-      } catch (_) {}
+        videoPlanDraft = null;
+        videoState = {
+          ...(videoState || {}),
+          exists: true,
+          project: saved,
+          progress: videoState?.progress || {},
+        };
+      } catch (err) {
+        status(err.message || "保存规划失败", "err");
+        return;
+      }
       videoStudioView = "cast";
       videoSelectedEp = null;
     } else if (act === "drain") {
@@ -2072,24 +2197,56 @@
       body = { drain: true, max_steps: 1 };
     } else return;
 
-    const data = await run(label, path, { method: "POST", body: JSON.stringify(body) });
-    if (data?.run || data?.job_alive !== undefined) {
-      current = { ...current, ...(data.id ? data : {}), run: data.run || current.run };
-      await waitForJob(current.id);
-      current = await api("/api/novels/" + current.id);
+    try {
+      const data = await run(label, path, { method: "POST", body: JSON.stringify(body) });
+      if (data?.run || data?.job_alive !== undefined) {
+        current = { ...current, ...(data.id ? data : {}), run: data.run || current.run };
+        if (act === "director") {
+          syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
+            forceBusy: true,
+            forceShow: true,
+            phase: "director",
+            message: (data.run && data.run.message) || "导演提纯进行中…",
+          });
+        }
+        await waitForJob(current.id);
+        current = await api("/api/novels/" + current.id);
+        if (current?.run?.status === "error") {
+          throw new Error(current.run.error || current.run.message || "任务失败");
+        }
+      }
+      await refreshVideo();
+      if (act === "director") {
+        videoStudioView = "purify";
+        renderVideoStudio();
+        const n = Number(videoState?.project?.episode_count_target || 0) || 0;
+        status(`导演提纯完成 · 锁定 ${n} 集`, "ok");
+      } else if (act === "confirm") {
+        const pst = videoState?.project?.status || "";
+        videoStudioView = pst === "ready" || (videoState?.project?.episodes || []).length ? "episodes" : "cast";
+        videoSelectedEp = null;
+        renderVideoStudio();
+        status(label + "完成", "ok");
+      } else {
+        status(label + "完成", "ok");
+      }
+      renderBookCover();
+    } catch (err) {
+      status(err.message || label + "失败", "err");
+      syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
+        forceShow: true,
+        error: true,
+        message: err.message || label + "失败",
+      });
+      await refreshVideo().catch(() => {});
+    } finally {
+      if (act === "director") {
+        document.querySelectorAll('[data-vact="director"]').forEach((b) => {
+          b.disabled = false;
+          b.textContent = b.dataset.label || "运行导演提纯";
+        });
+      }
     }
-    await refreshVideo();
-    // 分页跳转：提纯完成停提纯页；通过剧本后去定妆，定妆就绪则进集列表
-    if (act === "director") {
-      videoStudioView = "purify";
-    } else if (act === "confirm") {
-      const pst = videoState?.project?.status || "";
-      videoStudioView = pst === "ready" || (videoState?.project?.episodes || []).length ? "episodes" : "cast";
-      videoSelectedEp = null;
-      renderVideoStudio();
-    }
-    renderBookCover();
-    status(label + "完成", "ok");
   }
 
   function taskTitle(run) {
