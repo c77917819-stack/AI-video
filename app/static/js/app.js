@@ -2930,17 +2930,21 @@
     });
   }
 
-  function setChatSkills(skills, research) {
+  function setChatSkills(skills, research, agents) {
     const el = $("chat-skills");
     if (!el) return;
     const list = Array.isArray(skills) ? skills.filter(Boolean) : [];
+    const agentList = Array.isArray(agents) ? agents.filter(Boolean) : [];
     const bits = [];
+    if (agentList.length) {
+      bits.push("Agent：" + agentList.join(" · "));
+    }
     if (list.length) {
       bits.push("技能：" + list.map((s) => String(s).replace(/\.md$/i, "")).join(" · "));
     }
     if (research?.used) {
       const n = (research.sources || []).length;
-      bits.push(`检索：${research.query || "爆款/写法"}${n ? ` · ${n}条` : ""}`);
+      bits.push(`联网：${research.query || "检索"}${n ? ` · ${n}条` : ""}`);
     }
     if (!bits.length) {
       el.hidden = true;
@@ -2951,6 +2955,13 @@
     el.textContent = bits.join(" ｜ ");
   }
 
+  function assistantWho(m) {
+    const agents = Array.isArray(m?.agents) ? m.agents.filter(Boolean) : [];
+    if (agents.length) return agents.join(" · ");
+    if (m?.agent) return String(m.agent);
+    return "顾问";
+  }
+
   function renderChat() {
     const log = $("chat-log");
     const messages = chat?.messages || [];
@@ -2958,7 +2969,7 @@
       .map(
         (m) => `
       <div class="bubble ${m.role === "user" ? "user" : "assistant"}">
-        <span class="who">${m.role === "user" ? "你" : "顾问"}</span>
+        <span class="who">${m.role === "user" ? "你" : esc(assistantWho(m))}</span>
         ${esc(m.content)}
       </div>`
       )
@@ -4417,8 +4428,8 @@
           } catch (_) {
             continue;
           }
-          if (evt.event === "meta" && (evt.skills || evt.research)) {
-            setChatSkills(evt.skills || [], evt.research);
+          if (evt.event === "meta" && (evt.skills || evt.research || evt.agents)) {
+            setChatSkills(evt.skills || [], evt.research, evt.agents || []);
           } else if (evt.event === "token" && evt.text) {
             gotToken = true;
             chat.messages[assistantIdx].content += evt.text;
@@ -4450,7 +4461,8 @@
             body: JSON.stringify({ message }),
           });
           renderChat();
-          setChatSkills(["ideation.md"]);
+          const last = (chat.messages || []).filter((m) => m.role === "assistant").slice(-1)[0];
+          setChatSkills(last?.skills || ["ideation.md", "writing.md"], chat.last_research, last?.agents || ["Ideation", "Writer"]);
           status("已回复（非流式兜底）", "ok");
         } catch (err2) {
           status(err2.message || err.message, "err");

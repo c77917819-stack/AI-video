@@ -102,15 +102,15 @@ class IdeationAgent(Agent):
                 messages.append({"role": item["role"], "content": item.get("content", "")})
         return messages
 
-    def _research_context(self, user_text: str) -> dict:
+    def _research_context(self, user_text: str, *, force: bool = True) -> dict:
+        """顾问回复前默认强制联网（纯时钟问除外，由调用方跳过）。"""
         from app.contextkit import clock_block
         from app.searchkit import research_for_chat
 
         store = getattr(self.toolkit, "store", None)
         try:
-            return research_for_chat(store, user_text)
+            return research_for_chat(store, user_text, force=force)
         except Exception as exc:
-            # Never break chat on search failures — still expose real clock
             return {
                 "used": False,
                 "query": "",
@@ -121,19 +121,123 @@ class IdeationAgent(Agent):
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
-    def _messages_with_research(self, chat: dict, *, system: str, research: dict) -> list[dict]:
+    def _focus_novel(self) -> dict | None:
+        store = getattr(self.toolkit, "store", None)
+        if not store:
+            return None
+        try:
+            items = store.list_novels() or []
+            if not items:
+                return None
+            return store.load_novel(items[0]["id"])
+        except Exception:
+            return None
+
+    def _agent_briefs(self, user_text: str, *, research: dict, novel: dict | None) -> dict:
+        """先跑 Ideation / Writer 短汇总，再交给统一回复。"""
+        agents: list[str] = ["Ideation", "Writer"]
+        briefs: dict[str, str] = {}
+        meta = (novel or {}).get("meta") or {}
+        novel_line = ""
+        if novel:
+            novel_line = (
+                f"在办书：《{meta.get('title') or '未命名'}》·{meta.get('genre') or ''}·"
+                f"{meta.get('format') or ''}·主题 {str(meta.get('topic') or '')[:80]}"
+            )
+        else:
+            novel_line = "当前无打开的书（仅对话创意）。"
+        research_snip = ""
+        if research.get("hits"):
+            research_snip = "；".join(
+                f"{h.get('title')}" for h in (research.get("hits") or [])[:4] if h.get("title")
+            )[:280]
+        # Ideation brief
+        try:
+            briefs["Ideation"] = self.ask_text(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是 Ideation Agent。只输出 2–4 句中文要点：立意/冲突/调性建议。"
+                            "禁止正文，禁止 JSON。"
+                            + (f"\n\n{self.skill}" if self.skill else "")
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"作者说：{user_text}\n{novel_line}\n联网摘要：{research_snip or '（暂无）'}",
+                    },
+                ],
+                temperature=0.45,
+            ).strip()
+        except LLMError as exc:
+            briefs["Ideation"] = f"（Ideation 暂不可用：{exc}）"
+        # Writer brief
+        writer_skill = self._read_skill("writing.md")
+        try:
+            briefs["Writer"] = self.ask_text(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是 Writer Agent。只输出 2–4 句中文要点：可写性、节奏、下一笔写法提醒。"
+                            "禁止直接写章节正文，禁止 JSON。"
+                            + (f"\n\n{writer_skill}" if writer_skill else "")
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"作者说：{user_text}\n{novel_line}\n联网摘要：{research_snip or '（暂无）'}",
+                    },
+                ],
+                temperature=0.4,
+            ).strip()
+        except LLMError as exc:
+            briefs["Writer"] = f"（Writer 暂不可用：{exc}）"
+        return {"agents": agents, "briefs": briefs, "novel_line": novel_line}
+
+    def _messages_unified(
+        self,
+        chat: dict,
+        *,
+        system: str,
+        research: dict,
+        agent_pack: dict,
+    ) -> list[dict]:
         from app.contextkit import clock_block
 
         messages = self._chat_messages(chat, system=system)
-        brief = (research or {}).get("brief") or clock_block()
-        if brief:
-            tip = (
-                "下面是系统时钟与按需检索（本地情报 + 联网 search_web）。"
-                "【今天】以时钟为准，禁止说现在是2023年；问几点/几号直接用时钟；"
-                "外部事实必须依据检索，没有就说不确定；用自己的话给建议，勿整段照抄，勿输出乱码。\n"
-            )
-            messages.insert(1, {"role": "system", "content": tip + brief})
+        research_brief = (research or {}).get("brief") or clock_block()
+        briefs = (agent_pack or {}).get("briefs") or {}
+        agent_block = "\n\n".join(
+            f"【{name}】\n{text}" for name, text in briefs.items() if text
+        )
+        tip = (
+            "【硬流程】下面材料已先跑完：①联网 search_web ②Ideation/Writer 汇总。"
+            "请综合后统一回复作者；开头标注〔Ideation · Writer · 联网〕；"
+            "外部事实以检索为准，没有就说不确定；勿整段照抄。\n\n"
+            f"{research_brief}\n\n"
+            f"【小说Agent汇总】\n{agent_block or '（无）'}\n"
+            f"{(agent_pack or {}).get('novel_line') or ''}"
+        )
+        messages.insert(1, {"role": "system", "content": tip})
         return messages
+
+    def _prepare_reply(self, text: str) -> tuple[str, list[str], dict, dict, list[str]]:
+        """联网 + 小说Agent汇总 → (system, skills, research, agent_pack, agents)."""
+        system, used = self._chat_system(text)
+        research = self._research_context(text, force=True)
+        if "research.md" not in used:
+            body = self._read_skill("research.md")
+            if body:
+                system = system + f"\n\n【按需技能 · research.md】\n{body}"
+                used.append("research.md")
+        if "writing.md" not in used:
+            used.append("writing.md")
+        novel = self._focus_novel()
+        agent_pack = self._agent_briefs(text, research=research, novel=novel)
+        agents = list(agent_pack.get("agents") or ["Ideation", "Writer"])
+        return system, used, research, agent_pack, agents
 
     def reply(self, chat_id: str, user_text: str) -> dict:
         from app.contextkit import answer_clock_plain, is_pure_clock_question
@@ -143,24 +247,27 @@ class IdeationAgent(Agent):
             raise RuntimeError("先说一句你的想法。")
         chat = self.use("load_chat", chat_id=chat_id)
         chat["messages"].append({"role": "user", "content": text})
-        # Pure wall-clock asks: answer from system clock — never trust model cutoff (e.g. 2023)
         if is_pure_clock_question(text):
             reply = answer_clock_plain()
-            chat["messages"].append({"role": "assistant", "content": reply})
+            chat["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": reply,
+                    "agent": "Ideation",
+                    "agents": ["Ideation"],
+                    "skills": [],
+                }
+            )
             chat["last_research"] = {
                 "used": True,
                 "query": "system_clock_Asia/Shanghai",
                 "clock": True,
             }
             return self.use("save_chat", chat=chat)
-        system, used = self._chat_system(text)
-        research = self._research_context(text)
-        if research.get("used") and "research.md" not in used:
-            body = self._read_skill("research.md")
-            if body:
-                system = system + f"\n\n【按需技能 · research.md】\n{body}"
-                used.append("research.md")
-        messages = self._messages_with_research(chat, system=system, research=research)
+        system, used, research, agent_pack, agents = self._prepare_reply(text)
+        messages = self._messages_unified(
+            chat, system=system, research=research, agent_pack=agent_pack
+        )
         try:
             reply = self.ask_text(messages, temperature=0.7)
         except LLMError:
@@ -168,13 +275,26 @@ class IdeationAgent(Agent):
                 "本地模型还没连上。你的话我先记在对话里了。"
                 "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
             )
-        if research.get("used") and research.get("query"):
-            chat.setdefault("last_research", research)
-        chat["messages"].append({"role": "assistant", "content": reply.strip()})
+        chat["last_research"] = {
+            "used": bool(research.get("used")),
+            "query": research.get("query") or "",
+            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            "agents": agents,
+            "briefs": agent_pack.get("briefs") or {},
+        }
+        chat["messages"].append(
+            {
+                "role": "assistant",
+                "content": reply.strip(),
+                "agent": "Ideation",
+                "agents": agents,
+                "skills": used,
+            }
+        )
         return self.use("save_chat", chat=chat)
 
     def reply_stream(self, chat_id: str, user_text: str) -> Iterator[dict]:
-        """Yield SSE-style dicts: meta → token* → done(chat) | error."""
+        """先联网+小说Agent汇总（meta）→ 再流式统一回复。"""
         from app.contextkit import answer_clock_plain, is_pure_clock_question
 
         text = (user_text or "").strip()
@@ -183,12 +303,12 @@ class IdeationAgent(Agent):
             return
         chat = self.use("load_chat", chat_id=chat_id)
         chat["messages"].append({"role": "user", "content": text})
-        # Persist user turn immediately so refresh mid-stream keeps it
         self.use("save_chat", chat=chat)
         if is_pure_clock_question(text):
             reply = answer_clock_plain()
             yield {
                 "event": "meta",
+                "agents": ["Ideation"],
                 "skills": [],
                 "research": {
                     "used": True,
@@ -197,7 +317,15 @@ class IdeationAgent(Agent):
                 },
             }
             yield {"event": "token", "text": reply}
-            chat["messages"].append({"role": "assistant", "content": reply})
+            chat["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": reply,
+                    "agent": "Ideation",
+                    "agents": ["Ideation"],
+                    "skills": [],
+                }
+            )
             chat["last_research"] = {
                 "query": "system_clock_Asia/Shanghai",
                 "sources": ["Asia/Shanghai 系统时钟"],
@@ -206,16 +334,14 @@ class IdeationAgent(Agent):
             saved = self.use("save_chat", chat=chat)
             yield {"event": "done", "chat": saved}
             return
-        system, used = self._chat_system(text)
-        research = self._research_context(text)
-        if research.get("used") and "research.md" not in used:
-            body = self._read_skill("research.md")
-            if body:
-                system = system + f"\n\n【按需技能 · research.md】\n{body}"
-                used.append("research.md")
-        messages = self._messages_with_research(chat, system=system, research=research)
+        # 硬顺序：联网 → Ideation/Writer 汇总 → meta → 统一流式回复
+        system, used, research, agent_pack, agents = self._prepare_reply(text)
+        messages = self._messages_unified(
+            chat, system=system, research=research, agent_pack=agent_pack
+        )
         yield {
             "event": "meta",
+            "agents": agents,
             "skills": used,
             "research": {
                 "used": bool(research.get("used")),
@@ -224,6 +350,10 @@ class IdeationAgent(Agent):
                     f"{h.get('source')}:{h.get('title')}"
                     for h in (research.get("hits") or [])[:8]
                 ],
+                "agent_briefs": {
+                    k: (v[:120] + ("…" if len(v) > 120 else ""))
+                    for k, v in ((agent_pack.get("briefs") or {}).items())
+                },
             },
         }
         chunks: list[str] = []
@@ -241,12 +371,21 @@ class IdeationAgent(Agent):
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
         reply = "".join(chunks).strip() or "……"
-        if research.get("used"):
-            chat["last_research"] = {
-                "query": research.get("query"),
-                "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+        chat["last_research"] = {
+            "query": research.get("query"),
+            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            "agents": agents,
+            "briefs": agent_pack.get("briefs") or {},
+        }
+        chat["messages"].append(
+            {
+                "role": "assistant",
+                "content": reply,
+                "agent": "Ideation",
+                "agents": agents,
+                "skills": used,
             }
-        chat["messages"].append({"role": "assistant", "content": reply})
+        )
         saved = self.use("save_chat", chat=chat)
         yield {"event": "done", "chat": saved}
 
