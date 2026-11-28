@@ -78,8 +78,10 @@ def fix_mojibake(text: str) -> str:
     def _looks_garble(t: str) -> bool:
         if re.search(r"(Ã.|Â.|ï¿½|�)", t):
             return True
-        # UTF-8 Chinese misread as latin-1 often leaves ä/å/æ + high bytes
-        return bool(re.search(r"[à-ÿ]{2,}", t)) and not re.search(r"[\u4e00-\u9fff]", t)
+        # UTF-8 CJK misread as latin-1: high Latin-1 bytes, little/no CJK
+        high = sum(1 for ch in t if 0x80 <= ord(ch) <= 0xFF)
+        cjk = sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff")
+        return high >= 3 and cjk == 0 and len(t) >= 3
 
     for _ in range(2):
         if not _looks_garble(s):
