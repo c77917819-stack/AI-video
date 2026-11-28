@@ -25,6 +25,7 @@ def main() -> int:
     ap.add_argument("--ref", action="append", default=[])
     ap.add_argument("--face-ids", default="")
     ap.add_argument("--ip-weight", type=float, default=0.75)
+    ap.add_argument("--ip-required", action="store_true", default=False)
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--meta-out", default="")
@@ -53,7 +54,12 @@ def main() -> int:
         title=args.title,
         seed=args.seed,
         face_refs=face_refs or None,
-        ip_adapter={"enabled": True, "weight": args.ip_weight, "model": "ip-adapter-sdxl"},
+        ip_adapter={
+            "enabled": True,
+            "weight": args.ip_weight,
+            "model": "ip-adapter-sdxl",
+            "required": bool(args.ip_required),
+        },
         video_root=None,
         width=args.width,
         height=args.height,

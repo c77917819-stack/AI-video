@@ -182,35 +182,167 @@ class VideoPipeline:
     def _resolve_shot_bg(
         self, proj: dict, shot: dict, cl: dict | None = None
     ) -> tuple[str, Path | None]:
-        """Resolve scene BG relative path + absolute file for a shot (library → location refs)."""
+        """Resolve scene BG relative path + absolute file（库/锁/文件名模糊匹配）。"""
         novel_id = proj.get("novel_id") or ""
         vroot = video_dir(self._root(), novel_id)
+        bgs_dir = vroot / "locks" / "bgs"
         rel = (
             (shot.get("bg_image") or "").strip()
             or ((cl or {}).get("assets") or {}).get("bg")
+            or ((cl or {}).get("assets") or {}).get("bg_file")
             or ""
         )
         lib = dict(proj.get("bg_library") or {})
-        key = crew_mod.normalize_bg_key(shot.get("bg_key") or shot.get("location") or "")
+        # 用磁盘 BG 补全 library（会议室 → 公司会议室.png）
+        if bgs_dir.is_dir():
+            for p in sorted(bgs_dir.glob("*.png")):
+                stem = p.stem
+                k = crew_mod.normalize_bg_key(stem)
+                lib.setdefault(k, str(p.relative_to(vroot)))
+                lib.setdefault(stem, str(p.relative_to(vroot)))
+            proj["bg_library"] = lib
+        raw_loc = str(shot.get("bg_key") or shot.get("location") or "").strip()
+        key = crew_mod.normalize_bg_key(raw_loc)
         if not rel and key:
-            rel = (lib.get(key) or "").strip()
+            rel = (lib.get(key) or lib.get(raw_loc) or "").strip()
+        if not rel and raw_loc:
+            # 模糊：location 是「会议室」命中「公司会议室」
+            for lk, lv in lib.items():
+                if raw_loc in str(lk) or str(lk) in raw_loc or key in str(lk):
+                    rel = str(lv).strip()
+                    break
         if not rel:
             for loc in (proj.get("locks") or {}).get("locations") or []:
-                loc_key = crew_mod.normalize_bg_key(loc.get("bg_key") or loc.get("name") or loc.get("id"))
-                if key and loc_key == key:
-                    refs = loc.get("ref_images") or []
-                    if refs:
-                        rel = str(refs[0])
-                        break
-                if not key and (loc.get("ref_images") or []):
-                    rel = str((loc.get("ref_images") or [""])[0])
+                loc_name = str(loc.get("bg_key") or loc.get("name") or loc.get("id") or "")
+                loc_key = crew_mod.normalize_bg_key(loc_name)
+                refs = loc.get("ref_images") or []
+                if not refs:
+                    continue
+                if key and (loc_key == key or raw_loc in loc_name or loc_name in raw_loc):
+                    rel = str(refs[0])
                     break
+                if not key:
+                    rel = str(refs[0])
+                    break
+        if not rel and lib:
+            # 最后兜底：库里任一张，避免分镜无场景底
+            rel = str(next(iter(lib.values())))
         if not rel:
             return "", None
         path = vroot / rel
         if path.is_file():
             return rel, path
+        # 也可能是绝对或仅文件名
+        alt = Path(rel)
+        if alt.is_file():
+            try:
+                return str(alt.relative_to(vroot)), alt
+            except ValueError:
+                return rel, alt
+        if bgs_dir.is_dir():
+            hit = bgs_dir / Path(rel).name
+            if hit.is_file():
+                return str(hit.relative_to(vroot)), hit
         return rel, None
+
+    @staticmethod
+    def _composite_scene_bg(storyboard: Path, bg_path: Path, *, alpha: float = 0.58) -> bool:
+        """把场景背景压进分镜：BG 为底，人物图叠上（成片 Wan 以该图为输入）。"""
+        try:
+            from PIL import Image
+
+            if not storyboard.is_file() or not bg_path.is_file():
+                return False
+            subj = Image.open(storyboard).convert("RGB")
+            bg = Image.open(bg_path).convert("RGB").resize(subj.size, Image.Resampling.LANCZOS)
+            a = max(0.35, min(0.75, float(alpha)))
+            out = Image.blend(bg, subj, a)
+            out.save(storyboard, format="PNG")
+            return True
+        except Exception:
+            return False
+
+    def _force_cast_refs_on_disk(
+        self, proj: dict, shot: dict, *, img, novel_id: str
+    ) -> dict:
+        """强制 shot.cast 都有定妆图；缺则现画；返回 resolve_cast_refs 结果。"""
+        locks = harden_locks(proj.get("locks") or {})
+        cast = list(shot.get("cast") or [])
+        if not cast:
+            # 无名片也绑主角，禁止无脸分镜
+            names = [c.get("name") for c in (locks.get("characters") or []) if c.get("name")]
+            cast = names[:2] or ["主角"]
+            shot["cast"] = cast
+        locks = ensure_all_cast_locked(locks, cast)
+        try:
+            novel = self.store.load_novel(novel_id)
+            locks = self._stabilize_cast_locks(proj, novel)
+        except Exception:
+            pass
+        vroot = video_dir(self._root(), novel_id)
+        refs_dir = vroot / "locks" / "refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        for ch in locks.get("characters") or []:
+            name = ch.get("name") or ""
+            if name not in cast and not any(name in n or n in name for n in cast):
+                continue
+            # 校验磁盘上定妆图真实存在
+            good = []
+            for r in list(ch.get("ref_images") or []):
+                p = Path(r) if Path(r).is_absolute() else vroot / r
+                if p.is_file() and p.stat().st_size > 800:
+                    try:
+                        good.append(str(p.relative_to(vroot)))
+                    except ValueError:
+                        good.append(str(r))
+            if good:
+                ch["ref_images"] = good
+                ch.setdefault("ip_adapter", {})["enabled"] = True
+                ch["ip_adapter"]["weight"] = float(ch.get("ip_adapter", {}).get("weight") or 0.85)
+                continue
+            # 缺图 → 现画定妆
+            from app.video.novel_cast import ref_prompt_for_character
+
+            face_id = ch.get("face_id") or f"face_{name or 'char'}"
+            safe = "".join(c for c in (name or "char") if c.isalnum() or c in "_-") or "char"
+            ref_path = refs_dir / f"{safe}_face.png"
+            gender = ch.get("gender") or "男"
+            hair = ch.get("hair") or "短发"
+            img.generate(
+                ref_path,
+                title=name or safe,
+                subtitle=ref_prompt_for_character(ch)[:400]
+                or f"portrait face reference of {name}, {gender}, hairstyle {hair}, front view",
+                seed=ch.get("seed") or face_id,
+                face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
+                ip_adapter={"enabled": False},
+                video_root=vroot,
+            )
+            ch["ref_images"] = [str(ref_path.relative_to(vroot))]
+            ch.setdefault("ip_adapter", {})["enabled"] = True
+            ch["ip_adapter"]["weight"] = 0.85
+        locks = harden_locks(locks)
+        proj["locks"] = locks
+        binding = resolve_cast_refs(shot, locks)
+        # 再验磁盘
+        missing_disk = []
+        for b in list(binding.get("bound") or []):
+            ok = False
+            for r in b.get("ref_images") or []:
+                p = Path(r) if Path(r).is_absolute() else vroot / r
+                if p.is_file() and p.stat().st_size > 800:
+                    ok = True
+                    break
+            if not ok:
+                missing_disk.append({"name": b.get("name"), "reason": "ref_file_missing"})
+        if missing_disk:
+            binding.setdefault("missing", []).extend(missing_disk)
+            binding["bound"] = [
+                b
+                for b in (binding.get("bound") or [])
+                if not any(m.get("name") == b.get("name") for m in missing_disk)
+            ]
+        return binding
 
     def sync_episodes_from_screenplay(self, novel_id: str, *, force: bool = False) -> dict:
         """Rebuild episode/clip shells from screenplay (keeps locks/BG). Used when集列表偏薄."""
@@ -536,6 +668,14 @@ class VideoPipeline:
                         cl["status"] = "rendered"
                         st = "rendered"
                         changed = True
+                elif assets.get("clip"):
+                    # 状态写了成片但磁盘无 MP4 → 清掉，避免假成片
+                    assets.pop("clip", None)
+                    assets.pop("render_meta", None)
+                    if st in {"rendered", "approved", "assembled", "done"} and not paused:
+                        cl["status"] = "storyboarded" if (folder / "storyboard.png").is_file() else "ready"
+                        changed = True
+                    changed = True
 
                 bg = folder / "bg.png"
                 if bg.is_file():
@@ -1392,6 +1532,8 @@ class VideoPipeline:
                         error=str(exc),
                     )
                     raise
+                if self._heal_clip_assets_from_disk(proj, novel_id):
+                    pass
                 save_project(self._root(), proj)
             if int(proj.get("queue_cursor") or 0) >= len(proj.get("queue") or []):
                 proj["status"] = "done"
@@ -1404,7 +1546,9 @@ class VideoPipeline:
                     message="视频队列完成，可导出",
                     progress=100,
                     queue_remaining=0,
+                    clip_progress=100,
                 )
+            self._heal_clip_assets_from_disk(proj, novel_id)
             save_project(self._root(), proj)
             self._sync_novel_pointer(novel_id, proj)
             return proj
@@ -1496,78 +1640,45 @@ class VideoPipeline:
             )
             if aes and aes not in str(prompt):
                 prompt = f"{prompt}, {aes}"
-            # Scene BG library → every storyboard
-            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
-            if bg_rel:
-                shot["bg_image"] = bg_rel
-                cl.setdefault("assets", {})["bg"] = bg_rel
-                cl["shot"] = shot
-                if bg_path is not None:
-                    try:
-                        import shutil
-
-                        dest = folder / "bg.png"
-                        if not dest.exists() or dest.stat().st_mtime < bg_path.stat().st_mtime:
-                            shutil.copy2(bg_path, dest)
-                        cl.setdefault("assets", {})["bg_file"] = str(dest.relative_to(video_dir(self._root(), novel_id)))
-                    except OSError:
-                        pass
-            # late-bind any cast still missing a lock (LLM may invent names)
-            if shot.get("cast"):
-                proj["locks"] = ensure_all_cast_locked(locks, list(shot.get("cast") or []))
-                locks = harden_locks(proj["locks"])
-                try:
-                    novel = self.store.load_novel(novel_id)
-                    locks = self._stabilize_cast_locks(proj, novel)
-                except Exception:
-                    pass
-                proj["locks"] = locks
-                refs_dir = video_dir(self._root(), novel_id) / "locks" / "refs"
-                for ch in locks.get("characters") or []:
-                    if ch.get("ref_images"):
-                        continue
-                    name = ch.get("name") or "char"
-                    face_id = ch.get("face_id") or f"face_{name}"
-                    safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
-                    ref_path = refs_dir / f"{safe}_face.png"
-                    from app.video.novel_cast import ref_prompt_for_character
-
-                    gender = ch.get("gender") or "男"
-                    hair = ch.get("hair") or "短发"
-                    img.generate(
-                        ref_path,
-                        title=name,
-                        subtitle=ref_prompt_for_character(ch)[:400]
-                        or f"portrait face reference of {name}, {gender}, hairstyle {hair}, front view",
-                        seed=ch.get("seed") or face_id,
-                        face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
-                        ip_adapter={"enabled": False},
-                        video_root=video_dir(self._root(), novel_id),
-                    )
-                    ch["ref_images"] = [str(ref_path.relative_to(video_dir(self._root(), novel_id)))]
-                locks = harden_locks(locks)
-                proj["locks"] = locks
-            binding = resolve_cast_refs(shot, locks)
+            # 强制：定妆角色图 + 场景背景（缺则补齐/报错）
+            binding = self._force_cast_refs_on_disk(proj, shot, img=img, novel_id=novel_id)
+            locks = proj.get("locks") or {}
             cl["face_binding"] = binding
-            if binding.get("missing"):
+            cl["shot"] = shot
+            if binding.get("missing") or not (binding.get("bound") or []):
                 cl["status"] = "face_lock_missing"
-                raise RuntimeError(f"片 {clip_id} 无法锁脸：{binding.get('missing')}")
+                raise RuntimeError(
+                    f"片 {clip_id} 分镜强制定妆失败：{binding.get('missing') or '无绑定角色'}"
+                )
             face_refs = binding.get("bound") or []
+            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
+            if not bg_path:
+                raise RuntimeError(
+                    f"片 {clip_id} 分镜强制场景背景失败：location={shot.get('location') or shot.get('bg_key') or '—'}"
+                )
+            shot["bg_image"] = bg_rel
+            cl.setdefault("assets", {})["bg"] = bg_rel
+            try:
+                import shutil
+
+                dest = folder / "bg.png"
+                if not dest.exists() or dest.stat().st_mtime < bg_path.stat().st_mtime:
+                    shutil.copy2(bg_path, dest)
+                cl.setdefault("assets", {})["bg_file"] = str(
+                    dest.relative_to(video_dir(self._root(), novel_id))
+                )
+            except OSError as exc:
+                raise RuntimeError(f"片 {clip_id} 无法写入场景 BG：{exc}") from exc
             # force same face_id seed so redraw stays on-identity
             seed = (face_refs[0].get("face_id") if face_refs else None) or (locks.get("style") or {}).get("seed", "")
-            ip = (face_refs[0].get("ip_adapter") if face_refs else None) or {
-                "enabled": True,
-                "model": "ip-adapter-sdxl",
-                "weight": 0.85,
-            }
+            ip = dict((face_refs[0].get("ip_adapter") if face_refs else None) or {})
+            ip.update({"enabled": True, "model": "ip-adapter-sdxl", "weight": float(ip.get("weight") or 0.85), "required": True})
             from app.video.novel_cast import shot_cast_prompt_suffix
             from app.video.render_spec import compose_image_prompt
 
             rend = proj.get("render") or {}
-            bg_hint = ""
-            if bg_rel:
-                loc = shot.get("location") or shot.get("bg_key") or "scene"
-                bg_hint = f" | establish on reusable scene BG「{loc}」({bg_rel}); match set lighting"
+            loc = shot.get("location") or shot.get("bg_key") or "scene"
+            bg_hint = f" | establish ON locked scene BG「{loc}」({bg_rel}); match set lighting; characters from cast face refs only"
             prompt_full = compose_image_prompt(
                 str(prompt) + shot_cast_prompt_suffix(shot, locks) + bg_hint,
                 style=rend.get("style") or (locks.get("style") or {}).get("visual_style"),
@@ -1584,8 +1695,19 @@ class VideoPipeline:
                 video_root=video_dir(self._root(), novel_id),
             )
             meta = dict(meta or {})
+            if not meta.get("ip_adapter_applied"):
+                cl["status"] = "face_lock_missing"
+                raise RuntimeError(f"片 {clip_id} 分镜未应用定妆 IP-Adapter，禁止出图")
+            # 强制把场景 BG 压进分镜图（成片 Wan 以分镜为输入）
+            if self._composite_scene_bg(path, bg_path):
+                meta["bg_composited"] = True
             meta["bg_image"] = bg_rel
-            meta["bg_resolved"] = bool(bg_path)
+            meta["bg_resolved"] = True
+            meta["cast_forced"] = True
+            meta["face_refs_used"] = [
+                {"name": f.get("name"), "face_id": f.get("face_id"), "ref_images": f.get("ref_images")}
+                for f in face_refs
+            ]
             cl.setdefault("assets", {})["storyboard"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["storyboard_meta"] = meta
             cl["status"] = "storyboarded"
@@ -1780,26 +1902,61 @@ class VideoPipeline:
                 clip_step_label="成片视频",
                 message=f"集{ep} 片{clip_id} · Wan1.3B 生成中…",
             )
-            sb = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("storyboard", "")
+            # 成片强制：定妆绑定 + 场景BG 压进分镜后再 Wan
+            binding = cl.get("face_binding") or self._force_cast_refs_on_disk(
+                proj, shot, img=img, novel_id=novel_id
+            )
+            cl["face_binding"] = binding
+            if binding.get("missing") or not (binding.get("bound") or []):
+                raise RuntimeError(f"片 {clip_id} 成片缺少定妆：{binding.get('missing') or '无绑定'}")
+            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
+            if bg_rel:
+                shot["bg_image"] = bg_rel
+                cl.setdefault("assets", {})["bg"] = bg_rel
+                cl["shot"] = shot
+            sb_rel = (cl.get("assets") or {}).get("storyboard") or ""
+            sb = video_dir(self._root(), novel_id) / sb_rel if sb_rel else folder / "storyboard.png"
+            if not sb.is_file():
+                raise RuntimeError(f"片 {clip_id} 成片前无分镜图，请先重绘分镜")
+            if bg_path and bg_path.is_file():
+                try:
+                    import shutil
+
+                    dest = folder / "bg.png"
+                    shutil.copy2(bg_path, dest)
+                    cl.setdefault("assets", {})["bg_file"] = str(
+                        dest.relative_to(video_dir(self._root(), novel_id))
+                    )
+                except OSError:
+                    pass
+                self._composite_scene_bg(sb, bg_path)
+                sb_meta0 = dict((cl.get("assets") or {}).get("storyboard_meta") or {})
+                sb_meta0["bg_composited"] = True
+                sb_meta0["bg_image"] = bg_rel
+                cl.setdefault("assets", {})["storyboard_meta"] = sb_meta0
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
             cam = dict(shot.get("camera") or {}) if isinstance(shot.get("camera"), dict) else {}
-            # 人工建议 / 审查反馈 → Wan I2V prompt
+            # 人工建议 / 审查反馈 → Wan I2V prompt（带定妆+场景约束）
+            loc = shot.get("location") or shot.get("bg_key") or ""
             i2v_bits = [
                 str(shot.get("prompt") or shot.get("framing") or "").strip(),
                 str(cam.get("note") or "").strip(),
                 feedback,
+                "keep cast face identity from locked refs",
+                f"keep scene BG {loc}".strip() if loc else "keep locked scene background",
             ]
             i2v_prompt = "。".join(b for b in i2v_bits if b)
             if i2v_prompt:
                 cam["note"] = i2v_prompt
+            face_seed = (binding.get("bound") or [{}])[0].get("face_id") or ""
             meta = vid.render_clip(
                 path,
                 image=sb if sb.exists() else None,
                 audio=au if au.exists() else None,
                 seconds=sec,
                 title=clip_id,
-                seed=(cl.get("face_binding") or {}).get("bound", [{}])[0].get("face_id") or "",
+                seed=face_seed,
                 camera=cam or None,
             )
             eng = str(meta.get("video_engine") or meta.get("provider") or "")

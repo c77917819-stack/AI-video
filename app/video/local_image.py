@@ -290,13 +290,14 @@ def generate_sdxl_inline(
         result = pipe(**kwargs)
         return result.images[0], applied
 
+    ip_required = bool(ip_cfg.get("required")) and want_ip
     try:
         try:
             image, ip_applied = _run_pipe(use_ip)
         except Exception as first_exc:
             msg = str(first_exc)
-            # IP path failed → fall back to text2img so queue still gets a real frame
-            if use_ip:
+            # IP 可选时才降级 text2img；required 则硬失败（分镜强制定妆）
+            if use_ip and not ip_required:
                 try:
                     image, ip_applied = _run_pipe(False)
                     _PIPE_META["ip_adapter_error"] = msg[:300]  # type: ignore
@@ -304,6 +305,8 @@ def generate_sdxl_inline(
                     raise first_exc from None
             else:
                 raise
+        if ip_required and not ip_applied:
+            raise RuntimeError("IP-Adapter required but not applied (定妆锁脸强制)")
         if image.size != (width, height):
             canvas = Image.new("RGB", (width, height), (16, 20, 28))
             image.thumbnail((width, height))
@@ -423,6 +426,8 @@ class LocalSDXLImageProvider:
             "--meta-out",
             str(meta_out),
         ]
+        if (ip_adapter or {}).get("required"):
+            cmd.append("--ip-required")
         for r in refs:
             cmd += ["--ref", r]
         env = os.environ.copy()
@@ -470,6 +475,9 @@ class LocalSDXLImageProvider:
         except Exception as exc:
             err = str(exc)
             stderr = ""
+
+        if (ip_adapter or {}).get("required"):
+            raise RuntimeError(f"SDXL 定妆锁脸失败（required）：{err}") from None
 
         from app.video.providers import ImageProvider
 

@@ -353,7 +353,8 @@ class PreferFluxImageProvider(ImageProvider):
         ip_on = bool((ip or {}).get("enabled", True)) if ip else False
         errs: dict = {}
 
-        # Face-locked shots: SDXL + IP-Adapter for consistency
+        ip_required = bool((ip or {}).get("required"))
+        # Face-locked shots: SDXL + IP-Adapter for consistency（required 时禁止改道 Flux）
         if has_face and ip_on:
             try:
                 from app.video.local_image import LocalSDXLImageProvider, available
@@ -369,32 +370,37 @@ class PreferFluxImageProvider(ImageProvider):
                         video_root=video_root,
                     )
                     meta["route"] = "sdxl-ip-face"
+                    if ip_required and not meta.get("ip_adapter_applied"):
+                        raise RuntimeError("IP-Adapter required but not applied")
                     return meta
             except Exception as exc:
                 errs["sdxl"] = str(exc)[:200]
+                if ip_required:
+                    raise
 
-        # Main quality path: direct Flux (no Comfy)
-        try:
-            from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
+        # Main quality path: direct Flux (no Comfy) — 无定妆强制时才走
+        if not ip_required:
+            try:
+                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
 
-            if flux_ready():
-                meta = LocalFluxImageProvider().generate(
-                    path,
-                    title=title,
-                    subtitle=subtitle,
-                    seed=seed,
-                    face_refs=face_refs,
-                    ip_adapter=ip_adapter,
-                    video_root=video_root,
-                )
-                meta["route"] = "flux-direct"
-                if errs:
-                    meta["fallback_notes"] = errs
-                if meta.get("ok") or Path(path).is_file():
-                    return meta
-                errs["flux"] = str(meta.get("error") or "flux_no_file")[:200]
-        except Exception as exc:
-            errs["flux"] = str(exc)[:200]
+                if flux_ready():
+                    meta = LocalFluxImageProvider().generate(
+                        path,
+                        title=title,
+                        subtitle=subtitle,
+                        seed=seed,
+                        face_refs=face_refs,
+                        ip_adapter=ip_adapter,
+                        video_root=video_root,
+                    )
+                    meta["route"] = "flux-direct"
+                    if errs:
+                        meta["fallback_notes"] = errs
+                    if meta.get("ok") or Path(path).is_file():
+                        return meta
+                    errs["flux"] = str(meta.get("error") or "flux_no_file")[:200]
+            except Exception as exc:
+                errs["flux"] = str(exc)[:200]
 
         # Soft fallback SDXL / placeholder
         try:
