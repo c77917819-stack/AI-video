@@ -1,4 +1,4 @@
-"""Clip render: SVD I2V when weights exist, else Ken Burns still + audio (ffmpeg)."""
+"""Clip render: LTX-2.5 I2V only (hard-fail; no Wan/SVD/KenBurns fallback)."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def _run_wan_raw(
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     env.setdefault("HF_HUB_DISABLE_XET", "1")
     # 成片默认走 T2V-1.3B，禁止 14B 抢默认
-    env.setdefault("AI_VIDEO_WAN_PREFER", "1.3b")
+    env.setdefault("AI_VIDEO_WAN_PREFER", "14b")
     cmd = [
         str(py),
         str(worker),
@@ -205,8 +205,8 @@ def render_still_motion_clip(
     seed: str | int = "",
     camera: dict | None = None,
 ) -> dict:
-    """Prefer LTX → Wan → SVD → Ken Burns + TTS. Lip-sync reserved."""
-    from app.video.camera import kenburns_zoompan, normalize_camera
+    """Default engine = LTX only. No Wan/SVD/KenBurns fallback — hard fail on error."""
+    from app.video.camera import normalize_camera
     from app.video.ltx_worker import clamp_motion_scale, generate_i2v as ltx_generate_i2v, serial_unload
 
     path = Path(path)
@@ -214,201 +214,105 @@ def render_still_motion_clip(
     ffmpeg = _find_ffmpeg()
     sec = max(0.5, float(seconds or 10))
     cam = normalize_camera(camera)
+    engine_id = "ltx-2.5-distilled-Q5_K_M"
     meta: dict = {
-        "provider": "ffmpeg_kenburns",
+        "ok": False,
+        "provider": "ltx-2.5-q5km",
         "ffmpeg": bool(ffmpeg),
         "seconds": sec,
         "title": title,
         "lip_sync": "reserved",
-        "i2v": "not_ready",
+        "i2v": engine_id,
+        "video_engine": engine_id,
         "ltx_ready": ltx_ready(),
         "ltx_runnable": ltx_runnable(),
-        "wan_ready": wan_ready(),
-        "svd_ready": svd_ready(),
         "camera": cam,
-        "default_engine": "ltx-2.5-distilled-Q5_K_M",
+        "default_engine": engine_id,
+        "fallback_disabled": True,
     }
 
     seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
     intensity = float(cam.get("intensity") or 0.5)
     motion = clamp_motion_scale(intensity)
 
-    # --- LTX-2.5 default when GGUF verified (runner optional; soft-fail → Wan) ---
-    if ffmpeg and image and Path(image).exists() and ltx_ready():
-        raw = path.with_name(path.stem + ".ltx_raw.mp4")
+    def _hard_fail(err: object, *, code: str) -> dict:
+        detail = err if isinstance(err, dict) else {"error": str(err)[:500]}
+        msg = str(
+            (detail.get("detail") if isinstance(detail, dict) else None)
+            or (detail.get("error") if isinstance(detail, dict) else None)
+            or detail
+        )[:500]
+        meta.update(
+            {
+                "ok": False,
+                "error": code,
+                "ltx_error": detail,
+                "error_message": f"LTX 成片失败（已禁止回落 Wan/SVD/KenBurns）：{msg}",
+                "i2v": "ltx_failed",
+                "video_engine": engine_id,
+            }
+        )
+        # Do not leave a fake KenBurns/Wan mp4 behind
         try:
-            serial_unload("pre_ltx_clip")
-            ltx_meta = ltx_generate_i2v(
-                Path(image),
-                raw,
-                prompt=str((camera or {}).get("note") or title or ""),
-                seed=seed_i,
-                motion=motion,
-            )
-            if ltx_meta.get("ok") and raw.exists():
-                _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
-                try:
-                    raw.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                engine_id = "ltx-2.5-distilled-Q5_K_M"
-                meta.update(
-                    {
-                        "provider": "ltx-2.5-q5km",
-                        "i2v": engine_id,
-                        "video_engine": engine_id,
-                        "motion_scale": motion,
-                        "has_audio": bool(audio and Path(audio).exists()),
-                        "ltx": {
-                            k: ltx_meta[k]
-                            for k in ("gguf", "runner", "motion_scale", "provider", "verify")
-                            if k in ltx_meta
-                        },
-                    }
-                )
-                path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                return meta
-            meta["ltx_error"] = ltx_meta
-        except Exception as exc:
-            meta["ltx_error"] = str(exc)
-        finally:
-            serial_unload("post_ltx_clip")
-
-    # --- Wan fallback when LTX missing/unrunnable ---
-    if ffmpeg and image and Path(image).exists() and wan_ready():
-        raw = path.with_name(path.stem + ".wan_raw.mp4")
-        try:
-            wan_meta = _run_wan_raw(
-                Path(image),
-                raw,
-                seed=seed_i,
-                motion=intensity,
-                prompt=str((camera or {}).get("note") or title or ""),
-            )
-            if wan_meta.get("ok") and raw.exists():
-                _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
-                try:
-                    raw.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                wan_provider = str(wan_meta.get("provider") or "")
-                wan_root = str(wan_meta.get("model") or resolve_wan_root() or "")
-                if "1.3" in wan_provider or "t2v-1.3" in wan_root.lower() or wan_root.endswith("t2v-1.3b"):
-                    provider_id = "wan2.1-t2v-1.3b"
-                    engine_id = "wan2.1-t2v-1.3b"
-                else:
-                    provider_id = wan_provider or "wan2.1-i2v"
-                    engine_id = "wan2.1-i2v-14b-480p"
-                meta.update(
-                    {
-                        "provider": provider_id,
-                        "i2v": engine_id,
-                        "video_engine": engine_id,
-                        "has_audio": bool(audio and Path(audio).exists()),
-                        "wan": {
-                            k: wan_meta[k]
-                            for k in ("model", "device", "frames", "provider", "task")
-                            if k in wan_meta
-                        },
-                    }
-                )
-                path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                return meta
-            meta["wan_error"] = wan_meta
-        except Exception as exc:
-            meta["wan_error"] = str(exc)
-
-    # --- SVD I2V fallback ---
-    if ffmpeg and image and Path(image).exists() and svd_ready():
-        raw = path.with_name(path.stem + ".svd_raw.mp4")
-        try:
-            svd_meta = _run_svd_raw(
-                Path(image),
-                raw,
-                seed=seed_i,
-                motion_bucket_id=int(cam.get("motion_bucket_id") or 127),
-            )
-            if svd_meta.get("ok") and raw.exists():
-                _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
-                try:
-                    raw.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                meta.update(
-                    {
-                        "provider": "svd-xt",
-                        "i2v": "svd-xt",
-                        "has_audio": bool(audio and Path(audio).exists()),
-                        "motion_bucket_id": cam.get("motion_bucket_id"),
-                        "svd": {k: svd_meta[k] for k in ("frames", "fps", "model", "device") if k in svd_meta},
-                    }
-                )
-                path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                return meta
-            meta["svd_error"] = svd_meta
-        except Exception as exc:
-            meta["svd_error"] = str(exc)
-
-    # --- Ken Burns：仅 LTX/Wan/SVD 都失败（或未就绪）才兜底 ---
-    meta["i2v"] = (
-        "fallback_kenburns"
-        if (meta.get("ltx_ready") or meta.get("wan_ready") or meta.get("svd_ready"))
-        else "not_ready"
-    )
-    if meta.get("ltx_error"):
-        meta["fallback_reason"] = "ltx_failed"
-    elif meta.get("wan_error"):
-        meta["fallback_reason"] = "wan_failed"
-    elif meta.get("svd_error"):
-        meta["fallback_reason"] = "svd_failed"
-    else:
-        meta["fallback_reason"] = "i2v_not_ready"
-    if not ffmpeg or not image or not Path(image).exists():
-        meta["fallback"] = "placeholder"
-        return write_placeholder_clip(path, image=image, audio=audio, seconds=sec, title=title)
-
-    frames = max(12, int(sec * 24))
-    zp = kenburns_zoompan(cam["move"], float(cam["intensity"]), frames=frames)
-    vf = (
-        "scale=1280:720:force_original_aspect_ratio=increase,"
-        "crop=1280:720,"
-        f"{zp},"
-        "format=yuv420p"
-    )
-    cmd = [ffmpeg, "-y", "-loop", "1", "-i", str(image)]
-    has_audio = bool(audio and Path(audio).exists() and Path(audio).stat().st_size > 44)
-    if has_audio:
-        cmd += ["-i", str(audio)]
-    cmd += ["-vf", vf, "-t", str(sec), "-r", "24"]
-    if has_audio:
-        cmd += [
-            "-af",
-            f"apad=whole_dur={sec}",
-            "-c:v",
-            "libx264",
-            "-c:a",
-            "aac",
-            "-pix_fmt",
-            "yuv420p",
-            str(path),
-        ]
-    else:
-        cmd += ["-c:v", "libx264", "-an", "-pix_fmt", "yuv420p", str(path)]
-    try:
-        subprocess.run(cmd, check=True, capture_output=True, timeout=180)
-        meta["provider"] = "ffmpeg_kenburns"
-        meta["has_audio"] = has_audio
-        meta["audio_pad_to_sec"] = sec if has_audio else None
+            if path.is_file():
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
         path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
+
+    if not ffmpeg:
+        return _hard_fail("ffmpeg 不可用", code="ltx_ffmpeg_missing")
+    if not image or not Path(image).exists():
+        return _hard_fail("成片缺少分镜图", code="ltx_image_missing")
+    if not ltx_ready():
+        return _hard_fail(
+            {"error": "ltx_weights_missing", "hint": "LTX GGUF/companions 未就绪"},
+            code="ltx_not_ready",
+        )
+
+    raw = path.with_name(path.stem + ".ltx_raw.mp4")
+    try:
+        serial_unload("pre_ltx_clip")
+        ltx_meta = ltx_generate_i2v(
+            Path(image),
+            raw,
+            prompt=str((camera or {}).get("note") or title or ""),
+            seed=seed_i,
+            motion=motion,
+        )
+        if ltx_meta.get("ok") and raw.exists():
+            _mux_stretch_with_audio(ffmpeg, raw, audio, path, sec)
+            try:
+                raw.unlink(missing_ok=True)
+            except Exception:
+                pass
+            meta.update(
+                {
+                    "ok": True,
+                    "provider": "ltx-2.5-q5km",
+                    "i2v": engine_id,
+                    "video_engine": engine_id,
+                    "motion_scale": motion,
+                    "has_audio": bool(audio and Path(audio).exists()),
+                    "ltx": {
+                        k: ltx_meta[k]
+                        for k in ("gguf", "runner", "motion_scale", "provider", "verify", "fp8")
+                        if k in ltx_meta
+                    },
+                }
+            )
+            path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            return meta
+        return _hard_fail(ltx_meta or {"error": "ltx_no_output"}, code="ltx_failed")
     except Exception as exc:
-        meta["ffmpeg_error"] = str(exc)
-        meta["fallback"] = "placeholder"
-        return write_placeholder_clip(path, image=image, audio=audio, seconds=sec, title=title)
+        return _hard_fail(exc, code="ltx_exception")
+    finally:
+        serial_unload("post_ltx_clip")
 
 
 class LocalVideoProvider:
-    name = "wan_svd_or_kenburns"
+    name = "ltx_only"
 
     def render_clip(
         self,

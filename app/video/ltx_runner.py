@@ -75,6 +75,111 @@ def companions_status() -> dict:
     return {"ok": True, "root": str(root)}
 
 
+def resolve_fp8_dit() -> Path | None:
+    cands = [
+        Path(os.environ.get("AI_VIDEO_LTX_FP8") or ""),
+        Path("/mnt/models-ltx/fp8/LTX-2.5-FP8.safetensors"),
+        Path("/mnt/models-ltx/fp8/LTX-2.5-INT8-ConvRot.safetensors"),
+        Path.home() / "Models" / "ltx-2.5" / "fp8" / "LTX-2.5-FP8.safetensors",
+    ]
+    for p in cands:
+        if p and str(p) and p.is_file() and p.stat().st_size > 1_000_000_000:
+            return p.resolve()
+    return None
+
+
+def _load_fp8_transformer(fp8: Path, companions: str, dtype):
+    """Load Unsloth FP8/INT8 DiT via torchao unflatten → Diffusers transformer."""
+    from safetensors import safe_open
+    from torchao.prototype.safetensors.safetensors_support import unflatten_tensor_state_dict
+    from diffusers import LTX2VideoTransformer3DModel
+
+    with safe_open(str(fp8), framework="pt") as f:
+        tensors = {k: f.get_tensor(k) for k in f.keys()}
+        metadata = dict(f.metadata() or {})
+    state = unflatten_tensor_state_dict(tensors, metadata)
+    return LTX2VideoTransformer3DModel.from_single_file(
+        state,
+        config=companions,
+        subfolder="transformer",
+        torch_dtype=dtype,
+    )
+
+
+def _try_diffusers_fp8(
+    image: Path,
+    out: Path,
+    *,
+    prompt: str,
+    seed: int,
+    motion: float,
+    fp8: Path,
+    companions: str,
+) -> dict:
+    """LTX-2.5 I2V via Diffusers + Unsloth FP8 DiT (no GGUF)."""
+    import torch
+    from PIL import Image
+    from diffusers import LTX2ImageToVideoPipeline
+    from diffusers.utils import export_to_video
+
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    serial_unload("pre_ltx_fp8")
+    pipe = None
+    height = width = num_frames = 0
+    try:
+        transformer = _load_fp8_transformer(fp8, companions, dtype)
+        pipe = LTX2ImageToVideoPipeline.from_pretrained(
+            companions,
+            transformer=transformer,
+            torch_dtype=dtype,
+        )
+        if torch.cuda.is_available():
+            try:
+                pipe.enable_model_cpu_offload()
+            except Exception:
+                try:
+                    pipe.enable_sequential_cpu_offload()
+                except Exception:
+                    pipe.to("cuda")
+            try:
+                pipe.vae.enable_tiling()
+            except Exception:
+                pass
+        first = Image.open(image).convert("RGB")
+        height, width, num_frames = 512, 768, 49
+        gen = torch.Generator(device="cpu").manual_seed(int(seed or 0))
+        result = pipe(
+            image=first,
+            prompt=(prompt or "subtle cinematic natural motion") + f", motion_scale={motion:.2f}",
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            frame_rate=24.0,
+            guidance_scale=1.0,
+            generator=gen,
+        )
+        frames = result.frames[0] if hasattr(result, "frames") else result[0]
+        export_to_video(frames, str(out), fps=24)
+    finally:
+        try:
+            del pipe
+        except Exception:
+            pass
+        serial_unload("post_ltx_fp8")
+    if out.is_file() and out.stat().st_size > 1000:
+        return {
+            "ok": True,
+            "provider": "ltx-2.5-diffusers-fp8",
+            "video_engine": "ltx-2.5-distilled-fp8",
+            "motion_scale": motion,
+            "fp8": str(fp8),
+            "companions": companions,
+            "size": f"{width}x{height}",
+            "frames": num_frames,
+        }
+    return {"ok": False, "error": "fp8_no_output", "fp8": str(fp8), "companions": companions}
+
+
 def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: float) -> dict | None:
     """Optional: if Unsloth Studio is up, use OpenAI-compatible /v1/videos."""
     base = (os.environ.get("AI_VIDEO_LTX_UNSLOTH") or os.environ.get("UNSLOTH_URL") or "").rstrip("/")
@@ -152,13 +257,125 @@ def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: 
         return {"ok": False, "error": f"unsloth_api:{type(exc).__name__}", "detail": str(exc)[:300]}
 
 
+def _try_diffusers_gguf(image: Path, out: Path, *, prompt: str, seed: int, motion: float, gguf: Path, companions: str) -> dict:
+    """LTX-2.5 I2V via diffusers LTX2ImageToVideoPipeline + GGUF DiT."""
+    import torch
+    from PIL import Image
+    from diffusers import GGUFQuantizationConfig, LTX2ImageToVideoPipeline, LTX2VideoTransformer3DModel
+    from diffusers.utils import export_to_video
+
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    serial_unload("pre_ltx_diffusers")
+    pipe = None
+    try:
+        # low_cpu_mem_usage=False avoids meta-tensor .to() crash with GGUF
+        transformer = LTX2VideoTransformer3DModel.from_single_file(
+            str(gguf),
+            config=companions,
+            subfolder="transformer",
+            quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
+            torch_dtype=dtype,
+            low_cpu_mem_usage=False,
+        )
+        pipe = LTX2ImageToVideoPipeline.from_pretrained(
+            companions,
+            transformer=transformer,
+            torch_dtype=dtype,
+            low_cpu_mem_usage=False,
+        )
+        if torch.cuda.is_available():
+            # sequential offload fits A800 40GB better than full .to(cuda)
+            try:
+                pipe.enable_sequential_cpu_offload()
+            except Exception:
+                try:
+                    pipe.enable_model_cpu_offload()
+                except Exception:
+                    pipe.to("cuda")
+            try:
+                pipe.vae.enable_tiling()
+            except Exception:
+                pass
+        first = Image.open(image).convert("RGB")
+        # Keep short/low-res for A800 40GB first success; motion only via prompt bias
+        height, width, num_frames = 512, 768, 49
+        gen = torch.Generator(device="cpu").manual_seed(int(seed or 0))
+        result = pipe(
+            image=first,
+            prompt=(prompt or "subtle cinematic natural motion") + f", motion_scale={motion:.2f}",
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            frame_rate=24.0,
+            guidance_scale=1.0,
+            generator=gen,
+        )
+        frames = result.frames[0] if hasattr(result, "frames") else result[0]
+        export_to_video(frames, str(out), fps=24)
+    finally:
+        try:
+            del pipe
+        except Exception:
+            pass
+        serial_unload("post_ltx_diffusers")
+    if out.is_file() and out.stat().st_size > 1000:
+        return {
+            "ok": True,
+            "provider": "ltx-2.5-diffusers-gguf",
+            "video_engine": "ltx-2.5-distilled-Q5_K_M",
+            "motion_scale": motion,
+            "gguf": str(gguf),
+            "companions": companions,
+            "size": f"{width}x{height}",
+            "frames": num_frames,
+        }
+    return {"ok": False, "error": "diffusers_no_output", "gguf": str(gguf), "companions": companions}
+
+
 def _try_local_pipeline(image: Path, out: Path, *, prompt: str, seed: int, motion: float, gguf: Path) -> dict:
     """Best-effort local Diffusers/Wee path when companions + modern stack exist."""
     comp = companions_status()
     if not comp.get("ok"):
         return {**comp, "provider": "ltx-2.5-q5km", "video_engine": "ltx-2.5-distilled-Q5_K_M", "motion_scale": motion, "gguf": str(gguf)}
 
-    # Prefer WeeLLM if present
+    companions = str(comp["root"])
+    fp8 = resolve_fp8_dit()
+    # 1) Unsloth FP8 Diffusers (preferred — skips broken GGUF low_cpu_mem path)
+    if fp8 is not None:
+        try:
+            return _try_diffusers_fp8(
+                image, out, prompt=prompt, seed=seed, motion=motion, fp8=fp8, companions=companions
+            )
+        except Exception as exc:
+            fp8_err = f"fp8_fail:{type(exc).__name__}:{str(exc)[:400]}"
+        else:
+            fp8_err = ""
+    else:
+        fp8_err = "fp8_missing"
+
+    # 2) Diffusers LTX2 + GGUF (legacy; may hit low_cpu_mem/meta-tensor)
+    try:
+        return _try_diffusers_gguf(
+            image, out, prompt=prompt, seed=seed, motion=motion, gguf=gguf, companions=companions
+        )
+    except ImportError as exc:
+        diffusers_err = f"diffusers_import:{exc}; {fp8_err}"
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"diffusers_fail:{type(exc).__name__}",
+            "detail": f"{str(exc)[:400]}; {fp8_err}",
+            "gguf": str(gguf),
+            "fp8": str(fp8) if fp8 else "",
+            "companions": companions,
+            "provider": "ltx-2.5-q5km",
+            "video_engine": "ltx-2.5-distilled-Q5_K_M",
+            "motion_scale": motion,
+        }
+    else:
+        diffusers_err = fp8_err
+
+    # 2) WeeLLM optional
     try:
         from weellm import WeeVideoPipeline  # type: ignore
         from PIL import Image
@@ -173,7 +390,6 @@ def _try_local_pipeline(image: Path, out: Path, *, prompt: str, seed: int, motio
                 transformer_path=str(gguf),
             )
             first = Image.open(image).convert("RGB")
-            # motion → mild camera strength via prompt tag only (pipeline may ignore)
             frames = pipe(
                 prompt=(prompt or "subtle natural motion, cinematic") + f" [motion={motion:.2f}]",
                 first_frame=first,
@@ -210,9 +426,10 @@ def _try_local_pipeline(image: Path, out: Path, *, prompt: str, seed: int, motio
         "ok": False,
         "error": "ltx_runtime_stack_missing",
         "hint": (
-            "Companions found, but need WeeLLM or Unsloth Studio / diffusers@main LTX2 pipeline. "
-            "Install stack or set AI_VIDEO_LTX_UNSLOTH=http://host:8888"
+            "Companions+GGUF OK, but need /mnt/models-ltx/ltx-venv (torch>=2.6 + diffusers main) "
+            "or AI_VIDEO_LTX_UNSLOTH. Set AI_VIDEO_LTX_PYTHON to that venv."
         ),
+        "detail": diffusers_err,
         "companions": comp.get("root"),
         "gguf": str(gguf),
         "motion_scale": motion,

@@ -36,12 +36,20 @@ def ensure_character_face_lock(ch: dict) -> dict:
     for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换发型串人", "复用他人参考图", "换种族外貌", "改性别漂移"):
         if rule not in do_not:
             do_not.append(rule)
+    from app.video.face_weights import (
+        REF_ONLY_WEIGHT_DEFAULT,
+        clamp_ref_only,
+        default_ip_adapter,
+    )
+
     ip = dict(ch.get("ip_adapter") or {})
-    ip.setdefault("enabled", True)
-    ip.setdefault("weight", 0.85)
-    ip.setdefault("start_at", 0.0)
-    ip.setdefault("end_at", 1.0)
-    ip.setdefault("model", "ip-adapter-sdxl")  # local SDXL vit-h; ComfyUI/Flux FaceID when wired
+    base = default_ip_adapter(faceid_ready=bool(ip.get("faceid_enabled")))
+    for k, v in base.items():
+        ip.setdefault(k, v)
+    # 旧 0.85 等偏高值夹回 ReferenceOnly 区间
+    ip["weight"] = clamp_ref_only(ip.get("weight") or ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
+    ip["ref_only_weight"] = clamp_ref_only(ip.get("ref_only_weight") or ip["weight"])
+    ip["model"] = ip.get("model") or "ip-adapter-sdxl"  # vit-h RefOnly；FaceID 另层
     ch.update(
         {
             "name": name,
@@ -146,7 +154,7 @@ def ensure_all_cast_locked(locks: dict, cast_names: list[str]) -> dict:
                     "distinct unique face, do not reuse another character, consistent identity"
                 ),
                 "do_not": ["随意改脸", "换脸", "换发型串人", "复用他人参考图"],
-                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
+                "ip_adapter": default_ip_adapter(),
             }
         )
         locks.setdefault("characters", []).append(ch)
@@ -215,14 +223,19 @@ def face_gate(
     score = meta.get("face_match")
     if score is not None:
         try:
-            if float(score) < 0.72:
+            from app.video.face_weights import FACE_MATCH_RETRY
+
+            # 用户口径 <70 分重生；硬闸取 max(0.70, 0.72) 中的严者 → 0.70 对齐百分制 70
+            thr = max(0.70, float(FACE_MATCH_RETRY))
+            if float(score) < thr:
                 return {
                     "pass": False,
                     "face_ok": False,
                     "reason": "face_match_low",
-                    "notes": f"脸相似度 {score} < 0.72，判定变脸，本片重跑",
+                    "notes": f"脸相似度 {score} < {thr}（质检<{int(thr*100)}重生），判定变脸，本片重跑",
                     "missing": [],
                     "face_match": float(score),
+                    "quality_score": round(float(score) * 100),
                 }
         except (TypeError, ValueError):
             notes.append("face_match 无效")

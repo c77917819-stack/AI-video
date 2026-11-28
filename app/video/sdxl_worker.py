@@ -20,6 +20,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--prompt", default="")
+    ap.add_argument("--negative", default="")
     ap.add_argument("--title", default="")
     ap.add_argument("--seed", default="")
     ap.add_argument("--ref", action="append", default=[])
@@ -48,9 +49,13 @@ def main() -> int:
             for i in range(n)
         ]
 
+    neg = (args.negative or "").strip() or (
+        "blurry, low quality, watermark, text, deformed face, different person"
+    )
     meta = generate_sdxl_inline(
         Path(args.out),
         prompt=args.prompt or args.title,
+        negative=neg,
         title=args.title,
         seed=args.seed,
         face_refs=face_refs or None,

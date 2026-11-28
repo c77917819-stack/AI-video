@@ -1,6 +1,6 @@
-"""LTX-2.5 Distilled I2V (GGUF Q5_K_M) — default video engine when weights verify.
+"""LTX-2.5 Distilled I2V (GGUF Q5_K_M) — sole default video engine.
 
-Order: LTX → Wan → SVD → KenBurns.
+No Wan/SVD/KenBurns fallback: caller hard-fails on error.
 motion_scale hard-clamped to 0.2–0.4.
 Strict serial unload: empty_cache before/after generate.
 
@@ -128,9 +128,14 @@ def _run_external(
     if not runner:
         return {"ok": False, "error": "ltx_runner_missing", "hint": "set AI_VIDEO_LTX=runner.py"}
     gguf = resolve_ltx_gguf()
-    # Prefer repo venv python (has app package); conda only if explicitly requested
-    py = Path(sys.executable)
+    # Prefer dedicated LTX venv (torch>=2.6 + diffusers LTX2); else current interpreter
     repo_root = Path(__file__).resolve().parents[2]
+    py_cands = [
+        Path(os.environ.get("AI_VIDEO_LTX_PYTHON") or ""),
+        Path("/mnt/models-ltx/ltx-venv/bin/python"),
+        Path(sys.executable),
+    ]
+    py = next((p for p in py_cands if p and p.is_file()), Path(sys.executable))
     if runner.name == "ltx_runner.py" and (runner.parent / "__init__.py").exists():
         cmd = [str(py), "-m", "app.video.ltx_runner"]
     else:

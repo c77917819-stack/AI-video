@@ -1471,6 +1471,12 @@ def plan_aesthetic(
     data.setdefault("negative_suffix", "watermark, different face")
     data.setdefault("consistency_rules", [])
     data.setdefault("per_shot", [])
+    # 把 grade/palette 压进 style_suffix，确保下游分镜/成片吃到调色
+    from app.video.look_bind import aesthetic_prompt_bits
+
+    packed = aesthetic_prompt_bits(data)
+    if packed and packed not in str(data.get("style_suffix") or ""):
+        data["style_suffix"] = packed
     pr = dict(data.get("prompt_review") or {})
     # 本地再扫一遍短提示，并入 expand 名单
     short_ids = []
@@ -1546,7 +1552,7 @@ def build_locks(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None
 输出 JSON：
 {{
   "style": {{"seed": "seed-xxx", "palette": "", "lens": "35mm", "medium": "{style_label}", "aspect": "{aspect}", "visual_style": "{style_id}", "face_lock_policy": "strict", "ip_adapter_required": true}},
-  "characters": [{{"name": "", "face_id": "face_xxx", "appearance": "", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "含外貌的人脸参考描述", "ip_adapter": {{"enabled": true, "weight": 0.85, "model": "ip-adapter-sdxl"}}}}],
+  "characters": [{{"name": "", "face_id": "face_xxx", "appearance": "", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "正面平光头肩定妆", "ip_adapter": {{"enabled": true, "weight": 0.38, "ref_only_weight": 0.38, "faceid_weight": 0.55, "model": "ip-adapter-sdxl"}}}}],
   "locations": [{{"id": "L1", "name": "", "mood": "", "ref_prompt": ""}}]
 }}
 硬约束：每个角色必须有稳定且互不相同的 face_id（格式 face_姓名，禁止 face_xxx）；

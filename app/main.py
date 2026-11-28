@@ -8,8 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-# 默认视频引擎：Wan2.1-T2V-1.3B（14B 勿抢）
-os.environ.setdefault("AI_VIDEO_WAN_PREFER", "1.3b")
+# Wan T2V-1.3B 已下线；默认成片引擎为 LTX（见 local_video）。Wan 仅可选 14B。
+os.environ.setdefault("AI_VIDEO_WAN_PREFER", "14b")
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError

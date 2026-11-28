@@ -247,7 +247,7 @@ class VideoPipeline:
 
     @staticmethod
     def _composite_scene_bg(storyboard: Path, bg_path: Path, *, alpha: float = 0.58) -> bool:
-        """把场景背景压进分镜：BG 为底，人物图叠上（成片 Wan 以该图为输入）。"""
+        """把场景背景压进分镜：BG 为底，人物图叠上（成片 LTX 以该图为输入）。"""
         try:
             from PIL import Image
 
@@ -297,8 +297,13 @@ class VideoPipeline:
                         good.append(str(r))
             if good:
                 ch["ref_images"] = good
+                from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only
+
                 ch.setdefault("ip_adapter", {})["enabled"] = True
-                ch["ip_adapter"]["weight"] = float(ch.get("ip_adapter", {}).get("weight") or 0.85)
+                ch["ip_adapter"]["weight"] = clamp_ref_only(
+                    ch.get("ip_adapter", {}).get("weight") or REF_ONLY_WEIGHT_DEFAULT
+                )
+                ch["ip_adapter"]["ref_only_weight"] = ch["ip_adapter"]["weight"]
                 continue
             # 缺图 → 现画定妆
             from app.video.novel_cast import ref_prompt_for_character
@@ -319,8 +324,11 @@ class VideoPipeline:
                 video_root=vroot,
             )
             ch["ref_images"] = [str(ref_path.relative_to(vroot))]
+            from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only
+
             ch.setdefault("ip_adapter", {})["enabled"] = True
-            ch["ip_adapter"]["weight"] = 0.85
+            ch["ip_adapter"]["weight"] = clamp_ref_only(REF_ONLY_WEIGHT_DEFAULT)
+            ch["ip_adapter"]["ref_only_weight"] = ch["ip_adapter"]["weight"]
         locks = harden_locks(locks)
         proj["locks"] = locks
         binding = resolve_cast_refs(shot, locks)
@@ -972,6 +980,11 @@ class VideoPipeline:
         )
         pack["aesthetic"] = aesthetic
         purify["aesthetic"] = aesthetic
+        # 再拧一圈：景别/运镜/调色进每镜 prompt+camera 机器字段
+        from app.video.look_bind import stamp_look_on_shot
+
+        for sh in pack.get("shots") or []:
+            stamp_look_on_shot(sh, proj={"purify": purify, "crew_pack": pack}, force=True)
         pr = dict((aesthetic or {}).get("prompt_review") or {})
         proj["prompt_review"] = pr
         if pr.get("auto_expanded"):
@@ -1350,7 +1363,8 @@ class VideoPipeline:
             if not episode:
                 raise RuntimeError(f"找不到第 {ep} 集")
             clips = list(episode.get("clips") or [])
-            # 入队前：短句/弱提示 → 强制 cinematic 扩写（构图光影动作人物）；不改台词
+            # 入队前：短句/弱提示 → 强制 cinematic；再盖审美/运镜章进 shot 参数
+            from app.video.look_bind import stamp_look_on_shot
             from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
             scene_by_clip = self._screenplay_scene_by_clip(proj, ep)
@@ -1370,8 +1384,9 @@ class VideoPipeline:
                         use_llm=True,
                         force=True,
                     )
-                    cl["shot"] = shot
                     expanded += 1
+                stamp_look_on_shot(shot, proj=proj, force=True)
+                cl["shot"] = shot
                 if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual")):
                     blocked.append(cid)
                     cl["prompt_gate"] = {"pass": False, "reason": "提示过弱/过短"}
@@ -1614,6 +1629,7 @@ class VideoPipeline:
         feedback = (cl.get("rework_feedback") or "").strip()
         if step == "storyboard":
             path = folder / "storyboard.png"
+            from app.video.look_bind import stamp_look_on_shot
             from app.video.prompt_expand import ensure_cinematic_shot, prompt_needs_cinematic
 
             if prompt_needs_cinematic(shot.get("prompt") or shot.get("visual")):
@@ -1626,20 +1642,16 @@ class VideoPipeline:
                     use_llm=True,
                     force=True,
                 )
-                cl["shot"] = shot
-                save_project(self._root(), proj)
+            # 审美调色 + 运镜/景别 → 真正写入 prompt / camera / negative
+            stamp_look_on_shot(shot, proj=proj, force=True)
+            cl["shot"] = shot
+            save_project(self._root(), proj)
             prompt = shot.get("prompt") or shot.get("visual") or shot.get("framing") or clip_id
             if feedback:
                 prompt = f"{prompt}。修订要求：{feedback}"
             note = (cl.get("manual_rework_note") or shot.get("screenplay_note") or "").strip()
             if note and note not in str(prompt):
                 prompt = f"{prompt}。人工意见：{note}"
-            # 审美 style_suffix
-            aes = (shot.get("aesthetic") or {}).get("style_suffix") or (
-                ((proj.get("purify") or {}).get("aesthetic") or {}).get("style_suffix")
-            )
-            if aes and aes not in str(prompt):
-                prompt = f"{prompt}, {aes}"
             # 强制：定妆角色图 + 场景背景（缺则补齐/报错）
             binding = self._force_cast_refs_on_disk(proj, shot, img=img, novel_id=novel_id)
             locks = proj.get("locks") or {}
@@ -1671,34 +1683,62 @@ class VideoPipeline:
                 raise RuntimeError(f"片 {clip_id} 无法写入场景 BG：{exc}") from exc
             # force same face_id seed so redraw stays on-identity
             seed = (face_refs[0].get("face_id") if face_refs else None) or (locks.get("style") or {}).get("seed", "")
+            from app.video.face_weights import (
+                REF_ONLY_WEIGHT_DEFAULT,
+                bump_weights_on_retry,
+                clamp_ref_only,
+                default_ip_adapter,
+            )
+
             ip = dict((face_refs[0].get("ip_adapter") if face_refs else None) or {})
-            ip.update({"enabled": True, "model": "ip-adapter-sdxl", "weight": float(ip.get("weight") or 0.85), "required": True})
+            base_ip = default_ip_adapter(faceid_ready=bool(ip.get("faceid_enabled")))
+            base_ip.update({k: v for k, v in ip.items() if v is not None})
+            # 质检回修：按失败次数抬 RefOnly / FaceID（仍夹区间）
+            fails = int(cl.get("face_fail_count") or 0)
+            if fails > 0:
+                base_ip = bump_weights_on_retry(base_ip, attempt=fails)
+            base_ip["weight"] = clamp_ref_only(
+                base_ip.get("ref_only_weight") or base_ip.get("weight") or REF_ONLY_WEIGHT_DEFAULT
+            )
+            base_ip["ref_only_weight"] = base_ip["weight"]
+            base_ip.update({"enabled": True, "model": "ip-adapter-sdxl", "required": True})
+            ip = base_ip
             from app.video.novel_cast import shot_cast_prompt_suffix
             from app.video.render_spec import compose_image_prompt
 
             rend = proj.get("render") or {}
+            style_id = rend.get("style") or (locks.get("style") or {}).get("visual_style")
             loc = shot.get("location") or shot.get("bg_key") or "scene"
             bg_hint = f" | establish ON locked scene BG「{loc}」({bg_rel}); match set lighting; characters from cast face refs only"
             prompt_full = compose_image_prompt(
                 str(prompt) + shot_cast_prompt_suffix(shot, locks) + bg_hint,
-                style=rend.get("style") or (locks.get("style") or {}).get("visual_style"),
+                style=style_id,
                 aspect=rend.get("aspect") or (locks.get("style") or {}).get("aspect"),
                 video_kind=rend.get("video_kind"),
             )
-            meta = img.generate(
-                path,
-                title=clip_id,
-                subtitle=prompt_full[:1200],
-                seed=seed,
-                face_refs=face_refs,
-                ip_adapter=ip,
-                video_root=video_dir(self._root(), novel_id),
-            )
+            neg = str(shot.get("negative") or "")
+            gen_kw: dict[str, Any] = {
+                "title": clip_id,
+                "subtitle": prompt_full[:1200],
+                "seed": seed,
+                "face_refs": face_refs,
+                "ip_adapter": ip,
+                "video_root": video_dir(self._root(), novel_id),
+            }
+            # 审美 negative_suffix → 生图（provider 支持则生效）
+            try:
+                import inspect
+
+                if "negative" in inspect.signature(img.generate).parameters:
+                    gen_kw["negative"] = neg
+            except (TypeError, ValueError):
+                pass
+            meta = img.generate(path, **gen_kw)
             meta = dict(meta or {})
             if not meta.get("ip_adapter_applied"):
                 cl["status"] = "face_lock_missing"
                 raise RuntimeError(f"片 {clip_id} 分镜未应用定妆 IP-Adapter，禁止出图")
-            # 强制把场景 BG 压进分镜图（成片 Wan 以分镜为输入）
+            # 强制把场景 BG 压进分镜图（成片 LTX 以分镜为输入）
             if self._composite_scene_bg(path, bg_path):
                 meta["bg_composited"] = True
             meta["bg_image"] = bg_rel
@@ -1873,9 +1913,9 @@ class VideoPipeline:
                 clip_progress=58,
                 clip_step="render",
                 clip_step_label="成片视频",
-                message=f"集{ep} 片{clip_id} · 腾显存后跑 Wan…",
+                message=f"集{ep} 片{clip_id} · 腾显存后跑 LTX…",
             )
-            # 腾显存给 Wan/SVD（写作模型常占 10G+）
+            # 腾显存给 LTX（写作模型常占 10G+）
             try:
                 import urllib.request as _ur
 
@@ -1900,9 +1940,9 @@ class VideoPipeline:
                 clip_progress=65,
                 clip_step="render",
                 clip_step_label="成片视频",
-                message=f"集{ep} 片{clip_id} · Wan1.3B 生成中…",
+                message=f"集{ep} 片{clip_id} · LTX 成片中…",
             )
-            # 成片强制：定妆绑定 + 场景BG 压进分镜后再 Wan
+            # 成片强制：定妆绑定 + 场景BG 压进分镜后再 LTX
             binding = cl.get("face_binding") or self._force_cast_refs_on_disk(
                 proj, shot, img=img, novel_id=novel_id
             )
@@ -1936,19 +1976,17 @@ class VideoPipeline:
                 cl.setdefault("assets", {})["storyboard_meta"] = sb_meta0
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
-            cam = dict(shot.get("camera") or {}) if isinstance(shot.get("camera"), dict) else {}
-            # 人工建议 / 审查反馈 → Wan I2V prompt（带定妆+场景约束）
-            loc = shot.get("location") or shot.get("bg_key") or ""
-            i2v_bits = [
-                str(shot.get("prompt") or shot.get("framing") or "").strip(),
-                str(cam.get("note") or "").strip(),
-                feedback,
-                "keep cast face identity from locked refs",
-                f"keep scene BG {loc}".strip() if loc else "keep locked scene background",
-            ]
-            i2v_prompt = "。".join(b for b in i2v_bits if b)
-            if i2v_prompt:
-                cam["note"] = i2v_prompt
+            # 运镜/审美真正进成片：normalize camera + I2V note（LTX only）
+            from app.video.look_bind import i2v_prompt_for_shot
+
+            cam, i2v_prompt = i2v_prompt_for_shot(
+                shot,
+                feedback=feedback,
+                location=str(shot.get("location") or shot.get("bg_key") or ""),
+                proj=proj,
+            )
+            shot["camera"] = cam
+            cl["shot"] = shot
             face_seed = (binding.get("bound") or [{}])[0].get("face_id") or ""
             meta = vid.render_clip(
                 path,
@@ -1959,6 +1997,22 @@ class VideoPipeline:
                 seed=face_seed,
                 camera=cam or None,
             )
+            meta = dict(meta or {})
+            if not meta.get("ok"):
+                msg = str(
+                    meta.get("error_message")
+                    or meta.get("error")
+                    or "LTX 成片失败（已禁止回落 Wan）"
+                )
+                cl.setdefault("assets", {})["render_meta"] = meta
+                cl["status"] = "render_failed"
+                raise RuntimeError(f"集{ep} 片{clip_id} · {msg}")
+            meta["i2v_prompt"] = i2v_prompt[:500]
+            meta["camera_bound"] = {
+                "move": cam.get("move"),
+                "intensity": cam.get("intensity"),
+                "motion_bucket_id": cam.get("motion_bucket_id"),
+            }
             eng = str(meta.get("video_engine") or meta.get("provider") or "")
             self._set_run(
                 novel_id,

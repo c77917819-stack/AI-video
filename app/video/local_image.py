@@ -134,7 +134,10 @@ def generate_sdxl_inline(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
-    ip_cfg = ip_adapter or {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"}
+    from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, default_ip_adapter
+
+    ip_cfg = ip_adapter or default_ip_adapter()
+    ip_cfg.setdefault("weight", REF_ONLY_WEIGHT_DEFAULT)
     want_ip = bool(ip_cfg.get("enabled", True)) and bool(face_refs)
 
     # singleton on this process
@@ -386,6 +389,7 @@ class LocalSDXLImageProvider:
         face_refs: list[dict] | None = None,
         ip_adapter: dict | None = None,
         video_root: Path | None = None,
+        negative: str = "",
     ) -> dict:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,6 +430,8 @@ class LocalSDXLImageProvider:
             "--meta-out",
             str(meta_out),
         ]
+        if negative:
+            cmd += ["--negative", str(negative)[:800]]
         if (ip_adapter or {}).get("required"):
             cmd.append("--ip-required")
         for r in refs:

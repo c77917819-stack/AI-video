@@ -83,7 +83,7 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
             # image: Comfy/Flux if :8188 起来，否则 SDXL-turbo + IP-Adapter
             "image": "auto",
             "tts": "edge",  # edge-tts · 一人一声（locks.voice_map）
-            "video": "wan",  # Wan2.1 → SVD → Ken Burns（LocalVideoProvider）
+            "video": "ltx",  # LTX-2.5 only（失败硬报错，禁止回落 Wan/SVD/KenBurns）
             "render": {},
         },
     }

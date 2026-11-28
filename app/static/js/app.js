@@ -918,6 +918,10 @@
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
             provider: (cl.assets?.render_meta || {}).provider || "",
+            renderError:
+              (cl.assets?.render_meta || {}).error_message ||
+              (cl.assets?.render_meta || {}).error ||
+              "",
             hasProd: true,
           });
         });
@@ -1014,11 +1018,18 @@
         const clipPath = isVideoAsset(selected.clip) ? selected.clip : "";
         const sbPath = selected.storyboard || (!clipPath && isImageAsset(selected.clip) ? selected.clip : "");
         const prov = selected.provider;
+        const renderErr = String(selected.renderError || "").trim();
         if (clipPath) {
           return `<figure class="detail-preview-media">
             <video src="${coverUrl(current.id, clipPath)}" controls playsinline preload="metadata"></video>
             <figcaption>成片视频${prov ? ` · ${esc(prov)}` : ""} · ${esc(selected.id)}</figcaption>
           </figure>`;
+        }
+        if (renderErr) {
+          return `<div class="detail-preview-empty">
+            <strong>${esc(selected.id)}</strong>
+            <span class="err">${esc(renderErr)}</span>
+          </div>`;
         }
         if (sbPath) {
           return `<figure class="detail-preview-media">

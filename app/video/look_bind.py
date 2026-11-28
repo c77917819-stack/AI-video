@@ -1,0 +1,207 @@
+"""把审美 / 运镜真正压进分镜 prompt 与成片 camera 参数。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.video.camera import apply_camera_to_shot, infer_camera_from_shot, normalize_camera
+from app.video.render_spec import compose_negative
+
+
+def aesthetic_pack(proj: dict | None = None, shot: dict | None = None) -> dict:
+    """优先片级 aesthetic，否则全片 purify.aesthetic / crew_pack.aesthetic。"""
+    sh = shot or {}
+    local = sh.get("aesthetic") if isinstance(sh.get("aesthetic"), dict) else {}
+    if local and (local.get("style_suffix") or local.get("grade") or local.get("palette")):
+        return dict(local)
+    proj = proj or {}
+    for src in (
+        (proj.get("purify") or {}).get("aesthetic"),
+        (proj.get("crew_pack") or {}).get("aesthetic"),
+    ):
+        if isinstance(src, dict) and src:
+            return dict(src)
+    return dict(local or {})
+
+
+def aesthetic_prompt_bits(aes: dict | None) -> str:
+    """调色 / 构图 → 可拼接进生图与 I2V 的短后缀。"""
+    aes = aes or {}
+    bits: list[str] = []
+    grade = aes.get("grade") if isinstance(aes.get("grade"), dict) else {}
+    palette = aes.get("palette") if isinstance(aes.get("palette"), dict) else {}
+    comp = aes.get("composition") if isinstance(aes.get("composition"), dict) else {}
+    look = str(grade.get("look") or "").strip()
+    temp = str(grade.get("temperature") or "").strip()
+    contrast = str(grade.get("contrast") or "").strip()
+    if look:
+        bits.append(f"{look} grade")
+    if temp and temp != "neutral":
+        bits.append(f"{temp} color temperature")
+    if contrast:
+        bits.append(f"{contrast} contrast")
+    colors = [str(palette.get(k) or "").strip() for k in ("primary", "secondary", "accent") if palette.get(k)]
+    if colors:
+        bits.append("palette " + "/".join(colors))
+    avoid = palette.get("avoid") or []
+    if isinstance(avoid, list) and avoid:
+        bits.append("avoid " + "/".join(str(a) for a in avoid[:4] if a))
+    rule = str(comp.get("rule") or "").strip()
+    if rule:
+        bits.append(f"composition {rule}")
+    headroom = str(comp.get("headroom") or "").strip()
+    if headroom and headroom != "normal":
+        bits.append(f"{headroom} headroom")
+    suffix = str(aes.get("style_suffix") or "").strip()
+    if suffix:
+        bits.append(suffix)
+    note = str(aes.get("note") or "").strip()
+    if note and note not in " ".join(bits):
+        bits.append(note)
+    # de-dupe while preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for b in bits:
+        key = b.lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(b)
+    return ", ".join(out)
+
+
+def camera_prompt_bits(cam: dict | None, *, framing: str = "") -> str:
+    cam = normalize_camera(cam) if cam else {}
+    bits: list[str] = []
+    fr = str(framing or "").strip()
+    if fr:
+        bits.append(f"shot size {fr}")
+    label = str(cam.get("label") or cam.get("move") or "").strip()
+    move = str(cam.get("move") or "static")
+    if label:
+        bits.append(f"camera {label}")
+    elif move:
+        bits.append(f"camera {move}")
+    note = str(cam.get("note") or "").strip()
+    # skip long i2v composite notes here — only short intent
+    if note and len(note) <= 48 and "keep cast" not in note.lower():
+        bits.append(note)
+    intensity = cam.get("intensity")
+    try:
+        inten = float(intensity)
+        if inten >= 0.7:
+            bits.append("strong camera motion")
+        elif inten <= 0.35 and move == "static":
+            bits.append("locked-off camera")
+    except (TypeError, ValueError):
+        pass
+    return ", ".join(bits)
+
+
+def shot_negative(shot: dict | None = None, *, proj: dict | None = None, style: str | None = None) -> str:
+    aes = aesthetic_pack(proj, shot)
+    extra = str(aes.get("negative_suffix") or (shot or {}).get("negative") or "").strip()
+    return compose_negative(style, extra)
+
+
+def stamp_look_on_shot(shot: dict, *, proj: dict | None = None, force: bool = True) -> dict:
+    """原地写入 camera 字典 + aesthetic；把景别/运镜/调色压进 prompt（去重）。"""
+    if not isinstance(shot, dict):
+        return {}
+    sh = shot  # mutate caller’s dict
+    aes = aesthetic_pack(proj, sh)
+    # 运镜：字符串景别 → framing；保证 camera 为机器字段
+    if isinstance(sh.get("camera"), str) and not sh.get("framing"):
+        sh["framing"] = sh["camera"]
+    if force or not isinstance(sh.get("camera"), dict) or not (sh.get("camera") or {}).get("move"):
+        if isinstance(sh.get("camera"), dict) and (sh.get("camera") or {}).get("move"):
+            cam_shot = apply_camera_to_shot(sh, sh.get("camera"))
+        else:
+            cam_shot = apply_camera_to_shot(sh, infer_camera_from_shot(sh))
+    else:
+        cam_shot = apply_camera_to_shot(sh, sh.get("camera"))
+    # apply_camera_to_shot 返回副本；写回关键字段
+    sh["camera"] = cam_shot.get("camera")
+    sh["movement"] = cam_shot.get("movement") or sh.get("movement")
+    if cam_shot.get("framing") and not sh.get("framing"):
+        sh["framing"] = cam_shot["framing"]
+
+    if aes:
+        local = dict(sh.get("aesthetic") or {}) if isinstance(sh.get("aesthetic"), dict) else {}
+        for k, v in aes.items():
+            if k == "per_shot":
+                continue
+            if k not in local or local.get(k) in (None, "", [], {}):
+                local[k] = v
+        sh["aesthetic"] = local
+
+    aes_bits = aesthetic_prompt_bits(sh.get("aesthetic") or aes)
+    cam_bits = camera_prompt_bits(
+        sh.get("camera") if isinstance(sh.get("camera"), dict) else {},
+        framing=str(sh.get("framing") or ""),
+    )
+    base = str(sh.get("prompt") or sh.get("visual") or "").strip()
+    extras = [b for b in (cam_bits, aes_bits) if b]
+    for bit in extras:
+        missing = [p.strip() for p in bit.split(",") if p.strip() and p.strip().lower() not in base.lower()]
+        if missing:
+            base = f"{base}, {', '.join(missing)}" if base else ", ".join(missing)
+    if base:
+        sh["prompt"] = base
+        if not sh.get("visual"):
+            sh["visual"] = base
+    sh["negative"] = shot_negative(sh, proj=proj)
+    return sh
+
+
+def i2v_prompt_for_shot(
+    shot: dict,
+    *,
+    feedback: str = "",
+    location: str = "",
+    proj: dict | None = None,
+) -> tuple[dict, str]:
+    """返回 (normalized_camera, i2v_prompt)。camera.note 写入完整 I2V 约束。"""
+    sh = stamp_look_on_shot(dict(shot or {}), proj=proj, force=True)
+    cam = normalize_camera(sh.get("camera") if isinstance(sh.get("camera"), dict) else {})
+    aes_bits = aesthetic_prompt_bits(sh.get("aesthetic") or aesthetic_pack(proj, sh))
+    loc = location or sh.get("location") or sh.get("bg_key") or ""
+    bits = [
+        str(sh.get("prompt") or sh.get("visual") or sh.get("framing") or "").strip(),
+        camera_prompt_bits(cam, framing=str(sh.get("framing") or "")),
+        aes_bits,
+        str(cam.get("note") or "").strip() if len(str(cam.get("note") or "")) <= 80 else "",
+        str(feedback or "").strip(),
+        "keep cast face identity from locked refs",
+        f"keep scene BG {loc}".strip() if loc else "keep locked scene background",
+        f"camera move {cam.get('move')} intensity {cam.get('intensity')}",
+    ]
+    # de-dupe rough
+    seen: set[str] = set()
+    clean: list[str] = []
+    for b in bits:
+        b = str(b or "").strip()
+        if not b:
+            continue
+        key = b.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        clean.append(b)
+    prompt = "。".join(clean)
+    cam["note"] = prompt
+    sh["camera"] = cam
+    return cam, prompt
+
+
+def stamp_episode_clips(proj: dict, episode: dict) -> int:
+    """给一集所有 clip.shot 盖审美/运镜章；返回更新片数。"""
+    n = 0
+    for cl in episode.get("clips") or []:
+        shot = dict(cl.get("shot") or {})
+        before = (shot.get("prompt"), shot.get("camera"), shot.get("negative"))
+        stamp_look_on_shot(shot, proj=proj, force=True)
+        after = (shot.get("prompt"), shot.get("camera"), shot.get("negative"))
+        cl["shot"] = shot
+        if after != before:
+            n += 1
+    return n

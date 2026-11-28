@@ -613,8 +613,11 @@ def provider_status() -> dict:
             st["ltx_runnable"] = ltx_runnable()
             st["svd"] = svd_ready()
             st["wan"] = wan_ready()
-            st["i2v"] = bool(st["ltx"] or st["svd"] or st["wan"])
+            st["i2v"] = bool(st["ltx"])
             st["default_video_engine"] = "ltx-2.5-distilled-Q5_K_M"
+            st["fallback_disabled"] = True
+            st["wan_fallback"] = False
+
             st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
             st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 24)
             try:
@@ -669,35 +672,31 @@ def provider_status() -> dict:
             pass
     if st["ffmpeg"]:
         if st.get("ltx"):
-            st["video"] = "ltx-2.5-Q5_K_M→wan→svd→kenburns"
+            st["video"] = "ltx-2.5-only (no Wan/SVD/KenBurns fallback)"
             try:
                 from app.video.ltx_worker import resolve_ltx_gguf
 
                 st["ltx_gguf"] = str(resolve_ltx_gguf() or "")
             except Exception:
                 st["ltx_gguf"] = ""
+        else:
+            st["video"] = "ltx-missing (成片硬失败，禁止回落 Wan)"
         if st.get("wan"):
-            if not st.get("ltx"):
-                st["video"] = "wan2.1-t2v-1.3b→svd→kenburns"
             try:
                 from app.video.wan_worker import detect_wan_task, resolve_wan_root
 
                 wr = resolve_wan_root()
                 st["wan_root"] = str(wr) if wr else ""
                 st["wan_task"] = detect_wan_task(wr) if wr else ""
-                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
+                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "14b"
             except Exception:
-                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
-        elif st.get("i2v") and not st.get("ltx"):
-            st["video"] = "svd-xt I2V (+Ken Burns fallback)"
-        elif not st.get("ltx"):
-            st["video"] = "ffmpeg_kenburns (still+audio; Wan/SVD downloading/missing)"
+                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "14b"
     st["env"] = {
         "AI_VIDEO_IMAGE": os.environ.get("AI_VIDEO_IMAGE", "auto"),
         "AI_VIDEO_TTS": os.environ.get("AI_VIDEO_TTS", "auto"),
         "AI_VIDEO_VIDEO": os.environ.get("AI_VIDEO_VIDEO", "auto"),
         "AI_VIDEO_SD_MODEL": os.environ.get("AI_VIDEO_SD_MODEL", "stabilityai/sdxl-turbo"),
-        "AI_VIDEO_WAN_PREFER": os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b",
+        "AI_VIDEO_WAN_PREFER": os.environ.get("AI_VIDEO_WAN_PREFER") or "14b",
         "AI_VIDEO_LTX_GGUF": os.environ.get("AI_VIDEO_LTX_GGUF", ""),
         "AI_VIDEO_LTX": os.environ.get("AI_VIDEO_LTX", ""),
     }

@@ -393,6 +393,8 @@ def ref_prompt_for_character(
         else (enriched.get("wardrobe") or "")
     )
     gender_en = "female woman" if gender == "女" else "male man"
+    from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
+
     bits = [
         f"solo character face reference sheet of {name}",
         f"MUST be {gender_en}, {gender}性",
@@ -405,7 +407,7 @@ def ref_prompt_for_character(
         f"{aspect} frame",
         "one person only, distinct unique face identity",
         "do not reuse another character's face or hairstyle",
-        "front three-quarter portrait, consistent face always",
+        CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
     if suggestion:
@@ -452,6 +454,7 @@ def shot_cast_prompt_suffix(shot: dict, locks: dict) -> str:
 def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: str = "16:9") -> dict:
     """Deterministic locks from novel bible (no LLM)."""
     from app.video.face_lock import harden_locks
+    from app.video.face_weights import default_ip_adapter
     from app.video.render_spec import STYLE_PRESETS, normalize_aspect, normalize_style
 
     style_n = normalize_style(style)
@@ -476,7 +479,7 @@ def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: st
                 "gender": c.get("gender") or "",
                 "age": c.get("age") or "",
                 "hair": c.get("hair") or "",
-                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
+                "ip_adapter": default_ip_adapter(),
                 "source": "novel_setting",
             },
             novel,
@@ -521,7 +524,7 @@ def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: st
                 "appearance": "",
                 "ref_prompt": ref_prompt_for_character({"name": "主角"}, style_label=label, aspect=aspect_n),
                 "do_not": ["随意改脸", "换脸"],
-                "ip_adapter": {"enabled": True, "weight": 0.85, "model": "ip-adapter-sdxl"},
+                "ip_adapter": default_ip_adapter(),
                 "source": "fallback",
             }
         ],
