@@ -969,16 +969,16 @@
             <span class="muted clip-status">${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
           </header>
           <div class="clip-lr">
-            <div class="clip-lr-main" aria-label="画面台词片长">
+            <div class="clip-lr-main" aria-label="画面台词">
               <label class="sp-field"><span class="sp-label">画面</span><textarea class="sp-visual detail-visual" rows="3">${esc(selected.visual)}</textarea></label>
               <label class="sp-field"><span class="sp-label">台词</span><textarea class="sp-dialogue detail-dialogue" rows="2">${esc(selected.dialogue)}</textarea></label>
+            </div>
+            <aside class="clip-lr-side" aria-label="片长建议操作">
               <div class="clip-lr-dur">
                 <span class="sp-label">片长</span>
                 <input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" aria-label="片长秒" />
                 <span class="muted">秒</span>
               </div>
-            </div>
-            <aside class="clip-lr-side" aria-label="建议与操作">
               <label class="sp-field"><span class="sp-label">建议</span><textarea class="sp-note clip-note" rows="2" placeholder="构图、光线、动作…">${esc(selected.note)}</textarea></label>
               <div class="clip-lr-actions">
                 <button type="button" class="primary" data-sp-act="save">保存</button>
