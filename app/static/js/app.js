@@ -681,11 +681,22 @@
         qList.innerHTML = rows.length ? rows.join("") : `<li class="video-task-qitem muted">队列空</li>`;
       }
     }
-    // 输出流默认收起（用户可点开）
+    // 输出流默认收起；点标题切换
     const streamWrap = $("video-task-stream-wrap");
-    if (streamWrap && !streamWrap.dataset.inited) {
+    const streamToggle = $("video-task-stream-toggle");
+    const streamBox = $("video-task-stream");
+    if (streamWrap && streamToggle && !streamWrap.dataset.inited) {
       streamWrap.dataset.inited = "1";
-      streamWrap.open = false;
+      streamWrap.classList.add("is-collapsed");
+      if (streamBox) streamBox.hidden = true;
+      streamToggle.setAttribute("aria-expanded", "false");
+      streamToggle.onclick = () => {
+        const open = streamWrap.classList.toggle("is-collapsed") === false;
+        // classList.toggle returns true if class is now present; is-collapsed present = closed
+        const expanded = !streamWrap.classList.contains("is-collapsed");
+        streamToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+        if (streamBox) streamBox.hidden = !expanded;
+      };
     }
   }
 

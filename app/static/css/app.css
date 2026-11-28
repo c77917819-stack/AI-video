@@ -672,31 +672,39 @@ label {
   margin-top: 6px;
 }
 .video-task-stream-sum {
-  cursor: pointer;
-  user-select: none;
-  list-style: none;
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  font: inherit;
   font-size: 12px;
   font-weight: 650;
+  letter-spacing: 0.04em;
   color: #5a6a74;
+  text-align: left;
 }
-.video-task-stream-sum::-webkit-details-marker {
-  display: none;
+.video-task-stream-sum:hover {
+  color: #0f5c66;
 }
 .video-task-stream-sum::before {
   content: "▸";
   font-size: 11px;
   color: #8a9aa3;
 }
-.video-task-stream-wrap[open] > .video-task-stream-sum::before {
+.video-task-stream-wrap:not(.is-collapsed) > .video-task-stream-sum::before {
   content: "▾";
 }
-.video-task-stream-wrap:not([open]) #video-task-stream {
-  display: none;
+.video-task-stream-wrap.is-collapsed #video-task-stream {
+  display: none !important;
 }
-.video-task-stream-wrap[open] #video-task-stream {
+.video-task-stream-wrap:not(.is-collapsed) #video-task-stream {
+  display: block;
   max-height: min(22vh, 220px);
 }
 .video-task-queue {
