@@ -446,6 +446,7 @@
           1
       ) || 1;
     const epSecDef = Number(proj.episode_sec || plan0.episode_sec || durSug.episode_sec || 60) || 60;
+    const epMinDef = Math.max(1, Math.min(3, Math.round(epSecDef / 60) || 1));
     const clipsEpDef =
       Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
     const clipSecDef = Number(plan0.clip_sec || durSug.clip_sec_default || 10) || 10;
@@ -516,11 +517,11 @@
     const purifyBlock = `
       <div class="video-purify-card">
         <div class="section-h">导演提纯 · 全书拆集</div>
-        <p class="muted">默认约 1 分/集；可改目标集数与每集时长后再点「导演提纯」。同地点场景 BG 可复用。</p>
+        <p class="muted">默认每集 1 分钟；可改目标集数与每集分钟后再点「导演提纯」。同地点场景 BG 可复用。</p>
         <div class="row video-director-plan" style="flex-wrap:wrap;gap:8px;margin:8px 0">
           <label>目标集数<input id="v-ep-target" type="number" min="1" max="12" value="${esc(epSuggest)}" style="width:64px;margin-left:6px" /></label>
-          <label>每集时长(秒)<input id="v-ep-sec" type="number" min="30" max="180" value="${esc(epSecDef)}" style="width:72px;margin-left:6px" /></label>
-          <span class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)}s · 总约 ${esc(epSuggest * epSecDef)}s</span>
+          <label>每集时长(分钟)<input id="v-ep-min" type="number" min="1" max="3" value="${esc(epMinDef)}" style="width:64px;margin-left:6px" /></label>
+          <span class="muted" id="v-ep-plan-hint">约 ${esc(clipsEpDef)} 片/集 · 片约 ${esc(clipSecDef)}s · 总约 ${esc(epSuggest * epMinDef)} 分钟</span>
         </div>
         <label class="cast-note-label muted">提纯意见（可选）
           <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次/集数侧重点/不要某支线…">${directorNotePrev}</textarea>
@@ -782,13 +783,14 @@
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
       const n = Math.max(1, Math.min(12, Number($("v-ep-target")?.value || epSuggest) || 1));
-      const sec = Math.max(30, Math.min(180, Number($("v-ep-sec")?.value || epSecDef) || 60));
+      const mins = Math.max(1, Math.min(3, Number($("v-ep-min")?.value || epMinDef) || 1));
+      const sec = mins * 60;
       const clip = 10;
       const per = Math.max(3, Math.min(12, Math.round(sec / clip)));
-      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)}s · 总约 ${n * sec}s`;
+      if (hint) hint.textContent = `约 ${per} 片/集 · 片约 ${Math.round(sec / per)}s · 总约 ${n * mins} 分钟`;
     };
     $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
-    $("v-ep-sec")?.addEventListener("input", syncEpPlanHint);
+    $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
 
     panel.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
       btn.onclick = () => {
@@ -1119,11 +1121,11 @@
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
       const epN = Number($("v-ep-target")?.value || $("v-ep-count")?.value || 0) || undefined;
-      const epSec = Number($("v-ep-sec")?.value || 0) || undefined;
+      const epMin = Math.max(1, Math.min(3, Number($("v-ep-min")?.value || 1) || 1));
       const note = ($("v-director-note")?.value || "").trim();
       body = {
         episode_count: epN,
-        episode_sec: epSec,
+        episode_min: epMin,
         note,
       };
     } else if (act === "confirm") {

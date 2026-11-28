@@ -269,7 +269,8 @@ class VideoConfirmIn(BaseModel):
 
 class VideoDirectorIn(BaseModel):
     episode_count: int | None = Field(default=None, ge=1, le=12)
-    episode_sec: int | None = Field(default=None, ge=30, le=180)
+    episode_min: int | None = Field(default=None, ge=1, le=3)  # UI minutes → backend *60
+    episode_sec: int | None = Field(default=None, ge=30, le=180)  # legacy; prefer episode_min
     clip_sec: int | None = Field(default=None, ge=8, le=12)
     note: str = ""  # optional director opinion fed into导演 Agent
 
@@ -1209,10 +1210,13 @@ def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> 
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
     def worker() -> None:
+        ep_sec = body.episode_sec
+        if body.episode_min is not None:
+            ep_sec = int(body.episode_min) * 60
         video_pipe.run_director(
             novel_id,
             episode_count=body.episode_count,
-            episode_sec=body.episode_sec,
+            episode_sec=ep_sec,
             clip_sec=body.clip_sec,
             note=body.note or "",
         )
