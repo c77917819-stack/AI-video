@@ -137,6 +137,8 @@ def write_placeholder_clip(
 def assemble_episode(
     out_path: Path,
     clip_paths: list[Path],
+    *,
+    srt_path: Path | None = None,
 ) -> dict:
     ffmpeg = _find_ffmpeg()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -148,6 +150,7 @@ def assemble_episode(
             "".join(f"file '{p.resolve()}'\n" for p in real),
             encoding="utf-8",
         )
+        raw_out = out_path.with_name(out_path.stem + ".raw.mp4") if srt_path else out_path
         cmd = [
             ffmpeg,
             "-y",
@@ -159,11 +162,31 @@ def assemble_episode(
             str(listing),
             "-c",
             "copy",
-            str(out_path),
+            str(raw_out),
         ]
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=300)
             meta["provider"] = "ffmpeg_concat"
+            if srt_path and Path(srt_path).is_file() and Path(srt_path).stat().st_size > 0:
+                from app.video.subtitles import burn_subtitles
+
+                burn = burn_subtitles(ffmpeg, raw_out, Path(srt_path), out_path)
+                meta["subtitles"] = burn
+                meta["srt"] = str(srt_path)
+                if burn.get("ok"):
+                    meta["provider"] = "ffmpeg_concat+subtitles"
+                try:
+                    if raw_out != out_path:
+                        raw_out.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            elif raw_out != out_path:
+                try:
+                    import shutil
+
+                    shutil.move(str(raw_out), str(out_path))
+                except Exception:
+                    pass
             return meta
         except Exception as exc:
             meta["ffmpeg_error"] = str(exc)
@@ -266,20 +289,17 @@ class VideoProvider:
 
 
 class ComfyUIImageProvider(ImageProvider):
-    """HTTP ComfyUI / Flux hook — tries COMFYUI_URL, else local SDXL+IP-Adapter, else placeholder."""
+    """HTTP ComfyUI probe → Flux diffusers → SDXL+IP-Adapter → placeholder."""
 
     name = "comfyui"
 
     def _try_comfy_http(self, path: Path, *, prompt: str, seed: str = "") -> dict | None:
-        """Best-effort queue to local ComfyUI if running; returns meta or None."""
-        import json
+        """Best-effort probe to local ComfyUI if running; returns meta or None."""
         import os
-        import urllib.error
         import urllib.request
 
         base = (os.environ.get("COMFYUI_URL") or os.environ.get("AI_VIDEO_COMFYUI") or "").rstrip("/")
         if not base:
-            # probe default port once
             base = "http://127.0.0.1:8188"
         try:
             with urllib.request.urlopen(base + "/system_stats", timeout=2) as r:
@@ -287,18 +307,43 @@ class ComfyUIImageProvider(ImageProvider):
                     return None
         except Exception:
             return None
-        # ComfyUI is up but we have no Flux workflow JSON wired yet — mark discovered.
+        # ComfyUI up but no workflow JSON yet — record and fall through to Flux/SDXL.
         return {
             "provider": "comfyui_detected",
             "comfyui_url": base,
-            "error": "ComfyUI 在线，但 Flux/IP-Adapter 工作流尚未接线；本次改走本机 SDXL",
+            "error": "ComfyUI 在线，工作流未接线；改走本机 Flux/SDXL",
             "path": str(path),
             "prompt": (prompt or "")[:200],
             "seed": seed,
         }
 
     def generate(self, path: Path, *, title: str = "", subtitle: str = "", seed: str = "", face_refs=None, ip_adapter=None, video_root=None) -> dict:
+        import os
+
         hint = self._try_comfy_http(path, prompt=subtitle or title, seed=seed)
+        prefer_flux = (os.environ.get("AI_VIDEO_IMAGE") or "").lower() in {"flux", "comfyui", "auto"}
+        # Cast/face shots need IP-Adapter → SDXL; Flux for empty-cast / BG-ish
+        has_face = bool(face_refs) and any((f.get("ref_images") or []) for f in (face_refs or []))
+        if prefer_flux and not has_face:
+            try:
+                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
+
+                if flux_ready():
+                    meta = LocalFluxImageProvider().generate(
+                        path,
+                        title=title,
+                        subtitle=subtitle,
+                        seed=seed,
+                        face_refs=face_refs,
+                        ip_adapter=ip_adapter,
+                        video_root=video_root,
+                    )
+                    if hint:
+                        meta["comfyui"] = hint
+                    if meta.get("ok") or Path(path).is_file():
+                        return meta
+            except Exception as exc:
+                hint = {**(hint or {}), "flux_error": str(exc)[:200]}
         try:
             from app.video.local_image import LocalSDXLImageProvider, available
 
@@ -312,7 +357,7 @@ class ComfyUIImageProvider(ImageProvider):
                     ip_adapter=ip_adapter or {"enabled": True, "model": "ip-adapter-sdxl", "weight": 0.85},
                     video_root=video_root,
                 )
-                meta["provider"] = "comfyui→sdxl" if hint else "sdxl-turbo"
+                meta["provider"] = ("comfyui→sdxl" if hint else meta.get("provider") or "sdxl-turbo")
                 if hint:
                     meta["comfyui"] = hint
                 return meta
@@ -358,12 +403,17 @@ def get_providers(config: dict | None = None) -> tuple:
     img: object
     if image_name == "placeholder":
         img = ImageProvider()
-    elif image_name in {"comfyui", "flux"} and _comfy_up():
-        img = ComfyUIImageProvider()
-    elif image_name == "auto" and _comfy_up():
+    elif image_name == "flux":
+        try:
+            from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
+
+            img = LocalFluxImageProvider() if flux_ready() else ComfyUIImageProvider()
+        except Exception:
+            img = ComfyUIImageProvider()
+    elif image_name in {"comfyui"} or (image_name == "auto" and _comfy_up()):
         img = ComfyUIImageProvider()
     else:
-        # Comfy 未起或明确要本地：SDXL-turbo + IP-Adapter
+        # 默认：SDXL-turbo + IP-Adapter（定妆/锁脸）；Flux 作无脸场景可选
         try:
             from app.video.local_image import LocalSDXLImageProvider, available, cuda_ok
 
@@ -466,8 +516,16 @@ def provider_status() -> dict:
             st["svd"] = svd_ready()
             st["wan"] = wan_ready()
             st["i2v"] = bool(st["svd"] or st["wan"])
-            st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
-            st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 30)
+            st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 17)
+            st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 28)
+            try:
+                from app.video.lip_sync import lip_sync_status
+
+                st["lip_sync"] = lip_sync_status()
+            except Exception:
+                st["lip_sync"] = {"ready": False}
+            st["subtitles"] = True
+            st["cover_gate"] = True
         except Exception:
             st["svd"] = False
             st["wan"] = False

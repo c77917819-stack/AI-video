@@ -794,12 +794,29 @@
         </div>
       </details>`;
 
+    const coverGate = proj.cover_gate || {};
+    const coverGateSt = coverGate.status || (proj.cover ? "pending" : "");
+    const coverGateBlock = proj.cover
+      ? `<div class="video-confirm-card">
+          <div class="section-h">封面 / 过片人工闸</div>
+          <p class="muted">状态：${esc(coverGateSt || "—")} · ${esc(coverGate.message || "确认封面后再导出")}</p>
+          <label class="cast-note-label muted">意见（可选）
+            <textarea id="v-cover-note" class="cast-note" rows="2" placeholder="构图/文案/色调…">${esc(coverGate.notes || "")}</textarea>
+          </label>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="primary" data-cover-gate="1">通过封面</button>
+            <button type="button" class="ghost" data-cover-gate="0">驳回封面</button>
+          </div>
+        </div>`
+      : "";
+
     panel.innerHTML = `
       <div class="video-phase-row">${phaseHtml}</div>
-      <p class="muted video-flow-hint">MoneyPrinter 式链路落地：脚本→素材(定妆+BG)→配音→合成。提纯通过后点集进详情，一键生成本集，再单片重写。</p>
+      <p class="muted video-flow-hint">脚本→素材→配音→字幕合成→封面闸。提纯通过后点集进详情一键生成；合集自动烧字幕；导出前确认封面。</p>
       ${planBlock}
       ${confirmBlock}
       ${epListHtml}
+      ${coverGateBlock}
       ${castBlock}`;
 
     const syncEpPlanHint = () => {
@@ -824,6 +841,26 @@
         videoSelectedEp = Number(btn.dataset.enterEp);
         videoStudioView = "detail";
         renderVideoStudio();
+      };
+    });
+
+    panel.querySelectorAll("[data-cover-gate]").forEach((btn) => {
+      btn.onclick = async () => {
+        const accepted = btn.dataset.coverGate === "1";
+        const notes = ($("v-cover-note")?.value || "").trim();
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/video/cover-gate`, {
+            method: "POST",
+            body: JSON.stringify({ accepted, notes }),
+          });
+          status(accepted ? "封面已通过" : "封面已驳回", accepted ? "ok" : "err");
+          await refreshVideo();
+        } catch (err) {
+          status(err.message, "err");
+        } finally {
+          setBusy(false);
+        }
       };
     });
 

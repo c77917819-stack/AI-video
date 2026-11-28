@@ -328,7 +328,7 @@ def generate_sdxl_inline(
         return meta
 
     if want_ip and ref_img is not None and ip_applied:
-        face_match, ip_adapter_applied = 0.9, True
+        face_match, ip_adapter_applied = 0.9, True  # provisional; overwrite with real sim below
     elif want_ip and ref_img is None:
         face_match, ip_adapter_applied = 1.0, True  # establishing face card
     elif want_ip:
@@ -354,6 +354,14 @@ def generate_sdxl_inline(
         "pipe": dict(_PIPE_META),  # type: ignore
         "prompt": full_prompt[:500],
     }
+    try:
+        from app.video.face_sim import enrich_meta_face_match
+
+        meta = enrich_meta_face_match(
+            meta, gen_path=path, face_refs=face_refs, video_root=video_root
+        )
+    except Exception as exc:
+        meta["face_match_error"] = str(exc)[:200]
     path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
 

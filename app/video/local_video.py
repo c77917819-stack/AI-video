@@ -70,9 +70,9 @@ def _run_wan_raw(
         "--motion",
         str(float(motion)),
         "--frames",
-        "17",  # 4n+1；A800 40GB 先短片再 mux 拉到 target_sec
+        str(int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 9)),  # 4n+1；40GB 默认短片再 mux
         "--steps",
-        "28",
+        str(int(os.environ.get("AI_VIDEO_WAN_STEPS") or 16)),
         "--prompt",
         prompt or "cinematic natural motion",
     ]
@@ -343,5 +343,5 @@ class LocalVideoProvider:
             camera=camera,
         )
 
-    def assemble(self, path: Path, clips: list[Path]) -> dict:
-        return assemble_episode(path, clips)
+    def assemble(self, path: Path, clips: list[Path], srt_path: Path | None = None) -> dict:
+        return assemble_episode(path, clips, srt_path=srt_path)

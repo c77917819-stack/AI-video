@@ -77,6 +77,14 @@ class VideoPipeline:
             }
         proj = load_project(self._root(), novel_id)
         self._ensure_screenplay(proj, save=True, novel_id=novel_id)
+        if proj.get("cover") and not (proj.get("cover_gate") or {}).get("status"):
+            proj["cover_gate"] = {
+                "status": "pending",
+                "path": proj.get("cover"),
+                "message": "请确认封面后再导出",
+                "notes": "",
+            }
+            save_project(self._root(), proj)
         try:
             novel = self.store.load_novel(novel_id)
             before = json.dumps(
@@ -684,6 +692,13 @@ class VideoPipeline:
             video_root=vroot,
         )
         proj["cover"] = "cover.png"
+        # P2 封面人工闸：导出前需确认
+        proj["cover_gate"] = {
+            "status": "pending",
+            "path": "cover.png",
+            "message": "请确认封面后再导出",
+            "notes": "",
+        }
         # build episodes + clips from shots
         shots = list((pack.get("shots") or []))
         if not shots:
@@ -1169,13 +1184,32 @@ class VideoPipeline:
                 proj["cover"] = "cover.png"
         elif step == "image_review":
             binding = cl.get("face_binding") or resolve_cast_refs(shot, locks)
-            asset_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
-            gate = face_gate(
-                binding=binding,
-                asset_meta=asset_meta,
-                provider=(proj.get("providers") or {}).get("image") or "placeholder",
-                kind="image",
-            )
+            asset_meta = dict((cl.get("assets") or {}).get("storyboard_meta") or {})
+            sb_rel = (cl.get("assets") or {}).get("storyboard") or ""
+            sb_path = video_dir(self._root(), novel_id) / sb_rel if sb_rel else None
+            try:
+                from app.video.face_sim import face_gate_with_paths
+
+                gate = face_gate_with_paths(
+                    binding=binding,
+                    asset_meta=asset_meta,
+                    provider=(proj.get("providers") or {}).get("image") or "placeholder",
+                    kind="image",
+                    gen_path=sb_path if sb_path and sb_path.is_file() else None,
+                    video_root=video_dir(self._root(), novel_id),
+                )
+                if gate.get("face_match") is not None:
+                    asset_meta["face_match"] = gate.get("face_match")
+                    asset_meta["face_match_real"] = gate.get("face_match_real")
+                    asset_meta["face_match_method"] = gate.get("face_match_method")
+                    cl.setdefault("assets", {})["storyboard_meta"] = asset_meta
+            except Exception:
+                gate = face_gate(
+                    binding=binding,
+                    asset_meta=asset_meta,
+                    provider=(proj.get("providers") or {}).get("image") or "placeholder",
+                    kind="image",
+                )
             review = crew_mod.image_review(
                 self._crew(),
                 shot,
@@ -1310,7 +1344,16 @@ class VideoPipeline:
                 camera=cam or None,
             )
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
-            meta["lip_sync"] = "reserved"
+            # P2 lip-sync hook (Wav2Lip when AI_VIDEO_WAV2LIP set)
+            try:
+                from app.video.lip_sync import apply_lip_sync
+
+                lip = apply_lip_sync(clip_mp4=path, audio=au if au.exists() else None)
+                meta["lip_sync"] = lip.get("lip_sync") or ("ok" if lip.get("ok") else "reserved")
+                meta["lip_sync_meta"] = lip
+            except Exception as exc:
+                meta["lip_sync"] = "reserved"
+                meta["lip_sync_error"] = str(exc)[:160]
             meta["face_ids"] = list(sb_meta.get("face_ids") or [])
             meta["ip_adapter_applied"] = bool(sb_meta.get("ip_adapter_applied"))
             meta["face_match"] = sb_meta.get("face_match", 1.0 if sb_meta.get("ip_adapter_applied") else 0.0)
@@ -1443,12 +1486,34 @@ class VideoPipeline:
         if not paths:
             raise RuntimeError(f"第{ep}集没有可合集的已通过片")
         out = root / "episodes" / f"E{ep:02d}" / "episode.mp4"
-        meta = vid.assemble(out, paths)
+        # P2: dialogue → SRT → burn-in
+        srt_path = root / "episodes" / f"E{ep:02d}" / "episode.srt"
+        try:
+            from app.video.subtitles import build_episode_srt
+
+            srt_meta = build_episode_srt(episode, out_path=srt_path)
+        except Exception as exc:
+            srt_meta = {"ok": False, "error": str(exc)[:200]}
+            srt_path = None  # type: ignore
+        if hasattr(vid, "assemble"):
+            try:
+                meta = vid.assemble(out, paths, srt_path=srt_path if srt_path and Path(srt_path).is_file() else None)
+            except TypeError:
+                meta = vid.assemble(out, paths)
+        else:
+            meta = vid.assemble(out, paths)
         meta["missing_clips"] = missing
+        meta["srt_meta"] = srt_meta
+        if srt_path and Path(srt_path).is_file():
+            episode["subtitles"] = str(Path(srt_path).relative_to(root))
         episode["assemble"] = str(out.relative_to(root))
         episode["assemble_meta"] = meta
         episode["status"] = "assembled" if not missing else "assembled_partial"
-        runlog.log(f"合集完成：第{ep}集 · {len(paths)} 片" + (f" · 缺 {missing}" if missing else ""), kind="video")
+        tip = f" · 字幕 {srt_meta.get('cues') or 0} 条" if srt_meta.get("cues") else ""
+        runlog.log(
+            f"合集完成：第{ep}集 · {len(paths)} 片{tip}" + (f" · 缺 {missing}" if missing else ""),
+            kind="video",
+        )
 
     def _run_episode_review(self, proj: dict, ep: int) -> None:
         episode = next((e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == ep), None)
@@ -1667,10 +1732,51 @@ class VideoPipeline:
                 runlog.log(f"剧本片再生成入队：集{ep} {clip_id} ← {from_step}", kind="video")
             return proj
 
-    def export(self, novel_id: str) -> dict:
+    def set_cover_gate(
+        self,
+        novel_id: str,
+        *,
+        accepted: bool = True,
+        notes: str = "",
+    ) -> dict:
+        """Human gate for cover / title card before export."""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            gate = dict(proj.get("cover_gate") or {})
+            if not proj.get("cover"):
+                raise RuntimeError("尚无封面可确认")
+            gate["path"] = proj.get("cover") or gate.get("path") or "cover.png"
+            gate["status"] = "approved" if accepted else "rejected"
+            gate["notes"] = (notes or "").strip()
+            gate["message"] = "封面已通过" if accepted else "封面已驳回，请重跑剧组封面"
+            gate["updated_at"] = time.time()
+            proj["cover_gate"] = gate
+            save_project(self._root(), proj)
+            runlog.log(
+                f"封面闸：{'通过' if accepted else '驳回'}"
+                + (f" · {gate['notes'][:60]}" if gate.get("notes") else ""),
+                kind="video",
+            )
+            return proj
+
+    def export(self, novel_id: str, *, force: bool = False) -> dict:
         proj = load_project(self._root(), novel_id)
+        gate = proj.get("cover_gate") or {}
+        if (
+            not force
+            and proj.get("cover")
+            and gate.get("status") == "pending"
+        ):
+            raise RuntimeError("封面尚未确认：请先在视频页通过封面闸，或 force 导出")
+        if not force and gate.get("status") == "rejected":
+            raise RuntimeError("封面已驳回：请重跑封面后再确认")
         zpath = export_video_zip(self._root(), novel_id)
-        return {"zip": str(zpath), "zip_name": zpath.name, "progress": progress_snapshot(proj)}
+        return {
+            "zip": str(zpath),
+            "zip_name": zpath.name,
+            "progress": progress_snapshot(proj),
+            "cover_gate": gate,
+        }
 
     def cast_ref_jobs_snapshot(self, novel_id: str) -> dict[str, dict[str, Any]]:
         with self._cast_lock:

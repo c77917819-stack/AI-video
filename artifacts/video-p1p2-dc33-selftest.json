@@ -1,0 +1,76 @@
+{
+  "passed": 11,
+  "total": 11,
+  "results": [
+    {
+      "ok": true,
+      "name": "cache p1p2",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "face_sim score",
+      "detail": "0.7794739603996277"
+    },
+    {
+      "ok": true,
+      "name": "face_sim method",
+      "detail": "pil_upper_cosine"
+    },
+    {
+      "ok": true,
+      "name": "flux weights",
+      "detail": "ls/modelscope/models/AI-ModelScope--FLUX.1-schnell"
+    },
+    {
+      "ok": true,
+      "name": "wan smoke/offload evidence",
+      "detail": "{'ok': False, 'documented_oom': True, 'frames': None, 'size': 0, 'err': \"wan_generate: OutOfMemoryError('CUDA out of memory. Tried to allocate 100.00 MiB. GPU 0 has a total \"}"
+    },
+    {
+      "ok": true,
+      "name": "svd fallback smoke",
+      "detail": "size=289802"
+    },
+    {
+      "ok": true,
+      "name": "srt cues",
+      "detail": "{'cues': 2, 'duration_sec': 18.0, 'path': '/tmp/p1p2-smoke/selftest.srt', 'format': 'srt'}"
+    },
+    {
+      "ok": true,
+      "name": "lip reserved/default",
+      "detail": "未配置时标 reserved；配置 AI_VIDEO_WAV2LIP 后在 render 后尝试口型。"
+    },
+    {
+      "ok": true,
+      "name": "lip no-op reserved",
+      "detail": "reserved"
+    },
+    {
+      "ok": true,
+      "name": "cover gate approve",
+      "detail": "approved"
+    },
+    {
+      "ok": true,
+      "name": "UI cover gate",
+      "detail": ""
+    }
+  ],
+  "wan": {
+    "ok": false,
+    "error": "wan_generate: OutOfMemoryError('CUDA out of memory. Tried to allocate 100.00 MiB. GPU 0 has a total capacity of 39.56 GiB of which 22.81 MiB is free. Including non-PyTorch memory, this process has 39.52 GiB memory in use. Of the allocated memory 39.00 GiB is allocated by PyTorch, and 27.56 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)')",
+    "traceback": "Traceback (most recent call last):\n  File \"/home/vipuser/Projects/AI-video/app/video/wan_worker.py\", line 165, in main\n    video = pipe.generate(\n            ^^^^^^^^^^^^^^\n  File \"/home/vipuser/Projects/AI-video/vendor/Wan2.1/wan/image2video.py\", line 301, in generate\n    self.model.to(self.device)\n  File \"/home/vipuser/.local/lib/python3.12/site-packages/diffusers/models/modeling_utils.py\", line 1031, in to\n    return super().to(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 1340, in to\n    return self._apply(convert)\n           ^^^^^^^^^^^^^^^^^^^^\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 900, in _apply\n    module._apply(fn)\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 900, in _apply\n    module._apply(fn)\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 900, in _apply\n    module._apply(fn)\n  [Previous line repeated 1 more time]\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 927, in _apply\n    param_applied = fn(param)\n                    ^^^^^^^^^\n  File \"/home/vipuser/miniconda3/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 1326, in convert\n    return t.to(\n           ^^^^^\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 100.00 MiB. GPU 0 has a total capacity of 39.56 GiB of which 22.81 MiB is free. Including non-PyTorch memory, this process has 39.52 GiB memory in use. Of the allocated memory 39.00 GiB is allocated by PyTorch, and 27.56 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)\n",
+    "model": "/mnt/models-extra/modelscope/models/Wan-AI--Wan2.1-I2V-14B-480P",
+    "device": "cuda"
+  },
+  "face_sim": {
+    "score": 0.7794739603996277,
+    "raw_cosine": 0.5589479207992554,
+    "method": "pil_upper_cosine",
+    "face_detected_ref": false,
+    "face_detected_gen": false,
+    "threshold": 0.72
+  }
+}

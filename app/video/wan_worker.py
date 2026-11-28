@@ -150,6 +150,7 @@ def main() -> int:
     img = Image.open(args.image).convert("RGB")
     prompt = (args.prompt or "").strip() or "cinematic natural motion"
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     try:
         pipe = wan.WanI2V(
             config=cfg,
@@ -162,17 +163,45 @@ def main() -> int:
             t5_cpu=True,
             init_on_cpu=True,
         )
+        # 40GB: before DiT lands on GPU, force CLIP/VAE off the card (Wan leaves them on-device after encode)
+        offload = not bool(args.no_offload)
+        if offload:
+            _orig_to = pipe.model.to
+
+            def _to_offload_peers(device, *a, **kw):
+                for name in ("clip", "vae", "text_encoder"):
+                    mod = getattr(pipe, name, None)
+                    if mod is None:
+                        continue
+                    try:
+                        if hasattr(mod, "model"):
+                            mod.model.cpu()
+                        elif hasattr(mod, "to"):
+                            mod.to("cpu")
+                    except Exception:
+                        pass
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                return _orig_to(device, *a, **kw)
+
+            pipe.model.to = _to_offload_peers  # type: ignore[method-assign]
+        # Prefer smaller activation footprint on 40GB
+        max_area = MAX_AREA_CONFIGS[size]
+        if offload and frames <= 17:
+            max_area = min(int(max_area), 832 * 480)
         video = pipe.generate(
             prompt,
             img,
-            max_area=MAX_AREA_CONFIGS[size],
+            max_area=max_area,
             frame_num=frames,
             shift=shift,
             sample_solver="unipc",
-            sampling_steps=max(20, min(40, int(args.steps))),
+            sampling_steps=max(12, min(40, int(args.steps))),
             guide_scale=guide,
             seed=int(args.seed or 0),
-            offload_model=not bool(args.no_offload),
+            offload_model=offload,
         )
     except Exception as exc:
         import traceback

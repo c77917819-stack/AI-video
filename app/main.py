@@ -286,6 +286,12 @@ class VideoGenerateEpisodeIn(BaseModel):
     drain: bool = True  # start queue after enqueue
 
 
+class VideoCoverGateIn(BaseModel):
+    accepted: bool = True
+    notes: str = ""
+    force_export: bool = False
+
+
 class VideoRetryIn(BaseModel):
     ep: int = Field(ge=1, le=32)
     clip_id: str
@@ -1412,20 +1418,36 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
         raise _fail(exc) from exc
 
 
-@app.post("/api/novels/{novel_id}/video/export")
-def video_export(novel_id: str) -> dict:
+@app.post("/api/novels/{novel_id}/video/cover-gate")
+def video_cover_gate(novel_id: str, body: VideoCoverGateIn) -> dict:
+    """Human approve/reject cover before export."""
     try:
-        return video_pipe.export(novel_id)
+        store.load_novel(novel_id)
+        return video_pipe.set_cover_gate(novel_id, accepted=body.accepted, notes=body.notes or "")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/export")
+def video_export(novel_id: str, force: bool = False) -> dict:
+    try:
+        return video_pipe.export(novel_id, force=force)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到视频项目") from exc
+    except RuntimeError as exc:
+        raise _fail(exc) from exc
 
 
 @app.get("/api/novels/{novel_id}/video/export.zip")
-def video_export_zip(novel_id: str) -> FileResponse:
+def video_export_zip(novel_id: str, force: bool = False) -> FileResponse:
     try:
-        result = video_pipe.export(novel_id)
+        result = video_pipe.export(novel_id, force=force)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到视频项目") from exc
+    except RuntimeError as exc:
+        raise _fail(exc) from exc
     path = Path(result["zip"])
     return FileResponse(path, media_type="application/zip", filename=path.name)
 
