@@ -2938,15 +2938,13 @@
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   }
 
-  const CHAT_FLOW_ORDER = ["search", "ideation", "writer", "reply"];
+  const CHAT_FLOW_ORDER = ["search", "ideation", "reply"];
+  const CHAT_FLOW_LABEL = "本轮：联网摘要 → 创意分析 → 答复";
 
   function setChatSkills(skills, research, agents, flowLabel) {
     const el = $("chat-skills");
     if (!el) return;
-    const label =
-      flowLabel ||
-      research?.flow_label ||
-      "本轮：联网摘要 → 创意/小说 → 成稿";
+    const label = flowLabel || research?.flow_label || CHAT_FLOW_LABEL;
     el.hidden = false;
     el.classList.remove("muted");
     el.textContent = label;
@@ -4444,13 +4442,13 @@
     chat.messages.push({ role: "user", content: message });
     chat.messages.push({
       role: "assistant",
-      content: "正在接入…稍后显示联网 / 创意 / 小说 / 成稿进度。",
+      content: "正在接入…稍后显示联网摘要 / 创意分析 / 答复进度。",
       agent: "顾问",
     });
     const assistantIdx = chat.messages.length - 1;
     renderChat({ streamIdx: assistantIdx });
-    setChatSkills([], {}, [], "本轮：联网摘要 → 创意/小说 → 成稿");
-    setChatFlowProgress({ step: "search", label: "联网", detail: "已发送，等待服务端进度…", pct: 5 });
+    setChatSkills([], {}, [], CHAT_FLOW_LABEL);
+    setChatFlowProgress({ step: "search", label: "联网摘要", detail: "已发送，等待服务端进度…", pct: 5 });
     status("对话中…");
     setBusy(true);
     let gotToken = false;
@@ -4501,10 +4499,10 @@
             setChatSkills(evt.skills || [], evt.research, evt.agents || [], evt.flow_label);
             setChatFlowProgress({
               step: "reply",
-              label: "成稿",
-              detail: "材料齐了，开始流式成稿…",
+              label: "答复",
+              detail: "材料齐了，开始顾问答复…",
               pct: 80,
-              flow_label: evt.flow_label,
+              flow_label: evt.flow_label || CHAT_FLOW_LABEL,
             });
           } else if (evt.event === "token" && evt.text) {
             if (!gotToken) {
@@ -4524,7 +4522,7 @@
               }
             }
             clearChatFlowProgress();
-            setChatSkills([], chat.last_research, ["Ideation", "Writer"], "本轮：联网摘要 → 创意/小说 → 成稿");
+            setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
             renderChat();
           } else if (evt.event === "error") {
             throw new Error(evt.message || "对话失败");
@@ -4551,7 +4549,7 @@
           });
           clearChatFlowProgress();
           renderChat();
-          setChatSkills([], chat.last_research, ["Ideation", "Writer"], "本轮：联网摘要 → 创意/小说 → 成稿");
+          setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
           status("已回复（非流式兜底）", "ok");
         } catch (err2) {
           status(err2.message || err.message, "err");
