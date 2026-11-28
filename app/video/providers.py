@@ -606,8 +606,8 @@ def provider_status() -> dict:
             st["svd"] = svd_ready()
             st["wan"] = wan_ready()
             st["i2v"] = bool(st["svd"] or st["wan"])
-            st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 17)
-            st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 28)
+            st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
+            st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 24)
             try:
                 from app.video.lip_sync import lip_sync_status
 

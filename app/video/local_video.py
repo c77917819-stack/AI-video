@@ -72,9 +72,10 @@ def _run_wan_raw(
         "--motion",
         str(float(motion)),
         "--frames",
-        str(int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 9)),  # 4n+1；40GB 默认短片再 mux
+        # 默认 33（4n+1）；过短如 9 帧再拉到 10s 会像静图
+        str(int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)),
         "--steps",
-        str(int(os.environ.get("AI_VIDEO_WAN_STEPS") or 16)),
+        str(int(os.environ.get("AI_VIDEO_WAN_STEPS") or 24)),
         "--prompt",
         prompt or "cinematic natural motion",
     ]
@@ -284,11 +285,14 @@ def render_still_motion_clip(
         except Exception as exc:
             meta["svd_error"] = str(exc)
 
-    # --- Ken Burns fallback (运镜参数驱动 zoompan) ---
+    # --- Ken Burns：仅 Wan/SVD 都失败（或未就绪）才兜底 ---
     meta["i2v"] = (
         "fallback_kenburns"
         if (meta.get("wan_ready") or meta.get("svd_ready"))
         else "not_ready"
+    )
+    meta["fallback_reason"] = (
+        "wan_failed" if meta.get("wan_error") else ("svd_failed" if meta.get("svd_error") else "i2v_not_ready")
     )
     if not ffmpeg or not image or not Path(image).exists():
         meta["fallback"] = "placeholder"
