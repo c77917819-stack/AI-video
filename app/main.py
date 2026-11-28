@@ -1281,6 +1281,18 @@ def video_confirm(novel_id: str, body: VideoConfirmIn) -> dict:
     return _wait_run_started(novel_id)
 
 
+@app.post("/api/novels/{novel_id}/video/sync-episodes")
+def video_sync_episodes(novel_id: str, force: bool = False) -> dict:
+    """Rebuild episode shells from screenplay (定妆/BG 保留)."""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.sync_episodes_from_screenplay(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/generate-episode")
 def video_generate_episode(novel_id: str, body: VideoGenerateEpisodeIn) -> dict:
     """Enqueue one episode and optionally drain queue (一键生成本集)."""

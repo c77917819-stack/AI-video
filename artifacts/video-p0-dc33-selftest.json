@@ -1,0 +1,56 @@
+{
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "ok": true,
+      "name": "cache p0",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "cast traits locked",
+      "detail": "5/5"
+    },
+    {
+      "ok": true,
+      "name": "cast unique face_id",
+      "detail": "['face_李明', 'face_赵刚', 'face_小张', 'face_公司高层', 'face_王涛']"
+    },
+    {
+      "ok": true,
+      "name": "multi-ep synced",
+      "detail": "eps=2 clips=[6, 4]"
+    },
+    {
+      "ok": true,
+      "name": "BG bound on clips",
+      "detail": "bg_hits=5"
+    },
+    {
+      "ok": true,
+      "name": "generate ep1",
+      "detail": "{'status': 'queued', 'gen': 1, 'q': 125}"
+    },
+    {
+      "ok": true,
+      "name": "generate ep2",
+      "detail": "{'status': 'queued', 'gen': 2, 'q': 151}"
+    },
+    {
+      "ok": true,
+      "name": "storyboard step+BG meta",
+      "detail": "found_bg=True status=queued"
+    },
+    {
+      "ok": true,
+      "name": "P1 flux weights",
+      "detail": "puser/Models/modelscope/models/AI-ModelScope--FLUX.1-schnell"
+    },
+    {
+      "ok": true,
+      "name": "P1 wan ready",
+      "detail": "wan2.1-i2v"
+    }
+  ]
+}

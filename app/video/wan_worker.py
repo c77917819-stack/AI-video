@@ -59,11 +59,19 @@ def main() -> int:
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--prompt", default="cinematic natural motion, subtle camera move")
-    ap.add_argument("--frames", type=int, default=33)  # 4n+1; keep short for A800 40GB
+    # A800 ~40GB: default short clip; override with AI_VIDEO_WAN_FRAMES / AI_VIDEO_WAN_STEPS
+    default_frames = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
+    default_steps = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 30)
+    ap.add_argument("--frames", type=int, default=default_frames)  # 4n+1; keep short for 40GB
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--motion", type=float, default=0.5)
-    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--steps", type=int, default=default_steps)
     ap.add_argument("--size", default="832*480", choices=["832*480", "480*832", "1280*720", "720*1280"])
+    ap.add_argument(
+        "--no-offload",
+        action="store_true",
+        help="Keep DiT on GPU (needs more VRAM); default offload_model=True for 40GB",
+    )
     args = ap.parse_args()
 
     root = resolve_wan_root()
@@ -164,7 +172,7 @@ def main() -> int:
             sampling_steps=max(20, min(40, int(args.steps))),
             guide_scale=guide,
             seed=int(args.seed or 0),
-            offload_model=True,
+            offload_model=not bool(args.no_offload),
         )
     except Exception as exc:
         import traceback

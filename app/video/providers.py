@@ -452,13 +452,22 @@ def provider_status() -> dict:
             _P.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--FLUX.1-schnell",
         ]
         st["flux_weights"] = any((r / "model_index.json").exists() for r in flux_roots)
-        st["flux"] = bool(st.get("comfyui") and st["flux_weights"])  # workflow still soft
+        try:
+            from app.video.flux_adapter import flux_status
+
+            st["flux_adapter"] = flux_status()
+            st["flux"] = bool(st["flux_weights"])  # weights ready; Comfy workflow optional
+        except Exception:
+            st["flux"] = bool(st.get("comfyui") and st["flux_weights"])
+            st["flux_adapter"] = {"ready": False}
         try:
             from app.video.local_video import svd_ready, wan_ready
 
             st["svd"] = svd_ready()
             st["wan"] = wan_ready()
             st["i2v"] = bool(st["svd"] or st["wan"])
+            st["wan_frames"] = int(os.environ.get("AI_VIDEO_WAN_FRAMES") or 33)
+            st["wan_steps"] = int(os.environ.get("AI_VIDEO_WAN_STEPS") or 30)
         except Exception:
             st["svd"] = False
             st["wan"] = False

@@ -77,6 +77,21 @@ class VideoPipeline:
             }
         proj = load_project(self._root(), novel_id)
         self._ensure_screenplay(proj, save=True, novel_id=novel_id)
+        try:
+            novel = self.store.load_novel(novel_id)
+            before = json.dumps(
+                [(c.get("name"), c.get("gender"), c.get("hair")) for c in (proj.get("locks") or {}).get("characters") or []],
+                ensure_ascii=False,
+            )
+            self._stabilize_cast_locks(proj, novel)
+            after = json.dumps(
+                [(c.get("name"), c.get("gender"), c.get("hair")) for c in (proj.get("locks") or {}).get("characters") or []],
+                ensure_ascii=False,
+            )
+            if before != after:
+                save_project(self._root(), proj)
+        except Exception:
+            pass
         self._annotate_cast_refs(novel_id, proj)
         return {
             "exists": True,
@@ -103,6 +118,164 @@ class VideoPipeline:
         if save and novel_id:
             save_project(self._root(), proj)
         return sp
+
+    def _stabilize_cast_locks(self, proj: dict, novel: dict | None = None) -> dict:
+        """Re-apply gender/age/hair locks when traits drifted or empty."""
+        from app.video.novel_cast import prepare_character_lock
+
+        locks = proj.get("locks") or {}
+        chars = list(locks.get("characters") or [])
+        if not chars:
+            return locks
+        render = proj.get("render") or {}
+        style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
+        aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+        changed = False
+        for i, ch in enumerate(chars):
+            if ch.get("traits_locked") and ch.get("gender") and ch.get("hair") and ch.get("face_id"):
+                continue
+            chars[i] = prepare_character_lock(
+                ch, novel, style_label=style_label, aspect=aspect, note=ch.get("rework_note") or ""
+            )
+            changed = True
+        if changed:
+            locks["characters"] = chars
+            proj["locks"] = harden_locks(locks)
+        return proj.get("locks") or locks
+
+    def _resolve_shot_bg(
+        self, proj: dict, shot: dict, cl: dict | None = None
+    ) -> tuple[str, Path | None]:
+        """Resolve scene BG relative path + absolute file for a shot (library → location refs)."""
+        novel_id = proj.get("novel_id") or ""
+        vroot = video_dir(self._root(), novel_id)
+        rel = (
+            (shot.get("bg_image") or "").strip()
+            or ((cl or {}).get("assets") or {}).get("bg")
+            or ""
+        )
+        lib = dict(proj.get("bg_library") or {})
+        key = crew_mod.normalize_bg_key(shot.get("bg_key") or shot.get("location") or "")
+        if not rel and key:
+            rel = (lib.get(key) or "").strip()
+        if not rel:
+            for loc in (proj.get("locks") or {}).get("locations") or []:
+                loc_key = crew_mod.normalize_bg_key(loc.get("bg_key") or loc.get("name") or loc.get("id"))
+                if key and loc_key == key:
+                    refs = loc.get("ref_images") or []
+                    if refs:
+                        rel = str(refs[0])
+                        break
+                if not key and (loc.get("ref_images") or []):
+                    rel = str((loc.get("ref_images") or [""])[0])
+                    break
+        if not rel:
+            return "", None
+        path = vroot / rel
+        if path.is_file():
+            return rel, path
+        return rel, None
+
+    def sync_episodes_from_screenplay(self, novel_id: str, *, force: bool = False) -> dict:
+        """Rebuild episode/clip shells from screenplay (keeps locks/BG). Used when集列表偏薄."""
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            self._ensure_screenplay(proj, save=False)
+            self._stabilize_cast_locks(proj, novel)
+            sp = proj.get("screenplay") or {}
+            shots = crew_mod.shots_from_screenplay(sp) if sp.get("episodes") else []
+            if not shots:
+                raise RuntimeError("无 screenplay 可同步集列表")
+            # attach BG from library / purify scenes
+            lib = dict(proj.get("bg_library") or {})
+            for loc in (proj.get("locks") or {}).get("locations") or []:
+                key = crew_mod.normalize_bg_key(loc.get("bg_key") or loc.get("name"))
+                refs = loc.get("ref_images") or []
+                if key and refs and key not in lib:
+                    lib[key] = str(refs[0])
+            proj["bg_library"] = lib
+            scenes = list((proj.get("purify") or {}).get("scenes") or [])
+            sc_bg = {
+                str(s.get("id") or ""): s.get("bg_image") or lib.get(crew_mod.normalize_bg_key(s.get("location")))
+                for s in scenes
+            }
+            for sh in shots:
+                sid = str(sh.get("scene_id") or "")
+                if not sh.get("bg_image"):
+                    sh["bg_image"] = sc_bg.get(sid) or lib.get(crew_mod.normalize_bg_key(sh.get("location"))) or ""
+            existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+            ep_n = max(
+                int(proj.get("episode_count") or 0),
+                int(sp.get("episode_count") or 0),
+                max((int(s.get("episode") or 1) for s in shots), default=1),
+            )
+            proj["episode_count"] = max(1, ep_n)
+            ledger = {int(e.get("index") or 0): e for e in (proj.get("episode_ledger") or [])}
+            buckets: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
+            for sh in shots:
+                try:
+                    ei = int(sh.get("episode") or 1)
+                except (TypeError, ValueError):
+                    ei = 1
+                ei = min(ep_n, max(1, ei))
+                buckets[ei].append(sh)
+            episodes = []
+            for ei in range(1, ep_n + 1):
+                prev = existing.get(ei) or {}
+                prev_clips = {c.get("id"): c for c in (prev.get("clips") or [])}
+                clips = []
+                for sh in buckets.get(ei) or []:
+                    cid = sh.get("shot_id") or f"E{ei:02d}_{len(clips)+1:02d}"
+                    old = prev_clips.get(cid)
+                    if old and not force and (old.get("assets") or {}).get("clip"):
+                        # keep rendered clip but refresh shot bg/prompt
+                        shot = dict(old.get("shot") or {})
+                        shot.update({k: sh.get(k) for k in ("prompt", "dialogue", "visual", "bg_image", "location", "cast", "target_sec") if sh.get(k) is not None})
+                        old["shot"] = shot
+                        old.setdefault("assets", {})["bg"] = shot.get("bg_image") or old.get("assets", {}).get("bg") or ""
+                        clips.append(old)
+                        continue
+                    clips.append(
+                        {
+                            "id": cid,
+                            "scene_id": sh.get("scene_id") or sh.get("beat_id"),
+                            "beat_id": sh.get("beat_id") or sh.get("scene_id"),
+                            "shot": sh,
+                            "status": "ready",
+                            "locked": False,
+                            "face_fail_count": 0,
+                            "review_fail_count": 0,
+                            "assets": {"bg": sh.get("bg_image") or ""},
+                            "reviews": {},
+                            "rework_feedback": "",
+                        }
+                    )
+                meta = ledger.get(ei) or {}
+                episodes.append(
+                    {
+                        "index": ei,
+                        "title": prev.get("title") or meta.get("title") or f"第{ei}集",
+                        "goal": prev.get("goal") or meta.get("goal") or "",
+                        "target_sec": prev.get("target_sec") or meta.get("target_sec") or proj.get("episode_sec") or 60,
+                        "clips": clips,
+                        "assemble": prev.get("assemble") or "",
+                        "status": prev.get("status") if prev.get("assemble") else "ready",
+                        "episode_fail_count": int(prev.get("episode_fail_count") or 0),
+                        "reviews": prev.get("reviews") or {},
+                    }
+                )
+            proj["episodes"] = episodes
+            if proj.get("status") in {"crew", "queued", "error", "ready", "done"}:
+                if proj.get("status") == "crew":
+                    proj["status"] = "ready"
+                proj["phase"] = "episodes" if proj.get("status") == "ready" else proj.get("phase")
+            save_project(self._root(), proj)
+            runlog.log(
+                f"集列表已同步自剧本：{ep_n} 集 · {sum(len(e['clips']) for e in episodes)} 片 · BG库 {len(lib)}",
+                kind="video",
+            )
+            return proj
 
     def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
         """Mark which character/location lock refs exist on disk (for UI)."""
@@ -629,8 +802,22 @@ class VideoPipeline:
 
     def generate_episode(self, novel_id: str, *, ep: int, force: bool = False) -> dict:
         """Enqueue one episode (storyboard→…→assemble) using cast locks + scene BG; ready to drain."""
+        # Sync multi-ep shells from screenplay when list is thin / incomplete
+        try:
+            snap = load_project(self._root(), novel_id)
+            sp_n = int((snap.get("screenplay") or {}).get("episode_count") or 0)
+            ep_n = len(snap.get("episodes") or [])
+            clip_n = sum(len(e.get("clips") or []) for e in (snap.get("episodes") or []))
+            sp_clips = int((snap.get("screenplay") or {}).get("clip_count") or 0)
+            if sp_n > ep_n or (sp_clips and clip_n < max(2, sp_clips // 2)):
+                self.sync_episodes_from_screenplay(novel_id, force=False)
+        except Exception as exc:
+            runlog.log(f"同步集列表跳过：{exc}", kind="video")
+
         with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
+            self._stabilize_cast_locks(proj, novel)
             episode = None
             for e in proj.get("episodes") or []:
                 if int(e.get("index") or 0) == int(ep):
@@ -641,6 +828,14 @@ class VideoPipeline:
                 if proj.get("status") in {"purifying", "awaiting_script_review"}:
                     raise RuntimeError("请先通过剧本（确认风格画幅）再建集列表")
                 raise RuntimeError(f"找不到第 {ep} 集")
+            # Bind BG onto each clip before enqueue
+            for cl in episode.get("clips") or []:
+                shot = dict(cl.get("shot") or {})
+                bg_rel, _ = self._resolve_shot_bg(proj, shot, cl)
+                if bg_rel:
+                    shot["bg_image"] = bg_rel
+                    cl["shot"] = shot
+                    cl.setdefault("assets", {})["bg"] = bg_rel
             clips = list(episode.get("clips") or [])
             if not clips:
                 raise RuntimeError(f"第 {ep} 集尚无切片")
@@ -651,6 +846,7 @@ class VideoPipeline:
                 for c in (proj.get("locks") or {}).get("characters") or []
                 if c.get("name") and not (c.get("ref_images") or [])
             ]
+            save_project(self._root(), proj)
         if missing_cast:
             runlog.log(f"第{ep}集生成前补定妆：{missing_cast[:8]}", kind="video")
             try:
@@ -870,13 +1066,37 @@ class VideoPipeline:
         feedback = (cl.get("rework_feedback") or "").strip()
         if step == "storyboard":
             path = folder / "storyboard.png"
-            prompt = shot.get("prompt") or shot.get("framing") or clip_id
+            prompt = shot.get("prompt") or shot.get("visual") or shot.get("framing") or clip_id
             if feedback:
                 prompt = f"{prompt}。修订要求：{feedback}"
+            note = (cl.get("manual_rework_note") or shot.get("screenplay_note") or "").strip()
+            if note and note not in str(prompt):
+                prompt = f"{prompt}。人工意见：{note}"
+            # Scene BG library → every storyboard
+            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
+            if bg_rel:
+                shot["bg_image"] = bg_rel
+                cl.setdefault("assets", {})["bg"] = bg_rel
+                cl["shot"] = shot
+                if bg_path is not None:
+                    try:
+                        import shutil
+
+                        dest = folder / "bg.png"
+                        if not dest.exists() or dest.stat().st_mtime < bg_path.stat().st_mtime:
+                            shutil.copy2(bg_path, dest)
+                        cl.setdefault("assets", {})["bg_file"] = str(dest.relative_to(video_dir(self._root(), novel_id)))
+                    except OSError:
+                        pass
             # late-bind any cast still missing a lock (LLM may invent names)
             if shot.get("cast"):
                 proj["locks"] = ensure_all_cast_locked(locks, list(shot.get("cast") or []))
                 locks = harden_locks(proj["locks"])
+                try:
+                    novel = self.store.load_novel(novel_id)
+                    locks = self._stabilize_cast_locks(proj, novel)
+                except Exception:
+                    pass
                 proj["locks"] = locks
                 refs_dir = video_dir(self._root(), novel_id) / "locks" / "refs"
                 for ch in locks.get("characters") or []:
@@ -886,13 +1106,18 @@ class VideoPipeline:
                     face_id = ch.get("face_id") or f"face_{name}"
                     safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
                     ref_path = refs_dir / f"{safe}_face.png"
+                    from app.video.novel_cast import ref_prompt_for_character
+
+                    gender = ch.get("gender") or "男"
+                    hair = ch.get("hair") or "短发"
                     img.generate(
                         ref_path,
                         title=name,
-                        subtitle=f"portrait face reference sheet of {name}, consistent face, front view",
-                        seed=face_id,
+                        subtitle=ref_prompt_for_character(ch)[:400]
+                        or f"portrait face reference of {name}, {gender}, hairstyle {hair}, front view",
+                        seed=ch.get("seed") or face_id,
                         face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
-                        ip_adapter=ch.get("ip_adapter"),
+                        ip_adapter={"enabled": False},
                         video_root=video_dir(self._root(), novel_id),
                     )
                     ch["ref_images"] = [str(ref_path.relative_to(video_dir(self._root(), novel_id)))]
@@ -915,8 +1140,12 @@ class VideoPipeline:
             from app.video.render_spec import compose_image_prompt
 
             rend = proj.get("render") or {}
+            bg_hint = ""
+            if bg_rel:
+                loc = shot.get("location") or shot.get("bg_key") or "scene"
+                bg_hint = f" | establish on reusable scene BG「{loc}」({bg_rel}); match set lighting"
             prompt_full = compose_image_prompt(
-                str(prompt) + shot_cast_prompt_suffix(shot, locks),
+                str(prompt) + shot_cast_prompt_suffix(shot, locks) + bg_hint,
                 style=rend.get("style") or (locks.get("style") or {}).get("visual_style"),
                 aspect=rend.get("aspect") or (locks.get("style") or {}).get("aspect"),
                 video_kind=rend.get("video_kind"),
@@ -924,12 +1153,15 @@ class VideoPipeline:
             meta = img.generate(
                 path,
                 title=clip_id,
-                subtitle=prompt_full[:400],
+                subtitle=prompt_full[:480],
                 seed=seed,
                 face_refs=face_refs,
                 ip_adapter=ip,
                 video_root=video_dir(self._root(), novel_id),
             )
+            meta = dict(meta or {})
+            meta["bg_image"] = bg_rel
+            meta["bg_resolved"] = bool(bg_path)
             cl.setdefault("assets", {})["storyboard"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["storyboard_meta"] = meta
             cl["status"] = "storyboarded"
