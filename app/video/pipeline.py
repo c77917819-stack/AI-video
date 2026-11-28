@@ -80,6 +80,8 @@ class VideoPipeline:
         healed = self._heal_ready_status(proj)
         if self._heal_inflated_episode_count(proj):
             healed = True
+        if self._heal_clip_assets_from_disk(proj, novel_id):
+            healed = True
         if proj.get("cover") and not (proj.get("cover_gate") or {}).get("status"):
             proj["cover_gate"] = {
                 "status": "pending",
@@ -439,6 +441,41 @@ class VideoPipeline:
                 if not e.get("assemble") and e.get("status") in {None, "", "queued", "generating", "crew"}:
                     e["status"] = "ready"
         return True
+
+    def _heal_clip_assets_from_disk(self, proj: dict, novel_id: str) -> bool:
+        """Rewrite/sync 后 assets 清空但磁盘仍有 storyboard/clip → 挂回，UI 才能看见分镜。"""
+        root = video_dir(self._root(), novel_id)
+        changed = False
+        for ep in proj.get("episodes") or []:
+            epi = int(ep.get("index") or 0)
+            if epi <= 0:
+                continue
+            for cl in ep.get("clips") or []:
+                cid = str(cl.get("id") or "")
+                if not cid:
+                    continue
+                folder = clip_dir(self._root(), novel_id, epi, cid)
+                assets = cl.setdefault("assets", {})
+                sb = folder / "storyboard.png"
+                if sb.is_file():
+                    rel = str(sb.relative_to(root))
+                    if assets.get("storyboard") != rel:
+                        assets["storyboard"] = rel
+                        changed = True
+                    if cl.get("status") in {None, "", "ready", "requeued", "planned"}:
+                        cl["status"] = "storyboarded"
+                        changed = True
+                mp4 = folder / "clip.mp4"
+                if mp4.is_file():
+                    rel = str(mp4.relative_to(root))
+                    if assets.get("clip") != rel:
+                        assets["clip"] = rel
+                        changed = True
+                bg = folder / "bg.png"
+                if bg.is_file() and not assets.get("bg_file"):
+                    assets["bg_file"] = str(bg.relative_to(root))
+                    changed = True
+        return changed
 
     def _sync_novel_pointer(self, novel_id: str, proj: dict) -> None:
         novel = self.store.load_novel(novel_id)

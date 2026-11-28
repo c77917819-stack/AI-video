@@ -1410,16 +1410,32 @@ def video_queue(novel_id: str, body: VideoQueueIn) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/retry")
 def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
+    """Enqueue clip rework from from_step and auto-drain (避免只入队 0% 卡住)."""
     try:
-        return video_pipe.retry_clip(
+        store.load_novel(novel_id)
+        video_pipe.retry_clip(
             novel_id,
             ep=body.ep,
             clip_id=body.clip_id,
             from_step=body.from_step,
             note=body.note or "",
         )
-    except (RuntimeError, FileNotFoundError) as exc:
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
+
+    if _job_alive(novel_id):
+        return video_pipe.status(novel_id)
+
+    def worker() -> None:
+        try:
+            video_pipe.drain_queue(novel_id)
+        except StopJob:
+            runlog.log("视频队列已停止", kind="system")
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
 
 
 @app.put("/api/novels/{novel_id}/video/screenplay")
