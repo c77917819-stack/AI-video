@@ -282,64 +282,182 @@ def search_local(store: Any | None, query: str, *, limit: int = 8) -> list[dict]
     return out
 
 
-def search_web(query: str, *, limit: int = 5) -> list[dict]:
-    """Bing CN organic results; soft-fail to []."""
-    q = rewrite_query(query)
-    url = "https://cn.bing.com/search?" + urllib.parse.urlencode(
-        {"q": q, "setlang": "zh-CN", "count": max(limit, 8)}
-    )
+def _http_get(url: str, *, timeout: int = 12) -> str:
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": (
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
             ),
-            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
             "Accept-Charset": "utf-8",
         },
     )
-    try:
-        ctx = ssl.create_default_context()
-        blob = urllib.request.urlopen(req, timeout=10, context=ctx).read()
-        # Prefer UTF-8; fall back with ignore — then mojibake-fix fields
-        raw = blob.decode("utf-8", "ignore")
-        if not raw.strip():
-            raw = blob.decode("gb18030", "ignore")
-    except Exception as exc:
-        return [{"source": "web_error", "title": "联网检索暂不可用", "snippet": str(exc)[:200], "url": "", "score": 0}]
+    ctx = ssl.create_default_context()
+    blob = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
+    raw = blob.decode("utf-8", "ignore")
+    if not raw.strip():
+        raw = blob.decode("gb18030", "ignore")
+    return raw
 
-    blocks = re.findall(r'<li class="b_algo"[\s\S]*?</li>', raw)
+
+def _hit(source: str, title: str, snippet: str, url: str, *, query: str, score: int = 1) -> dict:
+    return {
+        "source": source,
+        "title": (title or "")[:120],
+        "snippet": (snippet or "")[:360],
+        "url": url or "",
+        "score": score,
+        "query": query,
+    }
+
+
+def _is_junk_title(title: str) -> bool:
+    t = title or ""
+    if len(t) < 4:
+        return True
+    if t.count("Ã") >= 2 or t.count("�") >= 2:
+        return True
+    # Bing/词典噪音：单字释义页
+    junk = ("的翻译", "英文怎么说", "汉语词语", "拼音：", "是什么意思_ ")
+    return any(j in t for j in junk)
+
+
+def _search_baidu(q: str, *, limit: int) -> list[dict]:
+    url = "https://www.baidu.com/s?" + urllib.parse.urlencode({"wd": q, "rn": max(limit, 10)})
+    raw = _http_get(url, timeout=12)
     out: list[dict] = []
-    for b in blocks:
-        t = re.search(r'<h2[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', b)
-        if not t:
-            continue
-        href, title_html = t.group(1), t.group(2)
+    # h3>a titles are stable enough on Baidu SERP
+    for m in re.finditer(
+        r'<h3[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>\s*</h3>([\s\S]{0,1200}?)(?=<h3|$)',
+        raw,
+    ):
+        href, title_html, rest = m.group(1), m.group(2), m.group(3)
         title = _clean(title_html)
-        snip_m = re.search(r'class="b_lineclamp\d+"[^>]*>([\s\S]*?)</p>', b) or re.search(
-            r"<p>([\s\S]*?)</p>", b
-        )
+        if _is_junk_title(title):
+            continue
+        snip_m = re.search(
+            r'class="[^"]*(?:c-abstract|content-right_8Zs40)[^"]*"[^>]*>([\s\S]*?)</(?:span|div|p)>',
+            rest,
+        ) or re.search(r"<span class=\"content-right[^\"]*\">([\s\S]*?)</span>", rest)
         snip = _clean(snip_m.group(1) if snip_m else "")
-        if not title or len(title) < 2:
+        out.append(_hit("web:baidu", title, snip, href, query=q, score=3))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_sogou(q: str, *, limit: int) -> list[dict]:
+    url = "https://www.sogou.com/web?" + urllib.parse.urlencode({"query": q})
+    raw = _http_get(url, timeout=12)
+    out: list[dict] = []
+    for m in re.finditer(r'<h3[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', raw):
+        href, title_html = m.group(1), m.group(2)
+        title = _clean(title_html)
+        if _is_junk_title(title):
             continue
-        # drop obviously garbled titles
-        if title.count("Ã") >= 2 or title.count("�") >= 2:
+        out.append(_hit("web:sogou", title, "", href, query=q, score=2))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_bing(q: str, *, limit: int) -> list[dict]:
+    out: list[dict] = []
+    for host in ("https://cn.bing.com/search", "https://www.bing.com/search"):
+        url = host + "?" + urllib.parse.urlencode({"q": q, "setlang": "zh-CN", "count": max(limit, 8)})
+        try:
+            raw = _http_get(url, timeout=12)
+        except Exception:
             continue
+        blocks = re.findall(r'<li[^>]*class="[^"]*\bb_algo\b[^"]*"[\s\S]*?</li>', raw)
+        for b in blocks:
+            t = re.search(r'<h2[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', b)
+            if not t:
+                continue
+            href, title_html = t.group(1), t.group(2)
+            title = _clean(title_html)
+            if _is_junk_title(title):
+                continue
+            snip_m = re.search(r'class="b_lineclamp\d+"[^>]*>([\s\S]*?)</p>', b) or re.search(
+                r"<p>([\s\S]*?)</p>", b
+            )
+            snip = _clean(snip_m.group(1) if snip_m else "")
+            out.append(_hit("web:bing", title, snip, href, query=q, score=1))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _search_tavily(q: str, *, limit: int) -> list[dict]:
+    import json
+    import os
+
+    key = (os.environ.get("TAVILY_API_KEY") or "").strip()
+    if not key:
+        return []
+    payload = json.dumps(
+        {"api_key": key, "query": q, "search_depth": "basic", "max_results": max(limit, 5)}
+    ).encode()
+    req = urllib.request.Request(
+        "https://api.tavily.com/search",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "AI-video/search"},
+        method="POST",
+    )
+    blob = urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()).read()
+    data = json.loads(blob.decode("utf-8", "ignore"))
+    out = []
+    for row in data.get("results") or []:
         out.append(
-            {
-                "source": "web",
-                "title": title[:120],
-                "snippet": snip[:360],
-                "url": href,
-                "score": 1,
-                "query": q,
-            }
+            _hit(
+                "web:tavily",
+                str(row.get("title") or ""),
+                str(row.get("content") or ""),
+                str(row.get("url") or ""),
+                query=q,
+                score=4,
+            )
         )
         if len(out) >= limit:
             break
     return out
+
+
+def search_web(query: str, *, limit: int = 5) -> list[dict]:
+    """Multi-source web search: Tavily(optional) → Baidu → Sogou → Bing. Soft-fail []."""
+    q = rewrite_query(query)
+    errors: list[str] = []
+    for name, fn in (
+        ("tavily", _search_tavily),
+        ("baidu", _search_baidu),
+        ("sogou", _search_sogou),
+        ("bing", _search_bing),
+    ):
+        try:
+            hits = fn(q, limit=limit)
+        except Exception as exc:
+            errors.append(f"{name}:{type(exc).__name__}:{exc}")
+            continue
+        # keep only non-junk real hits
+        good = [h for h in hits if h.get("title") and not _is_junk_title(str(h.get("title") or ""))]
+        if good:
+            return good[:limit]
+        if hits:
+            errors.append(f"{name}:parsed0")
+    err = "; ".join(errors)[:240] or "no_provider_hits"
+    return [
+        {
+            "source": "web_error",
+            "title": "联网检索暂无有效结果",
+            "snippet": err,
+            "url": "",
+            "score": 0,
+            "query": q,
+        }
+    ]
 
 
 def format_research_brief(hits: list[dict]) -> str:
@@ -457,12 +575,16 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
     query = rewrite_query(text)
     local = search_local(store, query, limit=6)
     # Always search cleaned query (never raw「你联网搜索…」→ Bing 百科「你」)
-    web = search_web(query, limit=8 if (force or needs_explicit_web(text)) else 5)
+    web_raw = search_web(query, limit=8 if (force or needs_explicit_web(text)) else 5)
+    web = [h for h in web_raw if (h.get("source") or "").startswith("web")]
+    web_err = [h for h in web_raw if h.get("source") == "web_error"]
     local_pref = [h for h in local if h.get("source") in {"local_intel", "skill"}]
     novel_hits = [h for h in local if h.get("source") == "novel"]
     if force or needs_explicit_web(text):
         # 用户明确要联网：网页优先
         hits = web[:6] + local_pref[:2] + novel_hits[:1]
+        if not web and web_err:
+            hits = web_err[:1] + hits
     else:
         hits = local_pref[:4] + web[:4] + novel_hits[:2]
     # unique + mojibake-scrubbed
