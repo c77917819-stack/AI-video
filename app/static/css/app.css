@@ -1191,6 +1191,64 @@ pre {
   font-weight: 550;
 }
 
+.sp-ep-body {
+  padding: 0 12px 12px;
+}
+
+.sp-scene {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.sp-scene-head {
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+.sp-clip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sp-clip {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.85);
+}
+
+.sp-clip-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.sp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.sp-field textarea,
+.sp-sec {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  resize: vertical;
+}
+
+.sp-clip-actions {
+  margin-top: 6px;
+}
+
 .video-ep-list { display: flex; flex-direction: column; gap: 10px; }
 
 .ep-card {

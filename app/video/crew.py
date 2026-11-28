@@ -529,6 +529,187 @@ def script_review(crew: CrewLLM, purify: dict) -> dict:
     return data
 
 
+def build_screenplay(
+    purify: dict,
+    *,
+    plan: dict | None = None,
+    ledger: list[dict] | None = None,
+) -> dict:
+    """小说提纯 → 可见视频剧本：集 → 场 → 片（台词/画面/时长）。"""
+    from app.video.face_lock import normalize_clip_sec
+
+    plan = plan or purify.get("episode_plan") or {}
+    ledger = list(ledger or purify.get("episode_ledger") or [])
+    scenes = _scenes_from_purify(purify)
+    ep_n = max(
+        1,
+        int(
+            plan.get("episode_count")
+            or purify.get("episode_count_suggest")
+            or (max((int(s.get("episode") or 1) for s in scenes), default=1))
+        ),
+    )
+    clip_sec_default = normalize_clip_sec(plan.get("clip_sec") or purify.get("duration", {}).get("clip_sec_default") or 10)
+    by_ep: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
+    for sc in scenes:
+        try:
+            ep = int(sc.get("episode") or 1)
+        except (TypeError, ValueError):
+            ep = 1
+        ep = min(ep_n, max(1, ep))
+        by_ep[ep].append(sc)
+
+    ledger_by = {int(e.get("index") or 0): e for e in ledger}
+    episodes_out: list[dict] = []
+    total_clips = 0
+    for ei in range(1, ep_n + 1):
+        meta = ledger_by.get(ei) or {}
+        ep_scenes = []
+        ep_clip_n = 0
+        ep_sec = 0.0
+        for sc in by_ep.get(ei) or []:
+            sid = sc.get("id") or f"SC{len(ep_scenes)+1:02d}"
+            n = max(1, min(3, int(sc.get("shot_count") or 1)))
+            scene_sec = float(sc.get("target_sec") or sc.get("approx_sec") or (n * clip_sec_default))
+            per = normalize_clip_sec(scene_sec / n)
+            dialogues = list(sc.get("dialogue_beats") or [])
+            action = str(sc.get("action") or "")
+            clips = []
+            for i in range(n):
+                sec = per
+                if i == n - 1:
+                    sec = normalize_clip_sec(max(per, scene_sec - per * (n - 1)))
+                dlg = dialogues[i] if i < len(dialogues) else ("；".join(dialogues) if dialogues and i == 0 else "")
+                visual = action if i == 0 else (f"{action}（续）" if action else sc.get("title") or "")
+                if n > 1:
+                    visual = f"{visual} · 镜{i+1}/{n}".strip(" ·")
+                clips.append(
+                    {
+                        "id": f"{sid}_{i+1:02d}",
+                        "ord": i + 1,
+                        "dialogue": dlg,
+                        "visual": visual,
+                        "action": action if i == 0 else "",
+                        "emotion": sc.get("emotion") or "",
+                        "framing": sc.get("framing") or ("近景" if i == n - 1 else "中景"),
+                        "suggested_move": sc.get("suggested_move") or "static",
+                        "cast": list(sc.get("cast") or []),
+                        "location": sc.get("location") or "",
+                        "bg_key": sc.get("bg_key") or normalize_bg_key(sc.get("location")),
+                        "bg_image": sc.get("bg_image") or "",
+                        "target_sec": sec,
+                        "note": "",
+                    }
+                )
+                ep_sec += sec
+                ep_clip_n += 1
+                total_clips += 1
+            ep_scenes.append(
+                {
+                    "id": sid,
+                    "title": sc.get("title") or sid,
+                    "location": sc.get("location") or "",
+                    "cast": list(sc.get("cast") or []),
+                    "emotion": sc.get("emotion") or "",
+                    "target_sec": scene_sec,
+                    "clips": clips,
+                }
+            )
+        episodes_out.append(
+            {
+                "index": ei,
+                "title": meta.get("title") or f"第{ei}集",
+                "goal": meta.get("goal") or "",
+                "hook": meta.get("hook") or "",
+                "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or ep_sec or 60),
+                "clip_count": ep_clip_n,
+                "scenes": ep_scenes,
+            }
+        )
+    return {
+        "format": "video_screenplay",
+        "logline": purify.get("logline") or "",
+        "style_brief": purify.get("style_brief") or "",
+        "episode_count": ep_n,
+        "clip_count": total_clips,
+        "episode_sec": int(plan.get("episode_sec") or 60),
+        "clip_sec": clip_sec_default,
+        "episodes": episodes_out,
+    }
+
+
+def shots_from_screenplay(screenplay: dict) -> list[dict]:
+    """Flatten screenplay clips → crew shots (for queue / render)."""
+    from app.video.face_lock import normalize_clip_sec
+
+    shots: list[dict] = []
+    for ep in screenplay.get("episodes") or []:
+        ep_i = int(ep.get("index") or 0)
+        for sc in ep.get("scenes") or []:
+            sid = sc.get("id") or "SC01"
+            for cl in sc.get("clips") or []:
+                visual = (cl.get("visual") or cl.get("action") or sc.get("title") or "").strip()
+                dialogue = (cl.get("dialogue") or "").strip()
+                prompt = visual
+                if dialogue:
+                    prompt = f"{visual}. Dialogue: {dialogue}" if visual else f"Dialogue: {dialogue}"
+                shots.append(
+                    {
+                        "scene_id": sid,
+                        "beat_id": sid,
+                        "shot_id": cl.get("id") or f"{sid}_{len(shots)+1:02d}",
+                        "episode": ep_i,
+                        "framing": cl.get("framing") or "中景",
+                        "movement": cl.get("suggested_move") or "static",
+                        "suggested_move": cl.get("suggested_move") or "static",
+                        "cast": list(cl.get("cast") or sc.get("cast") or []),
+                        "location": cl.get("location") or sc.get("location") or "",
+                        "bg_key": cl.get("bg_key") or "",
+                        "bg_image": cl.get("bg_image") or "",
+                        "emotion": cl.get("emotion") or sc.get("emotion") or "",
+                        "prompt": prompt,
+                        "dialogue": dialogue,
+                        "visual": visual,
+                        "target_sec": normalize_clip_sec(cl.get("target_sec") or 10),
+                        "screenplay_note": cl.get("note") or "",
+                    }
+                )
+    return shots
+
+
+def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict | None = None) -> dict:
+    """Apply optional human note to rewrite one screenplay clip's visual/dialogue."""
+    suggestion = (note or "").strip()
+    base = dict(clip)
+    if not suggestion:
+        return base
+    sc = scene or {}
+    prompt = f"""你是短剧编剧。按人工意见改写这一镜的画面与台词（保持可拍、时长合理）。
+场次：{sc.get('id') or ''} {sc.get('title') or ''} · 地点 {sc.get('location') or ''}
+原画面：{clip.get('visual') or ''}
+原台词：{clip.get('dialogue') or ''}
+原时长秒：{clip.get('target_sec') or 10}
+出场：{clip.get('cast') or sc.get('cast') or []}
+人工意见：{suggestion}
+
+输出 JSON：{{"visual":"", "dialogue":"", "emotion":"", "framing":"", "target_sec":10, "note":""}}"""
+    data = crew.ask_json(prompt, temperature=0.55)
+    if not data:
+        base["note"] = suggestion
+        if suggestion:
+            base["visual"] = f"{base.get('visual') or ''}（改：{suggestion[:80]}）".strip()
+        return base
+    for k in ("visual", "dialogue", "emotion", "framing"):
+        if data.get(k):
+            base[k] = data.get(k)
+    if data.get("target_sec"):
+        from app.video.face_lock import normalize_clip_sec
+
+        base["target_sec"] = normalize_clip_sec(data.get("target_sec"))
+    base["note"] = suggestion
+    return base
+
+
 def _scenes_from_purify(purify: dict) -> list[dict]:
     scenes = list(purify.get("scenes") or [])
     if scenes:

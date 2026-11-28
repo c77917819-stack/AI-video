@@ -287,6 +287,22 @@ class VideoRetryIn(BaseModel):
     note: str = ""  # 人工建议，写入 rework_feedback 再重绘/重录
 
 
+class VideoScreenplayIn(BaseModel):
+    screenplay: dict
+
+
+class VideoScreenplayClipIn(BaseModel):
+    ep: int = Field(ge=1, le=32)
+    clip_id: str
+    visual: str | None = None
+    dialogue: str | None = None
+    target_sec: float | None = Field(default=None, ge=8, le=12)
+    note: str = ""
+    rewrite: bool = False  # LLM rewrite from note
+    regenerate: bool = False  # enqueue video regen after save/rewrite
+    from_step: str = "storyboard"
+
+
 class VideoCastRefIn(BaseModel):
     name: str | None = None  # omit = all characters in locks
     force: bool = False  # True = regenerate even if file exists
@@ -1295,6 +1311,40 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
             note=body.note or "",
         )
     except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.put("/api/novels/{novel_id}/video/screenplay")
+def video_screenplay_save(novel_id: str, body: VideoScreenplayIn) -> dict:
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.save_screenplay(novel_id, body.screenplay)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/screenplay/clip")
+def video_screenplay_clip(novel_id: str, body: VideoScreenplayClipIn) -> dict:
+    """Save / rewrite one screenplay clip; optionally regenerate video."""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.update_screenplay_clip(
+            novel_id,
+            ep=body.ep,
+            clip_id=body.clip_id,
+            visual=body.visual,
+            dialogue=body.dialogue,
+            target_sec=body.target_sec,
+            note=body.note or "",
+            rewrite=body.rewrite,
+            regenerate=body.regenerate,
+            from_step=body.from_step or "storyboard",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
 
 

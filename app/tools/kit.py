@@ -97,6 +97,8 @@ class ToolKit:
         self._add("video_confirm", "人确认提纯并建剧组队列", "write", self.video_confirm)
         self._add("video_queue_step", "推进视频队列若干步", "write", self.video_queue_step)
         self._add("video_retry_clip", "单片从某步重跑入队", "write", self.video_retry_clip)
+        self._add("video_save_screenplay", "保存可编辑视频剧本", "write", self.video_save_screenplay)
+        self._add("video_screenplay_clip", "改写/再生成剧本片", "write", self.video_screenplay_clip)
         self._add("video_export", "打包视频导出 zip", "write", self.video_export)
 
     def get_chapter(self, novel_id: str, number: int) -> dict:
@@ -663,6 +665,36 @@ class ToolKit:
     ) -> dict:
         return self._require_video().retry_clip(
             novel_id, ep=ep, clip_id=clip_id, from_step=from_step, note=note or ""
+        )
+
+    def video_save_screenplay(self, novel_id: str, screenplay: dict) -> dict:
+        return self._require_video().save_screenplay(novel_id, screenplay)
+
+    def video_screenplay_clip(
+        self,
+        novel_id: str,
+        *,
+        ep: int,
+        clip_id: str,
+        visual: str | None = None,
+        dialogue: str | None = None,
+        target_sec: float | None = None,
+        note: str = "",
+        rewrite: bool = False,
+        regenerate: bool = False,
+        from_step: str = "storyboard",
+    ) -> dict:
+        return self._require_video().update_screenplay_clip(
+            novel_id,
+            ep=ep,
+            clip_id=clip_id,
+            visual=visual,
+            dialogue=dialogue,
+            target_sec=target_sec,
+            note=note or "",
+            rewrite=rewrite,
+            regenerate=regenerate,
+            from_step=from_step,
         )
 
     def video_export(self, novel_id: str) -> dict:

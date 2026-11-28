@@ -1,0 +1,75 @@
+{
+  "novel_id": "dc33e2ba6ab0",
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "ok": true,
+      "name": "cache tag screenplay",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "JS has sp-clip",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "JS 视频剧本",
+      "detail": ""
+    },
+    {
+      "ok": true,
+      "name": "video open",
+      "detail": "awaiting_script_review"
+    },
+    {
+      "ok": true,
+      "name": "screenplay episodes",
+      "detail": "n=2 clips=12"
+    },
+    {
+      "ok": true,
+      "name": "has editable clip",
+      "detail": "SC01_01"
+    },
+    {
+      "ok": true,
+      "name": "save clip visual",
+      "detail": "李明在会议中得知公司决定裁员，感到焦虑和压力。 ·自测改画面"
+    },
+    {
+      "ok": true,
+      "name": "rewrite clip note",
+      "detail": "语气更紧张，画面加近景"
+    },
+    {
+      "ok": true,
+      "name": "regen queued",
+      "detail": "queued"
+    },
+    {
+      "ok": true,
+      "name": "episodes have scenes",
+      "detail": "[]"
+    }
+  ],
+  "screenplay_summary": {
+    "episode_count": 2,
+    "clip_count": 12,
+    "episodes": [
+      {
+        "index": 1,
+        "title": "第1集 · 决定命运的会议",
+        "clip_count": 6,
+        "scenes": 6
+      },
+      {
+        "index": 2,
+        "title": "第2集 · AI的冲击",
+        "clip_count": 6,
+        "scenes": 6
+      }
+    ]
+  }
+}

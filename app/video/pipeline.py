@@ -76,6 +76,7 @@ class VideoPipeline:
                 "progress": None,
             }
         proj = load_project(self._root(), novel_id)
+        self._ensure_screenplay(proj, save=True, novel_id=novel_id)
         self._annotate_cast_refs(novel_id, proj)
         return {
             "exists": True,
@@ -84,6 +85,24 @@ class VideoPipeline:
             "progress": progress_snapshot(proj),
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
         }
+
+    def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:
+        """Backfill video screenplay from purify when missing (集→场→片)."""
+        sp = proj.get("screenplay") or {}
+        if sp.get("episodes"):
+            return sp
+        purify = proj.get("purify") or {}
+        if not (purify.get("scenes") or purify.get("beats")):
+            return sp
+        sp = crew_mod.build_screenplay(
+            purify,
+            plan=proj.get("episode_plan"),
+            ledger=proj.get("episode_ledger"),
+        )
+        proj["screenplay"] = sp
+        if save and novel_id:
+            save_project(self._root(), proj)
+        return sp
 
     def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
         """Mark which character/location lock refs exist on disk (for UI)."""
@@ -177,6 +196,12 @@ class VideoPipeline:
             proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
             ep_suggest = int(purify.get("episode_count_suggest") or plan["episode_count"])
             proj["episode_count"] = max(1, ep_suggest)
+            screenplay = crew_mod.build_screenplay(
+                purify,
+                plan=plan,
+                ledger=proj.get("episode_ledger"),
+            )
+            proj["screenplay"] = screenplay
             dur = purify.get("duration") or {}
             proj["duration"] = {
                 "status": "suggested",
@@ -207,7 +232,8 @@ class VideoPipeline:
             )
             runlog.log(
                 f"提纯完成：{len(purify.get('scenes') or purify.get('beats') or [])} 场 · "
-                f"{proj['episode_count']} 集{used_eps} · 建议 {proj['duration']['total_sec']}s · "
+                f"{proj['episode_count']} 集{used_eps} · 剧本 {screenplay.get('clip_count') or 0} 片 · "
+                f"建议 {proj['duration']['total_sec']}s · "
                 f"AI审={'过' if review.get('pass') else '驳'}",
                 kind="video",
             )
@@ -299,6 +325,19 @@ class VideoPipeline:
         runlog.log(f"📝 描述/表演/摄影：按 {n_scenes} 个场景拆镜（含人设）", kind="video")
         pack = crew_mod.write_crew_pack(self._crew(), novel, purify, render=render)
         pack["creative"] = creative
+        # Prefer editable screenplay (集→场→片) as shot source when present
+        screenplay = proj.get("screenplay") or {}
+        if not (screenplay.get("episodes") or []):
+            screenplay = crew_mod.build_screenplay(
+                purify,
+                plan=proj.get("episode_plan"),
+                ledger=proj.get("episode_ledger"),
+            )
+            proj["screenplay"] = screenplay
+        sp_shots = crew_mod.shots_from_screenplay(screenplay) if screenplay.get("episodes") else []
+        if sp_shots:
+            pack["shots"] = sp_shots
+            runlog.log(f"📜 剧本落镜：{len(sp_shots)} 片（来自 screenplay）", kind="video")
         runlog.log("🎥 运镜 Agent：为每镜写入 Ken Burns / SVD 参数", kind="video")
         pack["shots"] = crew_mod.plan_camera_moves(self._crew(), purify, list(pack.get("shots") or []))
         runlog.log("🖼 审美 Agent：调色构图风格一致", kind="video")
@@ -1196,6 +1235,124 @@ class VideoPipeline:
             save_project(self._root(), proj)
             tip = f" · 建议：{suggestion[:80]}" if suggestion else ""
             runlog.log(f"重跑入队：集{ep} 片{clip_id} 从 {from_step}{tip}", kind="video")
+            return proj
+
+    def _find_screenplay_clip(self, proj: dict, ep: int, clip_id: str) -> tuple[dict | None, dict | None, dict | None]:
+        sp = proj.get("screenplay") or {}
+        for episode in sp.get("episodes") or []:
+            if int(episode.get("index") or 0) != int(ep):
+                continue
+            for scene in episode.get("scenes") or []:
+                for clip in scene.get("clips") or []:
+                    if str(clip.get("id") or "") == str(clip_id):
+                        return episode, scene, clip
+        return None, None, None
+
+    def save_screenplay(self, novel_id: str, screenplay: dict) -> dict:
+        """Persist edited video screenplay (集→场→片)."""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            if not isinstance(screenplay, dict) or not screenplay.get("episodes"):
+                raise RuntimeError("screenplay 无效：需要 episodes")
+            screenplay = dict(screenplay)
+            screenplay["format"] = "video_screenplay"
+            clip_n = 0
+            for ep in screenplay.get("episodes") or []:
+                n = 0
+                for sc in ep.get("scenes") or []:
+                    n += len(sc.get("clips") or [])
+                ep["clip_count"] = n
+                clip_n += n
+            screenplay["clip_count"] = clip_n
+            screenplay["episode_count"] = len(screenplay.get("episodes") or [])
+            proj["screenplay"] = screenplay
+            save_project(self._root(), proj)
+            runlog.log(
+                f"剧本已保存：{screenplay['episode_count']} 集 · {clip_n} 片",
+                kind="video",
+            )
+            return proj
+
+    def update_screenplay_clip(
+        self,
+        novel_id: str,
+        *,
+        ep: int,
+        clip_id: str,
+        visual: str | None = None,
+        dialogue: str | None = None,
+        target_sec: float | None = None,
+        note: str = "",
+        rewrite: bool = False,
+        regenerate: bool = False,
+        from_step: str = "storyboard",
+    ) -> dict:
+        """Edit one screenplay clip; optional LLM rewrite; optional queue regen."""
+        from app.video.face_lock import normalize_clip_sec
+
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            self._ensure_screenplay(proj, save=False)
+            episode, scene, clip = self._find_screenplay_clip(proj, ep, clip_id)
+            if not clip:
+                raise RuntimeError("剧本中找不到该片")
+            suggestion = (note or "").strip()
+            if rewrite and suggestion:
+                rewritten = crew_mod.rewrite_screenplay_clip(
+                    self._crew(), clip, note=suggestion, scene=scene or {}
+                )
+                clip.clear()
+                clip.update(rewritten)
+            else:
+                if visual is not None:
+                    clip["visual"] = visual
+                if dialogue is not None:
+                    clip["dialogue"] = dialogue
+                if target_sec is not None:
+                    clip["target_sec"] = normalize_clip_sec(target_sec)
+                if suggestion:
+                    clip["note"] = suggestion
+            # Sync into queued episode clip shot if already built
+            live = self._find_clip(proj, ep, clip_id)
+            if live is not None:
+                shot = dict(live.get("shot") or {})
+                visual_t = (clip.get("visual") or "").strip()
+                dialogue_t = (clip.get("dialogue") or "").strip()
+                prompt = visual_t
+                if dialogue_t:
+                    prompt = f"{visual_t}. Dialogue: {dialogue_t}" if visual_t else f"Dialogue: {dialogue_t}"
+                shot["visual"] = visual_t
+                shot["dialogue"] = dialogue_t
+                shot["prompt"] = prompt
+                shot["target_sec"] = normalize_clip_sec(clip.get("target_sec") or 10)
+                if clip.get("emotion"):
+                    shot["emotion"] = clip.get("emotion")
+                if clip.get("framing"):
+                    shot["framing"] = clip.get("framing")
+                if suggestion:
+                    shot["screenplay_note"] = suggestion
+                    live["manual_rework_note"] = suggestion
+                    live["rework_feedback"] = suggestion
+                live["shot"] = shot
+            save_project(self._root(), proj)
+            tip = "重写" if rewrite else "保存"
+            runlog.log(f"剧本片{tip}：集{ep} {clip_id}", kind="video")
+            if regenerate:
+                if live is None:
+                    raise RuntimeError("尚未开拍建队列，请先确认提纯；剧本已保存")
+                if from_step not in CLIP_STEPS:
+                    raise RuntimeError("from_step 无效")
+                extra = [
+                    {"ep": ep, "clip": clip_id, "step": s}
+                    for s in CLIP_STEPS[CLIP_STEPS.index(from_step) :]
+                ]
+                extra.append({"ep": ep, "clip": "*", "step": "assemble"})
+                extra.append({"ep": ep, "clip": "*", "step": "episode_review"})
+                proj.setdefault("queue", []).extend(extra)
+                live["status"] = "requeued"
+                proj["status"] = "queued"
+                save_project(self._root(), proj)
+                runlog.log(f"剧本片再生成入队：集{ep} {clip_id} ← {from_step}", kind="video")
             return proj
 
     def export(self, novel_id: str) -> dict:
