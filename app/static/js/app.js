@@ -2938,36 +2938,27 @@
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   }
 
-  function setChatSkills(skills, research, agents) {
+  function setChatSkills(skills, research, agents, flowLabel) {
     const el = $("chat-skills");
     if (!el) return;
-    const list = Array.isArray(skills) ? skills.filter(Boolean) : [];
-    const agentList = Array.isArray(agents) ? agents.filter(Boolean) : [];
-    const bits = [];
-    if (agentList.length) {
-      bits.push("Agent：" + agentList.join(" · "));
-    }
-    if (list.length) {
-      bits.push("技能：" + list.map((s) => String(s).replace(/\.md$/i, "")).join(" · "));
-    }
-    if (research?.used) {
-      const n = (research.sources || []).length;
-      bits.push(`联网：${research.query || "检索"}${n ? ` · ${n}条` : ""}`);
-    }
-    if (!bits.length) {
-      el.hidden = true;
-      el.textContent = "";
-      return;
-    }
+    const label =
+      flowLabel ||
+      research?.flow_label ||
+      "本轮：联网摘要 → 创意/小说 → 成稿";
+    const n = (research?.sources || []).length;
+    const timings = Array.isArray(research?.timings) ? research.timings : [];
+    const writer = timings.find((t) => t.step === "writer");
+    const tipBits = [];
+    if (research?.used || n > 0) tipBits.push(n ? `检索${n}条` : "已联网");
+    if (writer?.model) tipBits.push(`Writer·${writer.model}${writer.ms ? ` ${Math.round(writer.ms / 1000)}s` : ""}`);
+    else if ((agents || []).includes("Writer")) tipBits.push("Writer 已跑");
     el.hidden = false;
     el.classList.remove("muted");
-    el.textContent = bits.join(" ｜ ");
+    el.textContent = tipBits.length ? `${label}（${tipBits.join(" · ")}）` : label;
   }
 
   function assistantWho(m) {
-    const agents = Array.isArray(m?.agents) ? m.agents.filter(Boolean) : [];
-    if (agents.length) return agents.join(" · ");
-    if (m?.agent) return String(m.agent);
+    if (m?.agent && m.agent !== "Ideation") return String(m.agent);
     return "顾问";
   }
 
@@ -4467,8 +4458,8 @@
           } catch (_) {
             continue;
           }
-          if (evt.event === "meta" && (evt.skills || evt.research || evt.agents)) {
-            setChatSkills(evt.skills || [], evt.research, evt.agents || []);
+          if (evt.event === "meta" && (evt.skills || evt.research || evt.agents || evt.flow_label)) {
+            setChatSkills(evt.skills || [], evt.research, evt.agents || [], evt.flow_label);
           } else if (evt.event === "token" && evt.text) {
             gotToken = true;
             chat.messages[assistantIdx].content += evt.text;

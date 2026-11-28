@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import time
+from datetime import datetime
+from pathlib import Path
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 from app.agents.base import SKILLS_DIR, Agent
 from app.llm import LLMError
@@ -23,6 +27,27 @@ from app.prompts import (
     volume_user,
 )
 from app.tools.kit import ToolKit
+
+_TZ_SH = ZoneInfo("Asia/Shanghai")
+_CHAT_CONSULT_LOG = Path("/tmp/chat-consult.log")
+
+
+def _chat_consult_log(msg: str) -> None:
+    """Always-on consult trace (panel stdout + /tmp/chat-consult.log)."""
+    stamp = datetime.now(_TZ_SH).strftime("%Y-%m-%d %H:%M:%S Asia/Shanghai")
+    line = f"[{stamp}] {msg}"
+    print(line, flush=True)
+    try:
+        with _CHAT_CONSULT_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+    try:
+        from app import runlog
+
+        runlog.log(msg, kind="agent")
+    except Exception:
+        pass
 
 # 闲聊默认只用 ideation；命中关键词再叠人设/世界观/架构/番茄短篇/检索
 _CHAT_SKILL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -144,11 +169,12 @@ class IdeationAgent(Agent):
             return None
 
     def _agent_briefs(self, user_text: str, *, research: dict, novel: dict | None) -> dict:
-        """先跑 Ideation / Writer 短汇总，再交给统一回复。"""
+        """真跑 Ideation + WriterAgent（novel-qwen），再交给统一回复。"""
         from app.fanqie_rules import chat_rules_brief
 
         agents: list[str] = ["Ideation", "Writer"]
         briefs: dict[str, str] = {}
+        timings: list[dict] = []
         meta = (novel or {}).get("meta") or {}
         novel_line = ""
         if novel:
@@ -164,15 +190,22 @@ class IdeationAgent(Agent):
                 f"{h.get('title')}" for h in (research.get("hits") or [])[:4] if h.get("title")
             )[:280]
         fanqie = chat_rules_brief()
-        # Ideation brief
+        model_name = ""
+        try:
+            model_name = str(getattr(self.llm(), "model", "") or "")
+        except Exception:
+            model_name = ""
+
+        # 1) Ideation（本 Agent · write/novel-qwen）
+        t0 = time.perf_counter()
         try:
             briefs["Ideation"] = self.ask_text(
                 [
                     {
                         "role": "system",
                         "content": (
-                            "你是 Ideation Agent。只输出 2–4 句中文要点：立意/冲突/调性建议，"
-                            "并对齐番茄短篇（字数/钩子/分章/完结/禁区）。禁止正文，禁止 JSON。"
+                            "你是 Ideation Agent。输出中文：①一句话立意 ②主冲突 ③番茄短篇调性/章数建议。"
+                            "对齐番茄（字数/钩子/分章/完结/禁区）。禁止写章节正文，禁止 JSON。"
                             + (f"\n\n{self.skill}" if self.skill else "")
                             + f"\n\n{fanqie}"
                         ),
@@ -184,32 +217,83 @@ class IdeationAgent(Agent):
                 ],
                 temperature=0.45,
             ).strip()
+            ms = int((time.perf_counter() - t0) * 1000)
+            timings.append({"step": "ideation", "model": model_name or "write", "ms": ms, "ok": True})
+            _chat_consult_log(
+                f"ideation model={model_name or 'write'} ms={ms} chars={len(briefs['Ideation'])}"
+            )
         except LLMError as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
             briefs["Ideation"] = f"（Ideation 暂不可用：{exc}）"
-        # Writer brief
-        writer_skill = self._read_skill("writing.md")
+            timings.append(
+                {"step": "ideation", "model": model_name or "write", "ms": ms, "ok": False, "error": str(exc)[:120]}
+            )
+            _chat_consult_log(f"ideation FAIL model={model_name or 'write'} ms={ms} err={exc}")
+
+        # 2) WriterAgent 真跑（writing.md · 同 write/novel-qwen）— 开篇试写，不只 tip
+        writer_agent = WriterAgent(self._llm_factory, self.toolkit)
+        writer_model = ""
         try:
-            briefs["Writer"] = self.ask_text(
+            writer_model = str(getattr(writer_agent.llm(), "model", "") or model_name or "")
+        except Exception:
+            writer_model = model_name
+        writer_skill = writer_agent.skill or self._read_skill("writing.md")
+        t1 = time.perf_counter()
+        try:
+            briefs["Writer"] = writer_agent.ask_text(
                 [
                     {
                         "role": "system",
                         "content": (
-                            "你是 Writer Agent。只输出 2–4 句中文要点：可写性、节奏、下一笔写法提醒；"
-                            "短篇按番茄章长/完结/禁区提醒。禁止直接写章节正文，禁止 JSON。"
-                            + (f"\n\n{writer_skill}" if writer_skill else "")
+                            "你是 Writer Agent（小说写作）。必须真写，不要只给提纲口号。\n"
+                            "输出结构：\n"
+                            "【开篇试写】80–160字，开篇100字内入题，场景+冲突，禁止导流/求票/未完待续。\n"
+                            "【写法3点】番茄短篇：章长/节奏/下一笔怎么写。\n"
+                            "禁止 JSON；不要写完全书。\n"
+                            + (f"\n{writer_skill}" if writer_skill else "")
                             + f"\n\n{fanqie}"
                         ),
                     },
                     {
                         "role": "user",
-                        "content": f"作者说：{user_text}\n{novel_line}\n联网摘要：{research_snip or '（暂无）'}",
+                        "content": (
+                            f"作者说：{user_text}\n{novel_line}\n"
+                            f"联网摘要：{research_snip or '（暂无）'}\n"
+                            f"Ideation要点：{(briefs.get('Ideation') or '')[:400]}"
+                        ),
                     },
                 ],
-                temperature=0.4,
+                temperature=0.55,
             ).strip()
+            ms = int((time.perf_counter() - t1) * 1000)
+            timings.append(
+                {"step": "writer", "model": writer_model or "write", "ms": ms, "ok": True, "agent": "WriterAgent"}
+            )
+            _chat_consult_log(
+                f"writer WriterAgent model={writer_model or 'write'} ms={ms} chars={len(briefs['Writer'])}"
+            )
         except LLMError as exc:
+            ms = int((time.perf_counter() - t1) * 1000)
             briefs["Writer"] = f"（Writer 暂不可用：{exc}）"
-        return {"agents": agents, "briefs": briefs, "novel_line": novel_line}
+            timings.append(
+                {
+                    "step": "writer",
+                    "model": writer_model or "write",
+                    "ms": ms,
+                    "ok": False,
+                    "agent": "WriterAgent",
+                    "error": str(exc)[:120],
+                }
+            )
+            _chat_consult_log(f"writer FAIL model={writer_model or 'write'} ms={ms} err={exc}")
+
+        return {
+            "agents": agents,
+            "briefs": briefs,
+            "novel_line": novel_line,
+            "timings": timings,
+            "models": {"ideation": model_name, "writer": writer_model},
+        }
 
     def _messages_unified(
         self,
@@ -228,9 +312,10 @@ class IdeationAgent(Agent):
             f"【{name}】\n{text}" for name, text in briefs.items() if text
         )
         tip = (
-            "【硬流程】下面材料已先跑完：①联网 search_web ②Ideation/Writer 汇总。"
-            "请综合后统一回复作者；开头标注〔Ideation · Writer · 联网 · 番茄〕；"
-            "外部事实以检索为准，没有就说不确定；勿整段照抄；短篇建议须符合番茄平台要点。\n\n"
+            "【硬流程】已先跑完：①联网 search_web ②Ideation 立意 ③WriterAgent 开篇试写+写法。"
+            "请综合后统一回复作者；开头一行写「本轮：联网摘要 → 创意/小说 → 成稿」；"
+            "可引用 Writer【开篇试写】给作者看一小段；外部事实以检索为准；勿整段照抄。"
+            "短篇建议须符合番茄平台要点。\n\n"
             f"{research_brief}\n\n"
             f"【小说Agent汇总】\n{agent_block or '（无）'}\n"
             f"{(agent_pack or {}).get('novel_line') or ''}"
@@ -239,9 +324,17 @@ class IdeationAgent(Agent):
         return messages
 
     def _prepare_reply(self, text: str) -> tuple[str, list[str], dict, dict, list[str]]:
-        """联网 + 小说Agent汇总 → (system, skills, research, agent_pack, agents)."""
+        """联网 → Ideation → WriterAgent 真跑 → 统一回复。"""
         system, used = self._chat_system(text)
+        t_search = time.perf_counter()
         research = self._research_context(text, force=True)
+        search_ms = int((time.perf_counter() - t_search) * 1000)
+        n_hits = len(research.get("hits") or [])
+        _chat_consult_log(
+            f"search force=1 ms={search_ms} hits={n_hits} query={(research.get('query') or '')[:80]}"
+        )
+        research.setdefault("timings", [])
+        research["timings"].append({"step": "search", "ms": search_ms, "hits": n_hits})
         if "research.md" not in used:
             body = self._read_skill("research.md")
             if body:
@@ -251,6 +344,8 @@ class IdeationAgent(Agent):
             used.append("writing.md")
         novel = self._focus_novel()
         agent_pack = self._agent_briefs(text, research=research, novel=novel)
+        for row in agent_pack.get("timings") or []:
+            research["timings"].append(row)
         agents = list(agent_pack.get("agents") or ["Ideation", "Writer"])
         return system, used, research, agent_pack, agents
 
@@ -283,6 +378,12 @@ class IdeationAgent(Agent):
         messages = self._messages_unified(
             chat, system=system, research=research, agent_pack=agent_pack
         )
+        model_name = ""
+        try:
+            model_name = str(getattr(self.llm(), "model", "") or "")
+        except Exception:
+            pass
+        t_reply = time.perf_counter()
         try:
             reply = self.ask_text(messages, temperature=0.7)
         except LLMError:
@@ -290,18 +391,25 @@ class IdeationAgent(Agent):
                 "本地模型还没连上。你的话我先记在对话里了。"
                 "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
             )
+        reply_ms = int((time.perf_counter() - t_reply) * 1000)
+        _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
+        timings = list(research.get("timings") or [])
+        timings.append({"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True})
         chat["last_research"] = {
             "used": bool(research.get("used")),
             "query": research.get("query") or "",
             "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
             "agents": agents,
             "briefs": agent_pack.get("briefs") or {},
+            "timings": timings,
+            "models": agent_pack.get("models") or {},
+            "flow": "search→ideation→writer→reply",
         }
         chat["messages"].append(
             {
                 "role": "assistant",
                 "content": reply.strip(),
-                "agent": "Ideation",
+                "agent": "顾问",
                 "agents": agents,
                 "skills": used,
             }
@@ -349,15 +457,21 @@ class IdeationAgent(Agent):
             saved = self.use("save_chat", chat=chat)
             yield {"event": "done", "chat": saved}
             return
-        # 硬顺序：联网 → Ideation/Writer 汇总 → meta → 统一流式回复
+        # 硬顺序：联网 → Ideation → WriterAgent 真跑 → meta → 统一流式回复
         system, used, research, agent_pack, agents = self._prepare_reply(text)
         messages = self._messages_unified(
             chat, system=system, research=research, agent_pack=agent_pack
         )
+        model_name = ""
+        try:
+            model_name = str(getattr(self.llm(), "model", "") or "")
+        except Exception:
+            pass
         yield {
             "event": "meta",
             "agents": agents,
             "skills": used,
+            "flow_label": "本轮：联网摘要 → 创意/小说 → 成稿",
             "research": {
                 "used": bool(research.get("used")),
                 "query": research.get("query") or "",
@@ -365,6 +479,8 @@ class IdeationAgent(Agent):
                     f"{h.get('source')}:{h.get('title')}"
                     for h in (research.get("hits") or [])[:8]
                 ],
+                "timings": research.get("timings") or [],
+                "models": agent_pack.get("models") or {},
                 "agent_briefs": {
                     k: (v[:120] + ("…" if len(v) > 120 else ""))
                     for k, v in ((agent_pack.get("briefs") or {}).items())
@@ -372,6 +488,7 @@ class IdeationAgent(Agent):
             },
         }
         chunks: list[str] = []
+        t_reply = time.perf_counter()
         try:
             for delta in self.llm().stream_chat_messages(messages, temperature=0.7, max_tokens=2048):
                 if not delta:
@@ -386,17 +503,28 @@ class IdeationAgent(Agent):
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
         reply = "".join(chunks).strip() or "……"
+        reply_ms = int((time.perf_counter() - t_reply) * 1000)
+        _chat_consult_log(
+            f"reply_stream model={model_name or 'write'} ms={reply_ms} chars={len(reply)}"
+        )
+        timings = list(research.get("timings") or [])
+        timings.append(
+            {"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True, "stream": True}
+        )
         chat["last_research"] = {
             "query": research.get("query"),
             "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
             "agents": agents,
             "briefs": agent_pack.get("briefs") or {},
+            "timings": timings,
+            "models": agent_pack.get("models") or {},
+            "flow": "search→ideation→writer→reply",
         }
         chat["messages"].append(
             {
                 "role": "assistant",
                 "content": reply,
-                "agent": "Ideation",
+                "agent": "顾问",
                 "agents": agents,
                 "skills": used,
             }
