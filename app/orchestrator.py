@@ -79,7 +79,7 @@ class Orchestrator:
             "face_lock": "IP-Adapter / face_id hard gate",
             "voice_lock": "one_character_one_edge_tts_voice",
             "lip_sync": "reserved",
-            "i2v": "wan→svd→kenburns",
+            "i2v": "ltx-only (hard-fail, no Wan/SVD/KenBurns fallback)",
             "flow_steps": [
                 "open",
                 "confirm",
