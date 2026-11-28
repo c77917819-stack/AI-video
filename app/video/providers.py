@@ -653,7 +653,16 @@ def provider_status() -> dict:
             pass
     if st["ffmpeg"]:
         if st.get("wan"):
-            st["video"] = "wan2.1→svd→kenburns"
+            st["video"] = "wan2.1-t2v-1.3b→svd→kenburns"
+            try:
+                from app.video.wan_worker import detect_wan_task, resolve_wan_root
+
+                wr = resolve_wan_root()
+                st["wan_root"] = str(wr) if wr else ""
+                st["wan_task"] = detect_wan_task(wr) if wr else ""
+                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
+            except Exception:
+                st["wan_prefer"] = os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b"
         elif st.get("i2v"):
             st["video"] = "svd-xt I2V (+Ken Burns fallback)"
         else:
@@ -663,5 +672,6 @@ def provider_status() -> dict:
         "AI_VIDEO_TTS": os.environ.get("AI_VIDEO_TTS", "auto"),
         "AI_VIDEO_VIDEO": os.environ.get("AI_VIDEO_VIDEO", "auto"),
         "AI_VIDEO_SD_MODEL": os.environ.get("AI_VIDEO_SD_MODEL", "stabilityai/sdxl-turbo"),
+        "AI_VIDEO_WAN_PREFER": os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b",
     }
     return st

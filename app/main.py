@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
+
+# 默认视频引擎：Wan2.1-T2V-1.3B（14B 勿抢）
+os.environ.setdefault("AI_VIDEO_WAN_PREFER", "1.3b")
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError

@@ -26,7 +26,7 @@ _T2V_13B_CANDIDATES = [
     Path.home() / "Models" / "modelscope" / "models" / "Wan-AI--Wan2.1-T2V-1.3B",
 ]
 _I2V_14B_CANDIDATES = [
-    Path(os.environ.get("AI_VIDEO_WAN_MODEL") or ""),
+    Path(os.environ.get("AI_VIDEO_WAN_I2V") or ""),
     Path("/mnt/models-extra/modelscope/models/Wan-AI--Wan2.1-I2V-14B-480P"),
     Path.home() / "Models" / "wan2.1-i2v-14b-480p",
     Path.home() / "Models" / "modelscope" / "models" / "Wan-AI--Wan2.1-I2V-14B-480P",
@@ -87,26 +87,40 @@ def detect_wan_task(root: Path) -> str:
 
 
 def resolve_wan_root() -> Path | None:
-    """Prefer complete T2V-1.3B; else I2V-14B. Env AI_VIDEO_WAN_MODEL overrides both."""
-    prefer = (os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b").strip().lower()
-    force = Path(os.environ.get("AI_VIDEO_WAN_MODEL") or "")
-    if force and _root_ok(force, need_t5_vae=("1.3" in force.name.lower() or "t2v" in force.name.lower())):
-        return force
+    """默认优先完整 T2V-1.3B；14B 勿抢（仅 prefer=14b 或 1.3B 缺失时才用）。
 
-    if prefer in {"1.3b", "1.3", "t2v", "t2v-1.3b", "small"}:
+    Env:
+      AI_VIDEO_WAN_PREFER=1.3b|14b（默认 1.3b）
+      AI_VIDEO_WAN_T2V / AI_VIDEO_WAN_I2V 指定权重目录
+      AI_VIDEO_WAN_MODEL 兼容旧变量：仅当路径本身是 1.3B/T2V，或 prefer=14b 时生效
+    """
+    prefer = (os.environ.get("AI_VIDEO_WAN_PREFER") or "1.3b").strip().lower()
+    prefer_13 = prefer in {"1.3b", "1.3", "t2v", "t2v-1.3b", "small", ""}
+    force = Path(os.environ.get("AI_VIDEO_WAN_MODEL") or "")
+    if force and _root_ok(force, need_t5_vae=True):
+        force_task = detect_wan_task(force)
+        # 默认 1.3B 优先：旧 WAN_MODEL 若指向 14B，忽略，避免抢默认
+        if prefer_13 and force_task == "t2v-1.3B":
+            return force
+        if not prefer_13:
+            return force
+
+    if prefer_13:
         for root in _T2V_13B_CANDIDATES:
             if _root_ok(root, need_t5_vae=True):
                 return root
+        # 1.3B 不可用才回落 14B（OOM/缺权场景）
         for root in _I2V_14B_CANDIDATES:
             if _root_ok(root, need_t5_vae=True):
                 return root
-    else:
-        for root in _I2V_14B_CANDIDATES:
-            if _root_ok(root, need_t5_vae=True):
-                return root
-        for root in _T2V_13B_CANDIDATES:
-            if _root_ok(root, need_t5_vae=True):
-                return root
+        return None
+
+    for root in _I2V_14B_CANDIDATES:
+        if _root_ok(root, need_t5_vae=True):
+            return root
+    for root in _T2V_13B_CANDIDATES:
+        if _root_ok(root, need_t5_vae=True):
+            return root
     return None
 
 

@@ -58,6 +58,8 @@ def _run_wan_raw(
     env = os.environ.copy()
     env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     env.setdefault("HF_HUB_DISABLE_XET", "1")
+    # 成片默认走 T2V-1.3B，禁止 14B 抢默认
+    env.setdefault("AI_VIDEO_WAN_PREFER", "1.3b")
     cmd = [
         str(py),
         str(worker),
@@ -224,12 +226,25 @@ def render_still_motion_clip(
                     raw.unlink(missing_ok=True)
                 except Exception:
                     pass
+                wan_provider = str(wan_meta.get("provider") or "")
+                wan_root = str(wan_meta.get("model") or resolve_wan_root() or "")
+                if "1.3" in wan_provider or "t2v-1.3" in wan_root.lower() or wan_root.endswith("t2v-1.3b"):
+                    provider_id = "wan2.1-t2v-1.3b"
+                    engine_id = "wan2.1-t2v-1.3b"
+                else:
+                    provider_id = wan_provider or "wan2.1-i2v"
+                    engine_id = "wan2.1-i2v-14b-480p"
                 meta.update(
                     {
-                        "provider": "wan2.1-i2v",
-                        "i2v": "wan2.1-i2v-14b-480p",
+                        "provider": provider_id,
+                        "i2v": engine_id,
+                        "video_engine": engine_id,
                         "has_audio": bool(audio and Path(audio).exists()),
-                        "wan": {k: wan_meta[k] for k in ("model", "device", "frames") if k in wan_meta},
+                        "wan": {
+                            k: wan_meta[k]
+                            for k in ("model", "device", "frames", "provider", "task")
+                            if k in wan_meta
+                        },
                     }
                 )
                 path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
