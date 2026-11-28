@@ -410,6 +410,8 @@
       btn.classList.toggle("primary", on);
       btn.classList.toggle("ghost", !on);
       btn.setAttribute("aria-current", on ? "page" : "false");
+      // 顶栏静态按钮：每次同步时重绑，保证可点跳页
+      btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
     });
   }
 
@@ -441,11 +443,7 @@
       return;
     }
     // 提纯页：回书桌
-      $("video-top-nav")?.querySelectorAll("[data-vpage]").forEach((btn) => {
-    btn.addEventListener("click", () => goVideoPage(btn.dataset.vpage || "purify"));
-  });
-
-$("video-back")?.click();
+    $("video-back")?.click();
   }
 
   function videoPageHeader(title, { backLabel = "返回" } = {}) {
@@ -517,14 +515,7 @@ $("video-back")?.click();
     const styleLabel = rend.style_label || rend.style || "待选风格";
     const epList = proj?.episodes || [];
     const clipTotal = epList.reduce((n, ep) => n + ((ep.clips || []).length || 0), 0);
-    $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · ${epList.length || proj?.episode_count || 0}集 · ${clipTotal || prog.clips_total || 0}片 · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
-    $("video-progress").innerHTML = videoState.exists
-      ? `状态 <strong>${esc(proj?.status || "")}</strong><br/>
-         集 ${esc(epList.length || prog.episodes || 0)} · 片 ${esc(prog.clips_done || 0)}/${esc(prog.clips_total || clipTotal || 0)}<br/>
-         队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}
-         ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
-         ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
-      : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
+    // 侧栏「集数」在算出 epSuggest 后再写入，避免用假 60
 
     const st = proj?.status || "";
     // crew = 通过剧本后定妆中/中断；有集列表即可进详情一键生成
@@ -580,6 +571,8 @@ $("video-back")?.click();
 
     const panel = $("video-panel");
     if (!proj) {
+      $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · 未建项目`;
+      $("video-progress").textContent = "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
       panel.innerHTML = `<p class="lede">对照短视频流水线：脚本(提纯)→素材(定妆/BG/分镜)→配音→合成。操作：通过剧本 → 点第 N 集进详情 → 一键生成本集 → 单片改/重写。</p>`;
       return;
     }
@@ -591,21 +584,31 @@ $("video-back")?.click();
     const plan0 = proj.episode_plan || purify.episode_plan || {};
     const dur = proj.duration || {};
     const durSug = dur.suggest || purify.duration || {};
-    const epSuggest = Math.max(
-      1,
-      Math.min(
-        60,
-        Number(
-          proj.episode_count_target ||
-            plan0.episode_count ||
-            purify.episode_count_target ||
-            purify.episode_count_suggest ||
-            screenplay.episode_count ||
-            proj.episode_count ||
-            1
-        ) || 1
-      )
-    );
+    // 真实规划集数：不信任被撑大的 60 空壳；优先提纯建议 / 有片的集
+    const epsWithClips = (epList || []).filter((e) => ((e.clips || []).length || 0) > 0).length;
+    const purifySuggest = Number(purify.episode_count_target || purify.episode_count_suggest || 0) || 0;
+    let planFromRationale = 0;
+    {
+      const m = String(plan0.rationale || "").match(/规划为\s*(\d+)\s*集/);
+      if (m) planFromRationale = Number(m[1]) || 0;
+    }
+    const rawStored = Number(
+      proj.episode_count_target || plan0.episode_count || screenplay.episode_count || proj.episode_count || 0
+    ) || 0;
+    let epSuggest = rawStored;
+    if (epSuggest >= 20 && (purifySuggest > 0 || planFromRationale > 0 || epsWithClips > 0)) {
+      epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, 1);
+    }
+    if (!epSuggest) epSuggest = Math.max(purifySuggest, planFromRationale, epsWithClips, epList.length || 1, 1);
+    epSuggest = Math.max(1, Math.min(60, epSuggest));
+    $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · ${epSuggest}集 · ${clipTotal || prog.clips_total || 0}片 · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
+    $("video-progress").innerHTML = videoState.exists
+      ? `状态 <strong>${esc(proj?.status || "")}</strong><br/>
+         集 ${esc(epSuggest)} · 片 ${esc(prog.clips_done || 0)}/${esc(prog.clips_total || clipTotal || 0)}<br/>
+         队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}
+         ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
+         ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
+      : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
     const epSecDef = Number(proj.episode_sec || plan0.episode_sec || dur.episode_sec || durSug.episode_sec || 60) || 60;
     const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 1));
     const clipsEpDef =
@@ -772,29 +775,53 @@ $("video-back")?.click();
     const bySp = Object.fromEntries(
       (spEps || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
     );
-    const listN = Math.max(epSuggest, epList.length, spEps.length, 0);
+    // 只展示真实规划集数内的集；有片的集始终保留；不灌 60 张空「规划」卡
+    const listN = epSuggest;
     const listSource = [];
+    const clipStatusHint = (clips) => {
+      const c = clips || [];
+      if (!c.length) return { done: 0, n: 0, hint: "尚无切片", statusLabel: "空壳" };
+      const tallies = {};
+      for (const cl of c) {
+        const s = cl.status || "—";
+        tallies[s] = (tallies[s] || 0) + 1;
+      }
+      const done = c.filter((x) => ["approved", "rendered", "assembled"].includes(x.status)).length;
+      const sb = tallies.storyboarded || 0;
+      const queued = tallies.queued || 0;
+      const ready = tallies.ready || 0;
+      const bits = [];
+      if (done) bits.push(`${done}通过`);
+      if (sb) bits.push(`${sb}分镜`);
+      if (queued) bits.push(`${queued}排队`);
+      if (ready) bits.push(`${ready}就绪`);
+      const hint = bits.length ? bits.join(" · ") : `${c.length}片`;
+      let statusLabel = c[0].status || "—";
+      if (done === c.length) statusLabel = "已过审";
+      else if (queued) statusLabel = "生成中";
+      else if (sb) statusLabel = "分镜中";
+      else if (ready === c.length) statusLabel = "待生成";
+      return { done, n: c.length, hint, statusLabel, tallies };
+    };
     for (let i = 1; i <= listN; i++) {
       const prod = byProd[i];
       const sp = bySp[i];
-      if (prod) {
-        const n = (prod.clips || []).length;
-        const done = (prod.clips || []).filter((c) => ["approved", "rendered"].includes(c.status)).length;
+      if (prod && ((prod.clips || []).length || prod.assemble || prod.status === "generating")) {
+        const stInfo = clipStatusHint(prod.clips || []);
         listSource.push({
           idx: i,
           title: prod.title || sp?.title || `第${i}集`,
-          n,
-          done,
-          status: prod.status || "—",
+          n: stInfo.n,
+          done: stInfo.done,
+          status: prod.assemble ? "已合集" : stInfo.statusLabel || prod.status || "—",
           assemble: prod.assemble,
-          ready: n > 0,
+          ready: stInfo.n > 0,
+          clickable: true,
           hint: prod.assemble_meta?.skipped
             ? "尚无已通过片 · 请先生片"
-            : done < n
-              ? "生成中/待审"
-              : n
-                ? "可进详情"
-                : "待一键生成",
+            : prod.assemble
+              ? "可打开合集"
+              : stInfo.hint + " · 点击进入",
         });
       } else if (sp) {
         const n =
@@ -805,10 +832,24 @@ $("video-back")?.click();
           title: sp.title || `第${i}集`,
           n,
           done: 0,
-          status: "剧本",
+          status: n ? "剧本" : "规划",
           assemble: "",
           ready: false,
-          hint: "通过剧本后可生成",
+          clickable: true,
+          hint: n ? `${n} 剧本片 · 点击进入` : "待通过剧本填片 · 仍可点进",
+        });
+      } else if (prod) {
+        // empty shell within real plan range
+        listSource.push({
+          idx: i,
+          title: prod.title || `第${i}集`,
+          n: 0,
+          done: 0,
+          status: prod.status === "planned" ? "规划" : prod.status || "空",
+          assemble: "",
+          ready: false,
+          clickable: true,
+          hint: "尚无切片 · 点击查看",
         });
       } else {
         listSource.push({
@@ -819,10 +860,30 @@ $("video-back")?.click();
           status: "规划",
           assemble: "",
           ready: false,
-          hint: "已按集数占位",
+          clickable: true,
+          hint: "按规划占位 · 点击进入",
         });
       }
     }
+    // 兜底：规划外但仍有成片的集也挂上
+    for (const prod of epList || []) {
+      const i = Number(prod.index || 0);
+      if (i <= listN || i <= 0) continue;
+      if (!((prod.clips || []).length || prod.assemble)) continue;
+      const stInfo = clipStatusHint(prod.clips || []);
+      listSource.push({
+        idx: i,
+        title: prod.title || `第${i}集`,
+        n: stInfo.n,
+        done: stInfo.done,
+        status: prod.assemble ? "已合集" : stInfo.statusLabel || prod.status || "—",
+        assemble: prod.assemble,
+        ready: stInfo.n > 0,
+        clickable: true,
+        hint: stInfo.hint + " · 点击进入",
+      });
+    }
+    listSource.sort((a, b) => a.idx - b.idx);
 
     const castChars = proj.locks?.characters || [];
     const castJobs = videoState.cast_ref_jobs || {};
@@ -1013,7 +1074,7 @@ $("video-back")?.click();
         ? `<div class="video-page">
             ${videoPageHeader("集列表", { backLabel: "返回素材库" })}
             <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
-              <div class="section-h" style="margin:0">集列表 · ${esc(listSource.length)} 集</div>
+              <div class="section-h" style="margin:0">集列表 · 规划 ${esc(epSuggest)} 集 · 展示 ${esc(listSource.length)}</div>
               <div class="row" style="gap:8px">
                 <button type="button" class="ghost" data-vpage="assets">← 素材库</button>
                 <button type="button" class="ghost" data-vpage="export">导出 →</button>
@@ -1023,10 +1084,10 @@ $("video-back")?.click();
             <div class="video-ep-list">
             ${listSource
               .map((ep) => {
-                const doneLabel = ep.ready ? `${ep.done}/${ep.n} 片` : ep.n ? `${ep.n} 片` : "暂无片";
+                const doneLabel = ep.n ? `${ep.done}/${ep.n} 片` : "0 片";
                 return `<div class="ep-card ep-card-nav" data-ep-card="${ep.idx}">
-                  <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}">
-                    <span class="ep-card-title">第 ${ep.idx} 集 · ${esc(ep.title)} · ${esc(ep.status)}${ep.assemble ? " · 已合集" : ""}</span>
+                  <button type="button" class="ep-card-head" data-enter-ep="${ep.idx}" title="进入第 ${ep.idx} 集">
+                    <span class="ep-card-title">第 ${ep.idx} 集 · ${esc((ep.title || "").replace(/^第\d+集\s*[·•]?\s*/, "") || ep.title)} · ${esc(ep.status)}</span>
                     <span class="ep-card-meta">${doneLabel} · ${esc(ep.hint)} →</span>
                   </button>
                 </div>`;

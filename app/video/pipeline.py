@@ -78,6 +78,8 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id)
         self._ensure_screenplay(proj, save=True, novel_id=novel_id)
         healed = self._heal_ready_status(proj)
+        if self._heal_inflated_episode_count(proj):
+            healed = True
         if proj.get("cover") and not (proj.get("cover_gate") or {}).get("status"):
             proj["cover_gate"] = {
                 "status": "pending",
@@ -312,10 +314,102 @@ class VideoPipeline:
             raise RuntimeError("视频工作室 MVP 仅支持短篇（format=short_story）。请先创建短篇。")
         title = (novel.get("meta") or {}).get("title") or "未命名"
         proj = ensure_project(self._root(), novel_id, title=title)
+        healed = False
         if self._heal_ready_status(proj):
+            healed = True
+        if self._heal_inflated_episode_count(proj):
+            healed = True
+        if healed:
             save_project(self._root(), proj)
         self._sync_novel_pointer(novel_id, proj)
         return proj
+
+    @staticmethod
+    def _heal_inflated_episode_count(proj: dict) -> bool:
+        """Drop fake 60-empty shells; restore real planned episode count."""
+        eps = list(proj.get("episodes") or [])
+        if not eps:
+            return False
+        with_clips = [e for e in eps if (e.get("clips") or [])]
+        empty = [e for e in eps if not (e.get("clips") or [])]
+        purify = proj.get("purify") or {}
+        suggest = int(
+            purify.get("episode_count_target")
+            or purify.get("episode_count_suggest")
+            or 0
+        )
+        # parse "规划为 N 集" from plan rationale if present
+        plan = proj.get("episode_plan") or {}
+        rationale = str(plan.get("rationale") or "")
+        import re
+
+        m = re.search(r"规划为\s*(\d+)\s*集", rationale)
+        if m:
+            suggest = max(suggest, int(m.group(1)))
+        sp_n = int((proj.get("screenplay") or {}).get("episode_count") or 0)
+        stored = int(proj.get("episode_count_target") or proj.get("episode_count") or len(eps) or 0)
+        real = max(len(with_clips), suggest or 0, 1)
+        # Inflated: e.g. target/list=60 while only 2 real eps with clips / suggest=2
+        if stored < 20 and len(eps) < 20:
+            return False
+        if real >= stored:
+            return False
+        if len(with_clips) == 0 and suggest <= 0:
+            return False
+        keep_n = max(real, len(with_clips))
+        keep_n = max(1, min(60, keep_n))
+        # keep episodes that have clips or index <= keep_n
+        kept = []
+        for e in eps:
+            idx = int(e.get("index") or 0)
+            if (e.get("clips") or []) or (1 <= idx <= keep_n):
+                kept.append(e)
+        # ensure 1..keep_n skeletons for missing indices that had clips neighbors
+        by_i = {int(e.get("index") or 0): e for e in kept}
+        rebuilt = []
+        for i in range(1, keep_n + 1):
+            if i in by_i:
+                rebuilt.append(by_i[i])
+            else:
+                rebuilt.append(
+                    {
+                        "index": i,
+                        "title": f"第{i}集",
+                        "clips": [],
+                        "status": "ready" if with_clips else "planned",
+                        "assemble": "",
+                    }
+                )
+        # also keep any higher-index eps that still have clips
+        for e in kept:
+            idx = int(e.get("index") or 0)
+            if idx > keep_n and (e.get("clips") or []):
+                rebuilt.append(e)
+        rebuilt.sort(key=lambda e: int(e.get("index") or 0))
+        proj["episodes"] = rebuilt
+        proj["episode_count"] = keep_n
+        proj["episode_count_target"] = keep_n
+        plan = dict(plan)
+        plan["episode_count"] = keep_n
+        plan["total_sec"] = keep_n * int(plan.get("episode_sec") or proj.get("episode_sec") or 60)
+        proj["episode_plan"] = plan
+        sp = dict(proj.get("screenplay") or {})
+        if sp:
+            sp["episode_count"] = keep_n
+            # keep only first keep_n screenplay episodes if inflated
+            sp_eps = list(sp.get("episodes") or [])
+            if len(sp_eps) > keep_n:
+                sp["episodes"] = [e for e in sp_eps if int(e.get("index") or 0) <= keep_n][:keep_n]
+            proj["screenplay"] = sp
+        dur = dict(proj.get("duration") or {})
+        ep_sec = int(dur.get("episode_sec") or proj.get("episode_sec") or 60)
+        dur["total_sec"] = keep_n * ep_sec
+        sug = dict(dur.get("suggest") or {})
+        sug["episode_count"] = keep_n
+        sug["total_sec_suggest"] = keep_n * ep_sec
+        dur["suggest"] = sug
+        proj["duration"] = dur
+        return True
 
     @staticmethod
     def _heal_ready_status(proj: dict) -> bool:
