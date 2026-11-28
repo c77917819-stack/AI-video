@@ -1042,6 +1042,13 @@
               <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:storyboard">重绘</button>
               <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:tts">TTS</button>
               <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:render">成片</button>
+            </div>
+            <div class="clip-progress" data-clip-progress hidden>
+              <div class="clip-progress-track"><div class="clip-progress-bar" style="width:0%"></div></div>
+              <div class="clip-progress-meta">
+                <span class="clip-progress-pct">0%</span>
+                <span class="clip-progress-label"></span>
+              </div>
             </div>`
           : "";
         return `<article class="detail-editor sp-clip clip-card" data-ep="${epn}" data-clip="${esc(selected.id)}" data-sp-ep="${epn}" data-sp-clip="${esc(selected.id)}">
@@ -1947,8 +1954,28 @@
         const [ep, clip, step] = btn.dataset.retry.split(":");
         const row = btn.closest(".clip-card");
         const note = (row?.querySelector(".clip-note")?.value || "").trim();
+        const progEl = row?.querySelector("[data-clip-progress]");
+        const setClipProg = (pct, label, { err = false } = {}) => {
+          if (!progEl) return;
+          progEl.hidden = false;
+          progEl.classList.toggle("is-error", !!err);
+          progEl.classList.toggle("is-busy", !err);
+          const bar = progEl.querySelector(".clip-progress-bar");
+          const pctEl = progEl.querySelector(".clip-progress-pct");
+          const lab = progEl.querySelector(".clip-progress-label");
+          const n = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+          if (bar) bar.style.width = `${n}%`;
+          if (pctEl) pctEl.textContent = `${n}%`;
+          if (lab) lab.textContent = label || "";
+        };
+        const STEP_HINT = {
+          storyboard: "分镜图",
+          tts: "配音",
+          render: "成片视频",
+        };
         try {
           setBusy(true);
+          setClipProg(6, `${STEP_HINT[step] || step} · 入队…`);
           connectStream(current.id, { reset: true });
           maybeWatchRun();
           const data = await api(`/api/novels/${current.id}/video/retry`, {
@@ -1956,15 +1983,34 @@
             body: JSON.stringify({ ep: Number(ep), clip_id: clip, from_step: step, note }),
           });
           status(note ? `已按建议重跑：${clip}` : `已重跑入队：${clip}`, "ok");
+          setClipProg(12, `${STEP_HINT[step] || step} · 队列启动`);
           if (data?.run || data?.job_alive) {
             current = { ...current, run: data.run || current.run };
-            await waitForJob(current.id);
+            await waitForJob(current.id, {
+              onTick: (snap) => {
+                const run = snap?.run || {};
+                const pct = Number(run.clip_progress != null ? run.clip_progress : run.progress) || 0;
+                const msg =
+                  run.clip_step_label ||
+                  run.message ||
+                  (run.clip_id ? `片${run.clip_id} · ${run.step || ""}` : "");
+                setClipProg(Math.max(12, pct), msg || "进行中…");
+                syncVideoTaskBar(videoState?.progress, videoState?.project, true, {
+                  forceBusy: true,
+                  forceShow: true,
+                  message: msg,
+                });
+              },
+            });
             current = await api("/api/novels/" + current.id);
+            setClipProg(100, "本片步骤完成");
           }
           videoStudioView = "detail";
           videoSelectedEp = Number(ep);
+          videoSelectedClipId = clip;
           await refreshVideo();
         } catch (err) {
+          setClipProg(100, err.message || "失败", { err: true });
           status(err.message, "err");
         } finally {
           setBusy(false);
@@ -2832,7 +2878,7 @@
     pullRun(current.id).catch((err) => status(err.message || "进度刷新失败", "err"));
   }
 
-  async function waitForJob(novelId) {
+  async function waitForJob(novelId, { onTick } = {}) {
     jobWaiting = true;
     try {
       for (;;) {
@@ -2843,6 +2889,11 @@
           status(err.message || "网络中断，重试进度…", "err");
           await new Promise((r) => setTimeout(r, 1500));
           continue;
+        }
+        if (typeof onTick === "function") {
+          try {
+            onTick(snap);
+          } catch (_) {}
         }
         const run = snap.run || {};
         // Background worker is source of truth; chapter steps may briefly set idle.

@@ -40,6 +40,27 @@ CLIP_STEPS = (
     "render",
     "clip_review",
 )
+# 片内步骤进度（点「成片」等时 UI 片级条用）
+CLIP_STEP_PCT = {
+    "storyboard": 12,
+    "image_review": 22,
+    "tts": 35,
+    "tts_review": 42,
+    "render": 55,
+    "clip_review": 92,
+    "assemble": 96,
+    "episode_review": 100,
+}
+CLIP_STEP_LABEL = {
+    "storyboard": "分镜图",
+    "image_review": "分镜审",
+    "tts": "配音",
+    "tts_review": "配音审",
+    "render": "成片视频",
+    "clip_review": "片审",
+    "assemble": "合集",
+    "episode_review": "集审",
+}
 REVIEW_FAIL_LIMIT = 2
 
 
@@ -1311,19 +1332,26 @@ class VideoPipeline:
                     proj["phase"] = "done"
                     break
                 item = queue[cursor]
+                step_name = str(item.get("step") or "")
+                step_label = CLIP_STEP_LABEL.get(step_name, step_name)
+                clip_pct = int(CLIP_STEP_PCT.get(step_name, int(100 * cursor / max(1, len(queue)))))
+                q_pct = int(100 * cursor / max(1, len(queue)))
                 runlog.log(
-                    f"▶ 队列 [{cursor+1}/{len(queue)}] 集{item.get('ep')} 片{item.get('clip')} · {item.get('step')}",
+                    f"▶ 队列 [{cursor+1}/{len(queue)}] 集{item.get('ep')} 片{item.get('clip')} · {step_label}",
                     kind="video",
                 )
                 self._set_run(
                     novel_id,
                     status="running",
-                    step=item.get("step"),
-                    message=f"集{item.get('ep')} 片{item.get('clip')} · {item.get('step')}",
+                    step=step_name,
+                    message=f"集{item.get('ep')} 片{item.get('clip')} · {step_label}",
                     episode_index=item.get("ep"),
                     clip_id=item.get("clip"),
                     queue_remaining=max(0, len(queue) - cursor - 1),
-                    progress=int(100 * cursor / max(1, len(queue))),
+                    progress=max(q_pct, clip_pct),
+                    clip_progress=clip_pct,
+                    clip_step=step_name,
+                    clip_step_label=step_label,
                 )
                 try:
                     self._run_step(proj, item, img, tts, vid)
@@ -1699,8 +1727,32 @@ class VideoPipeline:
                 cl.setdefault("assets", {})["clip"] = rel
                 if str(cl.get("status") or "") not in {"approved", "assembled", "done"}:
                     cl["status"] = "rendered"
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    step="render",
+                    clip_id=clip_id,
+                    episode_index=ep,
+                    progress=88,
+                    clip_progress=88,
+                    clip_step="render",
+                    clip_step_label="成片视频",
+                    message=f"集{ep} 片{clip_id} · 已有成片，跳过",
+                )
                 runlog.log(f"⏭ 已有成片视频，跳过 render {clip_id}", kind="video")
                 return
+            self._set_run(
+                novel_id,
+                status="running",
+                step="render",
+                clip_id=clip_id,
+                episode_index=ep,
+                progress=58,
+                clip_progress=58,
+                clip_step="render",
+                clip_step_label="成片视频",
+                message=f"集{ep} 片{clip_id} · 腾显存后跑 Wan…",
+            )
             # 腾显存给 Wan/SVD（写作模型常占 10G+）
             try:
                 import urllib.request as _ur
@@ -1716,6 +1768,18 @@ class VideoPipeline:
                 ).read()
             except Exception:
                 pass
+            self._set_run(
+                novel_id,
+                status="running",
+                step="render",
+                clip_id=clip_id,
+                episode_index=ep,
+                progress=65,
+                clip_progress=65,
+                clip_step="render",
+                clip_step_label="成片视频",
+                message=f"集{ep} 片{clip_id} · Wan1.3B 生成中…",
+            )
             sb = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("storyboard", "")
             au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
@@ -1737,6 +1801,19 @@ class VideoPipeline:
                 title=clip_id,
                 seed=(cl.get("face_binding") or {}).get("bound", [{}])[0].get("face_id") or "",
                 camera=cam or None,
+            )
+            eng = str(meta.get("video_engine") or meta.get("provider") or "")
+            self._set_run(
+                novel_id,
+                status="running",
+                step="render",
+                clip_id=clip_id,
+                episode_index=ep,
+                progress=88,
+                clip_progress=88,
+                clip_step="render",
+                clip_step_label="成片视频",
+                message=f"集{ep} 片{clip_id} · 成片完成（{eng or 'ok'}）",
             )
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
             # P2 lip-sync hook (Wav2Lip when AI_VIDEO_WAV2LIP set)
