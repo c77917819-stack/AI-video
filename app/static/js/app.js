@@ -965,20 +965,26 @@
             <strong>${esc(selected.id)}</strong>
             <span class="muted">${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
           </header>
-          <label class="sp-field muted">画面<textarea class="sp-visual detail-visual" rows="5">${esc(selected.visual)}</textarea></label>
-          <label class="sp-field muted">台词<textarea class="sp-dialogue detail-dialogue" rows="4">${esc(selected.dialogue)}</textarea></label>
-          <div class="detail-editor-meta row" style="gap:12px;flex-wrap:wrap;align-items:center">
-            <label class="muted">片长(秒)<input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" style="width:64px;margin-left:6px" /></label>
-            <span class="muted">≈${esc(sec)}s</span>
+          <div class="clip-lr">
+            <div class="clip-lr-left" aria-label="画面台词片长">
+              <label class="sp-field muted">画面<textarea class="sp-visual detail-visual" rows="6">${esc(selected.visual)}</textarea></label>
+              <label class="sp-field muted">台词<textarea class="sp-dialogue detail-dialogue" rows="4">${esc(selected.dialogue)}</textarea></label>
+              <div class="detail-editor-meta clip-lr-dur">
+                <label class="muted">片长(秒)<input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" /></label>
+                <span class="muted">≈${esc(sec)}s</span>
+              </div>
+            </div>
+            <div class="clip-lr-right" aria-label="建议与操作">
+              <label class="sp-field muted">重写 / 重绘建议<textarea class="sp-note clip-note" rows="6" placeholder="改台词、构图、光线、动作…">${esc(selected.note)}</textarea></label>
+              <div class="sp-clip-actions detail-edit-actions clip-lr-actions">
+                <button type="button" class="primary" data-sp-act="save">保存</button>
+                <button type="button" class="ghost" data-sp-act="expand">扩写提示</button>
+                <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
+                ${genEnabled || selected.hasProd ? `<button type="button" class="ghost" data-sp-act="regen">再生成本片</button>` : ""}
+              </div>
+              ${prodBits}
+            </div>
           </div>
-          <label class="sp-field muted">重写 / 重绘建议<textarea class="sp-note clip-note" rows="3" placeholder="改台词、构图、光线、动作…">${esc(selected.note)}</textarea></label>
-          <div class="row sp-clip-actions detail-edit-actions" style="gap:8px;flex-wrap:wrap">
-            <button type="button" class="primary" data-sp-act="save">保存</button>
-            <button type="button" class="ghost" data-sp-act="expand">扩写提示</button>
-            <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
-            ${genEnabled || selected.hasProd ? `<button type="button" class="ghost" data-sp-act="regen">再生成本片</button>` : ""}
-          </div>
-          ${prodBits}
         </article>`;
       })();
 
