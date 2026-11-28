@@ -903,22 +903,26 @@
       const genEnabled = canGenerate && prodClips.length > 0;
 
       let tAcc = 0;
-      const timelineHtml = unified.length
-        ? `<div class="clip-timeline clip-timeline-vert">
-            <div class="clip-timeline-label muted">时间线 · ${unified.length}</div>
-            <div class="clip-timeline-track clip-timeline-track-vert">${unified
+      const clipRailHtml = unified.length
+        ? `<nav class="clip-rail" aria-label="本集全部切片">
+            <div class="clip-rail-head muted">全部 ${unified.length} 片 · 点选编辑</div>
+            <div class="clip-rail-list">${unified
               .map((cl) => {
                 const sec = Number(cl.target_sec || 10) || 10;
                 const start = tAcc;
                 tAcc += sec;
                 const on = selected && cl.id === selected.id;
-                return `<button type="button" class="tl-cell${on ? " is-on" : ""}${cl.storyboard || cl.clip ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}" title="${esc(cl.id)} · ${start.toFixed(0)}–${tAcc.toFixed(0)}s">
-                  <span class="tl-idx">${cl.ord}</span>
-                  <span class="tl-sec">${sec}s</span>
+                const mark = cl.clip ? "成片" : cl.storyboard ? "分镜" : cl.status || "—";
+                return `<button type="button" class="clip-rail-item${on ? " is-on" : ""}${cl.storyboard || cl.clip ? " has-art" : ""}" data-tl-clip="${esc(cl.id)}" aria-current="${on ? "true" : "false"}">
+                  <span class="cr-ord">${cl.ord}</span>
+                  <span class="cr-body">
+                    <span class="cr-id">${esc(cl.id)}</span>
+                    <span class="cr-meta muted">${esc(mark)} · ${sec}s · ${start.toFixed(0)}–${tAcc.toFixed(0)}s</span>
+                  </span>
                 </button>`;
               })
               .join("")}</div>
-          </div>`
+          </nav>`
         : `<p class="muted detail-empty">本集尚无切片</p>`;
 
       const previewHtml = (() => {
@@ -1071,11 +1075,11 @@
           </header>
           ${scriptHtml}
           <div class="detail-split">
-            <aside class="detail-left" aria-label="预览与时间线">
-              <div class="detail-preview">${previewHtml}</div>
-              ${timelineHtml}
+            <aside class="detail-left" aria-label="全部切片">
+              ${clipRailHtml}
             </aside>
-            <section class="detail-right" aria-label="切片编辑">
+            <section class="detail-right" aria-label="当前片">
+              <div class="detail-current-preview">${previewHtml}</div>
               ${editorHtml}
             </section>
           </div>
@@ -1844,8 +1848,12 @@
         videoStudioView = "detail";
         videoSelectedEp = epn;
         renderVideoStudio();
+        requestAnimationFrame(() => {
+          panel.querySelector(`.clip-rail-item.is-on`)?.scrollIntoView({ block: "nearest" });
+        });
       };
     });
+    panel.querySelector(".clip-rail-item.is-on")?.scrollIntoView({ block: "nearest" });
 
     panel.querySelectorAll("[data-retry]").forEach((btn) => {
       btn.onclick = async () => {
