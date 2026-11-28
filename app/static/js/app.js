@@ -956,10 +956,10 @@
         }
         const sec = Number(selected.target_sec || 10) || 10;
         const prodBits = selected.hasProd
-          ? `<div class="row clip-actions detail-edit-actions">
-              <button type="button" class="primary" data-retry="${epn}:${esc(selected.id)}:storyboard">建议再重绘</button>
-              <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:tts">重录TTS</button>
-              <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:render">重跑成片</button>
+          ? `<div class="clip-actions detail-edit-actions clip-lr-actions">
+              <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:storyboard">重绘</button>
+              <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:tts">TTS</button>
+              <button type="button" class="ghost" data-retry="${epn}:${esc(selected.id)}:render">成片</button>
             </div>`
           : "";
         return `<article class="detail-editor sp-clip clip-card" data-ep="${epn}" data-clip="${esc(selected.id)}" data-sp-ep="${epn}" data-sp-clip="${esc(selected.id)}">
@@ -970,8 +970,8 @@
           </header>
           <div class="clip-lr">
             <div class="clip-lr-main" aria-label="画面台词片长">
-              <label class="sp-field"><span class="sp-label">画面</span><textarea class="sp-visual detail-visual" rows="5">${esc(selected.visual)}</textarea></label>
-              <label class="sp-field"><span class="sp-label">台词</span><textarea class="sp-dialogue detail-dialogue" rows="3">${esc(selected.dialogue)}</textarea></label>
+              <label class="sp-field"><span class="sp-label">画面</span><textarea class="sp-visual detail-visual" rows="3">${esc(selected.visual)}</textarea></label>
+              <label class="sp-field"><span class="sp-label">台词</span><textarea class="sp-dialogue detail-dialogue" rows="2">${esc(selected.dialogue)}</textarea></label>
               <div class="clip-lr-dur">
                 <span class="sp-label">片长</span>
                 <input class="sp-sec" type="number" min="8" max="12" value="${esc(sec)}" aria-label="片长秒" />
@@ -979,12 +979,12 @@
               </div>
             </div>
             <aside class="clip-lr-side" aria-label="建议与操作">
-              <label class="sp-field"><span class="sp-label">建议</span><textarea class="sp-note clip-note" rows="5" placeholder="构图、光线、动作、台词…">${esc(selected.note)}</textarea></label>
+              <label class="sp-field"><span class="sp-label">建议</span><textarea class="sp-note clip-note" rows="2" placeholder="构图、光线、动作…">${esc(selected.note)}</textarea></label>
               <div class="clip-lr-actions">
                 <button type="button" class="primary" data-sp-act="save">保存</button>
-                <button type="button" class="ghost" data-sp-act="expand">扩写提示</button>
-                <button type="button" class="ghost" data-sp-act="rewrite">建议重写</button>
-                ${genEnabled || selected.hasProd ? `<button type="button" class="ghost" data-sp-act="regen">再生成本片</button>` : ""}
+                <button type="button" class="ghost" data-sp-act="expand">扩写</button>
+                <button type="button" class="ghost" data-sp-act="rewrite">重写</button>
+                ${genEnabled || selected.hasProd ? `<button type="button" class="ghost" data-sp-act="regen">再生</button>` : ""}
               </div>
               ${prodBits}
             </aside>
@@ -1054,8 +1054,7 @@
       } else {
         scriptBody = `<p class="muted">本集尚无剧本场次——请回提纯「通过剧本」，或在集列表点「重写」生成本集剧本。</p>`;
       }
-      const scriptOpen = !scriptScenes.length && !unified.some((c) => c.visual) ? " open" : "";
-      const scriptHtml = `<details class="ep-script-panel"${scriptOpen}>
+      const scriptHtml = `<details class="ep-script-panel">
         <summary>本集剧本 · ${esc(scriptScenes.length || 0)} 场 · ${esc(nClips)} 片</summary>
         <div class="ep-script-body">${scriptBody}</div>
       </details>`;

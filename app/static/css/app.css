@@ -1355,25 +1355,48 @@ pre {
   white-space: nowrap;
 }
 
-/* 切片详情：左全部片列表点选 · 右只编当前片 */
+/* 切片详情：首屏压紧，尽量无滚 */
 .video-detail-page {
-  --detail-gap: 12px;
-  --detail-fs: 13px;
-  --detail-label: 12px;
+  --detail-gap: 6px;
+  --detail-fs: 12px;
+  --detail-label: 11px;
   font-size: var(--detail-fs);
+}
+.video-detail-page .video-detail-head {
+  margin: 0 0 8px;
+  padding-bottom: 8px;
+  gap: 6px 10px;
+}
+.video-detail-page .video-detail-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+.video-detail-page .ep-steps {
+  padding: 4px 0 0;
+  gap: 0;
+}
+.video-detail-page .ep-step {
+  padding: 1px 5px 1px 2px;
+  font-size: 11px;
+}
+.video-detail-page .ep-script-panel {
+  margin: 0 0 8px;
+}
+.video-detail-page .ep-script-panel > summary {
+  padding: 6px 10px;
+  font-size: 12px;
 }
 .detail-split {
   display: grid;
-  grid-template-columns: minmax(200px, 240px) minmax(0, 1fr);
-  gap: 14px 18px;
-  align-items: start;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 8px 10px;
+  align-items: stretch;
   min-height: 0;
+  max-height: calc(100vh - 168px);
 }
 .detail-left {
   min-width: 0;
-  position: sticky;
-  top: 8px;
-  max-height: calc(100vh - 120px);
+  max-height: inherit;
   display: flex;
   flex-direction: column;
 }
@@ -1383,14 +1406,14 @@ pre {
   min-height: 0;
   flex: 1;
   border: 1px solid var(--line, #d5dee4);
-  border-radius: 10px;
+  border-radius: 8px;
   background: #f7fafb;
   overflow: hidden;
 }
 .clip-rail-head {
   flex: 0 0 auto;
-  padding: 8px 10px;
-  font-size: 11px;
+  padding: 5px 7px;
+  font-size: 10px;
   border-bottom: 1px solid rgba(183, 196, 205, 0.55);
   background: #eef3f5;
 }
@@ -1399,21 +1422,21 @@ pre {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px;
-  max-height: min(70vh, 640px);
+  gap: 1px;
+  padding: 4px;
+  min-height: 0;
 }
 .clip-rail-item {
   display: grid;
-  grid-template-columns: 28px 1fr;
-  gap: 8px;
-  align-items: start;
+  grid-template-columns: 20px 1fr;
+  gap: 4px;
+  align-items: center;
   width: 100%;
   margin: 0;
-  padding: 8px 8px;
+  padding: 4px 5px;
   text-align: left;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 5px;
   background: transparent;
   cursor: pointer;
   font: inherit;
@@ -1433,18 +1456,18 @@ pre {
 .cr-ord {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  font-size: 13px;
+  font-size: 11px;
   color: #142028;
-  line-height: 1.3;
+  line-height: 1.2;
 }
 .cr-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0;
   min-width: 0;
 }
 .cr-id {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 650;
   color: #142028;
   overflow: hidden;
@@ -1452,19 +1475,18 @@ pre {
   white-space: nowrap;
 }
 .cr-meta {
-  font-size: 11px;
-  line-height: 1.3;
+  font-size: 10px;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .detail-current-preview {
-  margin: 0 0 12px;
-}
-.detail-preview,
-.detail-current-preview .detail-preview-media,
-.detail-current-preview .detail-preview-empty {
-  border-radius: 8px;
+  margin: 0 0 6px;
 }
 .detail-preview {
   border: 1px solid var(--line, #d5dee4);
+  border-radius: 6px;
   overflow: hidden;
   background: #142028;
 }
@@ -1472,7 +1494,7 @@ pre {
   margin: 0;
   position: relative;
   aspect-ratio: 16 / 9;
-  max-height: 220px;
+  max-height: 112px;
   background: #0a1218;
 }
 .detail-preview-media img,
@@ -1488,42 +1510,48 @@ pre {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 3px 8px;
-  font-size: 11px;
-  line-height: 1.3;
+  padding: 2px 6px;
+  font-size: 10px;
+  line-height: 1.2;
   color: #eef3f5;
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.65));
 }
 .detail-preview-empty {
   display: grid;
   place-content: center;
-  gap: 4px;
-  min-height: 120px;
-  max-height: 180px;
-  aspect-ratio: 16 / 9;
-  padding: 12px;
+  gap: 2px;
+  height: 88px;
+  max-height: 112px;
+  padding: 8px;
   text-align: center;
   font-size: var(--detail-label);
   color: #8a9aa3;
   background: #142028;
   border: 1px solid var(--line, #d5dee4);
+  border-radius: 6px;
 }
 .detail-empty {
   margin: 0;
-  padding: 12px;
+  padding: 8px;
   font-size: var(--detail-label);
 }
 .detail-right {
   min-width: 0;
-  padding: 14px 16px 16px;
+  max-height: inherit;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 10px;
   border: 1px solid var(--line, #d5dee4);
-  border-radius: 10px;
+  border-radius: 8px;
   background: #fbfcfd;
 }
 .detail-editor {
   display: flex;
   flex-direction: column;
   gap: var(--detail-gap);
+  min-height: 0;
+  flex: 1;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1532,10 +1560,10 @@ pre {
 .detail-editor-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 4px 8px;
   align-items: baseline;
-  padding-bottom: 8px;
-  border-bottom: 1px solid rgba(183, 196, 205, 0.55);
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(183, 196, 205, 0.5);
   font-size: var(--detail-fs);
 }
 .detail-editor-head .clip-ord {
@@ -1544,7 +1572,7 @@ pre {
   font-weight: 700;
 }
 .detail-editor-head .clip-id {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 650;
   color: #142028;
 }
@@ -1553,21 +1581,23 @@ pre {
 }
 .clip-lr {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(180px, 0.75fr);
-  gap: 14px 20px;
+  grid-template-columns: minmax(0, 1.25fr) minmax(140px, 0.7fr);
+  gap: 8px 12px;
   align-items: start;
+  min-height: 0;
+  flex: 1;
 }
 .clip-lr-main,
 .clip-lr-side {
   display: flex;
   flex-direction: column;
-  gap: var(--detail-gap);
+  gap: 6px;
   min-width: 0;
 }
 .detail-right .sp-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   margin: 0;
   font-size: var(--detail-fs);
   color: #31414c;
@@ -1576,63 +1606,61 @@ pre {
   display: block;
   font-size: var(--detail-label);
   font-weight: 650;
-  letter-spacing: 0.02em;
   color: #5a6a74;
 }
 .detail-right .sp-field textarea,
 .detail-right .sp-sec {
   font-size: var(--detail-fs);
-  line-height: 1.45;
-  border-radius: 8px;
+  line-height: 1.35;
+  border-radius: 6px;
   border: 1px solid #c5d0d7;
   background: #fff;
 }
 .detail-right .sp-field textarea {
-  padding: 8px 10px;
-  resize: vertical;
+  padding: 5px 7px;
+  resize: none;
   width: 100%;
   box-sizing: border-box;
 }
 .detail-visual {
-  min-height: 100px;
+  min-height: 0;
+  height: 3.6em;
 }
-.detail-dialogue {
-  min-height: 64px;
-}
+.detail-dialogue,
 .clip-lr-side .clip-note {
-  min-height: 100px;
+  min-height: 0;
+  height: 2.5em;
 }
 .clip-lr-dur {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
   align-items: center;
 }
 .clip-lr-dur .sp-sec {
-  width: 56px;
-  padding: 6px 8px;
+  width: 48px;
+  padding: 3px 5px;
 }
 .clip-lr-actions {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 2px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 0;
 }
-.clip-lr-actions button {
-  width: 100%;
+.clip-lr-actions button,
+.clip-lr-side .clip-actions button {
+  width: auto;
   margin: 0;
-  font-size: var(--detail-fs);
-  padding: 7px 10px;
+  font-size: 11px;
+  padding: 4px 8px;
+  line-height: 1.2;
 }
 .clip-lr-side .clip-actions {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.clip-lr-side .clip-actions button {
-  width: 100%;
-  font-size: var(--detail-fs);
-  padding: 7px 10px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .detail-edit-actions {
   margin-top: 0;
@@ -1641,33 +1669,22 @@ pre {
 @media (max-width: 960px) {
   .detail-split {
     grid-template-columns: 1fr;
-  }
-  .detail-left {
-    position: static;
     max-height: none;
   }
+  .detail-left {
+    max-height: 140px;
+  }
   .clip-rail-list {
-    max-height: 200px;
     flex-direction: row;
     flex-wrap: wrap;
   }
   .clip-rail-item {
     width: auto;
-    min-width: 120px;
-    flex: 1 1 140px;
+    min-width: 96px;
+    flex: 1 1 100px;
   }
   .clip-lr {
     grid-template-columns: 1fr;
-  }
-  .clip-lr-actions,
-  .clip-lr-side .clip-actions {
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-  .clip-lr-actions button,
-  .clip-lr-side .clip-actions button {
-    width: auto;
-    flex: 0 0 auto;
   }
 }
 @media (max-width: 720px) {
