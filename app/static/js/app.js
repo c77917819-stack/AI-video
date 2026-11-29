@@ -1150,18 +1150,26 @@
       const bindHints = (prodEp?.clips || [])
         .map((c) => {
           const b = c.asset_bind || {};
+          const sh = c.shot || {};
           const faces = (b.face_ids || []).join(",") || "—";
           const bg = b.bg_image || c.assets?.bg || "—";
+          const lip = b.lip_plan || sh.lip_plan || "—";
+          const flags = [
+            b.mouth_closeup || sh.mouth_closeup ? "嘴CU" : "",
+            b.blink_shot || sh.blink_shot ? "眨眼" : "",
+          ]
+            .filter(Boolean)
+            .join("/") || "—";
           const bad = c.needs_rerender
             ? " · 须重渲"
             : b.ok === false
               ? " · 缺绑"
               : "";
-          return `<span class="muted">${esc(c.id)}: face[${esc(faces)}] BG=${esc(String(bg).slice(0, 40))}${esc(bad)}</span>`;
+          return `<span class="muted">${esc(c.id)}: face[${esc(faces)}] BG=${esc(String(bg).slice(0, 28))} 口型=${esc(lip)} ${esc(flags)}${esc(bad)}</span>`;
         })
         .slice(0, 8)
         .join(" · ");
-      const bindStrip = `<p class="muted video-bind-strip" title="选材对镜">选材对镜 · ${bindHints || "尚未绑定"}</p>`;
+      const bindStrip = `<p class="muted video-bind-strip" title="选材对镜">对镜 · face/BG/版本 · 眨眼·嘴部特写·口型方案 · ${bindHints || "尚未绑定"}</p>`;
 
       // 本集剧本：场次大纲 + 各片画面/台词摘要（可折叠）
       const scriptScenes = spEp?.scenes || [];
@@ -1465,10 +1473,19 @@
       const parseEpsDefault = parseEpsSaved.length
         ? parseEpsSaved
         : Array.from({ length: epInputVal }, (_, i) => i + 1);
+      const cuDens = basis.closeup_density || purify.closeup_density || videoState.closeup_density || {};
+      const cuOver = !!cuDens.over_threshold;
+      const cuRatioPct = cuDens.ratio != null ? Math.round(Number(cuDens.ratio) * 100) : null;
       const basisHtml = `<div class="video-basis-card">
         <div class="section-h" style="margin:0 0 6px">提纯依据 · 小说体量</div>
         <p class="video-plan-lead" style="margin:0">全书 <strong>${esc(planCh || "—")}</strong> 章 · 约 <strong>${esc(planWord || "—")}</strong> 字 → 规划 <strong>${esc(epInputVal)}</strong> 集 × <strong>${esc(epMinInputVal)}</strong> 分钟。字数取正文 text/draft，缺则用 summary/chars；约 220 字/分钟估体量，用户锁定集数优先。</p>
         ${planRationale ? `<p class="muted" style="margin:6px 0 0">算法说明：${esc(planRationale)}</p>` : ""}
+        <p class="video-closeup-density ${cuOver ? "is-alert" : ""}" style="margin:8px 0 0">
+          特写密度 ${cuRatioPct != null ? `<strong>${esc(cuRatioPct)}%</strong>` : "—"}
+          （嘴 ${esc(cuDens.mouth_count ?? "—")} / 眨眼 ${esc(cuDens.blink_count ?? "—")} / 场 ${esc(cuDens.total ?? scenes.length || "—")}）
+          ${cuOver ? " · <strong class=\"err\">超阈标红</strong>" : ""}
+          ${cuDens.plan_ab ? `<br/><span class="muted">A/B：${esc(cuDens.plan_ab)}</span>` : ""}
+        </p>
       </div>`;
       const resultTextHtml = scenes.length || purify.logline || styleBrief
         ? `<div class="video-purify-result" style="margin-top:14px">

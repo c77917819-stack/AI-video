@@ -172,6 +172,18 @@ class VideoPipeline:
                 "rationale": str((proj.get("episode_plan") or {}).get("rationale") or ""),
                 "title": proj.get("title") or "",
             }
+        closeup_density: dict[str, Any] = {}
+        try:
+            from app.video.gates import assess_closeup_density
+
+            purify = proj.get("purify") or {}
+            scenes = purify.get("scenes") or purify.get("beats") or []
+            closeup_density = assess_closeup_density(scenes)
+            novel_basis["closeup_density"] = closeup_density
+            purify["closeup_density"] = closeup_density
+            proj["purify"] = purify
+        except Exception:
+            closeup_density = {}
         return {
             "exists": True,
             "eligible": True,
@@ -179,6 +191,7 @@ class VideoPipeline:
             "progress": progress_snapshot(proj),
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
             "novel_basis": novel_basis,
+            "closeup_density": closeup_density,
         }
 
     def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:
@@ -1538,10 +1551,54 @@ class VideoPipeline:
             ch["face_id"] = face_id
             ch["seed"] = seed_key
             try:
-                from app.video.gates import apply_face_id_mechanism, asset_version
+                from app.video.gates import apply_face_id_mechanism, asset_version, closeup_master_prompt
 
                 ch["face_id_version"] = asset_version(path) or "v0"
                 apply_face_id_mechanism(ch, style=style_id)
+                # 额外「中性闭嘴睁眼」特写母版，供特写首帧
+                cu_path = refs_dir / f"{safe}_closeup_neutral.png"
+                if not cu_path.is_file() or cu_path.stat().st_size < 2000:
+                    cu_prompt = compose_image_prompt(
+                        closeup_master_prompt(name),
+                        style="anime_90s" if anime_cast else style_id,
+                        aspect=aspect,
+                        video_kind=render.get("video_kind"),
+                        style_suffix=style_suffix,
+                    )
+                    try:
+                        img.generate(
+                            cu_path,
+                            title=f"{name}-closeup",
+                            subtitle=cu_prompt,
+                            seed=f"{seed_key}::closeup",
+                            face_refs=[{"face_id": face_id, "name": name, "ref_images": [rel_face]}],
+                            ip_adapter={
+                                "enabled": False,
+                                "cast_ref": True,
+                                "forbid_sdxl": True,
+                                "style": "anime_90s" if anime_cast else style_id,
+                            },
+                            video_root=vroot,
+                            style="anime_90s" if anime_cast else style_id,
+                            negative=cast_neg,
+                        )
+                    except TypeError:
+                        img.generate(
+                            cu_path,
+                            title=f"{name}-closeup",
+                            subtitle=cu_prompt,
+                            seed=f"{seed_key}::closeup",
+                            face_refs=[],
+                            ip_adapter={"enabled": False, "cast_ref": True},
+                            video_root=vroot,
+                        )
+                if cu_path.is_file() and cu_path.stat().st_size > 2000:
+                    cu_rel = str(cu_path.relative_to(vroot))
+                    ch["closeup_master_ref"] = cu_rel
+                    refs = list(ch.get("ref_images") or [])
+                    if cu_rel not in refs:
+                        refs.append(cu_rel)
+                    ch["ref_images"] = refs
             except Exception:
                 ch.setdefault("face_id_mechanism", "ip_adapter")
         # Scene BG library: dedupe by bg_key / location (reuse across episodes)
@@ -2792,12 +2849,35 @@ class VideoPipeline:
             # 运镜/审美真正进成片：normalize camera + I2V note（LTX only）
             from app.video.look_bind import i2v_prompt_for_shot
 
+            from app.video.gates import is_closeup_shot, normalize_closeup_fields
+            from app.video.render_spec import is_flux_anime_style, project_style_id as _psid
+
+            style_now = _psid(proj)
+            normalize_closeup_fields(shot, style=style_now)
+            # 真人特写：LTX 倾向中景构图提示；动漫特写走 warp 等（不 soft skip）
+            if is_closeup_shot(shot) and not is_flux_anime_style(style_now):
+                shot.setdefault("lip_plan", "latentsync")
+                shot["mouth_supersample"] = True
+                if str(shot.get("framing") or "") in {"特写", "大特写", "close-up", "ECU"}:
+                    # 成片 I2V 提示改中景建立，特写靠后处理/超分
+                    shot["framing_ltx"] = "中景"
             cam, i2v_prompt = i2v_prompt_for_shot(
                 shot,
                 feedback=feedback,
                 location=str(shot.get("location") or shot.get("bg_key") or ""),
                 proj=proj,
             )
+            cam = dict(cam or {})
+            cam["lip_plan"] = shot.get("lip_plan") or "latentsync"
+            cam["is_closeup"] = bool(shot.get("is_closeup"))
+            cam["mouth_closeup"] = bool(shot.get("mouth_closeup"))
+            cam["blink_shot"] = bool(shot.get("blink_shot"))
+            cam["anime_closeup"] = bool(is_closeup_shot(shot) and is_flux_anime_style(style_now))
+            cam["mouth_supersample"] = bool(shot.get("mouth_supersample"))
+            if shot.get("framing_ltx"):
+                cam["note"] = (
+                    f"{cam.get('note') or i2v_prompt}; prefer {shot['framing_ltx']} staging for LTX"
+                )[:500]
             shot["camera"] = cam
             cl["shot"] = shot
             face_seed = (binding.get("bound") or [{}])[0].get("face_id") or ""
@@ -2850,9 +2930,9 @@ class VideoPipeline:
             # LatentSync applied inside LocalVideoProvider (TTS→LatentSync→FFmpeg).
             # Soft mode may mark lip_sync=skipped (e.g. anime Face not detected).
             lip = str(meta.get("lip_sync") or "")
-            if lip not in ("latentsync", "skipped"):
+            if lip not in ("latentsync", "skipped", "warp", "replace", "external"):
                 raise RuntimeError(
-                    f"集{ep} 片{clip_id} · LatentSync 未生效（{lip or meta.get('error') or 'missing'}）"
+                    f"集{ep} 片{clip_id} · 口型方案未生效（{lip or meta.get('error') or 'missing'}）"
                 )
             # 成片审要读到二次元锁脸标记；从分镜 meta 继承，避免 render_meta 空导致误闸回修
             meta["face_ids"] = list(sb_meta.get("face_ids") or meta.get("face_ids") or [])
@@ -2949,6 +3029,41 @@ class VideoPipeline:
                     "soft_pass": True,
                 }
             review = crew_mod.clip_review(self._crew(), cl, face_gate_result=gate)
+            # 特写口型/眨眼专项：不通过只回本镜头
+            try:
+                from app.video.gates import classify_closeup, is_closeup_shot
+
+                cu = classify_closeup(shot)
+                lip_mode = str(render_meta.get("lip_sync") or render_meta.get("lip_plan") or "")
+                if is_closeup_shot(shot):
+                    review.setdefault("closeup_check", {})
+                    review["closeup_check"] = {
+                        "mouth_closeup": cu.get("mouth_closeup"),
+                        "blink_shot": cu.get("blink_shot"),
+                        "lip_plan": shot.get("lip_plan") or lip_mode,
+                        "lip_sync": lip_mode,
+                    }
+                    bad = []
+                    if cu.get("mouth_closeup") and lip_mode in {"", "skipped", "reserved"}:
+                        bad.append("嘴部特写口型未落实")
+                    if cu.get("blink_shot") and not str(shot.get("blink_plan") or "").strip():
+                        bad.append("眨眼特写缺 blink_plan")
+                    if asset_meta.get("anime_mode") and cu.get("is_closeup") and lip_mode == "skipped":
+                        bad.append("动漫特写禁止 soft skip")
+                    if bad:
+                        review["pass"] = False
+                        review["closeup_fail"] = bad
+                        review["rework_step"] = "render" if "口型" in "".join(bad) else "storyboard"
+                        review["rework_scope"] = "clip"
+                        review["rework_clip_id"] = clip_id
+                        review["notes"] = (
+                            str(review.get("notes") or "")
+                            + " · 特写专项："
+                            + "；".join(bad)
+                            + f"（只回片 {clip_id}）"
+                        ).strip(" ·")
+            except Exception:
+                pass
             banned_clip, ban_why = is_banned_assemble_clip(cl, meta=asset_meta)
             if not gate.get("pass"):
                 review["pass"] = False

@@ -127,6 +127,141 @@ def apply_face_id_mechanism(ch: dict, *, style: str | None = None) -> dict:
     return ch
 
 
+# --- 特写 / 口型（最小调整）---
+
+_CLOSEUP_FRAMING = re.compile(
+    r"(特写|大特写|嘴部|眼部|眨眼|close[\s-]?up|extreme close|ecu|mouth|blink|eyes?)",
+    re.I,
+)
+_MOUTH_CU = re.compile(r"(嘴|口型|唇|mouth|lip)", re.I)
+_BLINK_CU = re.compile(r"(眨眼|眨眼特写|blink|eye.?close)", re.I)
+
+LIP_PLANS = frozenset({"latentsync", "skip", "warp", "replace", "external"})
+CLOSEUP_DENSITY_WARN = float(os.environ.get("AI_VIDEO_CLOSEUP_DENSITY_WARN") or "0.28")
+
+
+def _shot_text(sh: dict) -> str:
+    return " ".join(
+        str(sh.get(k) or "")
+        for k in (
+            "visual",
+            "prompt",
+            "action",
+            "summary",
+            "dialogue",
+            "framing",
+            "title",
+            "suggested_move",
+        )
+    )
+
+
+def is_closeup_shot(shot: dict | None = None) -> bool:
+    sh = shot or {}
+    fr = str(sh.get("framing") or "")
+    if _CLOSEUP_FRAMING.search(fr) or _CLOSEUP_FRAMING.search(_shot_text(sh)):
+        return True
+    return bool(sh.get("mouth_closeup") or sh.get("blink_shot") or sh.get("is_closeup"))
+
+
+def classify_closeup(shot: dict | None = None) -> dict[str, Any]:
+    """对镜字段：眨眼镜头 / 嘴部特写 / 口型方案。"""
+    sh = dict(shot or {})
+    text = _shot_text(sh)
+    fr = str(sh.get("framing") or "")
+    blink = bool(sh.get("blink_shot")) or bool(_BLINK_CU.search(fr + " " + text))
+    mouth = bool(sh.get("mouth_closeup")) or bool(_MOUTH_CU.search(fr + " " + text))
+    closeup = blink or mouth or is_closeup_shot(sh)
+    plan = str(sh.get("lip_plan") or sh.get("lip_scheme") or "").strip().lower()
+    if plan not in LIP_PLANS:
+        # 默认：真人 LatentSync；动漫特写 warp（不 soft skip）
+        plan = ""
+    return {
+        "is_closeup": closeup,
+        "blink_shot": blink,
+        "mouth_closeup": mouth,
+        "lip_plan": plan,
+        "closeup_sec": sh.get("closeup_sec"),
+        "lip_post": sh.get("lip_post") or "",
+        "blink_plan": sh.get("blink_plan") or "",
+    }
+
+
+def normalize_closeup_fields(shot: dict, *, style: str | None = None) -> dict:
+    """写入对镜/分镜字段；口型方案缺省按风格分流。"""
+    from app.video.render_spec import is_flux_anime_style, normalize_style
+
+    sh = shot if isinstance(shot, dict) else {}
+    info = classify_closeup(sh)
+    sh["is_closeup"] = info["is_closeup"]
+    sh["blink_shot"] = info["blink_shot"]
+    sh["mouth_closeup"] = info["mouth_closeup"]
+    sid = normalize_style(style or sh.get("style") or "")
+    plan = info["lip_plan"]
+    if not plan:
+        if info["is_closeup"] and is_flux_anime_style(sid):
+            plan = "warp"
+        elif info["is_closeup"]:
+            plan = "latentsync"
+        else:
+            plan = "latentsync" if not is_flux_anime_style(sid) else "skip"
+    sh["lip_plan"] = plan if plan in LIP_PLANS else "latentsync"
+    if info["is_closeup"]:
+        sh.setdefault("closeup_sec", sh.get("target_sec") or 2)
+        sh.setdefault("lip_post", "latentsync" if sh["lip_plan"] == "latentsync" else sh["lip_plan"])
+        sh.setdefault("blink_plan", "edit_cut" if info["blink_shot"] else "none")
+    return sh
+
+
+def assess_closeup_density(
+    scenes: list | None = None,
+    *,
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    """提纯：特写密度评估；超阈标红并给 A/B 建议。"""
+    items = list(scenes or [])
+    total = max(1, len(items))
+    close_n = 0
+    mouth_n = 0
+    blink_n = 0
+    for sc in items:
+        info = classify_closeup(sc if isinstance(sc, dict) else {})
+        if info["is_closeup"]:
+            close_n += 1
+        if info["mouth_closeup"]:
+            mouth_n += 1
+        if info["blink_shot"]:
+            blink_n += 1
+    ratio = close_n / total
+    thr = float(threshold if threshold is not None else CLOSEUP_DENSITY_WARN)
+    over = ratio > thr
+    return {
+        "total": len(items),
+        "closeup_count": close_n,
+        "mouth_count": mouth_n,
+        "blink_count": blink_n,
+        "ratio": round(ratio, 3),
+        "threshold": thr,
+        "over_threshold": over,
+        "alert": "red" if over else "ok",
+        "plan_ab": (
+            "A：压特写≤阈（改中近景）· B：特写集中单集并预留闭嘴母版+口型方案"
+            if over
+            else "特写密度正常；嘴/眼特写按对镜字段标注"
+        ),
+    }
+
+
+def closeup_master_prompt(name: str = "角色") -> str:
+    """定妆额外母版：中性闭嘴睁眼特写，供特写首帧。"""
+    return (
+        f"solo close-up face reference of {name}, neutral expression, "
+        "mouth gently closed, lips sealed, eyes open looking at camera, "
+        "front-facing head-and-shoulders, flat even studio lighting, "
+        "plain seamless backdrop, identity reference sheet, no smile teeth, no talking"
+    )
+
+
 # --- 首帧确认闸 ---
 
 _COMPLEX_ACTION = re.compile(
@@ -204,9 +339,29 @@ def confirm_first_frame(
         if not (sid.startswith("anime") and meta_style.startswith("anime")):
             issues.append(f"style_mismatch meta={meta_style} project={sid}")
 
+    # 高风险特写：禁直锁；须写特写时长、口型后处理、眨眼处理
+    cu = classify_closeup(shot)
+    high_risk = bool(cu.get("is_closeup")) and (
+        cu.get("mouth_closeup") or cu.get("blink_shot") or not cx.get("ok")
+    )
+    if high_risk:
+        if not (shot or {}).get("closeup_sec"):
+            issues.append("closeup_missing_closeup_sec")
+        if not str((shot or {}).get("lip_post") or (shot or {}).get("lip_plan") or "").strip():
+            issues.append("closeup_missing_lip_post")
+        if cu.get("blink_shot") and not str((shot or {}).get("blink_plan") or "").strip():
+            issues.append("closeup_missing_blink_plan")
+        if (shot or {}).get("direct_lock") or (meta or {}).get("direct_lock"):
+            issues.append("closeup_ban_direct_lock")
+
     simplify = (
         "simplify first frame: fewer subjects, static camera, clear facing/pose, "
         f"exact size {tw}x{th}, single decisive beat"
+        + (
+            "; use closed-mouth open-eye closeup master; declare lip_post+blink_plan"
+            if high_risk
+            else ""
+        )
     )
     return {
         "pass": not issues,
@@ -215,6 +370,8 @@ def confirm_first_frame(
         "actual_size": list(actual),
         "action": cx,
         "style": sid,
+        "closeup": cu,
+        "high_risk_closeup": high_risk,
         "simplify_hint": simplify,
         "max_flux_retries": 2,
     }

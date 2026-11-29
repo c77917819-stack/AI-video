@@ -124,7 +124,15 @@ def bind_shot_assets(
     if bg_rel:
         shot["bg_image"] = bg_rel
 
-    from app.video.gates import asset_version, ltx_input_size, mint_face_id
+    from app.video.gates import (
+        asset_version,
+        ltx_input_size,
+        mint_face_id,
+        normalize_closeup_fields,
+    )
+
+    style_hint = str((locks.get("style") or {}).get("visual_style") or "")
+    normalize_closeup_fields(shot, style=style_hint)
 
     bound: list[dict] = []
     missing_cast: list[dict] = []
@@ -198,6 +206,10 @@ def bind_shot_assets(
         "location": loc,
         "aspect": aspect,
         "ltx_input": f"{ltx_w}x{ltx_h}",
+        "blink_shot": bool(shot.get("blink_shot")),
+        "mouth_closeup": bool(shot.get("mouth_closeup")),
+        "lip_plan": shot.get("lip_plan") or "",
+        "is_closeup": bool(shot.get("is_closeup")),
         "missing_cast": missing_cast,
         "missing_bg": missing_bg,
         "policy": "asset_bind_strict",
@@ -214,7 +226,19 @@ def format_bind_hint(bind: dict) -> str:
     bg_v = bind.get("bg_asset_version") or vers.get("bg") or "—"
     loc = bind.get("location") or "—"
     ltx = bind.get("ltx_input") or vers.get("ltx_input") or "—"
-    return f"对镜 face_ids=[{faces}] ver=[{vbits}] BG={bg}@{bg_v} loc={loc} LTX={ltx}"
+    lip = bind.get("lip_plan") or "—"
+    flags = []
+    if bind.get("mouth_closeup"):
+        flags.append("嘴CU")
+    if bind.get("blink_shot"):
+        flags.append("眨眼")
+    if bind.get("is_closeup"):
+        flags.append("CU")
+    flag_s = "/".join(flags) or "—"
+    return (
+        f"对镜 face_ids=[{faces}] ver=[{vbits}] BG={bg}@{bg_v} loc={loc} "
+        f"LTX={ltx} 口型={lip} {flag_s}"
+    )
 
 
 # --- assemble / 失败可重渲闸 ---

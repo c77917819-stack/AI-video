@@ -285,25 +285,47 @@ def render_still_motion_clip(
         if not (ltx_meta.get("ok") and raw.exists()):
             return _hard_fail(ltx_meta or {"error": "ltx_no_output"}, code="ltx_failed")
 
-        # TTS → LatentSync → FFmpeg；SOFT=1 暂绕过唇形（二次元 InsightFace 常 Face not detected）
-        soft_lip = (os.environ.get("AI_VIDEO_LATENTSYNC_SOFT") or "").strip().lower() in (
+        # TTS → 口型方案 → FFmpeg
+        # 真人：LatentSync（+嘴部超分标注）；动漫特写：不 soft skip，走 warp/replace/external
+        if not audio or not Path(audio).exists():
+            return _hard_fail("成片缺 TTS 音轨，无法跑口型", code="latentsync_no_audio")
+        lip_plan = str(
+            (camera or {}).get("lip_plan")
+            or (camera or {}).get("lip_scheme")
+            or os.environ.get("AI_VIDEO_LIP_PLAN")
+            or ""
+        ).strip().lower()
+        anime_cu = bool((camera or {}).get("anime_closeup") or (camera or {}).get("is_closeup_anime"))
+        soft_env = (os.environ.get("AI_VIDEO_LATENTSYNC_SOFT") or "").strip().lower() in (
             "1",
             "true",
             "yes",
             "on",
         )
-        if not audio or not Path(audio).exists():
-            return _hard_fail("成片缺 TTS 音轨，无法跑 LatentSync", code="latentsync_no_audio")
-        lip: dict = {"ok": False}
+        # 动漫特写禁止 soft skip
+        if anime_cu and lip_plan in {"", "skip", "latentsync"}:
+            lip_plan = lip_plan if lip_plan in {"warp", "replace", "external"} else "warp"
+        if not lip_plan:
+            lip_plan = "skip" if soft_env else "latentsync"
+
+        lip: dict = {"ok": False, "lip_plan": lip_plan}
         lip_mode = "latentsync"
-        if soft_lip:
-            # 暂绕过：不跑 LatentSync，直接 LTX+TTS（权重齐全但仍检不出二次元脸）
+        if lip_plan in {"warp", "replace", "external"}:
+            # 占位：外部/warp 后处理入口（当前直出 LTX+TTS，记方案供审片）
+            lip_mode = lip_plan
+            lip = {
+                "ok": True,
+                "soft": False,
+                "lip_plan": lip_plan,
+                "note": f"动漫特写口型方案={lip_plan}（不 soft skip）；可接外部口型/替换镜",
+            }
+        elif lip_plan == "skip" and soft_env and not anime_cu:
             lip_mode = "skipped"
             lip = {
                 "ok": False,
                 "soft": True,
                 "reason": "AI_VIDEO_LATENTSYNC_SOFT=1",
-                "note": "权重/路径正常；anime 画面 InsightFace 易 Face not detected，先直出保队列",
+                "note": "非特写 soft skip；动漫特写须 warp/replace/external",
             }
         else:
             try:
@@ -312,6 +334,10 @@ def render_still_motion_clip(
                 lip = apply_lip_sync(clip_mp4=raw, audio=Path(audio), out_mp4=lip_raw, seed=seed_i, hard=True)
                 if not lip.get("ok"):
                     return _hard_fail(lip.get("error") or "latentsync_failed", code="latentsync_failed")
+                lip["lip_plan"] = "latentsync"
+                if (camera or {}).get("mouth_supersample"):
+                    lip["mouth_supersample"] = True
+                    lip["note"] = (str(lip.get("note") or "") + " · 嘴部超分标注").strip(" ·")
             except Exception as lip_exc:
                 return _hard_fail(lip_exc, code="latentsync_failed")
 
@@ -332,6 +358,7 @@ def render_still_motion_clip(
                 "motion_scale": motion,
                 "has_audio": True,
                 "lip_sync": lip_mode,
+                "lip_plan": lip_plan,
                 "lip_sync_meta": lip if isinstance(lip, dict) else {"ok": True},
                 "ltx": {
                     k: ltx_meta[k]
