@@ -1683,12 +1683,22 @@
           <label class="cast-note-label muted">提纯意见（可选）
             <textarea id="v-director-note" class="cast-note" rows="2" placeholder="节奏/强调场次…">${directorNotePrev}</textarea>
           </label>
+          <fieldset class="v-gate-fieldset video-parse-before" id="v-parse-before">
+            <legend>解析范围 · 提纯前必选 <span class="req">必选</span></legend>
+            <p class="muted" style="margin:0 0 6px">先勾选要提纯的集，再跑导演。未勾选禁止提纯。改目标集数后勾选框会同步。</p>
+            <div class="v-parse-eps" id="v-parse-eps">${epChecks}</div>
+            <div class="row" style="gap:8px;margin-top:6px">
+              <button type="button" class="ghost" data-parse-all>全选</button>
+              <button type="button" class="ghost" data-parse-none>清空</button>
+            </div>
+            <p class="muted" id="v-parse-hint" style="margin:6px 0 0;font-size:12px">请至少勾选 1 集</p>
+          </fieldset>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
             <button type="button" class="primary" data-save-plan id="v-btn-save-plan">保存规划</button>
-            <button type="button" class="ghost" data-vact="director" id="v-btn-director">运行导演提纯</button>
+            <button type="button" class="ghost" data-vact="director" id="v-btn-director" title="须先勾选解析范围">运行导演提纯</button>
             <button type="button" class="ghost danger" data-full-repurify id="v-btn-full-repurify" title="清空成片/分镜/合集后重提纯；定妆与场景图默认保留">全部重新提纯</button>
           </div>
-          <p class="muted" style="font-size:12px;margin:0 0 8px">「全部重新提纯」会删 clips / episode.mp4 / 中间态，保留小说正文与素材库定妆·场景图；需二次确认。</p>
+          <p class="muted" style="font-size:12px;margin:0 0 8px">流程：定集数/分钟 → <strong>勾选解析集</strong> → 运行导演提纯 → 改剧本 → 确认设定进定妆。「全部重新提纯」会删 clips / episode.mp4 / 中间态。</p>
           <p class="video-ep-stats">
             <strong>${esc(epSuggest)} 集</strong>（已存） · 输入 <strong>${esc(epInputVal)}</strong> 集 · 每集 ${esc(epMinInputVal)} 分钟 · 总 ${esc(totalMinHint)} 分钟
             · 剧本 ${esc(spClipTotal || "—")} 片 · 场次 ${esc(scenes.length)}
@@ -1701,10 +1711,10 @@
             <div class="section-h video-section-h">确定进入下一步 · 确认闸</div>
             <p class="muted">${
               st === "awaiting_script_review" || !confirmedGate
-                ? "核对立绘版型、画幅（必选）、按集解析范围，以及片种/风格/分辨率。确认后才拆角色与场景并生成图描述。"
+                ? "核对立绘版型、画幅（必选）、片种/风格/分辨率。解析集已在提纯前勾选。确认后才拆角色与场景并生成图描述。"
                 : `已确认 · 状态 <strong>${esc(st || "—")}</strong> · 可改参数后再次确认。`
             }</p>
-            <p class="video-plan-total" id="v-confirm-plan-sync">规划：<strong id="v-confirm-ep-ro">${esc(epInputVal)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinInputVal)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epInputVal * epMinInputVal)}</strong> 分钟</p>
+            <p class="video-plan-total" id="v-confirm-plan-sync">规划：<strong id="v-confirm-ep-ro">${esc(epInputVal)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinInputVal)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epInputVal * epMinInputVal)}</strong> 分钟 · 解析集 <strong id="v-confirm-parse-ro">${esc((parseEpsDefault.length ? parseEpsDefault : []).join("、") || "—")}</strong></p>
             ${shortSpanHint ? `<p class="muted">${esc(shortSpanHint)}</p>` : ""}
             <fieldset class="v-gate-fieldset">
               <legend>立绘版型</legend>
@@ -1752,15 +1762,6 @@
                     <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
                   </select>
                 </label>
-              </div>
-            </fieldset>
-            <fieldset class="v-gate-fieldset">
-              <legend>解析范围 · 按集勾选</legend>
-              <p class="muted" style="margin:0 0 6px">只拆勾选集的角色与场景资产；默认全选。</p>
-              <div class="v-parse-eps" id="v-parse-eps">${epChecks}</div>
-              <div class="row" style="gap:8px;margin-top:6px">
-                <button type="button" class="ghost" data-parse-all>全选</button>
-                <button type="button" class="ghost" data-parse-none>清空</button>
               </div>
             </fieldset>
             <div class="row video-confirm-actions" style="gap:8px;flex-wrap:wrap;margin-top:12px">
@@ -1919,7 +1920,8 @@
       const n = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || epSuggest) || 1));
       const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 2));
       const note = ($("v-director-note")?.value || "").trim();
-      videoPlanDraft = { episode_count: n, episode_min: mins, note };
+      const parseEps = readParseEpisodes();
+      videoPlanDraft = { episode_count: n, episode_min: mins, note, parse_episodes: parseEps };
       const sec = mins * 60;
       const per = Math.max(3, Math.min(12, Math.round(sec / 10)));
       if (hint)
@@ -1930,10 +1932,21 @@
       if (roEp) roEp.textContent = String(n);
       if (roMin) roMin.textContent = String(mins);
       if (roTotal) roTotal.textContent = String(n * mins);
+      // 目标集数变化 → 重建勾选框（保留已勾且仍合法的集）
+      const box = $("v-parse-eps");
+      if (box && box.querySelectorAll('input[name="v-parse-ep"]').length !== n) {
+        rebuildParseEpCheckboxes(n, { keepChecked: true });
+      } else {
+        syncParseGate();
+      }
     };
     $("v-ep-target")?.addEventListener("input", syncEpPlanHint);
     $("v-ep-min")?.addEventListener("input", syncEpPlanHint);
     $("v-director-note")?.addEventListener("input", syncEpPlanHint);
+    panel.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
+      el.addEventListener("change", syncParseGate);
+    });
+    syncParseGate();
 
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
       btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
@@ -1961,6 +1974,7 @@
         panel.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
           el.checked = true;
         });
+        syncParseGate();
         status("已全选解析集", "ok");
       };
     });
@@ -1969,7 +1983,8 @@
         panel.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
           el.checked = false;
         });
-        status("已清空解析集勾选", "ok");
+        syncParseGate();
+        status("已清空解析集勾选 — 提纯已禁用", "err");
       };
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
@@ -2762,6 +2777,52 @@
     return { epN, epMin, note };
   }
 
+  function readParseEpisodes() {
+    return Array.from(document.querySelectorAll('input[name="v-parse-ep"]:checked'))
+      .map((el) => Number(el.value))
+      .filter((n) => n > 0)
+      .sort((a, b) => a - b);
+  }
+
+  function rebuildParseEpCheckboxes(epN, { keepChecked = true } = {}) {
+    const box = $("v-parse-eps");
+    if (!box) return;
+    const n = Math.max(1, Math.min(60, Number(epN) || 1));
+    const prev = keepChecked ? new Set(readParseEpisodes()) : new Set();
+    // 若无勾选且 keep：默认全选新范围
+    const useAll = keepChecked && prev.size === 0;
+    box.innerHTML = Array.from({ length: n }, (_, i) => {
+      const idx = i + 1;
+      const on = useAll || prev.has(idx) || (!keepChecked && true);
+      return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${idx}"${on ? " checked" : ""}/> 第${idx}集</label>`;
+    }).join("");
+    box.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
+      el.addEventListener("change", syncParseGate);
+    });
+    syncParseGate();
+  }
+
+  function syncParseGate() {
+    const selected = readParseEpisodes();
+    const ok = selected.length > 0;
+    const hint = $("v-parse-hint");
+    if (hint) {
+      hint.textContent = ok
+        ? `已选 ${selected.length} 集：${selected.join("、")}`
+        : "请至少勾选 1 集后再运行导演提纯";
+      hint.classList.toggle("err", !ok);
+    }
+    const dir = $("v-btn-director");
+    if (dir && !dir.dataset.busy) {
+      dir.disabled = !ok;
+      dir.title = ok ? "运行导演提纯" : "须先勾选解析范围";
+    }
+    const ro = $("v-confirm-parse-ro");
+    if (ro) ro.textContent = selected.length ? selected.join("、") : "—";
+    if (videoPlanDraft) videoPlanDraft.parse_episodes = selected;
+    else if (selected.length) videoPlanDraft = { ...(videoPlanDraft || {}), parse_episodes: selected };
+  }
+
   async function saveVideoScreenplay() {
     if (!current) {
       status("请先打开一本书", "err");
@@ -2911,7 +2972,12 @@
       status("已取消：确认语不匹配", "err");
       return;
     }
-    const runDir = window.confirm("清空后是否立刻运行导演提纯？\n（取消=只清空，稍后再点「运行导演提纯」）");
+    const parseEps = readParseEpisodes();
+    let runDir = window.confirm("清空后是否立刻运行导演提纯？\n（取消=只清空，稍后再点「运行导演提纯」）");
+    if (runDir && !parseEps.length) {
+      status("立刻提纯须先勾选解析范围；已改为只清空", "err");
+      runDir = false;
+    }
     const { epN, epMin, note } = readVideoPlanInputs();
     setBusy(true);
     try {
@@ -2926,6 +2992,7 @@
           episode_count: epN,
           episode_min: epMin,
           note: note || "",
+          parse_episodes: parseEps,
         }),
       });
       const nDel = (data.deleted || []).length;
@@ -2982,9 +3049,16 @@
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
       const { epN, epMin, note } = readVideoPlanInputs();
+      const parseEps = readParseEpisodes();
+      if (!parseEps.length) {
+        status("请先勾选解析范围（至少 1 集）再运行导演提纯", "err");
+        syncParseGate();
+        return;
+      }
       const dirBtns = document.querySelectorAll('[data-vact="director"]');
       dirBtns.forEach((b) => {
         if (!b.dataset.label) b.dataset.label = b.textContent;
+        b.dataset.busy = "1";
         b.disabled = true;
         b.textContent = "提纯中…";
       });
@@ -2994,7 +3068,7 @@
         phase: "director",
         message: `先保存规划 ${epN} 集…`,
       });
-      status(`导演提纯：先保存 ${epN} 集规划…`);
+      status(`导演提纯：先保存 ${epN} 集规划 · 解析 ${parseEps.join("、")}…`);
       try {
         const saved = await api(`/api/novels/${current.id}/video/plan`, {
           method: "POST",
@@ -3007,18 +3081,20 @@
           project: saved,
           progress: videoState?.progress || {},
         };
-        status(`规划已锁定 ${epN} 集，启动导演提纯…`, "ok");
+        status(`规划已锁定 ${epN} 集，解析 ${parseEps.join("、")}，启动导演提纯…`, "ok");
         syncVideoTaskBar(videoState?.progress, saved, false, {
           forceBusy: true,
           forceShow: true,
           phase: "director",
-          message: `导演提纯 · ${epN} 集`,
+          message: `导演提纯 · ${epN} 集 · 解析 ${parseEps.length}`,
         });
       } catch (err) {
         dirBtns.forEach((b) => {
           b.disabled = false;
+          delete b.dataset.busy;
           b.textContent = b.dataset.label || "运行导演提纯";
         });
+        syncParseGate();
         syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
           forceShow: true,
           error: true,
@@ -3027,7 +3103,7 @@
         status(err.message || "保存规划失败，提纯未启动", "err");
         return;
       }
-      body = { episode_count: epN, episode_min: epMin, note };
+      body = { episode_count: epN, episode_min: epMin, note, parse_episodes: parseEps };
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
       label = "通过剧本→建集列表";
@@ -3139,9 +3215,11 @@
     } finally {
       if (act === "director") {
         document.querySelectorAll('[data-vact="director"]').forEach((b) => {
+          delete b.dataset.busy;
           b.disabled = false;
           b.textContent = b.dataset.label || "运行导演提纯";
         });
+        syncParseGate();
       }
       if (act === "confirm") {
         document.querySelectorAll('[data-vact="confirm"]').forEach((b) => {

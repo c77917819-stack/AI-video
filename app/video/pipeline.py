@@ -1166,20 +1166,39 @@ class VideoPipeline:
         episode_sec: int | None = None,
         clip_sec: int | None = None,
         note: str = "",
+        parse_episodes: list[int] | None = None,
     ) -> dict:
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = self.create_or_open(novel_id)
             runlog.bind(novel_id)
             director_note = (note or "").strip()
+            # 提纯前必选解析范围
+            parse_eps = sorted(
+                {
+                    int(x)
+                    for x in (parse_episodes or proj.get("parse_episodes") or [])
+                    if int(x) > 0
+                }
+            )
+            if not parse_eps:
+                raise RuntimeError("请先勾选解析范围（至少 1 集）再运行导演提纯")
             # 用户填数 / 已锁 target 优先；禁止 suggest 覆盖手动集数
             user_ep = episode_count if episode_count is not None else proj.get("episode_count_target")
+            # 集数至少覆盖勾选集的最大序号
+            need_n = max(parse_eps)
+            if user_ep is None or int(user_ep) < need_n:
+                user_ep = need_n
             plan = crew_mod.compute_episode_plan(
                 novel,
                 episode_count=user_ep,
                 episode_sec=episode_sec or proj.get("episode_sec"),
                 clip_sec=clip_sec,
             )
+            proj["parse_episodes"] = parse_eps
+            rend = dict(proj.get("render") or {})
+            rend["parse_episodes"] = parse_eps
+            proj["render"] = rend
             tip = f" · 意见：{director_note[:80]}" if director_note else ""
             runlog.log(
                 f"🎬 导演：全书拆集 · 目标 {plan['episode_count']} 集 × {plan['episode_sec']}s"

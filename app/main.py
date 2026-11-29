@@ -286,6 +286,7 @@ class VideoDirectorIn(BaseModel):
     episode_sec: int | None = Field(default=None, ge=30, le=600)  # legacy; prefer episode_min
     clip_sec: int | None = Field(default=None, ge=8, le=12)
     note: str = ""  # optional director opinion fed into导演 Agent
+    parse_episodes: list[int] | None = None  # 提纯前必选：按集解析范围
 
 
 class VideoPlanIn(BaseModel):
@@ -1296,6 +1297,7 @@ class VideoFullRepurifyIn(BaseModel):
     episode_count: int | None = None
     episode_min: int | None = None
     note: str = ""
+    parse_episodes: list[int] | None = None  # 若立刻提纯则必选
 
 
 @app.post("/api/novels/{novel_id}/video/full-repurify")
@@ -1324,6 +1326,13 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
     if not body.run_director:
         return {**out, "job_alive": _job_alive(novel_id)}
 
+    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0]
+    if not parse_eps:
+        raise HTTPException(
+            status_code=400,
+            detail="清空已完成；立刻提纯须先勾选解析范围（至少 1 集）。可稍后手动点「运行导演提纯」。",
+        )
+
     if _job_alive(novel_id):
         raise HTTPException(
             status_code=409,
@@ -1343,6 +1352,7 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
                 episode_count=ep_n,
                 episode_sec=ep_sec,
                 note=note,
+                parse_episodes=parse_eps,
             )
         except StopJob:
             runlog.log("视频队列已停止", kind="system")
@@ -1387,6 +1397,10 @@ def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> 
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
+    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0]
+    if not parse_eps:
+        raise HTTPException(status_code=400, detail="请先勾选解析范围（至少 1 集）再运行导演提纯")
+
     def worker() -> None:
         ep_sec = body.episode_sec
         if body.episode_min is not None:
@@ -1397,6 +1411,7 @@ def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> 
             episode_sec=ep_sec,
             clip_sec=body.clip_sec,
             note=body.note or "",
+            parse_episodes=parse_eps,
         )
 
     _start_background(novel_id, worker)
