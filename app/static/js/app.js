@@ -493,7 +493,7 @@
     }
     const has = !!(current.meta?.video?.has_project);
     row.innerHTML = `<button type="button" class="primary" id="open-video">${has ? "编辑视频" : "生成视频"}</button>
-      <a class="ghost" id="open-video-vue" style="padding:0.45rem 0.8rem;border:1px solid var(--line,#b7c4cd);border-radius:10px;text-decoration:none;color:inherit" href="/video-vue?id=${encodeURIComponent(current.id)}#/book/${encodeURIComponent(current.id)}/purify">Vue 工作室</a>`;
+      <a class="ghost" id="open-video-vue" style="padding:0.45rem 0.8rem;border:1px solid var(--line,#b7c4cd);border-radius:10px;text-decoration:none;color:inherit" href="/#/book/${encodeURIComponent(current.id)}/video/purify">Vue 工作室</a>`;
     const btn = $("open-video");
     if (btn) btn.onclick = () => openVideoStudio().catch((e) => status(e.message, "err"));
   }

@@ -1,0 +1,250 @@
+import { computed, ref, watch } from "vue";
+import Modal from "../../components/Modal.js";
+import { defaultParseEps } from "../../pipeline.js";
+
+export default {
+  name: "PurifyPage",
+  components: { Modal },
+  props: {
+    novelId: { type: String, required: true },
+    project: { type: Object, default: null },
+    progress: { type: Object, default: () => ({}) },
+    busy: { type: Boolean, default: false },
+  },
+  emits: ["plan", "outline", "densify", "confirm", "goto"],
+  setup(props, { emit }) {
+    const proj = computed(() => props.project || {});
+    const plan = computed(() => proj.value.episode_plan || {});
+    const dur = computed(() => proj.value.duration || {});
+    const epN = ref(
+      Number(proj.value.episode_count_target || plan.value.episode_count || proj.value.episode_count || 1) || 1
+    );
+    const epMin = ref(
+      Math.max(
+        1,
+        Math.min(
+          10,
+          Math.round(
+            Number(proj.value.episode_sec || plan.value.episode_sec || dur.value.episode_sec || 120) / 60
+          ) || 2
+        )
+      )
+    );
+    const note = ref(String(proj.value.director_note || ""));
+    const parseEps = ref(defaultParseEps(proj.value, epN.value));
+    const portrait = ref(proj.value.render?.portrait_mode || "basic");
+    const aspect = ref(proj.value.render?.aspect || "16:9");
+    const resolution = ref(proj.value.render?.resolution || "720p");
+    const style = ref(proj.value.render?.style || "live");
+    const videoKind = ref(proj.value.render?.video_kind || "short_drama");
+
+    const showParse = ref(false);
+    const showConfirm = ref(false);
+    const showOutline = ref(false);
+
+    watch(
+      () => props.project,
+      (p) => {
+        if (!p) return;
+        epN.value = Number(p.episode_count_target || p.episode_plan?.episode_count || p.episode_count || epN.value) || 1;
+        const sec = Number(p.episode_sec || p.episode_plan?.episode_sec || p.duration?.episode_sec || 120) || 120;
+        epMin.value = Math.max(1, Math.min(10, Math.round(sec / 60) || 2));
+        if (p.director_note != null) note.value = String(p.director_note || "");
+        parseEps.value = defaultParseEps(p, epN.value);
+        portrait.value = p.render?.portrait_mode || portrait.value;
+        aspect.value = p.render?.aspect || aspect.value;
+        resolution.value = p.render?.resolution || resolution.value;
+        style.value = p.render?.style || style.value;
+        videoKind.value = p.render?.video_kind || videoKind.value;
+      }
+    );
+
+    const st = computed(() => proj.value.status || "");
+    const confirmed = computed(() =>
+      !!(
+        proj.value.duration?.confirmed ||
+        proj.value.render?.confirmed ||
+        ["crew", "ready", "queued", "running_queue", "generating", "done"].includes(st.value)
+      )
+    );
+    const episodes = computed(() => (proj.value.screenplay || proj.value.episode_outline || {}).episodes || []);
+    const outlineReview = computed(() => proj.value.reviews?.outline || proj.value.reviews?.script || {});
+    const totalMin = computed(() => (Number(epN.value) || 1) * (Number(epMin.value) || 2));
+    const parseLabel = computed(() =>
+      parseEps.value.length ? `已选 ${parseEps.value.length} 集` : "未选解析集"
+    );
+
+    function payloadBase() {
+      return {
+        episode_count: Number(epN.value) || 1,
+        episode_min: Number(epMin.value) || 2,
+        note: note.value || "",
+        parse_episodes: [...parseEps.value].sort((a, b) => a - b),
+        portrait_mode: portrait.value,
+        aspect: aspect.value,
+        resolution: resolution.value,
+        style: style.value,
+        video_kind: videoKind.value,
+      };
+    }
+
+    function toggleAll(on) {
+      const max = Math.max(1, Math.min(60, Number(epN.value) || 1));
+      parseEps.value = on ? Array.from({ length: max }, (_, i) => i + 1) : [];
+    }
+
+    return {
+      epN,
+      epMin,
+      note,
+      parseEps,
+      portrait,
+      aspect,
+      resolution,
+      style,
+      videoKind,
+      st,
+      confirmed,
+      episodes,
+      outlineReview,
+      totalMin,
+      parseLabel,
+      showParse,
+      showConfirm,
+      showOutline,
+      toggleAll,
+      savePlan: () => emit("plan", payloadBase()),
+      runOutline: () => emit("outline", payloadBase()),
+      runDensify: () => {
+        if (!parseEps.value.length) {
+          showParse.value = true;
+          return;
+        }
+        showParse.value = false;
+        emit("densify", payloadBase());
+      },
+      openConfirm: () => {
+        showConfirm.value = true;
+      },
+      runConfirm: () => {
+        showConfirm.value = false;
+        emit("confirm", payloadBase());
+      },
+      goCast: () => emit("goto", "cast"),
+    };
+  },
+  template: `
+  <div class="page-purify">
+    <h2 class="page-h">提纯</h2>
+    <p class="page-lead">A 分集规划 → B 勾选集分片 → 确认设定进定妆。本页只做规划摘要；选集与确认在弹框完成。</p>
+
+    <section class="block">
+      <h3>A · 分集规划</h3>
+      <div class="grid-2">
+        <label class="field">目标集数
+          <input type="number" min="1" max="60" v-model.number="epN" />
+        </label>
+        <label class="field">每集（分钟）
+          <input type="number" min="1" max="10" v-model.number="epMin" />
+        </label>
+      </div>
+      <p class="muted-line">总 {{ totalMin }} 分钟 · 状态 <strong>{{ st || "—" }}</strong> · {{ parseLabel }}</p>
+      <label class="field">意见（可选）
+        <textarea rows="2" v-model="note" placeholder="节奏 / 强调…"></textarea>
+      </label>
+      <div class="row">
+        <button class="ghost" :disabled="busy" @click="savePlan">保存规划</button>
+        <button class="primary" :disabled="busy" @click="runOutline">分集规划</button>
+        <button class="ghost" type="button" @click="showOutline = true" :disabled="!episodes.length">查看大纲</button>
+      </div>
+      <p v-if="outlineReview.notes" class="muted-line">审注：{{ outlineReview.notes }}</p>
+    </section>
+
+    <section class="block">
+      <h3>B · 分片 · 确认</h3>
+      <p>勾选解析集、确认画幅风格均在弹框内完成，避免本页堆满。</p>
+      <div class="row">
+        <button class="ghost" type="button" @click="showParse = true">选择解析集…</button>
+        <button class="primary" :disabled="busy" @click="runDensify">分片分析</button>
+        <button class="primary" :disabled="busy" @click="openConfirm">{{ confirmed ? "再次确认…" : "确定进入下一步…" }}</button>
+        <button v-if="confirmed" class="ghost" @click="goCast">去定妆 →</button>
+      </div>
+    </section>
+
+    <Modal :open="showParse" title="选择解析集" wide @close="showParse = false">
+      <p class="muted-line">勾选要 densify 的集。长列表可滚动。</p>
+      <div class="checks scroll-box">
+        <label v-for="n in Math.max(1, Math.min(60, epN || 1))" :key="n">
+          <input type="checkbox" :value="n" v-model="parseEps" /> 第{{ n }}集
+        </label>
+      </div>
+      <template #footer>
+        <div class="row">
+          <button class="ghost" type="button" @click="toggleAll(true)">全选</button>
+          <button class="ghost" type="button" @click="toggleAll(false)">清空</button>
+          <button class="primary" type="button" :disabled="!parseEps.length" @click="runDensify">开始分片</button>
+          <button class="ghost" type="button" @click="showParse = false">关闭</button>
+        </div>
+      </template>
+    </Modal>
+
+    <Modal :open="showConfirm" title="确认设定 · 进入定妆" @close="showConfirm = false">
+      <p class="muted-line">核对后确认；将立刻切到定妆页并启动锁脸包装。</p>
+      <div class="row" style="margin:0.5rem 0">
+        <label class="field">立绘
+          <select v-model="portrait">
+            <option value="basic">基础头肩</option>
+            <option value="full_body">全身立绘</option>
+            <option value="face_body_split">脸身分离</option>
+          </select>
+        </label>
+        <label class="field">画幅
+          <select v-model="aspect"><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option></select>
+        </label>
+        <label class="field">分辨率
+          <select v-model="resolution"><option>720p</option><option>1080p</option></select>
+        </label>
+        <label class="field">片种
+          <select v-model="videoKind">
+            <option value="short_drama">短剧</option>
+            <option value="trailer">预告</option>
+            <option value="recap">速览</option>
+            <option value="highlight">高光</option>
+          </select>
+        </label>
+        <label class="field">风格
+          <select v-model="style">
+            <option value="live">真人</option>
+            <option value="anime">二次元</option>
+            <option value="anime_90s">90s二次元</option>
+            <option value="3d">3D</option>
+            <option value="comic">漫画</option>
+            <option value="ink">水墨</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted-line">规划 {{ epN }}×{{ epMin }} 分钟 · {{ parseLabel }}</p>
+      <template #footer>
+        <div class="row">
+          <button class="ghost" type="button" @click="showConfirm = false">取消</button>
+          <button class="primary" type="button" :disabled="busy" @click="runConfirm">确认并去定妆</button>
+        </div>
+      </template>
+    </Modal>
+
+    <Modal :open="showOutline" title="分集大纲" wide @close="showOutline = false">
+      <div class="scroll-box outline-scroll">
+        <details v-for="ep in episodes" :key="ep.index" class="script-ep" :open="ep.index <= 2">
+          <summary>第 {{ ep.index }} 集 · {{ ep.title || "" }} · {{ ep.clip_count || 0 }} 片</summary>
+          <p class="muted-line">目标：{{ ep.goal || "—" }} · 钩子：{{ ep.hook || "—" }}</p>
+          <pre class="outline-pre">{{ ep.outline_text || ep.script_text || "（空）" }}</pre>
+        </details>
+        <p v-if="!episodes.length" class="empty">尚无大纲，请先分集规划。</p>
+      </div>
+      <template #footer>
+        <button class="ghost" type="button" @click="showOutline = false">关闭</button>
+      </template>
+    </Modal>
+  </div>
+  `,
+};

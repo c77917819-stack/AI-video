@@ -1,0 +1,154 @@
+/* Vue SPA shell overrides — desk + home reuse classic app.css; video uses studio.css */
+
+.vue-root {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+.vue-root.is-video .topbar { display: none; }
+.vue-root.is-video #app-main {
+  flex: 1;
+  min-height: 100vh;
+}
+
+#app-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.vue-home {
+  display: grid;
+  grid-template-columns: 1fr 300px;
+  gap: 0;
+  flex: 1;
+  min-height: calc(100vh - 72px);
+  max-height: calc(100vh - 72px);
+}
+.vue-home .chat-panel {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.vue-home .chat-log {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.vue-home .rail {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.vue-home .book-grid-scroll {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  padding-bottom: 1rem;
+}
+.vue-home .book-card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vue-desk {
+  display: grid !important;
+  grid-template-columns: 260px 1fr 280px;
+  flex: 1;
+  min-height: calc(100vh - 72px);
+  max-height: calc(100vh - 72px);
+}
+.vue-desk #nav,
+.vue-desk #context {
+  overflow: auto;
+  min-height: 0;
+}
+.vue-desk .workspace {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.vue-desk .panel-scroll {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.vue-desk .chapter-stack {
+  overflow: auto;
+  max-height: none;
+  flex: 1;
+}
+.vue-desk .chapter-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  border: 1px solid transparent;
+}
+.vue-desk .chapter-item.on {
+  border-color: var(--accent, #0f5c66);
+  background: rgba(15, 92, 102, 0.08);
+}
+.vue-desk .chapter-editor {
+  min-height: 420px;
+  font-family: var(--font-read, "Source Serif 4", serif);
+  line-height: 1.7;
+}
+.vue-desk .panel-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: none;
+  overflow: visible;
+}
+.vue-desk .toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Settings / desk modals — Modal.js uses .modal-* from studio.css */
+label {
+  display: block;
+  margin: 0.55rem 0 0.25rem;
+  font-size: 0.9rem;
+}
+.modal-body .row { display: flex; align-items: center; }
+.modal-body .rewrite-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.modal-body .rewrite-row input { width: 72px; }
+.modal-body .check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.modal-body .write-prefs label { margin-top: 0.65rem; }
+.modal-body .catalog {
+  max-height: 220px;
+  overflow: auto;
+  font-size: 12px;
+}
+
+@media (max-width: 960px) {
+  .vue-home {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
+  .vue-desk {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
+}

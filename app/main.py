@@ -377,6 +377,17 @@ def _fail(exc: Exception) -> HTTPException:
 
 @app.get("/")
 def index() -> FileResponse:
+    """默认：Vue3 整站（对话书桌 + 视频工作室）。"""
+    return FileResponse(
+        ROOT / "app" / "static" / "vue" / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/classic")
+@app.get("/classic/")
+def classic_index() -> FileResponse:
+    """旧 HTML 书桌备份（非默认入口）。"""
     return FileResponse(
         ROOT / "app" / "static" / "index.html",
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
@@ -386,9 +397,9 @@ def index() -> FileResponse:
 @app.get("/video-vue")
 @app.get("/video-vue/")
 def video_vue_index() -> FileResponse:
-    """Vue3 视频工作室（提纯/定妆/素材/集列表/导出）。"""
+    """兼容旧入口：统一进 Vue 整站（带 id 时跳视频路由）。"""
     return FileResponse(
-        ROOT / "app" / "static" / "video-vue" / "index.html",
+        ROOT / "app" / "static" / "vue" / "index.html",
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
 

@@ -1,0 +1,109 @@
+async function parseError(res) {
+  let detail = res.statusText || "请求失败";
+  try {
+    const data = await res.json();
+    detail = data.detail || data.message || data.error || detail;
+    if (Array.isArray(detail)) detail = detail.map((d) => d.msg || JSON.stringify(d)).join("; ");
+  } catch (_) {}
+  return String(detail);
+}
+
+export async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  if (res.status === 204) return null;
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("application/json")) return res.json();
+  return res.text();
+}
+
+export async function waitJob(novelId, { timeoutMs = 45 * 60 * 1000 } = {}) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const novel = await api(`/api/novels/${novelId}`);
+    const run = novel?.run || {};
+    if (!run.job_alive && run.status !== "running" && run.status !== "purifying") {
+      if (run.status === "error") throw new Error(run.error || run.message || "任务失败");
+      return novel;
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  throw new Error("任务等待超时");
+}
+
+export function assetUrl(novelId, rel) {
+  if (!rel) return "";
+  if (/^https?:\/\//.test(rel) || rel.startsWith("/")) return rel;
+  const enc = String(rel).split("/").map(encodeURIComponent).join("/");
+  return `/api/novels/${novelId}/video/asset/${enc}?t=${Date.now()}`;
+}
+
+export function cleanChatText(s) {
+  return String(s ?? "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<\/?think>/gi, "")
+    .replace(/^\s*本轮：\s*联网摘要\s*→\s*创意分析\s*→\s*答复\s*/u, "")
+    .replace(/^\s*本轮：\s*创意分析\s*→\s*答复\s*/u, "")
+    .replace(/\uFFFD+/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+}
+
+/** SSE chat stream; calls onToken / onDone / onError */
+export async function streamChat(message, images = [], hooks = {}) {
+  const payloadImages = (images || [])
+    .filter((x) => x && x.data)
+    .map((x) => ({ name: x.name || "image.png", mime: x.mime || "image/png", data: x.data }));
+  const body = { message, images: payloadImages };
+  const res = await fetch("/api/chat/message/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof data.detail === "string" ? data.detail : data.detail ? JSON.stringify(data.detail) : res.statusText
+    );
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  let gotToken = false;
+  let gotDone = false;
+  let chat = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    while (true) {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) break;
+      let line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      line = line.replace(/\r$/, "").trim();
+      if (!line || line.startsWith(":") || !line.startsWith("data:")) continue;
+      let evt;
+      try {
+        evt = JSON.parse(line.slice(5).trim());
+      } catch (_) {
+        continue;
+      }
+      if (evt.event === "token" && evt.text) {
+        gotToken = true;
+        hooks.onToken?.(evt.text);
+      } else if (evt.event === "done") {
+        gotDone = true;
+        chat = evt.chat || null;
+        hooks.onDone?.(chat);
+      } else if (evt.event === "error") {
+        throw new Error(evt.message || "对话失败");
+      }
+    }
+  }
+  if (!gotToken && !gotDone) throw new Error("流式无内容");
+  return { gotToken, chat };
+}
