@@ -142,6 +142,172 @@ label {
   font-size: 12px;
 }
 
+/* Topbar nav */
+.topbar .brand { cursor: pointer; }
+.top-nav-btn.is-on {
+  background: rgba(15, 92, 102, 0.12);
+  border-color: rgba(15, 92, 102, 0.35);
+  color: var(--accent, #0f5c66);
+}
+
+/* Shelf page */
+.shelf-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 1.25rem 1.5rem 2rem;
+  max-width: 1200px;
+  width: 100%;
+  margin: 0 auto;
+}
+.shelf-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+  margin-bottom: 1rem;
+}
+.shelf-title {
+  margin: 0.15rem 0;
+  font-family: var(--font-display, "Fraunces", serif);
+  font-size: 1.85rem;
+  font-weight: 650;
+}
+.shelf-head-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.shelf-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 0.65rem 0;
+  background: linear-gradient(180deg, rgba(237, 242, 246, 0.96), rgba(237, 242, 246, 0.88));
+  backdrop-filter: blur(6px);
+}
+.shelf-search {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: 1;
+  min-width: 240px;
+}
+.shelf-search input[type="search"] {
+  flex: 1;
+  min-width: 180px;
+  max-width: 420px;
+}
+.shelf-meta {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.shelf-size select { width: auto; min-width: 64px; }
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 1rem;
+}
+.shelf-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #fbfcfd);
+  border: 1px solid var(--line, #c9d3db);
+  border-radius: 14px;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  text-align: left;
+  padding: 0;
+  color: inherit;
+}
+.shelf-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(15, 92, 102, 0.35);
+  box-shadow: 0 12px 28px rgba(20, 32, 40, 0.08);
+}
+.shelf-cover {
+  aspect-ratio: 16 / 10;
+  background: linear-gradient(145deg, #0b2a30, #1a4a52 55%, #c45c26);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+.shelf-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.shelf-cover-fallback {
+  font-family: var(--font-display, "Fraunces", serif);
+  font-size: 2.4rem;
+  color: rgba(244, 251, 252, 0.92);
+  letter-spacing: 0.04em;
+}
+.shelf-card-body {
+  padding: 0.85rem 0.95rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  flex: 1;
+}
+.shelf-card-body h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-family: var(--font-read, "Source Serif 4", serif);
+}
+.shelf-topic {
+  min-height: 2.4em;
+  margin: 0;
+  font-size: 0.88rem;
+}
+.shelf-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 0.15rem;
+}
+.shelf-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 0.55rem;
+}
+.shelf-empty {
+  padding: 2.5rem 1rem;
+  text-align: center;
+  color: var(--muted, #5a6a75);
+}
+.shelf-pager {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  margin-top: 1.5rem;
+  padding-bottom: 1rem;
+}
+.shelf-page-num { font-size: 0.92rem; color: var(--muted, #5a6a75); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}
+
 @media (max-width: 960px) {
   .vue-home {
     grid-template-columns: 1fr;
@@ -151,4 +317,5 @@ label {
     grid-template-columns: 1fr;
     max-height: none;
   }
+  .shelf-page { padding: 1rem; }
 }

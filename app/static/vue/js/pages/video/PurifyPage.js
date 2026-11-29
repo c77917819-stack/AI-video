@@ -172,18 +172,23 @@ export default {
     </section>
 
     <Modal :open="showParse" title="选择解析集" wide @close="showParse = false">
-      <p class="muted-line">勾选要 densify 的集。长列表可滚动。</p>
-      <div class="checks scroll-box">
-        <label v-for="n in Math.max(1, Math.min(60, epN || 1))" :key="n">
-          <input type="checkbox" :value="n" v-model="parseEps" /> 第{{ n }}集
+      <p class="muted-line">勾选要做分片分析的集。列表可滚动；已选 {{ parseEps.length }} 集。</p>
+      <div class="parse-ep-grid scroll-box" role="group" aria-label="解析集列表">
+        <label v-for="n in Math.max(1, Math.min(60, epN || 1))" :key="n" class="parse-ep-item">
+          <input type="checkbox" :value="n" v-model="parseEps" />
+          <span>第 {{ n }} 集</span>
         </label>
       </div>
       <template #footer>
-        <div class="row">
-          <button class="ghost" type="button" @click="toggleAll(true)">全选</button>
-          <button class="ghost" type="button" @click="toggleAll(false)">清空</button>
-          <button class="primary" type="button" :disabled="!parseEps.length" @click="runDensify">开始分片</button>
-          <button class="ghost" type="button" @click="showParse = false">关闭</button>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary">
+            <button class="ghost" type="button" @click="toggleAll(true)">全选</button>
+            <button class="ghost" type="button" @click="toggleAll(false)">清空</button>
+          </div>
+          <div class="modal-actions-primary">
+            <button class="ghost" type="button" @click="showParse = false">取消</button>
+            <button class="primary" type="button" :disabled="!parseEps.length" @click="runDensify">开始分片</button>
+          </div>
         </div>
       </template>
     </Modal>

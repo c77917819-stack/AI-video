@@ -1762,7 +1762,7 @@
       const epChecks = Array.from({ length: Math.max(1, epInputVal) }, (_, i) => {
         const n = i + 1;
         const on = parseEpsDefault.includes(n);
-        return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${n}"${on ? " checked" : ""}/> 第${n}集</label>`;
+        return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${n}"${on ? " checked" : ""}/> <span>第 ${n} 集</span></label>`;
       }).join("");
       bodyHtml = `
         <div class="video-page video-purify-card">
@@ -1796,7 +1796,7 @@
           </section>
           <section class="video-section video-slice-section" style="margin-top:14px">
             <div class="section-h video-section-h">B · 解析范围 · 分片</div>
-            <p class="muted" style="margin:0 0 6px">勾选要 densify 的集（确认设定前建议先分片）。改目标集数后勾选框会同步。</p>
+            <p class="muted" style="margin:0 0 6px">勾选要做分片分析的集（确认设定前建议先分片）。改目标集数后勾选框会同步。</p>
             <div class="v-parse-eps" id="v-parse-eps">${epChecks}</div>
             <div class="row" style="gap:8px;margin-top:6px;flex-wrap:wrap">
               <button type="button" class="ghost" data-parse-all>全选</button>
@@ -2891,7 +2891,7 @@
     box.innerHTML = Array.from({ length: n }, (_, i) => {
       const idx = i + 1;
       const on = useAll || prev.has(idx) || (!keepChecked && true);
-      return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${idx}"${on ? " checked" : ""}/> 第${idx}集</label>`;
+      return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${idx}"${on ? " checked" : ""}/> <span>第 ${idx} 集</span></label>`;
     }).join("");
     box.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
       el.addEventListener("change", syncParseGate);

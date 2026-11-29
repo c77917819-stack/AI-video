@@ -2,6 +2,7 @@ import { createApp, computed, onMounted, ref } from "vue";
 import { createRouter, createWebHashHistory } from "vue-router";
 import { api } from "./api.js";
 import HomePage from "./pages/HomePage.js";
+import ShelfPage from "./pages/ShelfPage.js";
 import DeskPage from "./pages/DeskPage.js";
 import VideoShell from "./pages/VideoShell.js";
 import PurifyPage from "./pages/video/PurifyPage.js";
@@ -15,6 +16,8 @@ const idProps = (r) => ({ novelId: r.params.id });
 
 const routes = [
   { path: "/", name: "home", component: HomePage },
+  { path: "/shelf", name: "shelf", component: ShelfPage },
+  { path: "/books", redirect: { name: "shelf" } },
   { path: "/book/:id", name: "desk", component: DeskPage, props: true },
   {
     path: "/book/:id/video",
@@ -162,6 +165,7 @@ const App = {
     function watchRoute() {
       router.afterEach((to) => {
         if (to.name === "home") viewTag.value = "对话开书";
+        else if (to.name === "shelf") viewTag.value = "书架";
         else if (String(to.name || "").startsWith("video-")) viewTag.value = "视频工作室";
       });
     }
@@ -191,12 +195,16 @@ const App = {
       onModelSelect: (e) => {
         if (e.target.value) settings.value.model = e.target.value;
       },
+      goShelf: () => router.push({ name: "shelf" }),
+      goHome: () => router.push({ name: "home" }),
+      isShelf: computed(() => routeName.value === "shelf"),
+      isHome: computed(() => routeName.value === "home"),
     };
   },
   template: `
   <div class="vue-root" :class="{ 'is-video': hideChrome }">
     <header v-show="!hideChrome" class="topbar">
-      <div class="brand">
+      <div class="brand" role="button" tabindex="0" @click="goHome" @keyup.enter="goHome" title="回对话">
         <div class="brand-mark" aria-hidden="true"></div>
         <div>
           <h1>妙笔生影</h1>
@@ -204,6 +212,8 @@ const App = {
         </div>
       </div>
       <div class="top-actions">
+        <button type="button" class="ghost top-nav-btn" :class="{ 'is-on': isHome }" @click="goHome">对话</button>
+        <button type="button" class="ghost top-nav-btn" :class="{ 'is-on': isShelf }" @click="goShelf">书架</button>
         <span class="model-chip">{{ modelChip }}</span>
         <button type="button" class="ghost" @click="settingsOpen = true">模型设置</button>
         <div id="status" :class="toast.kind">{{ toast.text || (busy ? '进行中…' : '就绪') }}</div>
