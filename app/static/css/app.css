@@ -3372,3 +3372,22 @@ pre {
     font-size: 1.35rem;
   }
 }
+/* === purify ep script panels === */
+#video-studio .video-ep-script-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 8px 0 0;
+}
+#video-studio .video-ep-script summary {
+  font-family: "Source Serif 4", "Noto Serif SC", serif;
+  font-weight: 600;
+}
+#video-studio .video-ep-script-text {
+  width: 100%;
+  min-height: 10rem;
+  font-family: "Source Serif 4", "Noto Serif SC", serif;
+  font-size: 13px;
+  line-height: 1.45;
+  background: rgba(255,255,255,0.78);
+}

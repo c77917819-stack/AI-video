@@ -1563,15 +1563,40 @@
           ${cuDens.plan_ab ? `<br/><span class="muted">A/B：${esc(cuDens.plan_ab)}</span>` : ""}
         </p>
       </div>`;
-      const resultTextHtml = scenes.length || purify.logline || styleBrief
-        ? `<div class="video-purify-result" style="margin-top:14px">
-            <div class="section-h">设定文本 · 确认前可见</div>
+      const spEpList = Array.isArray(spEps) ? spEps : [];
+      const epScriptPanels =
+        spEpList.length > 0
+          ? spEpList
+              .map((ep) => {
+                const idx = Number(ep.index || 0) || 0;
+                const sec = Math.round(Number(ep.target_sec || epSecDef) || epSecDef);
+                const clipsN = Number(ep.clip_count || 0) || (ep.scenes || []).reduce((n, s) => n + ((s.clips || []).length || 0), 0);
+                const text = String(ep.script_text || "").trim();
+                return `<details class="ep-script-panel video-ep-script" data-sp-ep="${idx}" open>
+                  <summary>第 ${esc(idx)} 集 · ${esc(ep.title || "")} · ${esc(sec)}s · ${esc(clipsN)} 片</summary>
+                  <div class="ep-script-body">
+                    <p class="muted" style="margin:0 0 6px">目标：${esc(ep.goal || "—")} · 钩子：${esc(ep.hook || "—")}</p>
+                    <label class="muted" style="display:block;margin:0 0 4px">本集剧本文本（可编辑）</label>
+                    <textarea class="cast-note video-ep-script-text" data-ep-script="${idx}" rows="10" placeholder="画面 / 对白…">${esc(text)}</textarea>
+                  </div>
+                </details>`;
+              })
+              .join("")
+          : `<p class="muted">尚无按集剧本。请「运行导演提纯」——完成后这里按集列出可编辑剧本文本。</p>`;
+      const resultTextHtml = `<div class="video-purify-result video-section" style="margin-top:14px">
+            <div class="section-h video-section-h">设定与分集剧本 · 确认前可改</div>
+            <p class="video-plan-lead">规划 <strong>${esc(epSuggest)}</strong> 集 × <strong>${esc(epMinDef)}</strong> 分钟。提纯后必须出现每集剧本文本；改完点「保存剧本」再确认进入下一步。</p>
             ${purify.logline || screenplay.logline ? `<p><strong>Logline</strong>：${esc(String(purify.logline || screenplay.logline))}</p>` : ""}
             ${styleBrief ? `<p><strong>风格简述</strong>：${esc(styleBrief)}</p>` : ""}
             ${payoff ? `<p><strong>收束</strong>：${esc(payoff)}</p>` : ""}
             ${review.notes ? `<p class="muted">审注：${esc(review.notes)}</p>` : ""}
-            <details class="ep-script-panel" open>
-              <summary>场次表 · ${esc(scenes.length)} 场（动作 / 对白 / 地点；角色素材确认后才拆）</summary>
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
+              <button type="button" class="primary" data-save-screenplay id="v-btn-save-screenplay" ${spEpList.length ? "" : "disabled"}>保存剧本</button>
+              <span class="muted" style="font-size:12px">共 ${esc(spEpList.length)} 集 · ${esc(spClipTotal || 0)} 片</span>
+            </div>
+            <div class="video-ep-script-list">${epScriptPanels}</div>
+            <details class="ep-script-panel" style="margin-top:10px">
+              <summary>场次速览 · ${esc(scenes.length)} 场</summary>
               <div class="ep-script-body">${scenes
                 .slice(0, 24)
                 .map((s, si) => {
@@ -1582,16 +1607,15 @@
                   const act = String(s.action || s.summary || s.visual || "").trim();
                   return `<section class="ep-script-scene">
                     <h4>${esc(s.id || `场${si + 1}`)} · E${esc(s.episode || "?")} · ${esc(s.title || s.location || "场次")}</h4>
-                    <p class="muted">地点：${esc(s.location || s.bg_key || "—")} · 景别 ${esc(s.framing || "—")} · 运镜 ${esc(s.suggested_move || "—")} · ${esc(s.target_sec || s.approx_sec || "—")}s</p>
-                    ${cast ? `<p class="muted">场次出演（名）：${esc(cast)}</p>` : ""}
+                    <p class="muted">地点：${esc(s.location || s.bg_key || "—")} · ${esc(s.target_sec || s.approx_sec || "—")}s</p>
+                    ${cast ? `<p class="muted">出演：${esc(cast)}</p>` : ""}
                     ${act ? `<p class="ep-script-vis">${esc(act.slice(0, 280))}</p>` : ""}
                     ${dlg ? `<p class="ep-script-dlg">「${esc(dlg.slice(0, 200))}」</p>` : ""}
                   </section>`;
                 })
-                .join("") || `<p class="muted">尚无场次——请先运行导演提纯。</p>`}</div>
+                .join("") || `<p class="muted">无场次表</p>`}</div>
             </details>
-          </div>`
-        : `<p class="muted" style="margin-top:10px">尚无设定文本。保存规划 →「运行导演提纯」后这里展示 Logline / 场次。</p>`;
+          </div>`;
       const assetsPreviewHtml = confirmedGate
         ? `<div class="video-purify-assets" style="margin-top:14px">
             <div class="section-h">主角 / 场景素材 · 生图描述（确认后）</div>
@@ -1925,6 +1949,9 @@
     });
     panel.querySelectorAll("[data-full-repurify]").forEach((btn) => {
       btn.onclick = () => runFullRepurify().catch((e) => status(e.message, "err"));
+    });
+    panel.querySelectorAll("[data-save-screenplay]").forEach((btn) => {
+      btn.onclick = () => saveVideoScreenplay().catch((e) => status(e.message, "err"));
     });
     panel.querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -2733,6 +2760,67 @@
     );
     const note = String($("v-director-note")?.value ?? fromDraft.note ?? "").trim();
     return { epN, epMin, note };
+  }
+
+  async function saveVideoScreenplay() {
+    if (!current) {
+      status("请先打开一本书", "err");
+      return null;
+    }
+    const base = structuredClone
+      ? structuredClone(videoState?.project?.screenplay || {})
+      : JSON.parse(JSON.stringify(videoState?.project?.screenplay || {}));
+    let eps = Array.isArray(base.episodes) ? base.episodes : [];
+    if (!eps.length) {
+      status("尚无分集剧本，请先运行导演提纯", "err");
+      return null;
+    }
+    const texts = {};
+    document.querySelectorAll("[data-ep-script]").forEach((el) => {
+      const idx = Number(el.dataset.epScript || 0);
+      if (idx > 0) texts[idx] = String(el.value || "");
+    });
+    eps = eps.map((ep) => {
+      const idx = Number(ep.index || 0);
+      const next = { ...ep };
+      if (texts[idx] != null) next.script_text = texts[idx];
+      return next;
+    });
+    const payload = {
+      ...base,
+      format: "video_screenplay",
+      episode_count: eps.length,
+      episodes: eps,
+    };
+    const btn = $("v-btn-save-screenplay");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+    }
+    status(`正在保存 ${eps.length} 集剧本…`);
+    try {
+      const saved = await api(`/api/novels/${current.id}/video/screenplay`, {
+        method: "PUT",
+        body: JSON.stringify({ screenplay: payload }),
+      });
+      videoState = {
+        ...(videoState || {}),
+        exists: true,
+        project: saved,
+        progress: videoState?.progress || {},
+      };
+      status(`剧本已保存：${(saved.screenplay || {}).episode_count || eps.length} 集`, "ok");
+      await refreshVideo();
+      return saved;
+    } catch (err) {
+      status(err.message || "保存剧本失败", "err");
+      throw err;
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "保存剧本";
+      }
+    }
   }
 
   async function saveVideoPlan() {

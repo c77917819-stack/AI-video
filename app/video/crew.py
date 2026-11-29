@@ -626,13 +626,134 @@ def script_review(crew: CrewLLM, purify: dict) -> dict:
     return data
 
 
+def format_episode_script_text(ep: dict | None = None) -> str:
+    """可读剧本文本：场次标题 + 画面 + 对白（供提纯页编辑）。"""
+    ep = ep if isinstance(ep, dict) else {}
+    if str(ep.get("script_text") or "").strip():
+        return str(ep.get("script_text") or "").strip()
+    lines: list[str] = []
+    title = str(ep.get("title") or f"第{ep.get('index') or '?'}集").strip()
+    goal = str(ep.get("goal") or "").strip()
+    hook = str(ep.get("hook") or "").strip()
+    lines.append(f"【{title}】")
+    if goal:
+        lines.append(f"目标：{goal}")
+    if hook:
+        lines.append(f"钩子：{hook}")
+    for sc in ep.get("scenes") or []:
+        if not isinstance(sc, dict):
+            continue
+        sid = sc.get("id") or "场"
+        loc = sc.get("location") or ""
+        st = sc.get("title") or sid
+        lines.append("")
+        lines.append(f"■ {sid} · {st}" + (f"（{loc}）" if loc else ""))
+        clips = list(sc.get("clips") or [])
+        if not clips:
+            act = str(sc.get("action") or "").strip()
+            if act:
+                lines.append(f"画面：{act}")
+            for d in sc.get("dialogue_beats") or []:
+                if str(d).strip():
+                    lines.append(f"对白：{d}")
+            continue
+        for cl in clips:
+            if not isinstance(cl, dict):
+                continue
+            ord_n = cl.get("ord") or ""
+            vis = str(cl.get("visual") or cl.get("action") or "").strip()
+            dlg = str(cl.get("dialogue") or "").strip()
+            sec = cl.get("target_sec")
+            head = f"镜{ord_n}" if ord_n != "" else "镜"
+            if sec:
+                head += f"（{sec}s）"
+            if vis:
+                lines.append(f"{head} 画面：{vis}")
+            if dlg:
+                lines.append(f"{head} 对白：{dlg}")
+            if not vis and not dlg:
+                lines.append(f"{head}：（空）")
+    return "\n".join(lines).strip()
+
+
+def apply_episode_script_text(ep: dict, text: str) -> dict:
+    """把编辑后的剧本文本写回该集：保留结构，更新 script_text，并尽量灌进首场片。"""
+    ep = dict(ep or {})
+    body = (text or "").strip()
+    ep["script_text"] = body
+    scenes = list(ep.get("scenes") or [])
+    if not scenes:
+        scenes = [
+            {
+                "id": "SC01",
+                "title": ep.get("title") or "本集",
+                "location": "主场景",
+                "cast": [],
+                "emotion": "",
+                "target_sec": float(ep.get("target_sec") or DEFAULT_EPISODE_SEC),
+                "clips": [],
+            }
+        ]
+    sc0 = dict(scenes[0])
+    clips = list(sc0.get("clips") or [])
+    if not clips:
+        clips = [
+            {
+                "id": f"{sc0.get('id') or 'SC01'}_01",
+                "ord": 1,
+                "dialogue": "",
+                "visual": "",
+                "action": "",
+                "emotion": "",
+                "framing": "中景",
+                "suggested_move": "static",
+                "cast": [],
+                "location": sc0.get("location") or "",
+                "bg_key": normalize_bg_key(sc0.get("location")),
+                "bg_image": "",
+                "target_sec": min(12, max(8, float(ep.get("target_sec") or DEFAULT_CLIP_SEC))),
+                "note": "",
+            }
+        ]
+    # 用全文作为可拍摘要：首镜画面；对白行尽量抽出
+    dlg_lines = [
+        ln.split("对白：", 1)[-1].strip()
+        for ln in body.splitlines()
+        if "对白：" in ln
+    ]
+    vis_lines = [
+        ln.split("画面：", 1)[-1].strip()
+        for ln in body.splitlines()
+        if "画面：" in ln
+    ]
+    cl0 = dict(clips[0])
+    if vis_lines:
+        cl0["visual"] = vis_lines[0][:500]
+        cl0["action"] = vis_lines[0][:500]
+    else:
+        cl0["visual"] = body[:400]
+        cl0["action"] = body[:400]
+    if dlg_lines:
+        cl0["dialogue"] = dlg_lines[0][:300]
+    elif body:
+        # 无显式对白标记时，不覆盖已有对白
+        cl0.setdefault("dialogue", "")
+    clips[0] = cl0
+    sc0["clips"] = clips
+    scenes[0] = sc0
+    ep["scenes"] = scenes
+    ep["clip_count"] = sum(len(s.get("clips") or []) for s in scenes)
+    return ep
+
+
 def build_screenplay(
     purify: dict,
     *,
     plan: dict | None = None,
     ledger: list[dict] | None = None,
+    novel: dict | None = None,
 ) -> dict:
-    """小说提纯 → 可见视频剧本：集 → 场 → 片（台词/画面/时长）。"""
+    """小说提纯 → 可见视频剧本：集 → 场 → 片（台词/画面/时长）。硬保证 episodes 非空。"""
     from app.video.face_lock import normalize_clip_sec
 
     plan = plan or purify.get("episode_plan") or {}
@@ -643,9 +764,38 @@ def build_screenplay(
         int(
             plan.get("episode_count")
             or purify.get("episode_count_suggest")
+            or purify.get("episode_count_target")
             or (max((int(s.get("episode") or 1) for s in scenes), default=1))
         ),
     )
+    # 无场次时：用小说/章摘要硬产占位场，禁止空 screenplay
+    if not scenes:
+        if novel:
+            scenes = _fallback_scenes(novel, episode_target=ep_n)
+        else:
+            scenes = []
+            for ei in range(1, ep_n + 1):
+                meta = next((e for e in ledger if int(e.get("index") or 0) == ei), {}) or {}
+                scenes.append(
+                    {
+                        "id": f"SC{ei:02d}",
+                        "episode": ei,
+                        "title": meta.get("title") or f"第{ei}集开场",
+                        "location": "主场景",
+                        "cast": [],
+                        "action": meta.get("goal") or "推进本集主线",
+                        "dialogue_beats": [meta.get("hook") or "本集对白待填"],
+                        "emotion": "",
+                        "framing": "中景",
+                        "suggested_move": "static",
+                        "shot_count": max(2, min(8, int(meta.get("clips_suggest") or 4))),
+                        "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or DEFAULT_EPISODE_SEC),
+                        "source_refs": [{"chapter": c} for c in (meta.get("chapters") or [])[:4]],
+                    }
+                )
+        # 写回 purify 供后续 UI / confirm
+        if isinstance(purify, dict) and scenes:
+            purify["scenes"] = scenes
     clip_sec_default = normalize_clip_sec(plan.get("clip_sec") or purify.get("duration", {}).get("clip_sec_default") or 10)
     by_ep: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
     for sc in scenes:
@@ -664,7 +814,26 @@ def build_screenplay(
         ep_scenes = []
         ep_clip_n = 0
         ep_sec = 0.0
-        for sc in by_ep.get(ei) or []:
+        ep_scene_list = list(by_ep.get(ei) or [])
+        # 该集仍空：再补一场，保证每集有剧本
+        if not ep_scene_list:
+            ep_scene_list = [
+                {
+                    "id": f"E{ei:02d}SC01",
+                    "episode": ei,
+                    "title": meta.get("title") or f"第{ei}集",
+                    "location": "主场景",
+                    "cast": [],
+                    "action": meta.get("goal") or "本集主线推进",
+                    "dialogue_beats": [meta.get("hook") or "对白待填"],
+                    "emotion": "",
+                    "framing": "中景",
+                    "suggested_move": "static",
+                    "shot_count": max(2, min(6, int(meta.get("clips_suggest") or 3))),
+                    "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or DEFAULT_EPISODE_SEC),
+                }
+            ]
+        for sc in ep_scene_list:
             sid = sc.get("id") or f"SC{len(ep_scenes)+1:02d}"
             # 片数跟导演 shot_count / 场时长走，不写死 3
             n = max(1, min(12, int(sc.get("shot_count") or 0)))
@@ -718,17 +887,17 @@ def build_screenplay(
                     "clips": clips,
                 }
             )
-        episodes_out.append(
-            {
-                "index": ei,
-                "title": meta.get("title") or f"第{ei}集",
-                "goal": meta.get("goal") or "",
-                "hook": meta.get("hook") or "",
-                "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or ep_sec or 120),
-                "clip_count": ep_clip_n,
-                "scenes": ep_scenes,
-            }
-        )
+        ep_out = {
+            "index": ei,
+            "title": meta.get("title") or f"第{ei}集",
+            "goal": meta.get("goal") or "",
+            "hook": meta.get("hook") or "",
+            "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or ep_sec or DEFAULT_EPISODE_SEC),
+            "clip_count": ep_clip_n,
+            "scenes": ep_scenes,
+        }
+        ep_out["script_text"] = format_episode_script_text(ep_out)
+        episodes_out.append(ep_out)
     return {
         "format": "video_screenplay",
         "logline": purify.get("logline") or "",

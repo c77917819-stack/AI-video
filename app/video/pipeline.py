@@ -195,19 +195,57 @@ class VideoPipeline:
         }
 
     def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:
-        """Backfill video screenplay from purify when missing (集→场→片)."""
+        """Backfill video screenplay from purify when missing (集→场→片)。硬保证 episodes 非空。"""
         sp = proj.get("screenplay") or {}
-        if sp.get("episodes"):
+        eps = list(sp.get("episodes") or []) if isinstance(sp, dict) else []
+        if eps and all(str(e.get("script_text") or "").strip() or (e.get("scenes") or []) for e in eps):
+            # 补 script_text
+            changed = False
+            for e in eps:
+                if not str(e.get("script_text") or "").strip():
+                    e["script_text"] = crew_mod.format_episode_script_text(e)
+                    changed = True
+            if changed:
+                sp = dict(sp)
+                sp["episodes"] = eps
+                proj["screenplay"] = sp
+                if save and novel_id:
+                    save_project(self._root(), proj)
             return sp
-        purify = proj.get("purify") or {}
-        if not (purify.get("scenes") or purify.get("beats")):
-            return sp
+        purify = dict(proj.get("purify") or {})
+        novel = None
+        if novel_id:
+            try:
+                novel = self.store.load_novel(novel_id)
+            except Exception:
+                novel = None
+        if not (purify.get("scenes") or purify.get("beats")) and novel:
+            ep_n = int(
+                proj.get("episode_count_target")
+                or (proj.get("episode_plan") or {}).get("episode_count")
+                or 1
+            )
+            purify["scenes"] = crew_mod._fallback_scenes(novel, episode_target=ep_n)
+            purify.setdefault("episode_count_target", ep_n)
+            purify.setdefault("episode_count_suggest", ep_n)
+            proj["purify"] = purify
+        if not proj.get("episode_ledger") and novel:
+            plan = proj.get("episode_plan") or crew_mod.compute_episode_plan(
+                novel,
+                episode_count=proj.get("episode_count_target"),
+                episode_sec=proj.get("episode_sec"),
+            )
+            proj["episode_plan"] = plan
+            proj["episode_ledger"] = crew_mod.build_episode_ledger(novel, plan)
         sp = crew_mod.build_screenplay(
             purify,
             plan=proj.get("episode_plan"),
             ledger=proj.get("episode_ledger"),
+            novel=novel,
         )
         proj["screenplay"] = sp
+        if purify.get("scenes") and not (proj.get("purify") or {}).get("scenes"):
+            proj["purify"] = {**(proj.get("purify") or {}), **purify}
         if save and novel_id:
             save_project(self._root(), proj)
         return sp
@@ -1186,8 +1224,22 @@ class VideoPipeline:
                 purify,
                 plan=plan,
                 ledger=proj.get("episode_ledger"),
+                novel=novel,
             )
+            # 硬闸：提纯后必须有按集剧本
+            if not (screenplay.get("episodes") or []):
+                purify["scenes"] = crew_mod._fallback_scenes(novel, episode_target=ep_n)
+                screenplay = crew_mod.build_screenplay(
+                    purify,
+                    plan=plan,
+                    ledger=proj.get("episode_ledger"),
+                    novel=novel,
+                )
+            for ep in screenplay.get("episodes") or []:
+                if not str(ep.get("script_text") or "").strip():
+                    ep["script_text"] = crew_mod.format_episode_script_text(ep)
             proj["screenplay"] = screenplay
+            proj["purify"] = purify
             dur = purify.get("duration") or {}
             total_sec = ep_n * ep_sec
             proj["duration"] = {
@@ -3472,15 +3524,32 @@ class VideoPipeline:
             screenplay = dict(screenplay)
             screenplay["format"] = "video_screenplay"
             clip_n = 0
+            eps_out = []
             for ep in screenplay.get("episodes") or []:
+                ep = dict(ep or {})
+                # 提纯页编辑的 script_text → 结构
+                if str(ep.get("script_text") or "").strip():
+                    ep = crew_mod.apply_episode_script_text(ep, str(ep.get("script_text") or ""))
+                elif not str(ep.get("script_text") or "").strip():
+                    ep["script_text"] = crew_mod.format_episode_script_text(ep)
                 n = 0
                 for sc in ep.get("scenes") or []:
                     n += len(sc.get("clips") or [])
                 ep["clip_count"] = n
                 clip_n += n
+                eps_out.append(ep)
+            screenplay["episodes"] = eps_out
             screenplay["clip_count"] = clip_n
-            screenplay["episode_count"] = len(screenplay.get("episodes") or [])
+            screenplay["episode_count"] = len(eps_out)
             proj["screenplay"] = screenplay
+            # 同步集数展示
+            if eps_out:
+                self._sync_episode_count_fields(
+                    proj,
+                    len(eps_out),
+                    ep_sec=int(screenplay.get("episode_sec") or proj.get("episode_sec") or 120),
+                    lock=bool(proj.get("episode_count_locked")),
+                )
             save_project(self._root(), proj)
             runlog.log(
                 f"剧本已保存：{screenplay['episode_count']} 集 · {clip_n} 片",
