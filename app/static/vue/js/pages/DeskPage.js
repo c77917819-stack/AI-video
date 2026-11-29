@@ -309,6 +309,34 @@ export default {
       return set.has(act);
     }
 
+    /** 工具栏分行：本章动作 / 全书与导出，避免一排挤满 */
+    const toolbarGroups = computed(() => {
+      const chapterActs = new Set([
+        "draft",
+        "iterate",
+        "review",
+        "revise",
+        "commit",
+        "unlock",
+        "read-chapter",
+        "idea",
+        "architecture",
+        "short-plan",
+        "short-expand",
+        "outlines",
+        "volume",
+        "arc",
+      ]);
+      const items = toolbar.value || [];
+      const main = items.filter(([, act]) => chapterActs.has(act));
+      const more = items.filter(([, act]) => !chapterActs.has(act));
+      const groups = [];
+      if (main.length) groups.push({ id: "main", label: tab.value === "text" ? "本章" : "本页", items: main });
+      if (more.length) groups.push({ id: "more", label: "全书 / 导出", items: more });
+      if (!groups.length && items.length) groups.push({ id: "all", label: "", items });
+      return groups;
+    });
+
     async function runAction(act) {
       if (!novel.value) return tip("先打开一本书", "err");
       if (act === "read-chapter") {
@@ -648,6 +676,7 @@ export default {
       taskShow,
       chapter,
       toolbar,
+      toolbarGroups,
       primaryAct,
       runAction,
       pretty,
@@ -718,15 +747,20 @@ export default {
         <div class="tabs">
           <button v-for="t in TABS" :key="t.id" type="button" :class="{ on: tab === t.id }" @click="setTab(t.id)">{{ t.label }}</button>
         </div>
-        <div class="toolbar">
-          <button
-            v-for="[label, act] in toolbar"
-            :key="act"
-            type="button"
-            :class="primaryAct(act) ? 'primary' : 'ghost'"
-            :disabled="busy"
-            @click="runAction(act)"
-          >{{ label }}</button>
+        <div class="toolbar-groups">
+          <div v-for="g in toolbarGroups" :key="g.id" class="toolbar-group">
+            <span v-if="g.label" class="toolbar-group-label">{{ g.label }}</span>
+            <div class="toolbar">
+              <button
+                v-for="[label, act] in g.items"
+                :key="act"
+                type="button"
+                :class="primaryAct(act) ? 'primary' : 'ghost'"
+                :disabled="busy"
+                @click="runAction(act)"
+              >{{ label }}</button>
+            </div>
+          </div>
         </div>
         <div v-if="taskShow" class="task-progress task-progress-compact">
           <div class="task-progress-toggle-main" style="display:flex;justify-content:space-between;gap:8px">
@@ -734,7 +768,7 @@ export default {
             <span>{{ jobPct }}% · {{ run.done || 0 }}/{{ run.goal_chapters || '—' }}</span>
           </div>
           <div class="task-progress-bar"><i :style="{ width: jobPct + '%' }"></i></div>
-          <div class="task-controls row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
+          <div class="task-controls row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
             <button type="button" class="ghost" @click="jobControl('pause')">暂停</button>
             <button type="button" class="ghost" @click="jobControl('resume')">继续</button>
             <button type="button" class="ghost" @click="jobControl('skip')">跳过</button>
@@ -795,17 +829,17 @@ export default {
       <div class="context-block controls write-prefs-block">
         <div class="panel-title">本页工具</div>
         <p class="muted write-page-hint">分页切换书况/创意/设定/大纲/写作；批量与参数进弹框。</p>
-        <div class="row write-tool-jumps" style="gap:8px;flex-wrap:wrap;margin:6px 0">
+        <div class="write-tool-jumps">
           <button type="button" class="ghost" @click="modal='prefs'">写作参数</button>
           <button type="button" class="ghost" @click="modal='batch'">批量审查/重写</button>
           <button type="button" class="ghost" @click="modal='publish'">发布/导出</button>
         </div>
         <label>改写/重写建议</label>
-        <textarea v-model="note" placeholder="例如：反转再藏深一点"></textarea>
+        <textarea v-model="note" class="note-box" placeholder="例如：反转再藏深一点"></textarea>
       </div>
       <div class="context-block">
         <div class="panel-title">现场摘要</div>
-        <div class="stack">
+        <div class="stack context-stack">
           <div class="info-block"><strong>主题</strong><div class="muted">{{ meta.topic || '—' }}</div></div>
           <div class="info-block"><strong>当前章</strong><div class="muted">{{ chapter ? ('第'+chapter.number+'章 '+ (chapter.title||'') +' · '+ chapter.status) : '未选章' }}</div></div>
           <div class="info-block"><strong>运行</strong><div class="muted">{{ run.status || 'idle' }} · {{ run.message || run.step || '' }}</div></div>
