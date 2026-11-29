@@ -741,13 +741,18 @@ class VideoPipeline:
         novel_id: str,
         *,
         confirm: str,
-        keep_library: bool = True,
+        keep_library: bool = False,
     ) -> dict:
         """清空该小说视频产物后回到可重新提纯状态。
 
-        删除：episodes/（clips、episode.mp4、TTS/分镜中间态）、封面、导出 zip、
-        生产态 queue/purify/screenplay/crew_pack/episodes 壳。
-        保留：小说正文；默认保留 locks/refs 定妆图、locks/bgs 场景图及 locks 元数据。
+        删除（须清）：
+        - 规划：episode_plan / director_note / purify / screenplay / reviews
+        - 分镜·成片：episodes/、封面、导出 zip、散落媒体
+        - 任务：queue / run 置 idle（调用方宜先 stop）
+        - 定妆·素材库：默认 keep_library=False 时删 locks/（refs·bgs·audio）与库选态
+
+        保留：小说正文；可选 keep_library=True 时保留 locks 定妆/场景图。
+        仅轻量保留画幅/片种/风格偏好骨架（未确认）。
         """
         phrase = (confirm or "").strip()
         if phrase != self.FULL_REPURIFY_CONFIRM:
@@ -802,7 +807,7 @@ class VideoPipeline:
                 if p.is_file() and p.suffix.lower() in {".mp4", ".wav", ".mp3", ".srt", ".ass", ".png", ".jpg", ".webp"}:
                     _rm_path(p, p.name)
 
-            # 可选：连定妆/场景库也清（默认保留）
+            # 定妆/场景库：默认清空（keep_library=False）
             locks_dir = vroot / "locks"
             preserved_locks: dict = {}
             if keep_library and locks_dir.is_dir():
@@ -815,30 +820,36 @@ class VideoPipeline:
             else:
                 _rm_path(locks_dir, "locks")
                 preserved_locks = {}
+                deleted.append("locks(定妆·素材库)")
 
-            # 保留规划/风格偏好，清生产态
             try:
                 prev = load_project(self._root(), novel_id)
             except FileNotFoundError:
                 prev = {}
-            keep_keys = (
-                "episode_count",
-                "episode_count_target",
-                "episode_count_locked",
-                "episode_sec",
-                "episode_plan",
-                "aspect",
-                "providers",
-                "render",
-                "polish",
-                "director_note",
-            )
+
+            # 规划一律清空；仅保留未确认的画幅/片种/风格偏好
+            prev_render = dict(prev.get("render") or {})
             proj = empty_project(novel_id, title=title)
-            for k in keep_keys:
-                if prev.get(k) is not None:
-                    proj[k] = prev[k]
+            soft_render = dict(proj.get("render") or {})
+            for key in ("aspect", "resolution", "style", "video_kind", "portrait_mode"):
+                if prev_render.get(key) not in (None, ""):
+                    soft_render[key] = prev_render[key]
+            soft_render.pop("confirmed", None)
+            soft_render["confirmed"] = False
+            proj["render"] = soft_render
+            # 明确清规划字段（empty 之外再钉死）
+            for k in (
+                "episode_plan",
+                "director_note",
+                "parse_episodes",
+                "episode_count_locked",
+                "episode_outline",
+            ):
+                proj.pop(k, None)
+            proj["director_note"] = ""
+            proj["episode_plan"] = {}
+            proj["parse_episodes"] = []
             if preserved_locks:
-                # 只留锁脸/场景元数据；清掉指向已删 episodes 的路径
                 chars = []
                 for ch in preserved_locks.get("characters") or []:
                     refs = [
@@ -867,6 +878,8 @@ class VideoPipeline:
                     "style": style or (proj.get("locks") or {}).get("style") or {},
                 }
                 kept.append("locks.meta")
+            else:
+                proj["locks"] = {"characters": [], "locations": [], "style": {}}
             # 强制 LTX（与当前硬约束一致）
             prov = dict(proj.get("providers") or {})
             prov["video"] = "ltx"
@@ -886,9 +899,19 @@ class VideoPipeline:
             proj["library_selection"] = {}
             proj["cover"] = ""
             proj.pop("cover_gate", None)
+            dur = dict(proj.get("duration") or {})
+            dur["confirmed"] = False
+            proj["duration"] = dur
             proj["reviews"] = {
                 "script": {"pass": None, "notes": "", "by": ""},
+                "outline": {"pass": None, "notes": "", "by": ""},
                 "look": {"pass": None, "notes": ""},
+            }
+            proj["wiped"] = {
+                "plan": True,
+                "episodes": True,
+                "queue": True,
+                "library": not bool(keep_library),
             }
             proj["full_repurify_at"] = __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc
@@ -906,7 +929,7 @@ class VideoPipeline:
             )
             runlog.log(
                 f"🧹 全部重新提纯：删 {len(deleted)} 项 · ~{bytes_removed // 1024}KB · "
-                f"保留库={'是' if keep_library else '否'}",
+                f"规划/分镜成片/任务已清 · 库={'保留' if keep_library else '已清'}",
                 kind="video",
             )
             return {
@@ -917,6 +940,7 @@ class VideoPipeline:
                 "kept": kept,
                 "bytes_removed": bytes_removed,
                 "keep_library": bool(keep_library),
+                "wiped": proj["wiped"],
                 "project": proj,
                 "next": "运行导演提纯 → 通过剧本 → 一键生成本集",
             }

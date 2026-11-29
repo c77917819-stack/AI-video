@@ -1789,7 +1789,7 @@
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
             <button type="button" class="primary" data-save-plan id="v-btn-save-plan">保存规划</button>
             <button type="button" class="ghost" data-vact="director" id="v-btn-director" title="编剧+导演分集规划">分集规划</button>
-            <button type="button" class="ghost danger" data-full-repurify id="v-btn-full-repurify" title="清空成片/分镜后重规划；定妆默认保留">全部重规划</button>
+            <button type="button" class="ghost danger" data-full-repurify id="v-btn-full-repurify" title="清空规划/分镜成片/任务/定妆与素材库后从头">全部重新提纯</button>
           </div>
           <p class="muted" style="font-size:12px;margin:0 0 8px">A 分集规划 → 勾选解析集分片 → 确认设定 → 定妆。集 ${esc(epSuggest)} · 片 ${esc(spClipTotal || "—")} · 场 ${esc(scenes.length)}${review.pass == null ? "" : ` · AI审 ${review.pass ? "过" : "驳"}`}</p>
           ${resultTextHtml}
@@ -3065,8 +3065,12 @@
   async function runFullRepurify() {
     if (!current) return;
     const ok1 = window.confirm(
-      "将清空该小说全部视频产物（clips / episode.mp4 / 分镜·配音中间态 / 合集 / 封面 / 导出包与生产队列）。\n\n" +
-        "保留：小说正文；默认保留素材库定妆图与场景 BG。\n\n确定继续？"
+      "将清空：\n" +
+        "· 规划（分集计划/导演意见/提纯大纲）\n" +
+        "· 分镜/成片（episodes、封面、导出包）\n" +
+        "· 任务队列\n" +
+        "· 定妆与素材库资产（locks）\n\n" +
+        "保留：小说正文。\n\n确定继续？"
     );
     if (!ok1) return;
     const phrase = window.prompt('二次确认：请输入「全部重新提纯」', "");
@@ -3089,7 +3093,7 @@
         method: "POST",
         body: JSON.stringify({
           confirm: "全部重新提纯",
-          keep_library: true,
+          keep_library: false,
           run_director: !!runDir,
           episode_count: epN,
           episode_min: epMin,

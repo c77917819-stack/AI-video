@@ -2,6 +2,8 @@ import { computed, ref, watch } from "vue";
 import Modal from "../../components/Modal.js";
 import { defaultParseEps } from "../../pipeline.js";
 
+const CONFIRM_PHRASE = "全部重新提纯";
+
 export default {
   name: "PurifyPage",
   components: { Modal },
@@ -11,7 +13,7 @@ export default {
     progress: { type: Object, default: () => ({}) },
     busy: { type: Boolean, default: false },
   },
-  emits: ["plan", "outline", "densify", "confirm", "goto"],
+  emits: ["plan", "outline", "densify", "confirm", "goto", "full-repurify"],
   setup(props, { emit }) {
     const proj = computed(() => props.project || {});
     const plan = computed(() => proj.value.episode_plan || {});
@@ -41,6 +43,9 @@ export default {
     const showParse = ref(false);
     const showConfirm = ref(false);
     const showOutline = ref(false);
+    const showWipe = ref(false);
+    const wipePhrase = ref("");
+    const wipeRunDirector = ref(false);
 
     watch(
       () => props.project,
@@ -73,6 +78,7 @@ export default {
     const parseLabel = computed(() =>
       parseEps.value.length ? `已选 ${parseEps.value.length} 集` : "未选解析集"
     );
+    const wipeOk = computed(() => wipePhrase.value.trim() === CONFIRM_PHRASE);
 
     function payloadBase() {
       return {
@@ -93,7 +99,29 @@ export default {
       parseEps.value = on ? Array.from({ length: max }, (_, i) => i + 1) : [];
     }
 
+    function openWipe() {
+      wipePhrase.value = "";
+      wipeRunDirector.value = false;
+      showWipe.value = true;
+    }
+
+    function runWipe() {
+      if (!wipeOk.value) return;
+      const body = {
+        confirm: CONFIRM_PHRASE,
+        keep_library: false,
+        run_director: !!wipeRunDirector.value,
+        ...payloadBase(),
+      };
+      if (wipeRunDirector.value && !parseEps.value.length) {
+        body.run_director = false;
+      }
+      showWipe.value = false;
+      emit("full-repurify", body);
+    }
+
     return {
+      CONFIRM_PHRASE,
       epN,
       epMin,
       note,
@@ -112,7 +140,13 @@ export default {
       showParse,
       showConfirm,
       showOutline,
+      showWipe,
+      wipePhrase,
+      wipeRunDirector,
+      wipeOk,
       toggleAll,
+      openWipe,
+      runWipe,
       savePlan: () => emit("plan", payloadBase()),
       runOutline: () => emit("outline", payloadBase()),
       runDensify: () => {
@@ -135,6 +169,14 @@ export default {
   },
   template: `
   <div class="page-purify">
+    <div class="wipe-banner">
+      <div class="wipe-banner-text">
+        <strong>全部重新提纯</strong>
+        <p>清空规划、分镜/成片、任务、定妆与素材库后从头再来。小说正文保留。</p>
+      </div>
+      <button type="button" class="danger wipe-banner-btn" :disabled="busy" @click="openWipe">全部重新提纯</button>
+    </div>
+
     <h2 class="page-h">提纯</h2>
     <p class="page-lead">A 分集规划 → B 勾选集分片 → 确认设定进定妆。本页只做规划摘要；选集与确认在弹框完成。</p>
 
@@ -170,6 +212,33 @@ export default {
         <button v-if="confirmed" class="ghost" @click="goCast">去定妆 →</button>
       </div>
     </section>
+
+    <Modal :open="showWipe" title="全部重新提纯 · 确认清空" @close="showWipe = false">
+      <p class="wipe-warn">此操作不可撤销。将按以下范围清空后回到可重新提纯状态：</p>
+      <ul class="wipe-scope">
+        <li><strong>规划</strong> — 分集计划、导演意见、提纯/剧本大纲与审注</li>
+        <li><strong>分镜 / 成片</strong> — episodes 分镜、clips、episode.mp4、封面、导出包</li>
+        <li><strong>任务</strong> — 生产队列与进行中的视频任务（先停后清）</li>
+        <li><strong>定妆与素材库</strong> — locks 定妆图、场景 BG、库选态与相关资产</li>
+      </ul>
+      <p class="muted-line">保留：小说正文。仅轻量保留画幅/片种/风格偏好（未确认）。</p>
+      <label class="field">请输入确认语「{{ CONFIRM_PHRASE }}」
+        <input v-model="wipePhrase" type="text" autocomplete="off" :placeholder="CONFIRM_PHRASE" />
+      </label>
+      <label class="check-row wipe-check">
+        <input v-model="wipeRunDirector" type="checkbox" />
+        <span>清空后立刻跑分集规划（须已选解析集；否则只清空）</span>
+      </label>
+      <template #footer>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary"></div>
+          <div class="modal-actions-primary">
+            <button class="ghost" type="button" @click="showWipe = false">取消</button>
+            <button class="danger" type="button" :disabled="busy || !wipeOk" @click="runWipe">确认清空并重新提纯</button>
+          </div>
+        </div>
+      </template>
+    </Modal>
 
     <Modal :open="showParse" title="选择解析集" wide @close="showParse = false">
       <p class="muted-line">勾选要做分片分析的集。列表可滚动；已选 {{ parseEps.length }} 集。</p>

@@ -1323,7 +1323,7 @@ def video_open(novel_id: str) -> dict:
 
 class VideoFullRepurifyIn(BaseModel):
     confirm: str = ""  # 必须为「全部重新提纯」
-    keep_library: bool = True  # True=保留 locks 定妆/场景图
+    keep_library: bool = False  # False=连定妆/场景库一起清（默认）
     run_director: bool = False  # 清空后立刻跑导演提纯
     episode_count: int | None = None
     episode_min: int | None = None
@@ -1333,7 +1333,7 @@ class VideoFullRepurifyIn(BaseModel):
 
 @app.post("/api/novels/{novel_id}/video/full-repurify")
 def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
-    """全部重新提纯：清空视频产物（保留正文；默认保留定妆/场景库），可选接着跑分集规划。"""
+    """全部重新提纯：清规划/分镜成片/任务/定妆与素材库（保留正文）；可选接着跑分集规划。"""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:

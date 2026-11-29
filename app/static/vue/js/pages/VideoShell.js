@@ -158,6 +158,41 @@ export default {
       );
     }
 
+    async function onFullRepurify(p) {
+      const runDir = !!p?.run_director && !!(p.parse_episodes || []).length;
+      setBusy(true);
+      tip("全部重新提纯：清空中…");
+      try {
+        const data = await api(`/api/novels/${novelId.value}/video/full-repurify`, {
+          method: "POST",
+          body: JSON.stringify({
+            confirm: "全部重新提纯",
+            keep_library: false,
+            run_director: runDir,
+            episode_count: p?.episode_count,
+            episode_min: p?.episode_min,
+            note: p?.note || "",
+            parse_episodes: p?.parse_episodes?.length ? p.parse_episodes : undefined,
+          }),
+        });
+        const nDel = (data?.deleted || []).length;
+        tip(
+          `已全部重新提纯：清 ${nDel} 项` + (runDir ? " · 分集规划已启动" : " · 可再点「分集规划」"),
+          "ok"
+        );
+        if (runDir && (data?.run || data?.job_alive)) {
+          await waitJob(novelId.value);
+        }
+        await refresh();
+        go("purify");
+      } catch (e) {
+        tip(e.message || "全部重新提纯失败", "err");
+        await refresh().catch(() => {});
+      } finally {
+        setBusy(false);
+      }
+    }
+
     watch(novelId, () => refresh().catch((e) => tip(e.message, "err")));
     onMounted(async () => {
       try {
@@ -196,6 +231,7 @@ export default {
       onDrain,
       onExport,
       onHeal,
+      onFullRepurify,
       deskHref: computed(() => `/#/book/${novelId.value}`),
       title: computed(() => novel.value?.meta?.title || novelId.value || "未选书"),
       metaLine: computed(() => {
@@ -270,6 +306,7 @@ export default {
           @drain="onDrain"
           @export="onExport"
           @heal="onHeal"
+          @full-repurify="onFullRepurify"
         />
       </div>
     </div>
