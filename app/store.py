@@ -392,8 +392,15 @@ class Store:
         novel = normalize_novel(json.loads(path.read_text(encoding="utf-8")))
         chapters = self._load_chapter_files(novel_id, novel.get("chapters") or [])
         for ch in chapters:
-            if not ch.get("chars"):
-                ch["chars"] = len(str(ch.get("text") or ch.get("draft") or "").strip())
+            # 有正文时一律按 text/draft 重算，避免 stub.chars 过期偏小
+            body = str(ch.get("text") or ch.get("draft") or "").strip()
+            if body:
+                ch["chars"] = len(body)
+            else:
+                try:
+                    ch["chars"] = max(0, int(ch.get("chars") or 0))
+                except (TypeError, ValueError):
+                    ch["chars"] = 0
         novel["chapters"] = chapters
         return novel
 

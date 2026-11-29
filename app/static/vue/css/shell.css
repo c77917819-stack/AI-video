@@ -114,6 +114,24 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+.chapter-reader-meta {
+  margin: 0 0 0.55rem;
+  font-size: 0.88rem;
+}
+.chapter-reader-body {
+  margin: 0;
+  max-height: min(58vh, 520px);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-read, "Source Serif 4", serif);
+  font-size: 0.98rem;
+  line-height: 1.75;
+  padding: 0.75rem 0.85rem;
+  background: #fff;
+  border: 1px solid var(--line, #c9d3db);
+  border-radius: 12px;
+}
 
 /* Settings / desk modals — Modal.js uses .modal-* from studio.css */
 label {

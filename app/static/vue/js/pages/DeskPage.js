@@ -34,6 +34,23 @@ function pretty(v) {
   }
 }
 
+/** 与后端 quality.count_chars 同源：strip 后长度；有正文时不信过期 stub.chars */
+function countChars(text) {
+  return String(text || "").trim().length;
+}
+
+function chapterBody(ch) {
+  return String(ch?.text || ch?.draft || "");
+}
+
+function chapterChars(ch) {
+  if (!ch) return 0;
+  const body = countChars(chapterBody(ch));
+  if (body > 0) return body;
+  const n = Number(ch.chars);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 export default {
   name: "DeskPage",
   components: { Modal },
@@ -71,6 +88,8 @@ export default {
     const modal = ref(""); // prefs | batch | publish | reader
     const readerBody = ref("");
     const readerTitle = ref("");
+    const readerMeta = ref("");
+    const readerChapter = ref(null);
 
     const meta = computed(() => novel.value?.meta || {});
     const chapters = computed(() => novel.value?.chapters || []);
@@ -125,8 +144,42 @@ export default {
       router.replace({ name: "desk", params: { id: novelId.value }, query: { tab: id } });
     }
 
+    async function openChapterModal(n) {
+      const num = Number(n);
+      selectedChapter.value = num;
+      let ch = chapters.value.find((c) => Number(c.number) === num) || null;
+      // 列表可能仍带旧 stub；bundle 拉真实正文再核对字数
+      try {
+        const bundle = await api(`/api/novels/${novelId.value}/chapters/${num}/bundle`);
+        if (bundle?.chapter) {
+          ch = { ...(ch || {}), ...bundle.chapter };
+          const list = [...(novel.value.chapters || [])];
+          const idx = list.findIndex((c) => Number(c.number) === num);
+          if (idx >= 0) list[idx] = { ...list[idx], ...ch, chars: chapterChars(ch) };
+          else list.push({ ...ch, chars: chapterChars(ch) });
+          novel.value = { ...novel.value, chapters: list.sort((a, b) => a.number - b.number) };
+        }
+      } catch (_) {
+        /* keep stub */
+      }
+      const body = chapterBody(ch).trim();
+      const chars = chapterChars(ch);
+      readerChapter.value = ch;
+      readerTitle.value = `第${num}章 · ${ch?.title || editTitle.value || "未命名"}`;
+      readerMeta.value = body
+        ? `正文 ${chars} 字 · 状态 ${ch?.status || "—"}`
+        : `尚无正文 · 状态 ${ch?.status || "—"}`;
+      readerBody.value = body || "（本章还没有正文）";
+      modal.value = "reader";
+      syncEditor();
+    }
+
     function selectChapter(n) {
-      selectedChapter.value = Number(n);
+      openChapterModal(n);
+    }
+
+    function editFromReader() {
+      modal.value = "";
       setTab("text");
       syncEditor();
     }
@@ -259,11 +312,8 @@ export default {
     async function runAction(act) {
       if (!novel.value) return tip("先打开一本书", "err");
       if (act === "read-chapter") {
-        const ch = chapter.value;
-        if (!ch) return tip("请先选一章", "err");
-        readerTitle.value = `第${ch.number}章 · ${editTitle.value || ch.title || ""}`;
-        readerBody.value = (editText.value || ch.text || ch.draft || "").trim() || "（本章还没有正文）";
-        modal.value = "reader";
+        if (!chapter.value) return tip("请先选一章", "err");
+        await openChapterModal(chapter.value.number);
         return;
       }
       if (act === "export") {
@@ -618,6 +668,9 @@ export default {
       batchRewriteClear,
       snapshot,
       savePrefs,
+      chapterChars,
+      editFromReader,
+      readerMeta,
       goHome: () => router.push({ name: "home" }),
     };
   },
@@ -654,7 +707,7 @@ export default {
           @click="selectChapter(c.number)"
         >
           <strong>第{{ c.number }}章 {{ c.title || '' }}</strong>
-          <span class="muted">{{ c.status || '—' }} · {{ (c.chars || (c.text || c.draft || '').replace(/\\s+/g,'').length) || 0 }}字</span>
+          <span class="muted">{{ c.status || '—' }} · {{ chapterChars(c) }}字</span>
         </button>
         <p v-if="!chapters.length" class="empty">尚无章节</p>
       </div>
@@ -810,12 +863,23 @@ export default {
     </Modal>
 
     <Modal :open="modal==='reader'" :title="readerTitle" wide @close="modal=''">
+      <p class="muted chapter-reader-meta">{{ readerMeta }}</p>
       <pre class="chapter-reader-body">{{ readerBody }}</pre>
+      <template #footer>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary"></div>
+          <div class="modal-actions-primary">
+            <button type="button" class="ghost" @click="modal=''">关闭</button>
+            <button type="button" class="primary" @click="editFromReader">在写作页编辑</button>
+          </div>
+        </div>
+      </template>
     </Modal>
   </div>
   `,
   methods: {
     pretty,
+    chapterChars,
     joinLines(arr) {
       return (arr || []).map((x) => (typeof x === "string" ? x : pretty(x))).join("\n");
     },
