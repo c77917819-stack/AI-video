@@ -252,8 +252,15 @@ class JobControlIn(BaseModel):
     action: str  # pause | resume | stop | skip
 
 
+class ChatImageIn(BaseModel):
+    name: str = ""
+    mime: str = "image/png"
+    data: str = ""  # raw base64 or data URL
+
+
 class ChatMessageIn(BaseModel):
-    message: str
+    message: str = ""
+    images: list[ChatImageIn] = Field(default_factory=list)
 
 
 class CreateFromChatIn(BaseModel):
@@ -415,8 +422,9 @@ def new_chat() -> dict:
 @app.post("/api/chat/message")
 def chat_message(body: ChatMessageIn) -> dict:
     chat = store.get_or_create_active_chat()
+    images = [img.model_dump() for img in (body.images or []) if (img.data or "").strip()]
     try:
-        return engine.chat_reply(chat["id"], body.message)
+        return engine.chat_reply(chat["id"], body.message or "", images=images)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
@@ -426,11 +434,12 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
     """SSE: meta → token* → done|error. Frontend renders tokens as they arrive."""
     chat = store.get_or_create_active_chat()
     chat_id = chat["id"]
-    message = body.message
+    message = body.message or ""
+    images = [img.model_dump() for img in (body.images or []) if (img.data or "").strip()]
 
     def generate():
         try:
-            for evt in engine.chat_reply_stream(chat_id, message):
+            for evt in engine.chat_reply_stream(chat_id, message, images=images):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
@@ -445,6 +454,25 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
             "Content-Type": "text/event-stream; charset=utf-8",
         },
     )
+
+
+@app.get("/api/chat/attachments/{chat_id}/{filename}")
+def chat_attachment(chat_id: str, filename: str) -> FileResponse:
+    try:
+        path = store.resolve_chat_attachment(chat_id, filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="附件不存在") from exc
+    mime = "application/octet-stream"
+    lower = filename.lower()
+    if lower.endswith(".png"):
+        mime = "image/png"
+    elif lower.endswith(".jpg") or lower.endswith(".jpeg"):
+        mime = "image/jpeg"
+    elif lower.endswith(".webp"):
+        mime = "image/webp"
+    elif lower.endswith(".gif"):
+        mime = "image/gif"
+    return FileResponse(path, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.post("/api/chat/create-novel")

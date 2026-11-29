@@ -19,11 +19,11 @@ class NovelEngine:
     def system_catalog(self) -> dict:
         return self.orch.system_catalog()
 
-    def chat_reply(self, chat_id: str, user_text: str) -> dict:
-        return self.orch.chat_reply(chat_id, user_text)
+    def chat_reply(self, chat_id: str, user_text: str, images: list | None = None) -> dict:
+        return self.orch.chat_reply(chat_id, user_text, images=images)
 
-    def chat_reply_stream(self, chat_id: str, user_text: str):
-        return self.orch.chat_reply_stream(chat_id, user_text)
+    def chat_reply_stream(self, chat_id: str, user_text: str, images: list | None = None):
+        return self.orch.chat_reply_stream(chat_id, user_text, images=images)
 
     def create_novel_from_chat(self, chat_id: str, **kwargs) -> dict:
         return self.orch.create_novel_from_chat(chat_id, **kwargs)

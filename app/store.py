@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 import shutil
 import uuid
 import zipfile
@@ -10,6 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.fanqie_rules import as_int
+
+_CHAT_IMAGE_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+_CHAT_IMAGE_MAX_BYTES = 6 * 1024 * 1024
+_CHAT_IMAGE_MAX_COUNT = 8
 
 
 def _now() -> str:
@@ -279,6 +291,71 @@ class Store:
             json.dumps(chat, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         return chat
+
+    def chat_attachments_dir(self, chat_id: str) -> Path:
+        path = self.chats / chat_id / "attachments"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def save_chat_images(self, chat_id: str, images: list[dict] | None) -> list[dict]:
+        """Decode base64 chat images to disk; return public refs for bubbles + LLM."""
+        out: list[dict] = []
+        if not chat_id or not images:
+            return out
+        folder = self.chat_attachments_dir(chat_id)
+        for raw in list(images)[:_CHAT_IMAGE_MAX_COUNT]:
+            if not isinstance(raw, dict):
+                continue
+            data = str(raw.get("data") or "").strip()
+            if not data:
+                continue
+            mime = str(raw.get("mime") or "image/png").split(";")[0].strip().lower()
+            if data.startswith("data:"):
+                try:
+                    header, payload = data.split(",", 1)
+                except ValueError:
+                    continue
+                data = payload
+                if ":" in header:
+                    maybe = header.split(":", 1)[1].split(";")[0].strip().lower()
+                    if maybe in _CHAT_IMAGE_MIME:
+                        mime = maybe
+            if mime not in _CHAT_IMAGE_MIME:
+                continue
+            try:
+                blob = base64.b64decode(data, validate=False)
+            except Exception:
+                continue
+            if not blob or len(blob) > _CHAT_IMAGE_MAX_BYTES:
+                continue
+            ext = _CHAT_IMAGE_MIME[mime]
+            name = str(raw.get("name") or f"image{ext}").strip() or f"image{ext}"
+            safe = re.sub(r"[^\w.\-]+", "_", name, flags=re.UNICODE)[:80] or f"image{ext}"
+            if not safe.lower().endswith(ext):
+                safe = f"{safe}{ext}"
+            fid = uuid.uuid4().hex[:10]
+            fname = f"{fid}_{safe}"
+            path = folder / fname
+            path.write_bytes(blob)
+            out.append(
+                {
+                    "id": fid,
+                    "name": name[:120],
+                    "mime": "image/jpeg" if mime == "image/jpg" else mime,
+                    "url": f"/api/chat/attachments/{chat_id}/{fname}",
+                    "path": f"{chat_id}/attachments/{fname}",
+                }
+            )
+        return out
+
+    def resolve_chat_attachment(self, chat_id: str, filename: str) -> Path:
+        if not chat_id or not filename or "/" in filename or "\\" in filename or ".." in filename:
+            raise FileNotFoundError(filename or chat_id)
+        path = (self.chats / chat_id / "attachments" / filename).resolve()
+        root = (self.chats / chat_id / "attachments").resolve()
+        if not str(path).startswith(str(root)) or not path.is_file():
+            raise FileNotFoundError(filename)
+        return path
 
     def novel_dir(self, novel_id: str) -> Path:
         path = self.novels / novel_id

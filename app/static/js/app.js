@@ -3188,9 +3188,29 @@
     const text = document.createElement("div");
     text.className = "chat-msg__text";
     const body = cleanChatText(m.content || "");
-    text.textContent = body || (streamIdx === i ? "…" : "");
+    const imgs = Array.isArray(m.images) ? m.images.filter((x) => x && (x.url || x.data)) : [];
+    text.textContent = body || (streamIdx === i ? "…" : imgs.length ? "" : "");
 
     el.append(role, text);
+    if (imgs.length) {
+      const row = document.createElement("div");
+      row.className = "chat-msg__images";
+      imgs.forEach((img) => {
+        const href = img.url || img.data || "";
+        if (!href) return;
+        const a = document.createElement("a");
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.title = img.name || "图片";
+        const pic = document.createElement("img");
+        pic.src = href;
+        pic.alt = img.name || "附图";
+        a.appendChild(pic);
+        row.appendChild(a);
+      });
+      if (row.childNodes.length) el.appendChild(row);
+    }
     return el;
   }
 
@@ -4654,11 +4674,100 @@
     syncModelChip();
   }
 
-  async function sendChatStreaming(message) {
+  const CHAT_ATTACH_MAX = 8;
+  const CHAT_ATTACH_MAX_BYTES = 6 * 1024 * 1024;
+  let chatPendingImages = [];
+
+  function renderChatAttachPreview() {
+    const box = $("chat-attach-preview");
+    if (!box) return;
+    box.replaceChildren();
+    if (!chatPendingImages.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    chatPendingImages.forEach((item, idx) => {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-attach-thumb";
+      const img = document.createElement("img");
+      img.src = item.preview || item.data;
+      img.alt = item.name || "待发图片";
+      const del = document.createElement("button");
+      del.type = "button";
+      del.title = "移除";
+      del.setAttribute("aria-label", "移除图片");
+      del.textContent = "×";
+      del.onclick = () => {
+        chatPendingImages.splice(idx, 1);
+        renderChatAttachPreview();
+      };
+      wrap.append(img, del);
+      box.appendChild(wrap);
+    });
+  }
+
+  function fileToChatImage(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !String(file.type || "").startsWith("image/")) {
+        reject(new Error("只支持图片文件"));
+        return;
+      }
+      if (file.size > CHAT_ATTACH_MAX_BYTES) {
+        reject(new Error(`图片过大（≤${Math.floor(CHAT_ATTACH_MAX_BYTES / 1024 / 1024)}MB）`));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve({
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || "image.png",
+          mime: file.type || "image/png",
+          data: String(reader.result || ""),
+          preview: String(reader.result || ""),
+        });
+      };
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function addChatAttachFiles(fileList) {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    const room = CHAT_ATTACH_MAX - chatPendingImages.length;
+    if (room <= 0) return status(`最多附 ${CHAT_ATTACH_MAX} 张图`, "err");
+    const take = files.slice(0, room);
+    try {
+      const next = [];
+      for (const f of take) next.push(await fileToChatImage(f));
+      chatPendingImages = chatPendingImages.concat(next);
+      renderChatAttachPreview();
+      if (files.length > room) status(`已截断到 ${CHAT_ATTACH_MAX} 张`, "err");
+    } catch (err) {
+      status(err.message || "添加图片失败", "err");
+    }
+  }
+
+  async function sendChatStreaming(message, images = []) {
     // progress → 步骤条 only；气泡等 token 再流式填充
+    const payloadImages = (images || [])
+      .filter((x) => x && x.data)
+      .map((x) => ({ name: x.name || "image.png", mime: x.mime || "image/png", data: x.data }));
     if (!chat) chat = { messages: [] };
     chat.messages = chat.messages || [];
-    chat.messages.push({ role: "user", content: message });
+    const optimistic = {
+      role: "user",
+      content: message || (payloadImages.length ? "（附图）" : ""),
+    };
+    if (payloadImages.length) {
+      optimistic.images = payloadImages.map((x) => ({
+        name: x.name,
+        mime: x.mime,
+        url: x.data,
+      }));
+    }
+    chat.messages.push(optimistic);
     chat.messages.push({ role: "assistant", content: "", agent: "顾问" });
     const assistantIdx = chat.messages.length - 1;
     renderChat({ streamIdx: assistantIdx });
@@ -4668,11 +4777,12 @@
     setBusy(true);
     let gotToken = false;
     let gotDone = false;
+    const body = { message, images: payloadImages };
     try {
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify(body),
         cache: "no-store",
       });
       if (!res.ok || !res.body) {
@@ -4751,7 +4861,7 @@
           }
           chat = await api("/api/chat/message", {
             method: "POST",
-            body: JSON.stringify({ message }),
+            body: JSON.stringify(body),
           });
           clearChatFlowProgress();
           renderChat();
@@ -4772,11 +4882,22 @@
     }
   }
 
+  if ($("chat-attach") && $("chat-attach-input")) {
+    $("chat-attach").onclick = () => $("chat-attach-input").click();
+    $("chat-attach-input").addEventListener("change", async (e) => {
+      await addChatAttachFiles(e.target.files);
+      e.target.value = "";
+    });
+  }
+
   $("chat-send").onclick = async () => {
     const message = $("chat-text").value.trim();
-    if (!message) return status("先输入想法", "err");
+    const images = chatPendingImages.slice();
+    if (!message && !images.length) return status("先输入想法或添加图片", "err");
     $("chat-text").value = "";
-    await sendChatStreaming(message);
+    chatPendingImages = [];
+    renderChatAttachPreview();
+    await sendChatStreaming(message, images);
   };
 
   $("chat-text").addEventListener("keydown", (e) => {

@@ -53,6 +53,7 @@ class ToolKit:
         self._add("new_chat", "开一段新的创意对话", "write", s.new_chat)
         self._add("load_chat", "按 id 读取对话", "read", s.load_chat)
         self._add("save_chat", "保存对话", "write", s.save_chat)
+        self._add("save_chat_images", "保存咨询对话附图", "write", s.save_chat_images)
         self._add(
             "research_creative",
             "按需检索爆款短故事/漫剧写法与读者点（本地+联网）",

@@ -95,11 +95,11 @@ class Orchestrator:
         }
 
     # --- chat / ideation ---
-    def chat_reply(self, chat_id: str, user_text: str) -> dict:
-        return self.agents.ideation.reply(chat_id, user_text)
+    def chat_reply(self, chat_id: str, user_text: str, images: list | None = None) -> dict:
+        return self.agents.ideation.reply(chat_id, user_text, images=images)
 
-    def chat_reply_stream(self, chat_id: str, user_text: str):
-        return self.agents.ideation.reply_stream(chat_id, user_text)
+    def chat_reply_stream(self, chat_id: str, user_text: str, images: list | None = None):
+        return self.agents.ideation.reply_stream(chat_id, user_text, images=images)
 
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
         return self.agents.ideation.create_novel_from_chat(chat_id, format=format)

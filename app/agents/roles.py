@@ -92,6 +92,7 @@ class IdeationAgent(Agent):
         "get_chat",
         "load_chat",
         "save_chat",
+        "save_chat_images",
         "new_chat",
         "create_novel",
         "get_novel",
@@ -131,11 +132,28 @@ class IdeationAgent(Agent):
                     used.append(skill_name)
         return "\n\n".join(p for p in parts if p.strip()), used
 
+    @staticmethod
+    def _with_image_refs(text: str, images: list[dict] | None) -> str:
+        body = (text or "").strip()
+        refs = [img for img in (images or []) if isinstance(img, dict)]
+        if not refs:
+            return body
+        lines = []
+        for i, img in enumerate(refs, 1):
+            name = str(img.get("name") or f"image_{i}").strip() or f"image_{i}"
+            url = str(img.get("url") or "").strip()
+            lines.append(f"{i}. {name}" + (f"（{url}）" if url else ""))
+        block = "【附图】\n" + "\n".join(lines)
+        return f"{body}\n\n{block}".strip() if body else block
+
     def _chat_messages(self, chat: dict, *, system: str) -> list[dict]:
         messages = [{"role": "system", "content": system}]
         for item in chat["messages"][-20:]:
             if item.get("role") in {"user", "assistant"}:
-                messages.append({"role": item["role"], "content": item.get("content", "")})
+                content = item.get("content", "")
+                if item.get("role") == "user" and item.get("images"):
+                    content = self._with_image_refs(content, item.get("images"))
+                messages.append({"role": item["role"], "content": content})
         return messages
 
     def _research_context(self, user_text: str, *, force: bool = False) -> dict:
@@ -318,15 +336,20 @@ class IdeationAgent(Agent):
         agents = list(agent_pack.get("agents") or ["Ideation"])
         return system, used, research, agent_pack, agents
 
-    def reply(self, chat_id: str, user_text: str) -> dict:
+    def reply(self, chat_id: str, user_text: str, images: list[dict] | None = None) -> dict:
         from app.contextkit import answer_clock_plain, is_pure_clock_question
 
         text = (user_text or "").strip()
-        if not text:
-            raise RuntimeError("先说一句你的想法。")
+        saved_images = self.use("save_chat_images", chat_id=chat_id, images=images or [])
+        if not text and not saved_images:
+            raise RuntimeError("先说一句你的想法，或附上图片。")
         chat = self.use("load_chat", chat_id=chat_id)
-        chat["messages"].append({"role": "user", "content": text})
-        if is_pure_clock_question(text):
+        user_msg: dict = {"role": "user", "content": text or "（附图）"}
+        if saved_images:
+            user_msg["images"] = saved_images
+        chat["messages"].append(user_msg)
+        llm_text = self._with_image_refs(text, saved_images)
+        if is_pure_clock_question(text) and not saved_images:
             reply = answer_clock_plain()
             chat["messages"].append(
                 {
@@ -343,7 +366,7 @@ class IdeationAgent(Agent):
                 "clock": True,
             }
             return self.use("save_chat", chat=chat)
-        system, used, research, agent_pack, agents = self._prepare_reply(text)
+        system, used, research, agent_pack, agents = self._prepare_reply(llm_text)
         messages = self._messages_unified(
             chat, system=system, research=research, agent_pack=agent_pack
         )
@@ -385,18 +408,23 @@ class IdeationAgent(Agent):
         )
         return self.use("save_chat", chat=chat)
 
-    def reply_stream(self, chat_id: str, user_text: str) -> Iterator[dict]:
+    def reply_stream(self, chat_id: str, user_text: str, images: list[dict] | None = None) -> Iterator[dict]:
         """先联网+小说Agent汇总（meta）→ 再流式统一回复。"""
         from app.contextkit import answer_clock_plain, is_pure_clock_question
 
         text = (user_text or "").strip()
-        if not text:
-            yield {"event": "error", "message": "先说一句你的想法。"}
+        saved_images = self.use("save_chat_images", chat_id=chat_id, images=images or [])
+        if not text and not saved_images:
+            yield {"event": "error", "message": "先说一句你的想法，或附上图片。"}
             return
         chat = self.use("load_chat", chat_id=chat_id)
-        chat["messages"].append({"role": "user", "content": text})
+        user_msg: dict = {"role": "user", "content": text or "（附图）"}
+        if saved_images:
+            user_msg["images"] = saved_images
+        chat["messages"].append(user_msg)
         self.use("save_chat", chat=chat)
-        if is_pure_clock_question(text):
+        llm_text = self._with_image_refs(text, saved_images)
+        if is_pure_clock_question(text) and not saved_images:
             reply = answer_clock_plain()
             yield {
                 "event": "meta",
@@ -429,9 +457,10 @@ class IdeationAgent(Agent):
         from app.searchkit import needs_explicit_web, needs_research, rewrite_query
 
         # 短跟进（如「不要虚构，要真实」）拼上一条用户原话再检索
-        search_text = text
-        if len(rewrite_query(text)) < 8 or (
-            needs_research(text) and not any(c.isalnum() or ("\u4e00" <= c <= "\u9fff") for c in rewrite_query(text))
+        search_text = llm_text
+        if len(rewrite_query(llm_text)) < 8 or (
+            needs_research(llm_text)
+            and not any(c.isalnum() or ("\u4e00" <= c <= "\u9fff") for c in rewrite_query(llm_text))
         ):
             prev_users = [
                 m.get("content") or ""
@@ -439,7 +468,7 @@ class IdeationAgent(Agent):
                 if m.get("role") == "user"
             ]
             if len(prev_users) >= 2:
-                search_text = f"{prev_users[-2]}\n{text}"
+                search_text = f"{prev_users[-2]}\n{llm_text}"
 
         force_web = needs_explicit_web(text) or needs_explicit_web(search_text)
         will_search = force_web or needs_research(search_text)
@@ -457,7 +486,7 @@ class IdeationAgent(Agent):
                 "flow_label": flow_label,
                 "pct": 15,
             }
-        system, used = self._chat_system(text)
+        system, used = self._chat_system(llm_text)
         t_search = time.perf_counter()
         research = self._research_context(search_text, force=force_web)
         search_ms = int((time.perf_counter() - t_search) * 1000)
@@ -498,7 +527,7 @@ class IdeationAgent(Agent):
             "ms": search_ms,
         }
         novel = self._focus_novel()
-        agent_pack = self._agent_briefs(text, research=research, novel=novel)
+        agent_pack = self._agent_briefs(llm_text, research=research, novel=novel)
         for row in agent_pack.get("timings") or []:
             research["timings"].append(row)
         agents = list(agent_pack.get("agents") or ["Ideation"])
