@@ -9,7 +9,7 @@ from typing import Any, Callable
 from app.llm import LLMError, LocalLLM
 
 MAX_EPISODES = 60
-DEFAULT_EPISODE_SEC = 60
+DEFAULT_EPISODE_SEC = 120  # 短集默认 2 分钟/集
 DEFAULT_CLIP_SEC = 10
 
 
@@ -72,7 +72,7 @@ def _novel_word_count(novel: dict) -> int:
 
 
 def suggest_episode_count(novel: dict, *, episode_sec: int = DEFAULT_EPISODE_SEC) -> int:
-    """全书规划：默认每集约 1 分钟；按章/体量估集数，多章绝不塌成 1 集。"""
+    """全书规划：默认每集约 2 分钟；按章/体量估集数，多章绝不塌成 1 集。"""
     n = chapter_count(novel)
     words = _novel_word_count(novel)
     ep_sec = max(30, min(180, int(episode_sec or DEFAULT_EPISODE_SEC)))
@@ -95,9 +95,9 @@ def compute_episode_plan(
     """全书拆集算法：目标集数 × 每集时长 → 每集片数与片时长。
 
     规则提炼自 drama-skills / ai-short-film / ai-drama：
-    先分集账本，再拆场；默认约 1 分/集；单片约 8–12s。
+    先分集账本，再拆场；默认约 2 分/集；单片约 8–12s。
     """
-    # 每集秒数与规划页一致：1–10 分钟；用户传入的集数严格采用，不因篇幅偷偷改小
+    # 每集秒数与规划页一致：1–10 分钟（默认 2）；用户传入的集数严格采用，不因篇幅偷偷改小
     ep_sec = max(30, min(600, int(episode_sec or DEFAULT_EPISODE_SEC)))
     c_sec = max(8, min(12, int(clip_sec or DEFAULT_CLIP_SEC)))
     if episode_count is not None and int(episode_count) > 0:
@@ -724,7 +724,7 @@ def build_screenplay(
                 "title": meta.get("title") or f"第{ei}集",
                 "goal": meta.get("goal") or "",
                 "hook": meta.get("hook") or "",
-                "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or ep_sec or 60),
+                "target_sec": float(meta.get("target_sec") or plan.get("episode_sec") or ep_sec or 120),
                 "clip_count": ep_clip_n,
                 "scenes": ep_scenes,
             }
@@ -735,7 +735,7 @@ def build_screenplay(
         "style_brief": purify.get("style_brief") or "",
         "episode_count": ep_n,
         "clip_count": total_clips,
-        "episode_sec": int(plan.get("episode_sec") or 60),
+        "episode_sec": int(plan.get("episode_sec") or DEFAULT_EPISODE_SEC),
         "clip_sec": clip_sec_default,
         "episodes": episodes_out,
     }
@@ -827,7 +827,7 @@ def densify_screenplay_episode(
     from app.video.prompt_expand import expand_shot_inplace, prompt_needs_cinematic
 
     ep = dict(episode)
-    ep_sec = int(episode_sec or ep.get("target_sec") or 60)
+    ep_sec = int(episode_sec or ep.get("target_sec") or DEFAULT_EPISODE_SEC)
     ep_sec = max(30, min(600, ep_sec))
     c_sec = normalize_clip_sec(clip_sec or 10)
     # clips_target 仅参考；真正片数由导演 Agent 按 ep_sec 决定

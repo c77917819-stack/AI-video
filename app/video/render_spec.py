@@ -378,7 +378,7 @@ def apply_confirm_to_project(
     if total_sec:
         proj.setdefault("duration", {})["total_sec"] = int(total_sec)
     else:
-        ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+        ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 120)
         proj.setdefault("duration", {})["total_sec"] = ep_n * ep_sec
         proj.setdefault("duration", {})["episode_sec"] = ep_sec
     proj["render"] = {

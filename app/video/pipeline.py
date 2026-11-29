@@ -151,7 +151,7 @@ class VideoPipeline:
             from app.video.crew import chapter_count, compute_episode_plan, _novel_word_count
 
             ep_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 1)
-            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 120)
             plan_live = compute_episode_plan(novel, episode_count=ep_n, episode_sec=ep_sec)
             novel_basis = {
                 "chapter_count": int(plan_live.get("chapter_count") or chapter_count(novel)),
@@ -852,7 +852,7 @@ class VideoPipeline:
         """Write episode count everywhere UI/heal read; optionally lock against auto-heal."""
         ep_n = max(1, min(60, int(ep_n)))
         if ep_sec is None:
-            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 120)
         ep_sec = max(30, min(600, int(ep_sec)))
         total_sec = ep_n * ep_sec
         proj["episode_count"] = ep_n
@@ -1275,7 +1275,7 @@ class VideoPipeline:
                     ),
                 ),
             )
-            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 120)
             # 若 confirm 带了 total_sec 且与集数不符，优先从 total 反推每集秒（前端传 epN×epMin×60）
             if total_sec and ep_n > 0:
                 derived = max(30, min(600, int(round(int(total_sec) / ep_n))))
@@ -3856,7 +3856,7 @@ class VideoPipeline:
             elif episode_sec is not None:
                 ep_sec = max(30, min(600, int(episode_sec)))
             else:
-                ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+                ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 120)
                 ep_sec = max(30, min(600, ep_sec))
             # 显式改集数/分钟 → 锁定；仅改 polish 时沿用已有 lock
             lock = episode_count is not None or episode_min is not None or episode_sec is not None

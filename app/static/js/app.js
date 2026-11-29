@@ -647,10 +647,13 @@
   }
 
   function videoPageHeader(title, { backLabel = "返回" } = {}) {
-    return `<div class="video-page-head">
-      <button type="button" class="ghost" data-video-page-back>← ${backLabel}</button>
-      <h2 class="video-page-title">${title}</h2>
-    </div>`;
+    return `<header class="video-page-head">
+      <button type="button" class="ghost video-page-back" data-video-page-back>← ${esc(backLabel)}</button>
+      <div class="video-page-head-copy">
+        <p class="video-page-kicker">妙笔生影 · 视频</p>
+        <h2 class="video-page-title">${title}</h2>
+      </div>
+    </header>`;
   }
 
   function videoFlowStrip(activePage) {
@@ -670,10 +673,15 @@
     const steps = VIDEO_FLOW_STEPS.map((s, i) => {
       const on = i === idx ? " is-on" : i < idx ? " is-done" : "";
       const lib = s.library ? `<span class="flow-lib" title="素材库读写">库</span>` : "";
-      return `<li class="video-flow-step${on}" data-flow="${s.id}">${esc(s.label)}${lib}</li>`;
+      return `<li class="video-flow-step${on}" data-flow="${s.id}">
+        <span class="flow-idx" aria-hidden="true">${i + 1}</span>
+        <span class="flow-label">${esc(s.label)}${lib}</span>
+      </li>`;
     }).join("");
-    return `<ol class="video-flow-strip" aria-label="视频全链路">${steps}</ol>
-      <p class="muted video-flow-note">素材库贯穿 ②定妆入库 → ③对镜 → ④分镜入库（读写定妆/BG/分镜版本）；⑤成片喂 LTX。</p>`;
+    return `<div class="video-flow-rail" aria-label="视频全链路">
+      <ol class="video-flow-strip">${steps}</ol>
+      <p class="muted video-flow-note">素材库贯穿定妆 → 对镜 → 分镜；成片仍走 LTX。</p>
+    </div>`;
   }
 
   function videoPageTabs(active) {
@@ -925,8 +933,8 @@
          ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
          ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
       : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
-    const epSecDef = Number(proj.episode_sec || plan0.episode_sec || dur.episode_sec || durSug.episode_sec || 60) || 60;
-    const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 1));
+    const epSecDef = Number(proj.episode_sec || plan0.episode_sec || dur.episode_sec || durSug.episode_sec || 120) || 120;
+    const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 2));
     const clipsEpDef =
       Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
     const clipSecDef = Number(plan0.clip_sec || screenplay.clip_sec || durSug.clip_sec_default || 10) || 10;
@@ -1544,8 +1552,8 @@
       const cuDens = basis.closeup_density || purify.closeup_density || videoState.closeup_density || {};
       const cuOver = !!cuDens.over_threshold;
       const cuRatioPct = cuDens.ratio != null ? Math.round(Number(cuDens.ratio) * 100) : null;
-      const basisHtml = `<div class="video-basis-card">
-        <div class="section-h" style="margin:0 0 6px">提纯依据 · 小说体量</div>
+      const basisHtml = `<div class="video-basis-card video-section">
+        <div class="section-h video-section-h" style="margin:0 0 6px">提纯依据 · 小说体量</div>
         <p class="video-plan-lead" style="margin:0">全书 <strong>${esc(planCh || "—")}</strong> 章 · 约 <strong>${esc(planWord || "—")}</strong> 字 → 规划 <strong>${esc(epInputVal)}</strong> 集 × <strong>${esc(epMinInputVal)}</strong> 分钟。字数取正文 text/draft，缺则用 summary/chars；约 220 字/分钟估体量，用户锁定集数优先。</p>
         ${planRationale ? `<p class="muted" style="margin:6px 0 0">算法说明：${esc(planRationale)}</p>` : ""}
         <p class="video-closeup-density ${cuOver ? "is-alert" : ""}" style="margin:8px 0 0">
@@ -1634,8 +1642,9 @@
           ${videoPageHeader("提纯 · 规划", { backLabel: "回书桌" })}
           ${videoFlowStrip("purify")}
           ${basisHtml}
-          <div class="section-h" style="margin-top:14px">导演提纯 · 规划</div>
-          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
+          <section class="video-section video-plan-section">
+          <div class="section-h video-section-h" style="margin-top:14px">导演提纯 · 规划</div>
+          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置（短集默认 <strong>2</strong> 分钟/集）。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
           <div class="video-plan-grid">
             <label class="video-plan-field">目标集数
               <input id="v-ep-target" name="episode_count" type="number" min="1" max="60" value="${esc(epInputVal)}" />
@@ -1663,8 +1672,9 @@
             ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
           </p>
           ${resultTextHtml}
-          <div class="video-confirm-card video-confirm-gate" style="margin-top:14px">
-            <div class="section-h">确定进入下一步 · 确认闸</div>
+          </section>
+          <section class="video-confirm-card video-confirm-gate video-section" style="margin-top:14px">
+            <div class="section-h video-section-h">确定进入下一步 · 确认闸</div>
             <p class="muted">${
               st === "awaiting_script_review" || !confirmedGate
                 ? "核对立绘版型、画幅（必选）、按集解析范围，以及片种/风格/分辨率。确认后才拆角色与场景并生成图描述。"
@@ -1729,11 +1739,11 @@
                 <button type="button" class="ghost" data-parse-none>清空</button>
               </div>
             </fieldset>
-            <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:12px">
+            <div class="row video-confirm-actions" style="gap:8px;flex-wrap:wrap;margin-top:12px">
               <button type="button" class="${st === "awaiting_script_review" || !confirmedGate ? "primary" : "ghost"}" data-vact="confirm">确定进入下一步</button>
               <button type="button" class="ghost" data-vpage="cast" ${confirmedGate ? "" : "disabled title=\"确认后才可进定妆\""}>下一步：定妆 →</button>
             </div>
-          </div>
+          </section>
           ${assetsPreviewHtml}
         </div>`;
     } else if (page === "cast") {
@@ -1883,7 +1893,7 @@
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
       const n = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || epSuggest) || 1));
-      const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 1));
+      const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 2));
       const note = ($("v-director-note")?.value || "").trim();
       videoPlanDraft = { episode_count: n, episode_min: mins, note };
       const sec = mins * 60;
@@ -2719,7 +2729,7 @@
     );
     const epMin = Math.max(
       1,
-      Math.min(10, Number($("v-ep-min")?.value || fromDraft.episode_min || 1) || 1)
+      Math.min(10, Number($("v-ep-min")?.value || fromDraft.episode_min || 2) || 2)
     );
     const note = String($("v-director-note")?.value ?? fromDraft.note ?? "").trim();
     return { epN, epMin, note };
