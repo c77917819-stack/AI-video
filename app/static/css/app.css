@@ -71,6 +71,11 @@ button.ghost {
   border: 1px solid var(--line);
 }
 
+button.ghost.danger {
+  color: #9b1c1c;
+  border-color: #e4b4b4;
+}
+
 button.primary { background: var(--accent); }
 button:disabled { opacity: 0.45; cursor: wait; transform: none; }
 

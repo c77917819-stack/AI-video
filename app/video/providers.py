@@ -521,14 +521,44 @@ class ComfyUIImageProvider(ImageProvider):
         return meta
 
 
+def resolve_image_engine(config: dict | None = None) -> str:
+    """提纯引擎：sdxl | flux。读 providers.image_engine / cast_image / IMAGE_ENGINE。"""
+    import os
+
+    config = dict(config or {})
+    raw = (
+        config.get("image_engine")
+        or config.get("cast_image")
+        or os.environ.get("AI_VIDEO_IMAGE_ENGINE")
+        or os.environ.get("AI_VIDEO_CAST_IMAGE")
+        or ""
+    ).lower().strip()
+    if raw in {"sdxl", "local", "ip-adapter", "sdxl-turbo", "turbo"}:
+        return "sdxl"
+    if raw in {"flux", "flux-first"}:
+        return "flux"
+    return ""
+
+
 def image_provider_for_scene(style: str | None = None, config: dict | None = None):
-    """封面/BG/分镜：二次元硬走 Flux（禁 SDXL）；写实可 SDXL。"""
+    """封面/BG/分镜：默认二次元 Flux；提纯选 SDXL-Turbo 时走 SDXL（须 anime_90s/禁写实）。"""
     import os
 
     from app.video.render_spec import is_flux_anime_style, normalize_style
 
     sid = normalize_style(style or os.environ.get("AI_VIDEO_STYLE") or os.environ.get("AI_VIDEO_FORCE_STYLE"))
-    if is_flux_anime_style(sid):
+    config = dict(config or {})
+    eng = resolve_image_engine(config)
+    # 用户显式选 SDXL：定妆/场景/分镜统一
+    if eng == "sdxl":
+        try:
+            from app.video.local_image import LocalSDXLImageProvider, available
+
+            if available():
+                return LocalSDXLImageProvider()
+        except Exception:
+            pass
+    if is_flux_anime_style(sid) and eng != "sdxl":
         try:
             from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
 
@@ -626,12 +656,28 @@ def get_providers(config: dict | None = None) -> tuple:
         except Exception:
             img = PreferFluxImageProvider()
     elif image_name in {"sdxl", "local", "ip-adapter"}:
+        # 二次元项目：禁止默认走 SDXL（易 OOM→placeholder，锁不住脸）；分镜/定妆改 Flux
         try:
-            from app.video.local_image import LocalSDXLImageProvider, available
+            from app.video.render_spec import is_flux_anime_style
 
-            img = LocalSDXLImageProvider() if available() else PreferFluxImageProvider()
+            rend_style = str((config.get("render") or {}).get("style") or "")
+            style_cfg = config.get("style")
+            if isinstance(style_cfg, dict):
+                style_token = str(style_cfg.get("visual_style") or style_cfg.get("style") or "")
+            else:
+                style_token = str(style_cfg or "")
+            anime_proj = is_flux_anime_style(rend_style) or is_flux_anime_style(style_token)
         except Exception:
+            anime_proj = False
+        if anime_proj:
             img = PreferFluxImageProvider()
+        else:
+            try:
+                from app.video.local_image import LocalSDXLImageProvider, available
+
+                img = LocalSDXLImageProvider() if available() else PreferFluxImageProvider()
+            except Exception:
+                img = PreferFluxImageProvider()
     else:
         img = PreferFluxImageProvider()
     # --- tts ---

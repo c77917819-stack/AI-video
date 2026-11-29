@@ -15,7 +15,17 @@ import subprocess
 import time
 from pathlib import Path
 
-_LTX_VENV_PY = Path("/mnt/models-ltx/ltx-venv/bin/python")
+_LTX_VENV_PY = next(
+    (
+        p
+        for p in (
+            Path("/mnt/models-extra/ltx/ltx-venv/bin/python"),
+            Path("/mnt/models-ltx/ltx-venv/bin/python"),
+        )
+        if p.is_file()
+    ),
+    Path("/mnt/models-extra/ltx/ltx-venv/bin/python"),
+)
 _CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
 _FLUX_LOCK = Path(os.environ.get("AI_VIDEO_FLUX_LOCK") or "/tmp/ai-video-flux.lock")
 # 定妆/分镜默认降分辨率，避免双开 + 1024 打崩主机
@@ -207,7 +217,13 @@ class LocalFluxImageProvider:
             ) in {"anime", "anime_90s", "comic", "ink"} or bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
         except Exception:
             anime_mode = bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
-        # 重绘前先腾 GPU
+        # 重绘前先腾 GPU：Unsloth LTX 常占满卡，不卸则 Flux 必 OOM
+        try:
+            from app.video.ltx_runner import unload_unsloth_video
+
+            unload_unsloth_video("pre_flux_anime" if anime_mode else "pre_flux")
+        except Exception:
+            pass
         try:
             from app.video.ltx_worker import serial_unload
 
@@ -269,8 +285,8 @@ class LocalFluxImageProvider:
         env["AI_VIDEO_FLUX_HEIGHT"] = str(fh)
         if is_cast_ref:
             env["AI_VIDEO_FLUX_CAST_REF"] = "1"
-        try:
-            # 串行锁在 flux_worker 内（跨进程 flock）；此处勿再持锁以免父子死锁
+
+        def _run_flux_once() -> tuple[dict, str, int]:
             proc = subprocess.run(
                 cmd,
                 cwd=str(repo),
@@ -280,14 +296,38 @@ class LocalFluxImageProvider:
                 timeout=600,
             )
             if meta_out.exists():
-                meta = json.loads(meta_out.read_text(encoding="utf-8"))
+                m = json.loads(meta_out.read_text(encoding="utf-8"))
             else:
-                meta = {"ok": False, "provider": "flux-schnell", "path": str(path)}
-            stderr = proc.stderr or ""
+                m = {"ok": False, "provider": "flux-schnell", "path": str(path)}
+            return m, (proc.stderr or ""), int(proc.returncode)
+
+        try:
+            # 串行锁在 flux_worker 内（跨进程 flock）；此处勿再持锁以免父子死锁
+            meta, stderr, rc = _run_flux_once()
             err_raw = (meta.get("error") if isinstance(meta, dict) else None) or ""
-            # 优先真实异常行，避免 tqdm 进度条淹没 OOM
             oom_hit = bool(meta.get("oom")) or _is_oom_text(err_raw) or _is_oom_text(stderr)
-            if proc.returncode != 0 or not meta.get("ok"):
+            # OOM：再卸一次 Unsloth 后重试 1 次
+            if (rc != 0 or not meta.get("ok")) and oom_hit:
+                try:
+                    from app.video.ltx_runner import unload_unsloth_video
+
+                    unload_unsloth_video("flux_oom_retry")
+                except Exception:
+                    pass
+                try:
+                    from app.video.ltx_worker import serial_unload
+
+                    serial_unload("flux_oom_retry")
+                except Exception:
+                    pass
+                if path.is_file():
+                    path.unlink(missing_ok=True)
+                if meta_out.is_file():
+                    meta_out.unlink(missing_ok=True)
+                meta, stderr, rc = _run_flux_once()
+                err_raw = (meta.get("error") if isinstance(meta, dict) else None) or ""
+                oom_hit = bool(meta.get("oom")) or _is_oom_text(err_raw) or _is_oom_text(stderr)
+            if rc != 0 or not meta.get("ok"):
                 if oom_hit:
                     try:
                         from app.video.ltx_worker import serial_unload
@@ -317,7 +357,7 @@ class LocalFluxImageProvider:
                         ),
                         "",
                     )
-                    or (stderr[-400:] if stderr else f"rc={proc.returncode}")
+                    or (stderr[-400:] if stderr else f"rc={rc}")
                 )
                 return _reject_bad_output(path, reason=f"flux_failed:{err}"[:400])
             if not path.is_file() or path.stat().st_size < 2000:

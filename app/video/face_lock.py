@@ -92,6 +92,13 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
         for a in c.get("aliases") or []:
             if a:
                 chars[str(a)] = c
+    style = locks.get("style") or {}
+    vs = str(style.get("visual_style") or style.get("style") or "")
+    anime_prompt_lock = (
+        vs in {"anime", "anime_90s", "comic", "ink"}
+        or bool(style.get("forbid_sdxl"))
+        or str(style.get("cast_engine") or "").startswith("flux-anime")
+    )
     cast = list(shot.get("cast") or [])
     if not cast and chars:
         # unnamed shot still binds primary face to avoid drift
@@ -111,7 +118,8 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
             missing.append({"name": name, "reason": "no_ref_image", "face_id": ch.get("face_id")})
             continue
         ip = ch.get("ip_adapter") or {}
-        if not ip.get("enabled", True):
+        # 二次元走 Flux prompt-lock：定妆 PNG + face_id 即可，不要求 SDXL IP enabled
+        if not ip.get("enabled", True) and not anime_prompt_lock:
             missing.append({"name": name, "reason": "ip_adapter_disabled", "face_id": ch.get("face_id")})
             continue
         bound.append(
@@ -128,6 +136,7 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
         "missing": missing,
         "style_seed": (locks.get("style") or {}).get("seed") or "",
         "face_lock_policy": (locks.get("style") or {}).get("face_lock_policy") or "strict",
+        "anime_prompt_lock": anime_prompt_lock,
     }
 
 
@@ -202,6 +211,51 @@ def face_gate(
     meta = asset_meta or {}
     used_ids = set(meta.get("face_ids") or [])
     required = {b["face_id"] for b in bound if b.get("face_id")}
+    style_token = str(
+        meta.get("style")
+        or meta.get("visual_style")
+        or meta.get("face_lock_mode")
+        or ""
+    ).strip()
+    # 二次元：prompt 锁脸，不经 SDXL IP；成片 meta 常缺 face_ids/style（只写在分镜 meta）→ 仍放行
+    anime_prompt = (
+        str(meta.get("face_lock_mode") or "") == "anime_prompt"
+        or style_token in {"anime", "anime_90s", "comic", "ink", "anime_prompt"}
+        or bool((meta.get("ip_adapter") or {}).get("anime_skip_sdxl_ip"))
+        or bool(meta.get("anime_mode") or meta.get("forbid_sdxl"))
+        or str(meta.get("cast_engine") or "").startswith("flux-anime")
+    )
+    if anime_prompt:
+        # 二次元仍要「全员 face_id 已写入 meta」——放行的是 IP/相似度，不是缺人
+        if required and not required.issubset(used_ids):
+            return {
+                "pass": False,
+                "face_ok": False,
+                "reason": "face_ids_not_applied",
+                "notes": f"二次元分镜未写入全员 face_id：需要 {sorted(required)}，实际 {sorted(used_ids)}",
+                "missing": [],
+                "face_lock_mode": "anime_prompt",
+            }
+        prov_l = f"{provider} {meta.get('provider') or ''}".lower()
+        if "placeholder" in prov_l:
+            return {
+                "pass": False,
+                "face_ok": False,
+                "reason": "placeholder_face_lock",
+                "notes": f"占位图不能当作定妆锁脸（provider={provider or meta.get('provider')}），须 Flux 重画",
+                "missing": [],
+                "face_lock_mode": "anime_prompt",
+            }
+        notes.append(f"{kind} 二次元 prompt 锁脸放行 · {len(bound)} 角色 · provider={provider}")
+        return {
+            "pass": True,
+            "face_ok": True,
+            "reason": "anime_prompt_ok",
+            "notes": "；".join(notes),
+            "missing": [],
+            "face_ids": sorted(required) or sorted(used_ids),
+            "face_lock_mode": "anime_prompt",
+        }
     if required and not required.issubset(used_ids):
         return {
             "pass": False,

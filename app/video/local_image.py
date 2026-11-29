@@ -42,7 +42,17 @@ def resolve_sd_model() -> str:
 
 
 # Prefer AI_VIDEO_SDXL_PYTHON; ltx-venv has torch>=2.6 matching diffusers 0.44
-_LTX_VENV_PY = Path("/mnt/models-ltx/ltx-venv/bin/python")
+_LTX_VENV_PY = next(
+    (
+        p
+        for p in (
+            Path("/mnt/models-extra/ltx/ltx-venv/bin/python"),
+            Path("/mnt/models-ltx/ltx-venv/bin/python"),
+        )
+        if p.is_file()
+    ),
+    Path("/mnt/models-extra/ltx/ltx-venv/bin/python"),
+)
 CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 IP_ADAPTER_DIR = Path.home() / "Models" / "ip-adapter"
@@ -300,7 +310,27 @@ def generate_sdxl_inline(
     gen_w, gen_h = min(w, 1024), min(h, 576)
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
     anime_cast = bool(ip_cfg.get("cast_ref") or ip_cfg.get("anime_cast_sdxl"))
-    if anime_cast or "1990s" in (prompt or "").lower() or "anime" in (prompt or "").lower():
+    scene_ref = bool(ip_cfg.get("scene_ref"))
+    anime_look = (
+        anime_cast
+        or scene_ref
+        or "1990s" in (prompt or "").lower()
+        or "anime" in (prompt or "").lower()
+    )
+    if scene_ref:
+        # 场景板：Turbo 几乎不吃 negative，正提示必须钉死空镜/无人/禁写实
+        full_prompt = (
+            f"{prompt or title or 'anime background'}, empty establishing anime background plate, "
+            f"no people, no characters, no faces, hand-painted 1990s anime background art only, "
+            f"16:9 widescreen, pure 2D anime illustration, not photoreal, not live-action photo"
+        )
+        want_ip = False
+        if "people" not in (negative or "").lower():
+            negative = (
+                f"{negative}, people, person, character, face, human, crowd, portrait, "
+                f"photoreal, live-action, DSLR photo"
+            ).strip(", ")
+    elif anime_look:
         full_prompt = (
             f"{prompt or title or 'anime character'}, 16:9 widescreen, "
             f"pure 2D anime illustration, not photoreal, highly detailed"
@@ -319,10 +349,12 @@ def generate_sdxl_inline(
         use_ip = _ensure_ip_adapter()
 
     def _run_pipe(with_ip: bool):
+        # 场景板略加步数，减轻 Turbo 写实漂（仍保持低步加速）
+        steps = 6 if scene_ref else 4
         kwargs: dict[str, Any] = {
             "prompt": full_prompt,
             "negative_prompt": negative,
-            "num_inference_steps": 4,
+            "num_inference_steps": steps,
             "guidance_scale": 0.0,
             "width": gen_w,
             "height": gen_h,
@@ -360,14 +392,23 @@ def generate_sdxl_inline(
             image.thumbnail((width, height))
             canvas.paste(image, ((width - image.size[0]) // 2, (height - image.size[1]) // 2))
             image = canvas
-        image.save(path, format="PNG")
+        tmp = Path(str(path) + ".partial")
+        try:
+            image.save(tmp, format="PNG")
+            tmp.replace(path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
     except Exception as exc:
-        img = Image.new("RGB", (width, height), (28, 42, 58))
-        draw = ImageDraw.Draw(img)
-        draw.text((40, 40), f"SDXL fail: {exc}"[:90], fill=(220, 220, 220))
-        img.save(path, format="PNG")
+        # 失败不留半截/占位图
+        try:
+            Path(path).unlink(missing_ok=True)
+            Path(str(path) + ".partial").unlink(missing_ok=True)
+        except OSError:
+            pass
         meta = {
-            "provider": "sdxl-error-fallback",
+            "ok": False,
+            "provider": "sdxl-error",
             "error": str(exc),
             "face_ids": face_ids,
             "ip_adapter_applied": False,
@@ -375,7 +416,10 @@ def generate_sdxl_inline(
             "path": str(path),
             "pipe": dict(_PIPE_META),  # type: ignore
         }
-        path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            path.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
         return meta
 
     if want_ip and ref_img is not None and ip_applied:
@@ -437,7 +481,7 @@ class LocalSDXLImageProvider:
         negative: str = "",
         style: str | None = None,
     ) -> dict:
-        # 硬闸：二次元分镜/BG 禁 SDXL；定妆 cast_ref 允许 SDXL-Turbo（须 anime_90s 提示）
+        # 硬闸：二次元默认禁 SDXL；定妆/提纯选 SDXL-Turbo（anime_sdxl_ok）放行
         try:
             from app.video.render_spec import is_flux_anime_style, normalize_style
 
@@ -447,11 +491,14 @@ class LocalSDXLImageProvider:
                 or os.environ.get("AI_VIDEO_STYLE")
                 or os.environ.get("AI_VIDEO_FORCE_STYLE")
             )
-            allow_anime_cast = bool(
-                (ip_adapter or {}).get("cast_ref") or (ip_adapter or {}).get("anime_cast_sdxl")
+            allow_anime = bool(
+                (ip_adapter or {}).get("cast_ref")
+                or (ip_adapter or {}).get("anime_cast_sdxl")
+                or (ip_adapter or {}).get("anime_sdxl_ok")
+                or (ip_adapter or {}).get("scene_ref")
             )
-            if is_flux_anime_style(sid) and not allow_anime_cast:
-                raise RuntimeError(f"anime 非定妆禁止 sdxl_worker（style={sid}）；BG/分镜走 Flux")
+            if is_flux_anime_style(sid) and not allow_anime:
+                raise RuntimeError(f"anime 未开 SDXL（style={sid}）；设 anime_sdxl_ok 或提纯选 SDXL-Turbo")
         except RuntimeError:
             raise
         except Exception:

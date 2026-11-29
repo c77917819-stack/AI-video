@@ -61,7 +61,13 @@ def apply_lip_sync(
             raise LipSyncError("LatentSync 缺少 TTS 音轨")
         return meta
 
-    # unload other GPU tenants before lipsync
+    # Free Unsloth LTX VRAM first — LatentSync needs ~GPU; local empty_cache alone is not enough.
+    try:
+        from app.video.ltx_runner import unload_unsloth_video
+
+        unload_unsloth_video("pre_latentsync")
+    except Exception:
+        pass
     try:
         from app.video.ltx_worker import serial_unload
 
@@ -76,6 +82,13 @@ def apply_lip_sync(
             from app.video.ltx_worker import serial_unload
 
             serial_unload("post_latentsync")
+        except Exception:
+            pass
+        # Reload LTX for the next clip (ensure_unsloth_video_loaded is also called on generate).
+        try:
+            from app.video.ltx_runner import ensure_unsloth_video_loaded
+
+            ensure_unsloth_video_loaded()
         except Exception:
             pass
 

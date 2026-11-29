@@ -285,18 +285,38 @@ def render_still_motion_clip(
         if not (ltx_meta.get("ok") and raw.exists()):
             return _hard_fail(ltx_meta or {"error": "ltx_no_output"}, code="ltx_failed")
 
-        # TTS → LatentSync → FFmpeg（失败硬报错）
+        # TTS → LatentSync → FFmpeg；SOFT=1 暂绕过唇形（二次元 InsightFace 常 Face not detected）
+        soft_lip = (os.environ.get("AI_VIDEO_LATENTSYNC_SOFT") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
         if not audio or not Path(audio).exists():
             return _hard_fail("成片缺 TTS 音轨，无法跑 LatentSync", code="latentsync_no_audio")
-        try:
-            from app.video.lip_sync import LipSyncError, apply_lip_sync
+        lip: dict = {"ok": False}
+        lip_mode = "latentsync"
+        if soft_lip:
+            # 暂绕过：不跑 LatentSync，直接 LTX+TTS（权重齐全但仍检不出二次元脸）
+            lip_mode = "skipped"
+            lip = {
+                "ok": False,
+                "soft": True,
+                "reason": "AI_VIDEO_LATENTSYNC_SOFT=1",
+                "note": "权重/路径正常；anime 画面 InsightFace 易 Face not detected，先直出保队列",
+            }
+        else:
+            try:
+                from app.video.lip_sync import apply_lip_sync
 
-            lip = apply_lip_sync(clip_mp4=raw, audio=Path(audio), out_mp4=lip_raw, seed=seed_i, hard=True)
-        except Exception as lip_exc:
-            return _hard_fail(lip_exc, code="latentsync_failed")
+                lip = apply_lip_sync(clip_mp4=raw, audio=Path(audio), out_mp4=lip_raw, seed=seed_i, hard=True)
+                if not lip.get("ok"):
+                    return _hard_fail(lip.get("error") or "latentsync_failed", code="latentsync_failed")
+            except Exception as lip_exc:
+                return _hard_fail(lip_exc, code="latentsync_failed")
 
-        # FFmpeg: stretch/trim lipsynced clip to target length (audio already in LatentSync out)
-        src_for_mux = lip_raw if lip_raw.is_file() else raw
+        # FFmpeg: lipsynced if ok else LTX raw + TTS
+        src_for_mux = lip_raw if (lip_mode == "latentsync" and lip_raw.is_file()) else raw
         _mux_stretch_with_audio(ffmpeg, src_for_mux, audio, path, sec)
         for p in (raw, lip_raw):
             try:
@@ -311,7 +331,7 @@ def render_still_motion_clip(
                 "video_engine": engine_id,
                 "motion_scale": motion,
                 "has_audio": True,
-                "lip_sync": "latentsync",
+                "lip_sync": lip_mode,
                 "lip_sync_meta": lip if isinstance(lip, dict) else {"ok": True},
                 "ltx": {
                     k: ltx_meta[k]

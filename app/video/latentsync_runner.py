@@ -14,12 +14,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_REPO = Path("/mnt/models-ltx/LatentSync")
-DEFAULT_CKPT = Path("/mnt/models-ltx/latentsync-checkpoints/latentsync_unet.pt")
-DEFAULT_WHISPER = Path("/mnt/models-ltx/latentsync-checkpoints/whisper/tiny.pt")
-DEFAULT_UNET_CFG = Path("/mnt/models-ltx/LatentSync/configs/unet/stage2_512.yaml")
+DEFAULT_REPO = Path("/mnt/models-extra/ltx/LatentSync")
+DEFAULT_CKPT = Path("/mnt/models-extra/ltx/latentsync-checkpoints/latentsync_unet.pt")
+DEFAULT_WHISPER = Path("/mnt/models-extra/ltx/latentsync-checkpoints/whisper/tiny.pt")
+DEFAULT_UNET_CFG = Path("/mnt/models-extra/ltx/LatentSync/configs/unet/stage2_512.yaml")
 _PY_CANDIDATES = (
-    Path("/mnt/models-ltx/latentsync-venv/bin/python"),
+    Path("/mnt/models-extra/ltx/latentsync-venv/bin/python"),
     Path("/home/vipuser/.conda/envs/latentsync/bin/python"),
     Path("/home/vipuser/miniconda3/envs/latentsync/bin/python"),
 )
@@ -85,10 +85,10 @@ def run_latentsync(*, video: Path, audio: Path, out: Path, seed: int = 1247) -> 
     if tmp.exists():
         tmp.unlink(missing_ok=True)
     env = os.environ.copy()
-    env["HF_HOME"] = env.get("HF_HOME") or "/mnt/models-ltx/hf-cache"
+    env["HF_HOME"] = env.get("HF_HOME") or "/mnt/models-extra/ltx/hf-cache"
     env["HF_ENDPOINT"] = env.get("HF_ENDPOINT") or "https://hf-mirror.com"
     # Prefer local VAE if present
-    vae = Path(os.environ.get("AI_VIDEO_LATENTSYNC_VAE") or "/mnt/models-ltx/sd-vae-ft-mse")
+    vae = Path(os.environ.get("AI_VIDEO_LATENTSYNC_VAE") or "/mnt/models-extra/ltx/sd-vae-ft-mse")
     if vae.is_dir():
         env["AI_VIDEO_LATENTSYNC_VAE"] = str(vae)
     # LatentSync scripts expect ./checkpoints/{unet,whisper} under repo cwd

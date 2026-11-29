@@ -633,7 +633,7 @@ def prepare_character_lock(
 
 
 def shot_cast_prompt_suffix(shot: dict, locks: dict) -> str:
-    """Append locked character appearance into image prompt."""
+    """Append locked character appearance + face_id into image prompt (multi-cast)."""
     chars = {c.get("name"): c for c in (locks.get("characters") or []) if c.get("name")}
     for c in list(chars.values()):
         for a in c.get("aliases") or []:
@@ -644,8 +644,26 @@ def shot_cast_prompt_suffix(shot: dict, locks: dict) -> str:
         if not ch:
             continue
         appearance = ch.get("appearance") or ch.get("ref_prompt") or ch.get("identity") or ""
-        bits.append(f"{ch.get('name')}: {appearance}"[:160])
-    return " | cast look: " + " / ".join(bits) if bits else ""
+        face_id = ch.get("face_id") or f"face_{ch.get('name') or name}"
+        refs = list(ch.get("ref_images") or [])
+        ref_hint = f", locked ref {refs[0]}" if refs else ""
+        traits = " ".join(
+            x
+            for x in (
+                str(ch.get("gender") or "").strip(),
+                str(ch.get("age") or "").strip(),
+                str(ch.get("hair") or "").strip(),
+            )
+            if x
+        )
+        look = appearance or traits or "consistent identity"
+        bits.append(f"{ch.get('name')}[{face_id}]: {look}{ref_hint}"[:200])
+    if not bits:
+        return ""
+    return (
+        " | cast look (match locks face_id + ref sheets, keep every listed face distinct): "
+        + " / ".join(bits)
+    )
 
 
 def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: str = "16:9") -> dict:

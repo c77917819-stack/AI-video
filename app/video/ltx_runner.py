@@ -198,6 +198,7 @@ def resolve_unsloth_key() -> str:
         return key
     for p in (
         Path(os.environ.get("AI_VIDEO_LTX_UNSLOTH_KEY") or ""),
+        Path("/mnt/models-extra/ltx/unsloth-studio/panel.api_key"),
         Path("/mnt/models-ltx/unsloth-studio/panel.api_key"),
         Path.home() / ".unsloth" / "panel.api_key",
     ):
@@ -216,6 +217,129 @@ def resolve_unsloth_model() -> str:
         os.environ.get("AI_VIDEO_LTX_UNSLOTH_MODEL")
         or "/mnt/models-extra/ltx-2.5/distilled"
     ).strip()
+
+
+def resolve_unsloth_companions() -> str:
+    return (
+        os.environ.get("AI_VIDEO_LTX_COMPANIONS")
+        or "/mnt/models-extra/ltx/companions"
+    ).strip()
+
+
+def unload_unsloth_video(tag: str = "pre_latentsync") -> dict:
+    """Drop Unsloth Studio LTX from GPU so LatentSync / Flux can claim VRAM."""
+    import urllib.error
+    import urllib.request
+
+    base = resolve_unsloth_base()
+    key = resolve_unsloth_key()
+    out: dict = {"ok": False, "tag": tag, "base": base}
+    if not key:
+        out["error"] = "unsloth_api_key_missing"
+        return out
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    try:
+        req = urllib.request.Request(
+            f"{base}/api/inference/video/unload",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        try:
+            st = json.loads(body) if body else {}
+        except Exception:
+            st = {"raw": body[:200]}
+        out["ok"] = not bool(st.get("loaded"))
+        out["status"] = st
+        return out
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            detail = str(exc)[:200]
+        out["error"] = f"unsloth_unload_http:{exc.code}"
+        out["detail"] = detail
+        return out
+    except Exception as exc:
+        out["error"] = f"unsloth_unload:{type(exc).__name__}:{str(exc)[:160]}"
+        return out
+
+
+def ensure_unsloth_video_loaded() -> dict:
+    """Ensure LTX GGUF is loaded in Unsloth Studio; no-op if already loaded."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    base = resolve_unsloth_base()
+    key = resolve_unsloth_key()
+    model = resolve_unsloth_model()
+    if not key:
+        return {"ok": False, "error": "unsloth_api_key_missing", "base": base, "model": model}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base}/api/inference/video/status", headers=headers),
+            timeout=30,
+        ) as resp:
+            st = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if st.get("loaded"):
+            return {"ok": True, "already": True, "family": st.get("family"), "base": base, "model": model}
+    except Exception as exc:
+        return {"ok": False, "error": f"unsloth_status:{exc}", "base": base, "model": model}
+
+    model_dir = Path(model)
+    gguf = ""
+    if model_dir.is_dir():
+        cands = sorted(model_dir.glob("*.gguf"))
+        gguf = cands[0].name if cands else ""
+    elif model_dir.suffix.lower() == ".gguf" and model_dir.is_file():
+        gguf = model_dir.name
+        model = str(model_dir.parent)
+    body = {
+        "model_path": model,
+        "model_kind": "gguf",
+        "family_override": "ltx-2.5",
+        "base_repo": resolve_unsloth_companions(),
+        "memory_mode": os.environ.get("AI_VIDEO_LTX_MEMORY_MODE") or "balanced",
+    }
+    if gguf:
+        body["gguf_filename"] = gguf
+    try:
+        req = urllib.request.Request(
+            f"{base}/api/inference/video/load",
+            data=json.dumps(body).encode(),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            _ = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            detail = str(exc)[:300]
+        return {"ok": False, "error": f"unsloth_load_http:{exc.code}", "detail": detail, "body": body}
+    except Exception as exc:
+        return {"ok": False, "error": f"unsloth_load:{exc}", "body": body}
+
+    for _ in range(90):
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/api/inference/video/status", headers=headers),
+                timeout=60,
+            ) as resp:
+                st = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if st.get("loaded"):
+                return {"ok": True, "loaded": True, "family": st.get("family"), "base": base, "model": model}
+        except Exception:
+            pass
+        time.sleep(2)
+    return {"ok": False, "error": "unsloth_load_timeout", "base": base, "model": model}
 
 
 def unsloth_status() -> dict:
@@ -259,7 +383,16 @@ def _try_unsloth_api(image: Path, out: Path, *, prompt: str, seed: int, motion: 
         return {
             "ok": False,
             "error": "unsloth_api_key_missing",
-            "hint": "set UNSLOTH_API_KEY or write /mnt/models-ltx/unsloth-studio/panel.api_key",
+            "hint": "set UNSLOTH_API_KEY or write /mnt/models-extra/ltx/unsloth-studio/panel.api_key",
+            "base": base,
+            "model": model,
+        }
+    loaded = ensure_unsloth_video_loaded()
+    if not loaded.get("ok"):
+        return {
+            "ok": False,
+            "error": "unsloth_model_not_loaded",
+            "detail": loaded,
             "base": base,
             "model": model,
         }

@@ -1116,6 +1116,21 @@
       const assembleBit = prodEp?.assemble
         ? `<a class="button-link ghost" href="${coverUrl(current.id, prodEp.assemble)}" target="_blank" rel="noopener">打开合集</a>`
         : "";
+      const bindHints = (prodEp?.clips || [])
+        .map((c) => {
+          const b = c.asset_bind || {};
+          const faces = (b.face_ids || []).join(",") || "—";
+          const bg = b.bg_image || c.assets?.bg || "—";
+          const bad = c.needs_rerender
+            ? " · 须重渲"
+            : b.ok === false
+              ? " · 缺绑"
+              : "";
+          return `<span class="muted">${esc(c.id)}: face[${esc(faces)}] BG=${esc(String(bg).slice(0, 40))}${esc(bad)}</span>`;
+        })
+        .slice(0, 8)
+        .join(" · ");
+      const bindStrip = `<p class="muted video-bind-strip" title="选材对镜">选材对镜 · ${bindHints || "尚未绑定"}</p>`;
 
       // 本集剧本：场次大纲 + 各片画面/台词摘要（可折叠）
       const scriptScenes = spEp?.scenes || [];
@@ -1179,6 +1194,7 @@
             </div>
             <div class="video-detail-actions row">${actionBits}${assembleBit}</div>
           </header>
+          ${bindStrip}
           ${scriptHtml}
           <div class="detail-split">
             <aside class="detail-left" aria-label="全部切片">
@@ -1422,7 +1438,9 @@
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
             <button type="button" class="primary" data-save-plan id="v-btn-save-plan">保存规划</button>
             <button type="button" class="ghost" data-vact="director" id="v-btn-director">运行导演提纯</button>
+            <button type="button" class="ghost danger" data-full-repurify id="v-btn-full-repurify" title="清空成片/分镜/合集后重提纯；定妆与场景图默认保留">全部重新提纯</button>
           </div>
+          <p class="muted" style="font-size:12px;margin:0 0 8px">「全部重新提纯」会删 clips / episode.mp4 / 中间态，保留小说正文与素材库定妆·场景图；需二次确认。</p>
           <p class="video-ep-stats">
             <strong>${esc(epSuggest)} 集</strong>（已存） · 输入 <strong>${esc(epInputVal)}</strong> 集 · 每集 ${esc(epMinInputVal)} 分钟 · 总 ${esc(totalMinHint)} 分钟
             · 剧本 ${esc(spClipTotal || "—")} 片 · 场次 ${esc(scenes.length)}
@@ -1667,6 +1685,9 @@
     });
     panel.querySelectorAll("[data-save-polish]").forEach((btn) => {
       btn.onclick = () => saveVideoPolish().catch((e) => status(e.message, "err"));
+    });
+    panel.querySelectorAll("[data-full-repurify]").forEach((btn) => {
+      btn.onclick = () => runFullRepurify().catch((e) => status(e.message, "err"));
     });
     panel.querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -2537,6 +2558,53 @@
     }
   }
 
+  async function runFullRepurify() {
+    if (!current) return;
+    const ok1 = window.confirm(
+      "将清空该小说全部视频产物（clips / episode.mp4 / 分镜·配音中间态 / 合集 / 封面 / 导出包与生产队列）。\n\n" +
+        "保留：小说正文；默认保留素材库定妆图与场景 BG。\n\n确定继续？"
+    );
+    if (!ok1) return;
+    const phrase = window.prompt('二次确认：请输入「全部重新提纯」', "");
+    if (phrase !== "全部重新提纯") {
+      status("已取消：确认语不匹配", "err");
+      return;
+    }
+    const runDir = window.confirm("清空后是否立刻运行导演提纯？\n（取消=只清空，稍后再点「运行导演提纯」）");
+    const { epN, epMin, note } = readVideoPlanInputs();
+    setBusy(true);
+    try {
+      connectStream(current.id, { reset: true });
+      maybeWatchRun();
+      const data = await api(`/api/novels/${current.id}/video/full-repurify`, {
+        method: "POST",
+        body: JSON.stringify({
+          confirm: "全部重新提纯",
+          keep_library: true,
+          run_director: !!runDir,
+          episode_count: epN,
+          episode_min: epMin,
+          note: note || "",
+        }),
+      });
+      const nDel = (data.deleted || []).length;
+      status(
+        `已全部重新提纯：清 ${nDel} 项` + (runDir ? " · 导演提纯已启动" : " · 可再点「运行导演提纯」"),
+        "ok"
+      );
+      if (data?.run || data?.job_alive) {
+        current = { ...current, run: data.run || current.run };
+        if (runDir) await waitForJob(current.id);
+      }
+      videoStudioView = "purify";
+      videoSelectedEp = null;
+      current = await api("/api/novels/" + current.id);
+      await refreshVideo();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function runVideoAction(act) {
     if (!current) return;
     if (act === "export") {
@@ -3119,40 +3187,23 @@
     return String(s ?? "")
       .replace(/<think>[\s\S]*?<\/think>/gi, "")
       .replace(/<\/?think>/gi, "")
+      .replace(/^\s*本轮：\s*联网摘要\s*→\s*创意分析\s*→\s*答复\s*/u, "")
+      .replace(/^\s*本轮：\s*创意分析\s*→\s*答复\s*/u, "")
       .replace(/\uFFFD+/g, "")
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   }
 
-  const CHAT_FLOW_ORDER = ["search", "ideation", "reply"];
-  const CHAT_FLOW_LABEL = "本轮：联网摘要 → 创意分析 → 答复";
-
-  function setChatSkills(skills, research, agents, flowLabel) {
+  // 豆包式直出：不再展示「联网摘要→创意分析→答复」工序条
+  function setChatSkills(_skills, _research, _agents, _flowLabel) {
     const el = $("chat-skills");
     if (!el) return;
-    const label = flowLabel || research?.flow_label || CHAT_FLOW_LABEL;
-    el.hidden = false;
-    el.classList.remove("muted");
-    el.textContent = label;
+    el.hidden = true;
+    el.textContent = "";
   }
 
-  function setChatFlowProgress(evt) {
-    const wrap = $("chat-flow-steps");
-    const detail = $("chat-flow-detail");
-    if (!wrap) return;
-    const step = String(evt?.step || "");
-    const idx = CHAT_FLOW_ORDER.indexOf(step);
-    wrap.hidden = false;
-    wrap.querySelectorAll(".chat-flow-step").forEach((node) => {
-      const key = node.getAttribute("data-step");
-      const at = CHAT_FLOW_ORDER.indexOf(key);
-      node.classList.toggle("is-active", key === step);
-      node.classList.toggle("is-done", idx >= 0 && at >= 0 && at < idx);
-    });
-    if (detail) {
-      const pct = evt?.pct != null ? ` ${evt.pct}%` : "";
-      detail.textContent = `${evt?.detail || evt?.label || "处理中…"}${pct}`;
-    }
-    if (evt?.flow_label) setChatSkills([], {}, [], evt.flow_label);
+  function setChatFlowProgress(_evt) {
+    // no-op：进度条已弃用，避免「分析中」卡住感
+    clearChatFlowProgress();
   }
 
   function clearChatFlowProgress() {
@@ -3165,6 +3216,11 @@
       });
     }
     if (detail) detail.textContent = "";
+    const skills = $("chat-skills");
+    if (skills) {
+      skills.hidden = true;
+      skills.textContent = "";
+    }
   }
 
   function assistantWho() {
@@ -4797,12 +4853,11 @@
       }));
     }
     chat.messages.push(optimistic);
-    chat.messages.push({ role: "assistant", content: "", agent: "顾问" });
+    chat.messages.push({ role: "assistant", content: "…", agent: "顾问" });
     const assistantIdx = chat.messages.length - 1;
     renderChat({ streamIdx: assistantIdx });
-    setChatSkills([], {}, [], CHAT_FLOW_LABEL);
-    setChatFlowProgress({ step: "search", label: "联网摘要", detail: "正在检索并压缩联网摘要…", pct: 5 });
-    status("对话中…");
+    clearChatFlowProgress();
+    status("对方正在输入…");
     setBusy(true);
     let gotToken = false;
     let gotDone = false;
@@ -4841,22 +4896,16 @@
             continue;
           }
           if (evt.event === "progress") {
-            // 进度只进步骤条，绝不写入气泡正文
-            setChatFlowProgress(evt);
-            status(evt.detail || evt.label || "对话中…");
+            // 忽略工序进度（直出聊天）
+            clearChatFlowProgress();
           } else if (evt.event === "meta") {
-            setChatSkills(evt.skills || [], evt.research, evt.agents || [], evt.flow_label);
-            setChatFlowProgress({
-              step: "reply",
-              label: "答复",
-              detail: "开始流式答复…",
-              pct: 80,
-              flow_label: evt.flow_label || CHAT_FLOW_LABEL,
-            });
+            clearChatFlowProgress();
+            if (!gotToken) status("对方正在输入…");
           } else if (evt.event === "token" && evt.text) {
             if (!gotToken) {
               gotToken = true;
               chat.messages[assistantIdx].content = "";
+              status("");
             }
             chat.messages[assistantIdx].content += evt.text;
             paintChatStream(assistantIdx);
@@ -4870,7 +4919,6 @@
               }
             }
             clearChatFlowProgress();
-            setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
             renderChat();
           } else if (evt.event === "error") {
             throw new Error(evt.message || "对话失败");
@@ -4894,8 +4942,7 @@
           });
           clearChatFlowProgress();
           renderChat();
-          setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
-          status("已回复（非流式兜底）", "ok");
+          status("已回复", "ok");
         } catch (err2) {
           status(err2.message || err.message, "err");
         }

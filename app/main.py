@@ -1287,6 +1287,68 @@ def video_open(novel_id: str) -> dict:
         raise _fail(exc) from exc
 
 
+class VideoFullRepurifyIn(BaseModel):
+    confirm: str = ""  # 必须为「全部重新提纯」
+    keep_library: bool = True  # True=保留 locks 定妆/场景图
+    run_director: bool = False  # 清空后立刻跑导演提纯
+    episode_count: int | None = None
+    episode_min: int | None = None
+    note: str = ""
+
+
+@app.post("/api/novels/{novel_id}/video/full-repurify")
+def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
+    """全部重新提纯：清空视频产物（保留正文；默认保留定妆/场景库），可选接着跑导演。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    # 先停后台再删盘，避免边渲边删
+    CONTROL.request_stop(novel_id)
+    deadline = time.time() + 20.0
+    while time.time() < deadline and _job_alive(novel_id):
+        time.sleep(0.25)
+
+    try:
+        out = video_pipe.full_repurify(
+            novel_id,
+            confirm=body.confirm or "",
+            keep_library=bool(body.keep_library),
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+    if not body.run_director:
+        return {**out, "job_alive": _job_alive(novel_id)}
+
+    if _job_alive(novel_id):
+        raise HTTPException(
+            status_code=409,
+            detail="清空已完成，但旧任务尚未退出；请稍后手动点「运行导演提纯」。",
+        )
+
+    ep_n = body.episode_count
+    ep_sec = None
+    if body.episode_min is not None:
+        ep_sec = int(body.episode_min) * 60
+    note = body.note or ""
+
+    def worker() -> None:
+        try:
+            video_pipe.run_director(
+                novel_id,
+                episode_count=ep_n,
+                episode_sec=ep_sec,
+                note=note,
+            )
+        except StopJob:
+            runlog.log("视频队列已停止", kind="system")
+
+    _start_background(novel_id, worker)
+    return {**out, "run_director": True, "draining": True, **_wait_run_started(novel_id)}
+
+
 @app.post("/api/novels/{novel_id}/video/plan")
 def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
     """Save episode_count + per-episode minutes + polish (BGM/字幕); total = count × minutes."""
@@ -1574,6 +1636,31 @@ class VideoLibraryMutateIn(BaseModel):
     ep: int | None = None
     clip_id: str = ""
     note: str = ""
+
+
+class VideoClipBindAssetsIn(BaseModel):
+    ep: int
+    clip_id: str
+    text: str = ""
+    apply: bool = True
+
+
+@app.post("/api/novels/{novel_id}/video/clip/bind-assets")
+def video_clip_bind_assets(novel_id: str, body: VideoClipBindAssetsIn) -> dict:
+    """选材对镜：检查/写入 face_id + 场景 BG 绑定。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.bind_clip_assets(
+            novel_id,
+            ep=int(body.ep),
+            clip_id=str(body.clip_id or ""),
+            text=body.text or None,
+            apply=bool(body.apply),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.get("/api/novels/{novel_id}/video/library")

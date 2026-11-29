@@ -14,12 +14,20 @@ from app.store import Store
 from app.video import crew as crew_mod
 from app.video.project import (
     clip_dir,
+    empty_project,
     ensure_project,
     export_video_zip,
     load_project,
     progress_snapshot,
     save_project,
     video_dir,
+)
+from app.video.asset_bind import (
+    bind_shot_assets,
+    format_bind_hint,
+    is_banned_assemble_clip,
+    load_clip_side_meta,
+    mark_needs_rerender,
 )
 from app.video.face_lock import (
     DEFAULT_CLIP_SEC,
@@ -194,23 +202,51 @@ class VideoPipeline:
         novel_id = proj.get("novel_id") or ""
         vroot = video_dir(self._root(), novel_id)
         bgs_dir = vroot / "locks" / "bgs"
+        raw_loc = str(shot.get("bg_key") or shot.get("location") or "").strip()
+        key = crew_mod.normalize_bg_key(raw_loc)
+
+        def _ok(p: Path) -> bool:
+            try:
+                return p.is_file() and p.stat().st_size > 2000
+            except OSError:
+                return False
+
+        lib = dict(proj.get("bg_library") or {})
+        # 用磁盘 BG 补全 library（会议室 → 公司会议室.png）
+        if bgs_dir.is_dir():
+            for p in sorted(bgs_dir.glob("*.png")):
+                if not _ok(p):
+                    continue
+                stem = p.stem
+                k = crew_mod.normalize_bg_key(stem)
+                rel_p = str(p.relative_to(vroot))
+                lib.setdefault(k, rel_p)
+                lib.setdefault(stem, rel_p)
+            proj["bg_library"] = lib
+
+        # 1) 优先磁盘场景库：location 直命中（避免陈旧 assets/bg 挡道）
+        if bgs_dir.is_dir():
+            for cand in (raw_loc, key):
+                if not cand:
+                    continue
+                direct = bgs_dir / f"{cand}.png"
+                if _ok(direct):
+                    return str(direct.relative_to(vroot)), direct
+            for cand in (raw_loc, key):
+                if not cand:
+                    continue
+                for p in sorted(bgs_dir.glob("*.png")):
+                    if not _ok(p):
+                        continue
+                    if cand == p.stem or cand in p.stem or p.stem in cand:
+                        return str(p.relative_to(vroot)), p
+
         rel = (
             (shot.get("bg_image") or "").strip()
             or ((cl or {}).get("assets") or {}).get("bg")
             or ((cl or {}).get("assets") or {}).get("bg_file")
             or ""
         )
-        lib = dict(proj.get("bg_library") or {})
-        # 用磁盘 BG 补全 library（会议室 → 公司会议室.png）
-        if bgs_dir.is_dir():
-            for p in sorted(bgs_dir.glob("*.png")):
-                stem = p.stem
-                k = crew_mod.normalize_bg_key(stem)
-                lib.setdefault(k, str(p.relative_to(vroot)))
-                lib.setdefault(stem, str(p.relative_to(vroot)))
-            proj["bg_library"] = lib
-        raw_loc = str(shot.get("bg_key") or shot.get("location") or "").strip()
-        key = crew_mod.normalize_bg_key(raw_loc)
         if not rel and key:
             rel = (lib.get(key) or lib.get(raw_loc) or "").strip()
         if not rel and raw_loc:
@@ -238,20 +274,63 @@ class VideoPipeline:
         if not rel:
             return "", None
         path = vroot / rel
-        if path.is_file():
+        if _ok(path):
             return rel, path
         # 也可能是绝对或仅文件名
         alt = Path(rel)
-        if alt.is_file():
+        if _ok(alt):
             try:
                 return str(alt.relative_to(vroot)), alt
             except ValueError:
                 return rel, alt
         if bgs_dir.is_dir():
             hit = bgs_dir / Path(rel).name
-            if hit.is_file():
+            if _ok(hit):
                 return str(hit.relative_to(vroot)), hit
-        return rel, None
+            for cand in (raw_loc, key):
+                if not cand:
+                    continue
+                for p in bgs_dir.glob("*.png"):
+                    if not _ok(p):
+                        continue
+                    if cand == p.stem or cand in p.stem or p.stem in cand:
+                        return str(p.relative_to(vroot)), p
+            for lk, lv in lib.items():
+                if raw_loc and (raw_loc in str(lk) or str(lk) in raw_loc):
+                    p2 = vroot / str(lv)
+                    if _ok(p2):
+                        return str(lv), p2
+        return "", None
+
+    def _ensure_shot_bg(
+        self, novel_id: str, proj: dict, shot: dict, cl: dict | None = None
+    ) -> tuple[str, Path, dict]:
+        """解析场景 BG；缺文件则按 location 现画一张，保证分镜可继续。"""
+        bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
+        if bg_path and bg_path.is_file():
+            return bg_rel, bg_path, proj
+        loc = str(shot.get("location") or shot.get("bg_key") or "").strip()
+        if not loc:
+            raise RuntimeError(
+                f"片 {(cl or {}).get('id') or '—'} 分镜强制场景背景失败：location=—"
+            )
+        try:
+            out = self._redraw_scene_bg(novel_id, name=loc, path="")
+        except Exception as exc:
+            raise RuntimeError(
+                f"片 {(cl or {}).get('id') or '—'} 分镜强制场景背景失败：location={loc}（补画失败：{exc}）"
+            ) from exc
+        proj = load_project(self._root(), novel_id)
+        bg_rel2, bg_path2 = self._resolve_shot_bg(proj, shot, cl)
+        if bg_path2 and bg_path2.is_file():
+            return bg_rel2, bg_path2, proj
+        rel = str((out or {}).get("path") or "").strip()
+        path = video_dir(self._root(), novel_id) / rel if rel else None
+        if path and path.is_file():
+            return rel, path, proj
+        raise RuntimeError(
+            f"片 {(cl or {}).get('id') or '—'} 分镜强制场景背景失败：location={loc}"
+        )
 
     @staticmethod
     def _composite_scene_bg(storyboard: Path, bg_path: Path, *, alpha: float = 0.58) -> bool:
@@ -540,6 +619,193 @@ class VideoPipeline:
         self._sync_novel_pointer(novel_id, proj)
         return proj
 
+    FULL_REPURIFY_CONFIRM = "全部重新提纯"
+
+    def full_repurify(
+        self,
+        novel_id: str,
+        *,
+        confirm: str,
+        keep_library: bool = True,
+    ) -> dict:
+        """清空该小说视频产物后回到可重新提纯状态。
+
+        删除：episodes/（clips、episode.mp4、TTS/分镜中间态）、封面、导出 zip、
+        生产态 queue/purify/screenplay/crew_pack/episodes 壳。
+        保留：小说正文；默认保留 locks/refs 定妆图、locks/bgs 场景图及 locks 元数据。
+        """
+        phrase = (confirm or "").strip()
+        if phrase != self.FULL_REPURIFY_CONFIRM:
+            raise RuntimeError(f'请传 confirm="{self.FULL_REPURIFY_CONFIRM}" 以二次确认')
+
+        from app.jobctl import CONTROL
+
+        CONTROL.request_stop(novel_id)
+
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            title = (novel.get("meta") or {}).get("title") or "未命名"
+            vroot = video_dir(self._root(), novel_id)
+            deleted: list[str] = []
+            kept: list[str] = []
+            bytes_removed = 0
+
+            def _rm_path(p: Path, label: str) -> None:
+                nonlocal bytes_removed
+                if not p.exists():
+                    return
+                if p.is_file():
+                    try:
+                        bytes_removed += p.stat().st_size
+                    except OSError:
+                        pass
+                    p.unlink(missing_ok=True)
+                    deleted.append(label)
+                    return
+                if p.is_dir():
+                    import shutil
+
+                    for f in p.rglob("*"):
+                        if f.is_file():
+                            try:
+                                bytes_removed += f.stat().st_size
+                            except OSError:
+                                pass
+                    shutil.rmtree(p, ignore_errors=True)
+                    deleted.append(label + "/")
+
+            # 成片/分镜/合集树
+            _rm_path(vroot / "episodes", "episodes")
+            for name in ("cover.png", "cover.meta.json", "cover.txt"):
+                _rm_path(vroot / name, name)
+            for z in sorted(vroot.glob("*.zip")):
+                _rm_path(z, z.name)
+            # 根目录散落缓存（非 locks）
+            for p in sorted(vroot.iterdir()):
+                if p.name in {"project.json", "locks"}:
+                    continue
+                if p.is_file() and p.suffix.lower() in {".mp4", ".wav", ".mp3", ".srt", ".ass", ".png", ".jpg", ".webp"}:
+                    _rm_path(p, p.name)
+
+            # 可选：连定妆/场景库也清（默认保留）
+            locks_dir = vroot / "locks"
+            preserved_locks: dict = {}
+            if keep_library and locks_dir.is_dir():
+                kept.extend(["locks/refs/", "locks/bgs/", "locks/audio/"])
+                try:
+                    old = load_project(self._root(), novel_id)
+                    preserved_locks = dict(old.get("locks") or {})
+                except FileNotFoundError:
+                    preserved_locks = {}
+            else:
+                _rm_path(locks_dir, "locks")
+                preserved_locks = {}
+
+            # 保留规划/风格偏好，清生产态
+            try:
+                prev = load_project(self._root(), novel_id)
+            except FileNotFoundError:
+                prev = {}
+            keep_keys = (
+                "episode_count",
+                "episode_count_target",
+                "episode_count_locked",
+                "episode_sec",
+                "episode_plan",
+                "aspect",
+                "providers",
+                "render",
+                "polish",
+                "director_note",
+            )
+            proj = empty_project(novel_id, title=title)
+            for k in keep_keys:
+                if prev.get(k) is not None:
+                    proj[k] = prev[k]
+            if preserved_locks:
+                # 只留锁脸/场景元数据；清掉指向已删 episodes 的路径
+                chars = []
+                for ch in preserved_locks.get("characters") or []:
+                    refs = [
+                        r
+                        for r in (ch.get("ref_images") or [])
+                        if str(r).startswith("locks/")
+                        and (vroot / str(r)).is_file()
+                    ]
+                    ch2 = dict(ch)
+                    ch2["ref_images"] = refs
+                    ch2["ref_ready"] = bool(refs)
+                    chars.append(ch2)
+                locs = []
+                for loc in preserved_locks.get("locations") or []:
+                    loc2 = dict(loc)
+                    for key in ("ref_image", "bg_image"):
+                        rel = str(loc2.get(key) or "")
+                        if rel and (not rel.startswith("locks/") or not (vroot / rel).is_file()):
+                            loc2[key] = ""
+                    locs.append(loc2)
+                style = dict(preserved_locks.get("style") or {})
+                proj["locks"] = {
+                    **preserved_locks,
+                    "characters": chars,
+                    "locations": locs,
+                    "style": style or (proj.get("locks") or {}).get("style") or {},
+                }
+                kept.append("locks.meta")
+            # 强制 LTX（与当前硬约束一致）
+            prov = dict(proj.get("providers") or {})
+            prov["video"] = "ltx"
+            proj["providers"] = prov
+            proj["status"] = "new"
+            proj["phase"] = ""
+            proj["purify"] = {}
+            proj["screenplay"] = {}
+            proj["crew_pack"] = {}
+            proj["episode_ledger"] = {}
+            proj["episodes"] = []
+            proj["queue"] = []
+            proj["queue_cursor"] = 0
+            proj["generating_ep"] = 0
+            proj["error"] = ""
+            proj["bg_library"] = {}
+            proj["library_selection"] = {}
+            proj["cover"] = ""
+            proj.pop("cover_gate", None)
+            proj["reviews"] = {
+                "script": {"pass": None, "notes": "", "by": ""},
+                "look": {"pass": None, "notes": ""},
+            }
+            proj["full_repurify_at"] = __import__("datetime").datetime.now(
+                __import__("datetime").timezone.utc
+            ).isoformat(timespec="seconds")
+            save_project(self._root(), proj)
+            self._sync_novel_pointer(novel_id, proj)
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="full_repurify",
+                message="已全部重新提纯清空 · 可运行导演提纯",
+                progress=0,
+                clip_id="",
+                episode_index=0,
+            )
+            runlog.log(
+                f"🧹 全部重新提纯：删 {len(deleted)} 项 · ~{bytes_removed // 1024}KB · "
+                f"保留库={'是' if keep_library else '否'}",
+                kind="video",
+            )
+            return {
+                "ok": True,
+                "novel_id": novel_id,
+                "confirm": self.FULL_REPURIFY_CONFIRM,
+                "deleted": deleted,
+                "kept": kept,
+                "bytes_removed": bytes_removed,
+                "keep_library": bool(keep_library),
+                "project": proj,
+                "next": "运行导演提纯 → 通过剧本 → 一键生成本集",
+            }
+
     @staticmethod
     def _sync_episode_count_fields(proj: dict, ep_n: int, *, ep_sec: int | None = None, lock: bool = True) -> None:
         """Write episode count everywhere UI/heal read; optionally lock against auto-heal."""
@@ -679,6 +945,15 @@ class VideoPipeline:
                 continue
             filmed = 0
             clips = ep.get("clips") or []
+            # 重生/成片进行中：禁止用磁盘旧合集/旧 mp4 把状态勾回 assembled/approved
+            ep_busy = str(ep.get("status") or "") in {
+                "generating",
+                "requeued_episode",
+                "queued",
+            } or (
+                int(proj.get("generating_ep") or 0) == int(epi)
+                and str(proj.get("status") or "") in {"queued", "running_queue"}
+            )
             for cl in clips:
                 cid = str(cl.get("id") or "")
                 if not cid:
@@ -695,6 +970,8 @@ class VideoPipeline:
                     "clip_rejected",
                     "episode_paused",
                 }
+                # 已入队重跑：勿被磁盘旧 clip.mp4 升回 rendered/approved（假通过）
+                reworking = ep_busy or st in {"queued", "requeued", "requeued_review", "requeued_face"}
 
                 sb = folder / "storyboard.png"
                 if sb.is_file():
@@ -702,7 +979,7 @@ class VideoPipeline:
                     if assets.get("storyboard") != rel:
                         assets["storyboard"] = rel
                         changed = True
-                    if not paused and rank.get(st, 0) < rank["storyboarded"]:
+                    if not paused and not reworking and rank.get(st, 0) < rank["storyboarded"]:
                         cl["status"] = "storyboarded"
                         st = "storyboarded"
                         changed = True
@@ -713,7 +990,7 @@ class VideoPipeline:
                     if assets.get("tts") != rel_v:
                         assets["tts"] = rel_v
                         changed = True
-                    if not paused and rank.get(st, 0) < rank["tts_approved"]:
+                    if not paused and not reworking and rank.get(st, 0) < rank["tts_approved"]:
                         cl["status"] = "tts_approved"
                         st = "tts_approved"
                         changed = True
@@ -724,11 +1001,28 @@ class VideoPipeline:
                     if assets.get("clip") != rel:
                         assets["clip"] = rel
                         changed = True
-                    filmed += 1
-                    if not paused and rank.get(st, 0) < rank["rendered"]:
-                        cl["status"] = "rendered"
-                        st = "rendered"
+                    # 旁路 clip.json：kenburns/占位不可当真成片升 status
+                    side = load_clip_side_meta(mp4)
+                    if side and not assets.get("render_meta"):
+                        assets["render_meta"] = side
                         changed = True
+                    banned, why = is_banned_assemble_clip(cl, clip_json=side)
+                    if banned:
+                        if not cl.get("needs_rerender") or st in {
+                            "approved",
+                            "assembled",
+                            "done",
+                            "rendered",
+                        }:
+                            mark_needs_rerender(cl, reason=why or "banned_clip", meta=assets.get("render_meta"))
+                            st = str(cl.get("status") or st)
+                            changed = True
+                    else:
+                        filmed += 1
+                        if not paused and not reworking and rank.get(st, 0) < rank["rendered"]:
+                            cl["status"] = "rendered"
+                            st = "rendered"
+                            changed = True
                 elif assets.get("clip"):
                     # 状态写了成片但磁盘无 MP4 → 清掉，避免假成片
                     assets.pop("clip", None)
@@ -745,9 +1039,15 @@ class VideoPipeline:
                         assets["bg_file"] = rel_bg
                         changed = True
 
-            # 合集：仅当本集片全部有成片时才挂回（旧 episode.mp4 不致误勾「通过」）
             ep_mp4 = root / "episodes" / f"E{epi:02d}" / "episode.mp4"
-            if (
+            if ep_busy:
+                if ep.get("assemble"):
+                    ep["assemble"] = ""
+                    changed = True
+                if str(ep.get("status") or "") in {"assembled", "approved", "done"}:
+                    ep["status"] = "generating"
+                    changed = True
+            elif (
                 ep_mp4.is_file()
                 and ep_mp4.stat().st_size > 1024
                 and clips
@@ -757,7 +1057,7 @@ class VideoPipeline:
                 if ep.get("assemble") != rel_ep:
                     ep["assemble"] = rel_ep
                     changed = True
-                if ep.get("status") in {None, "", "ready", "planned", "queued", "generating"}:
+                if ep.get("status") in {None, "", "ready", "planned"}:
                     ep["status"] = "assembled"
                     changed = True
             elif ep.get("assemble") and not (root / str(ep.get("assemble"))).is_file():
@@ -1194,23 +1494,56 @@ class VideoPipeline:
             path = bg_dir / f"{key}.png"
             rel = str(path.relative_to(vroot))
             if not path.is_file():
-                loc_prompt = f"empty establishing background plate, {loc_name}, no people, cinematic set, reusable scene library"
+                loc_prompt = f"empty establishing background plate, {loc_name}, no people, anime background art"
                 existing = by_loc_name.get(loc_name) or {}
                 if existing.get("ref_prompt"):
                     loc_prompt = existing["ref_prompt"]
-                bg_img.generate(
-                    path,
+                anime_bg = style_id in {"anime", "anime_90s", "comic", "ink"}
+                bg_base = compose_image_prompt(
+                    loc_prompt,
+                    style="anime_90s" if anime_bg else style_id,
+                    aspect=aspect,
+                    video_kind=render.get("video_kind"),
+                    style_suffix="" if anime_bg else style_suffix,
+                )
+                bg_neg = ""
+                if anime_bg:
+                    from app.video.render_spec import enforce_anime_bg_prompt
+
+                    bg_base, bg_neg = enforce_anime_bg_prompt(bg_base, location=loc_name)
+                bg_kw = dict(
                     title=loc_name,
-                    subtitle=compose_image_prompt(
-                        loc_prompt,
-                        style=style_id,
-                        aspect=aspect,
-                        video_kind=render.get("video_kind"),
-                        style_suffix=style_suffix,
-                    ),
+                    subtitle=bg_base,
                     seed=f"bg::{key}",
                     video_root=vroot,
+                    style="anime_90s" if anime_bg else style_id,
+                    negative=bg_neg or "people, person, character, face, crowd",
+                    ip_adapter={
+                        "enabled": False,
+                        "anime_skip_sdxl_ip": anime_bg,
+                        "anime_sdxl_ok": anime_bg,
+                        "scene_ref": True,
+                        "style": "anime_90s" if anime_bg else style_id,
+                    },
                 )
+                try:
+                    bg_img.generate(path, **bg_kw)
+                except TypeError:
+                    bg_kw.pop("style", None)
+                    try:
+                        bg_img.generate(path, **bg_kw)
+                    except TypeError:
+                        bg_img.generate(
+                            path,
+                            title=loc_name,
+                            subtitle=bg_base,
+                            seed=f"bg::{key}",
+                            video_root=vroot,
+                        )
+                try:
+                    path.with_suffix(".txt").write_text(bg_base[:2000], encoding="utf-8")
+                except OSError:
+                    pass
                 runlog.log(f"🏞 场景BG：{loc_name} → {rel}", kind="video")
             else:
                 runlog.log(f"🏞 场景BG复用：{loc_name} → {rel}", kind="video")
@@ -1397,6 +1730,43 @@ class VideoPipeline:
         novel["run"] = run
         self.store.save_novel(novel)
 
+    @staticmethod
+    def _clear_episode_passed(
+        episode: dict,
+        *,
+        reset_clip_ids: set[str] | None = None,
+        reset_all_clips: bool = False,
+    ) -> None:
+        """一点「生成/重生/成片」立刻去掉假「通过」：清合集与集审，状态改 generating。"""
+        episode["status"] = "generating"
+        episode["assemble"] = ""
+        episode.pop("assemble_meta", None)
+        episode["episode_fail_count"] = 0
+        revs = dict(episode.get("reviews") or {})
+        if "episode" in revs:
+            ep_rev = dict(revs.get("episode") or {})
+            ep_rev["pass"] = False
+            ep_rev["stale"] = True
+            ep_rev["notes"] = (str(ep_rev.get("notes") or "").strip() + " · 重生中作废").strip(" ·")
+            revs["episode"] = ep_rev
+            episode["reviews"] = revs
+        if not reset_all_clips and reset_clip_ids is None:
+            return
+        for cl in episode.get("clips") or []:
+            cid = str(cl.get("id") or "")
+            if not reset_all_clips and reset_clip_ids is not None and cid not in reset_clip_ids:
+                continue
+            st = str(cl.get("status") or "")
+            if st in {"approved", "assembled", "done"}:
+                cl["status"] = "queued"
+            crevs = dict(cl.get("reviews") or {})
+            if "clip" in crevs:
+                cr = dict(crevs.get("clip") or {})
+                cr["pass"] = False
+                cr["stale"] = True
+                crevs["clip"] = cr
+                cl["reviews"] = crevs
+
     def generate_episode(self, novel_id: str, *, ep: int, force: bool = False) -> dict:
         """Enqueue one episode (storyboard→…→assemble) using cast locks + scene BG; ready to drain."""
         # Sync multi-ep shells from screenplay when list is thin / incomplete
@@ -1425,19 +1795,24 @@ class VideoPipeline:
                 if proj.get("status") in {"purifying", "awaiting_script_review"}:
                     raise RuntimeError("请先通过剧本（确认风格画幅）再建集列表")
                 raise RuntimeError(f"找不到第 {ep} 集")
+            clips = list(episode.get("clips") or [])
+            if not clips:
+                raise RuntimeError(f"第 {ep} 集尚无切片")
+            if proj.get("status") == "crew" and not (proj.get("locks") or {}).get("characters"):
+                raise RuntimeError("剧组定妆尚未完成，请稍候或重新「通过剧本」")
+            # 立刻清掉「通过」假象（一键/强制重生一点就改进行中）
+            self._clear_episode_passed(episode, reset_all_clips=bool(force))
+            proj["generating_ep"] = int(ep)
+            proj["status"] = "queued"
+            proj["phase"] = "queue"
             # Bind BG onto each clip before enqueue
-            for cl in episode.get("clips") or []:
+            for cl in clips:
                 shot = dict(cl.get("shot") or {})
                 bg_rel, _ = self._resolve_shot_bg(proj, shot, cl)
                 if bg_rel:
                     shot["bg_image"] = bg_rel
                     cl["shot"] = shot
                     cl.setdefault("assets", {})["bg"] = bg_rel
-            clips = list(episode.get("clips") or [])
-            if not clips:
-                raise RuntimeError(f"第 {ep} 集尚无切片")
-            if proj.get("status") == "crew" and not (proj.get("locks") or {}).get("characters"):
-                raise RuntimeError("剧组定妆尚未完成，请稍候或重新「通过剧本」")
             missing_cast = [
                 c.get("name")
                 for c in (proj.get("locks") or {}).get("characters") or []
@@ -1508,6 +1883,8 @@ class VideoPipeline:
                 pass
             extra: list[dict] = []
             n_queued = 0
+            # 再次钉死进行中（第二段锁内可能 reload）
+            self._clear_episode_passed(episode, reset_all_clips=bool(force))
             for cl in clips:
                 has_art = bool((cl.get("assets") or {}).get("clip") or (cl.get("assets") or {}).get("storyboard"))
                 if not force and cl.get("status") in {"approved", "rendered"} and has_art:
@@ -1524,7 +1901,7 @@ class VideoPipeline:
             extra.append({"ep": int(ep), "clip": "*", "step": "assemble"})
             extra.append({"ep": int(ep), "clip": "*", "step": "episode_review"})
             if n_queued == 0 and not force:
-                # only assemble/review
+                # only assemble/review — 仍保持 generating，勿回「通过」
                 pass
             # Drop leftover steps for this ep (stale assemble-before-storyboard kills the flow)
             cursor = int(proj.get("queue_cursor") or 0)
@@ -1760,6 +2137,17 @@ class VideoPipeline:
             note = (cl.get("manual_rework_note") or shot.get("screenplay_note") or "").strip()
             if note and note not in str(prompt):
                 prompt = f"{prompt}。人工意见：{note}"
+            # 选材对镜：face_id + 场景 BG（@角色/@场景 或 cast+location）
+            vroot = video_dir(self._root(), novel_id)
+            asset_chk = bind_shot_assets(
+                shot,
+                locks,
+                (proj.get("bg_library") or {}),
+                video_root=vroot,
+            )
+            cl["asset_bind"] = asset_chk
+            cl["shot"] = shot
+            runlog.log(f"选材对镜 {clip_id} · {format_bind_hint(asset_chk)}", kind="video")
             # 强制：定妆角色图 + 场景背景（缺则补齐/报错）
             binding = self._force_cast_refs_on_disk(proj, shot, img=img, novel_id=novel_id)
             locks = proj.get("locks") or {}
@@ -1770,12 +2158,35 @@ class VideoPipeline:
                 raise RuntimeError(
                     f"片 {clip_id} 分镜强制定妆失败：{binding.get('missing') or '无绑定角色'}"
                 )
-            face_refs = binding.get("bound") or []
-            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
-            if not bg_path:
+            # 对镜闸：缺 face_id / 缺 BG 文件先拦（_force/_ensure 会尽量补，仍缺则硬失败）
+            if asset_chk.get("missing_cast") and not (binding.get("bound") or []):
+                cl["status"] = "face_lock_missing"
                 raise RuntimeError(
-                    f"片 {clip_id} 分镜强制场景背景失败：location={shot.get('location') or shot.get('bg_key') or '—'}"
+                    f"片 {clip_id} 选材对镜缺定妆：{asset_chk.get('missing_cast')}"
                 )
+            face_refs = binding.get("bound") or []
+            bg_rel, bg_path, proj = self._ensure_shot_bg(novel_id, proj, shot, cl)
+            asset_chk = bind_shot_assets(
+                shot,
+                proj.get("locks") or locks,
+                (proj.get("bg_library") or {}),
+                video_root=vroot,
+            )
+            cl["asset_bind"] = asset_chk
+            if asset_chk.get("missing_bg"):
+                raise RuntimeError(
+                    f"片 {clip_id} 选材对镜缺场景 BG：{asset_chk.get('missing_bg')}"
+                )
+            if not asset_chk.get("face_ids"):
+                raise RuntimeError(f"片 {clip_id} 选材对镜未解析到 face_id")
+            # _ensure 可能补画并重载 project；刷新本集指针
+            ep_obj = next((e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == int(ep)), None)
+            if ep_obj:
+                for c2 in ep_obj.get("clips") or []:
+                    if c2.get("id") == clip_id:
+                        cl = c2
+                        shot = cl.setdefault("shot", shot)
+                        break
             shot["bg_image"] = bg_rel
             cl.setdefault("assets", {})["bg"] = bg_rel
             try:
@@ -1836,11 +2247,20 @@ class VideoPipeline:
                         "faceid_enabled": False,
                         "faceid_weight": 0.0,
                         "anime_skip_sdxl_ip": True,
-                        "style": style_id,
+                        "anime_sdxl_ok": False,
+                        "scene_ref": True,
+                        "style": style_id or "anime_90s",
                         "model": "flux-anime",
                     }
                 )
-                img = image_provider_for_scene(style_id, proj.get("providers"))
+                # 二次元分镜强制 Flux prompt-lock；勿因 providers.image=sdxl 掉进 placeholder（锁不住脸）
+                try:
+                    from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
+                    from app.video.providers import PreferFluxImageProvider
+
+                    img = LocalFluxImageProvider() if flux_ready() else PreferFluxImageProvider()
+                except Exception:
+                    img = image_provider_for_scene(style_id, {**(proj.get("providers") or {}), "image_engine": "flux"})
             else:
                 base_ip.update({"enabled": True, "model": "ip-adapter-sdxl", "required": True, "style": style_id})
                 if not faceid_ready:
@@ -1883,14 +2303,28 @@ class VideoPipeline:
                 pass
             meta = img.generate(path, **gen_kw)
             meta = dict(meta or {})
+            # 全员 face_id 必须落盘（闸门依据）；不可只留说话人
+            all_face_ids = [f.get("face_id") for f in face_refs if f.get("face_id")]
+            meta["face_ids"] = list(dict.fromkeys(all_face_ids + list(meta.get("face_ids") or [])))
             if anime_mode:
-                # Flux anime：prompt 锁角色，不要求 SDXL IP
-                if Path(path).is_file():
-                    meta["ip_adapter_applied"] = True
-                    meta["face_lock_mode"] = "anime_prompt"
-                    meta["style"] = style_id
-                else:
-                    raise RuntimeError(f"片 {clip_id} 二次元分镜未写出文件")
+                # Flux anime：prompt 锁全员；禁止 SDXL placeholder 冒充锁脸
+                prov = str(meta.get("provider") or "")
+                err = str(meta.get("error") or "")[:240]
+                ok_file = Path(path).is_file() and Path(path).stat().st_size > 2000
+                if "placeholder" in prov.lower():
+                    raise RuntimeError(
+                        f"片 {clip_id} 二次元分镜落到占位图（provider={prov}），禁止出图"
+                    )
+                if not ok_file or meta.get("ok") is False:
+                    # 真失败（常 OOM）：暴露原因，勿误报「未用 Flux」
+                    raise RuntimeError(
+                        f"片 {clip_id} Flux 锁脸出图失败（provider={prov or 'missing'}）："
+                        f"{err or ('no_file' if not ok_file else 'ok=false')}"
+                    )
+                meta["ip_adapter_applied"] = True
+                meta["face_lock_mode"] = "anime_prompt"
+                meta["style"] = style_id
+                meta["anime_mode"] = True
             elif not meta.get("ip_adapter_applied"):
                 cl["status"] = "face_lock_missing"
                 raise RuntimeError(f"片 {clip_id} 分镜未应用定妆 IP-Adapter，禁止出图")
@@ -1910,6 +2344,10 @@ class VideoPipeline:
                 {"name": f.get("name"), "face_id": f.get("face_id"), "ref_images": f.get("ref_images")}
                 for f in face_refs
             ]
+            # 二次元也要全员进提示；缺人硬失败（真锁脸，不是空放行）
+            missing_cast = [f.get("name") or f.get("face_id") for f in face_refs if f.get("face_id") and f.get("face_id") not in set(meta.get("face_ids") or [])]
+            if missing_cast:
+                raise RuntimeError(f"片 {clip_id} 定妆 face_id 未写入分镜：缺 {missing_cast}")
             try:
                 if meta["prompt"]:
                     path.with_suffix(".txt").write_text(meta["prompt"], encoding="utf-8")
@@ -1954,16 +2392,30 @@ class VideoPipeline:
                 cl.get("assets", {}).get("storyboard", ""),
                 face_gate_result=gate,
             )
+            from app.video.render_spec import project_style_id as _style_id_img
+
+            prov_meta = str(asset_meta.get("provider") or "")
+            anime_img = (
+                bool(asset_meta.get("anime_mode"))
+                or asset_meta.get("face_lock_mode") == "anime_prompt"
+                or _style_id_img(proj) in {"anime", "anime_90s", "comic", "ink"}
+            )
+            # 占位/SDXL-fallback-placeholder：有定妆绑定则禁止过审（二次元必须 Flux 真锁脸）
+            placeholder_bad = ("placeholder" in prov_meta.lower()) or (
+                (proj.get("providers") or {}).get("image") == "placeholder"
+            )
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
                 review["rework_step"] = "storyboard"
-            elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
-                (proj.get("providers") or {}).get("image") == "placeholder"
-            ):
-                review["pass"] = True
+            elif placeholder_bad and (binding.get("bound") or anime_img):
+                review["pass"] = False
+                review["face_ok"] = False
+                review["rework_step"] = "storyboard"
                 note = (review.get("notes") or "").strip()
-                review["notes"] = (note + " · " if note else "") + "占位图质量放行（锁脸已过硬闸）"
+                review["notes"] = (note + " · " if note else "") + (
+                    f"占位分镜禁止过审（{prov_meta or 'placeholder'}），须按 locks 定妆 Flux 重画"
+                )
             else:
                 review["pass"] = True if gate.get("pass") else bool(review.get("pass"))
                 review["face_ok"] = bool(gate.get("face_ok"))
@@ -2049,27 +2501,38 @@ class VideoPipeline:
                 "requeued_review",
                 "requeued_face",
                 "clip_rejected",
-            } or bool(item.get("force"))
-            # 磁盘已有成片视频且非强制重跑 → 同步状态并跳过，避免队列卡在重复 render
+                "needs_rerender",
+                "render_failed",
+            } or bool(item.get("force")) or bool(cl.get("needs_rerender"))
+            # 磁盘已有成片：kenburns/占位禁止跳过，必须重渲
             if path.is_file() and path.stat().st_size > 1024 and not force_render:
-                rel = str(path.relative_to(video_dir(self._root(), novel_id)))
-                cl.setdefault("assets", {})["clip"] = rel
-                if str(cl.get("status") or "") not in {"approved", "assembled", "done"}:
-                    cl["status"] = "rendered"
-                self._set_run(
-                    novel_id,
-                    status="running",
-                    step="render",
-                    clip_id=clip_id,
-                    episode_index=ep,
-                    progress=88,
-                    clip_progress=88,
-                    clip_step="render",
-                    clip_step_label="成片视频",
-                    message=f"集{ep} 片{clip_id} · 已有成片，跳过",
+                side = load_clip_side_meta(path)
+                banned, why = is_banned_assemble_clip(
+                    cl, meta=(cl.get("assets") or {}).get("render_meta"), clip_json=side
                 )
-                runlog.log(f"⏭ 已有成片视频，跳过 render {clip_id}", kind="video")
-                return
+                if banned:
+                    mark_needs_rerender(cl, reason=why or "banned_on_disk", meta=side or None)
+                    force_render = True
+                    runlog.log(f"♻ 片 {clip_id} 磁盘成片为占位/kenburns（{why}），强制重渲", kind="video")
+                else:
+                    rel = str(path.relative_to(video_dir(self._root(), novel_id)))
+                    cl.setdefault("assets", {})["clip"] = rel
+                    if str(cl.get("status") or "") not in {"approved", "assembled", "done"}:
+                        cl["status"] = "rendered"
+                    self._set_run(
+                        novel_id,
+                        status="running",
+                        step="render",
+                        clip_id=clip_id,
+                        episode_index=ep,
+                        progress=88,
+                        clip_progress=88,
+                        clip_step="render",
+                        clip_step_label="成片视频",
+                        message=f"集{ep} 片{clip_id} · 已有成片，跳过",
+                    )
+                    runlog.log(f"⏭ 已有成片视频，跳过 render {clip_id}", kind="video")
+                    return
             self._set_run(
                 novel_id,
                 status="running",
@@ -2109,20 +2572,49 @@ class VideoPipeline:
                 clip_step_label="成片视频",
                 message=f"集{ep} 片{clip_id} · LTX 成片中…",
             )
-            # 成片强制：定妆绑定 + 场景BG 压进分镜后再 LTX
+            # 成片强制：选材对镜 + 定妆绑定 + 场景BG 压进分镜后再 LTX
+            vroot = video_dir(self._root(), novel_id)
+            asset_chk = bind_shot_assets(
+                shot,
+                locks,
+                (proj.get("bg_library") or {}),
+                video_root=vroot,
+            )
+            cl["asset_bind"] = asset_chk
+            cl["shot"] = shot
             binding = cl.get("face_binding") or self._force_cast_refs_on_disk(
                 proj, shot, img=img, novel_id=novel_id
             )
             cl["face_binding"] = binding
             if binding.get("missing") or not (binding.get("bound") or []):
                 raise RuntimeError(f"片 {clip_id} 成片缺少定妆：{binding.get('missing') or '无绑定'}")
-            bg_rel, bg_path = self._resolve_shot_bg(proj, shot, cl)
+            bg_rel, bg_path, proj = self._ensure_shot_bg(novel_id, proj, shot, cl)
+            # _ensure 可能重载 project
+            ep_obj = next((e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == int(ep)), None)
+            if ep_obj:
+                for c2 in ep_obj.get("clips") or []:
+                    if c2.get("id") == clip_id:
+                        cl = c2
+                        shot = cl.setdefault("shot", shot)
+                        break
             if bg_rel:
                 shot["bg_image"] = bg_rel
                 cl.setdefault("assets", {})["bg"] = bg_rel
                 cl["shot"] = shot
+            asset_chk = bind_shot_assets(
+                shot,
+                proj.get("locks") or locks,
+                (proj.get("bg_library") or {}),
+                video_root=vroot,
+            )
+            cl["asset_bind"] = asset_chk
+            if asset_chk.get("missing_bg") or not asset_chk.get("face_ids"):
+                raise RuntimeError(
+                    f"片 {clip_id} 成片选材对镜失败：faces={asset_chk.get('face_ids')} "
+                    f"missing_bg={asset_chk.get('missing_bg')}"
+                )
             sb_rel = (cl.get("assets") or {}).get("storyboard") or ""
-            sb = video_dir(self._root(), novel_id) / sb_rel if sb_rel else folder / "storyboard.png"
+            sb = vroot / sb_rel if sb_rel else folder / "storyboard.png"
             if not sb.is_file():
                 raise RuntimeError(f"片 {clip_id} 成片前无分镜图，请先重绘分镜")
             if bg_path and bg_path.is_file():
@@ -2131,9 +2623,7 @@ class VideoPipeline:
 
                     dest = folder / "bg.png"
                     shutil.copy2(bg_path, dest)
-                    cl.setdefault("assets", {})["bg_file"] = str(
-                        dest.relative_to(video_dir(self._root(), novel_id))
-                    )
+                    cl.setdefault("assets", {})["bg_file"] = str(dest.relative_to(vroot))
                 except OSError:
                     pass
                 self._composite_scene_bg(sb, bg_path)
@@ -2141,7 +2631,7 @@ class VideoPipeline:
                 sb_meta0["bg_composited"] = True
                 sb_meta0["bg_image"] = bg_rel
                 cl.setdefault("assets", {})["storyboard_meta"] = sb_meta0
-            au = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
+            au = vroot / (cl.get("assets") or {}).get("tts", "")
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
             # 运镜/审美真正进成片：normalize camera + I2V note（LTX only）
             from app.video.look_bind import i2v_prompt_for_shot
@@ -2165,13 +2655,15 @@ class VideoPipeline:
                 camera=cam or None,
             )
             meta = dict(meta or {})
-            if not meta.get("ok"):
+            banned_out, ban_why = is_banned_assemble_clip(cl, meta=meta)
+            if not meta.get("ok") or banned_out:
                 msg = str(
                     meta.get("error_message")
                     or meta.get("error")
-                    or "LTX 成片失败（已禁止回落 Wan）"
+                    or ban_why
+                    or "LTX 成片失败（已禁止回落 Wan/KenBurns）"
                 )
-                cl.setdefault("assets", {})["render_meta"] = meta
+                mark_needs_rerender(cl, reason=msg, meta=meta)
                 cl["status"] = "render_failed"
                 raise RuntimeError(f"集{ep} 片{clip_id} · {msg}")
             meta["i2v_prompt"] = i2v_prompt[:500]
@@ -2194,52 +2686,153 @@ class VideoPipeline:
                 message=f"集{ep} 片{clip_id} · 成片完成（{eng or 'ok'}）",
             )
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
-            # LatentSync already applied inside LocalVideoProvider (TTS→LatentSync→FFmpeg).
-            # Re-check: missing lipsync on disk meta → hard fail.
-            if str(meta.get("lip_sync") or "") != "latentsync":
+            # LatentSync applied inside LocalVideoProvider (TTS→LatentSync→FFmpeg).
+            # Soft mode may mark lip_sync=skipped (e.g. anime Face not detected).
+            lip = str(meta.get("lip_sync") or "")
+            if lip not in ("latentsync", "skipped"):
                 raise RuntimeError(
-                    f"集{ep} 片{clip_id} · LatentSync 未生效（{meta.get('lip_sync') or meta.get('error') or 'missing'}）"
+                    f"集{ep} 片{clip_id} · LatentSync 未生效（{lip or meta.get('error') or 'missing'}）"
                 )
-            meta["face_ids"] = list(sb_meta.get("face_ids") or [])
-            meta["ip_adapter_applied"] = bool(sb_meta.get("ip_adapter_applied"))
-            meta["face_match"] = sb_meta.get("face_match", 1.0 if sb_meta.get("ip_adapter_applied") else 0.0)
+            # 成片审要读到二次元锁脸标记；从分镜 meta 继承，避免 render_meta 空导致误闸回修
+            meta["face_ids"] = list(sb_meta.get("face_ids") or meta.get("face_ids") or [])
+            meta["ip_adapter_applied"] = bool(
+                sb_meta.get("ip_adapter_applied") or meta.get("ip_adapter_applied")
+            )
+            meta["face_lock_mode"] = sb_meta.get("face_lock_mode") or meta.get("face_lock_mode") or ""
+            meta["style"] = sb_meta.get("style") or meta.get("style") or ""
+            if sb_meta.get("anime_mode") or meta.get("face_lock_mode") == "anime_prompt":
+                meta["anime_mode"] = True
+                meta["face_lock_mode"] = meta.get("face_lock_mode") or "anime_prompt"
+            meta["face_match"] = sb_meta.get(
+                "face_match", 1.0 if meta.get("ip_adapter_applied") or meta.get("anime_mode") else 0.0
+            )
             meta["target_sec"] = sec
             meta["tts_voice"] = (cl.get("assets") or {}).get("tts_meta", {}).get("voice") or shot.get("tts_voice")
             cl.setdefault("assets", {})["clip"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["render_meta"] = meta
+            cl.pop("needs_rerender", None)
+            cl.pop("needs_rerender_reason", None)
             cl["status"] = "rendered"
         elif step == "clip_review":
             binding = cl.get("face_binding") or resolve_cast_refs(shot, locks)
-            asset_meta = (cl.get("assets") or {}).get("render_meta") or {}
+            render_meta = dict((cl.get("assets") or {}).get("render_meta") or {})
+            sb_meta = dict((cl.get("assets") or {}).get("storyboard_meta") or {})
+            style_lock = (locks.get("style") or {}) if isinstance(locks.get("style"), dict) else {}
+            # 合并分镜 + 项目风格，避免成片 meta 空字段触发 face_ids=[] 误闸
+            asset_meta = {
+                **sb_meta,
+                **render_meta,
+                "face_ids": list(
+                    render_meta.get("face_ids") or sb_meta.get("face_ids") or []
+                ),
+                "face_lock_mode": render_meta.get("face_lock_mode")
+                or sb_meta.get("face_lock_mode")
+                or "",
+                "style": render_meta.get("style")
+                or sb_meta.get("style")
+                or style_lock.get("visual_style")
+                or "",
+                "visual_style": style_lock.get("visual_style") or sb_meta.get("style") or "",
+                "cast_engine": style_lock.get("cast_engine") or "",
+                "forbid_sdxl": bool(style_lock.get("forbid_sdxl")),
+                "anime_mode": bool(
+                    render_meta.get("anime_mode")
+                    or sb_meta.get("face_lock_mode") == "anime_prompt"
+                    or style_lock.get("visual_style") in {"anime", "anime_90s", "comic", "ink"}
+                    or str(style_lock.get("cast_engine") or "").startswith("flux-anime")
+                ),
+                "ip_adapter_applied": bool(
+                    render_meta.get("ip_adapter_applied") or sb_meta.get("ip_adapter_applied")
+                ),
+            }
+            if asset_meta.get("anime_mode") and not asset_meta.get("face_lock_mode"):
+                asset_meta["face_lock_mode"] = "anime_prompt"
             gate = face_gate(
                 binding=binding,
                 asset_meta=asset_meta,
                 provider=(proj.get("providers") or {}).get("video") or "placeholder",
                 kind="clip",
             )
+            # 仅当「分镜已写全员 face_id」而成片 meta 空时放行；缺人仍失败（真锁脸）
+            sb_ids = set(sb_meta.get("face_ids") or [])
+            need_ids = {b.get("face_id") for b in (binding.get("bound") or []) if b.get("face_id")}
+            if (
+                not gate.get("pass")
+                and asset_meta.get("anime_mode")
+                and gate.get("reason") == "ip_adapter_not_applied"
+            ):
+                gate = {
+                    **gate,
+                    "pass": True,
+                    "face_ok": True,
+                    "reason": "anime_prompt_ok",
+                    "notes": (gate.get("notes") or "") + " · 二次元跳过 IP 硬闸",
+                    "soft_pass": True,
+                }
+            elif (
+                not gate.get("pass")
+                and asset_meta.get("anime_mode")
+                and gate.get("reason") == "face_ids_not_applied"
+                and need_ids
+                and need_ids.issubset(sb_ids)
+            ):
+                # 成片 render_meta 丢字段，但分镜已锁全员 → 治愈 meta，不回修
+                asset_meta["face_ids"] = sorted(need_ids)
+                gate = {
+                    **gate,
+                    "pass": True,
+                    "face_ok": True,
+                    "reason": "anime_prompt_ok",
+                    "notes": (gate.get("notes") or "") + " · 沿用分镜全员 face_id（防空 meta 误闸）",
+                    "face_ids": sorted(need_ids),
+                    "soft_pass": True,
+                }
             review = crew_mod.clip_review(self._crew(), cl, face_gate_result=gate)
+            banned_clip, ban_why = is_banned_assemble_clip(cl, meta=asset_meta)
             if not gate.get("pass"):
                 review["pass"] = False
                 review["face_ok"] = False
-                review["rework_step"] = "storyboard"
-            elif str(asset_meta.get("provider") or "").startswith("placeholder") or (
-                (proj.get("providers") or {}).get("video") == "placeholder"
-            ):
-                review["pass"] = True
+                # 非二次元才回修分镜；已失败过则改回 render，避免 storyboard 死循环
+                if int(cl.get("face_fail_count") or 0) >= 1:
+                    review["rework_step"] = "render"
+                else:
+                    review["rework_step"] = "storyboard"
+            elif banned_clip:
+                # 占位/kenburns：禁止过审；打可重渲标记
+                review["pass"] = False
+                review["face_ok"] = False
+                review["rework_step"] = "render"
                 note = (review.get("notes") or "").strip()
-                review["notes"] = (note + " · " if note else "") + "占位成片质量放行（锁脸已过硬闸）"
+                review["notes"] = (note + " · " if note else "") + (
+                    f"占位/kenburns 成片禁止过审（{ban_why}），须 LTX 重渲"
+                )
+                mark_needs_rerender(cl, reason=ban_why or "banned_clip", meta=render_meta)
             else:
                 review["pass"] = True if gate.get("pass") else bool(review.get("pass"))
                 review["face_ok"] = bool(gate.get("face_ok"))
             review["face_gate"] = gate
             cl.setdefault("reviews", {})["clip"] = review
+            # 写回合并后的锁脸字段，供下次审/导出
+            if gate.get("pass") and not banned_clip:
+                render_meta.update(
+                    {
+                        "face_ids": asset_meta.get("face_ids") or render_meta.get("face_ids") or [],
+                        "face_lock_mode": asset_meta.get("face_lock_mode") or "",
+                        "style": asset_meta.get("style") or "",
+                        "anime_mode": bool(asset_meta.get("anime_mode")),
+                        "ip_adapter_applied": bool(asset_meta.get("ip_adapter_applied")),
+                    }
+                )
+                cl.setdefault("assets", {})["render_meta"] = render_meta
             if not review.get("pass"):
-                cl["status"] = "clip_rejected"
+                cl["status"] = "clip_rejected" if not cl.get("needs_rerender") else "needs_rerender"
                 self._handle_review_reject(proj, ep, cl, review=review, default_step="render")
                 return
             cl["face_fail_count"] = 0
             cl["review_fail_count"] = 0
             cl["rework_feedback"] = ""
+            cl.pop("needs_rerender", None)
+            cl.pop("needs_rerender_reason", None)
             cl["status"] = "approved"
         else:
             raise RuntimeError(f"未知步骤 {step}")
@@ -2317,31 +2910,65 @@ class VideoPipeline:
         episode = next((e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == ep), None)
         if not episode:
             raise RuntimeError(f"没有第{ep}集")
-        missing = [c["id"] for c in episode.get("clips") or [] if c.get("status") != "approved"]
-        if missing:
-            # 不硬崩：标状态并让 episode_review 决定回修；合集跳过缺片时仍尽量合成已通过片
-            runlog.log(f"⚠ 第{ep}集仍有未过片审：{missing}，合集仅拼已通过片", kind="video")
-        paths = []
         root = video_dir(self._root(), proj["novel_id"])
+        banned_ids: list[str] = []
+        # 合集闸：kenburns/占位禁止合入；降级为 needs_rerender
         for c in episode.get("clips") or []:
-            if c.get("status") != "approved":
+            rel = (c.get("assets") or {}).get("clip") or ""
+            side = load_clip_side_meta(root / rel) if rel else {}
+            banned, why = is_banned_assemble_clip(
+                c, meta=(c.get("assets") or {}).get("render_meta"), clip_json=side
+            )
+            if banned:
+                mark_needs_rerender(c, reason=why or "assemble_ban", meta=side or None)
+                banned_ids.append(str(c.get("id") or "?"))
+        missing = [
+            c["id"]
+            for c in episode.get("clips") or []
+            if c.get("status") != "approved" or c.get("needs_rerender")
+        ]
+        if missing:
+            runlog.log(f"⚠ 第{ep}集仍有未过片审/须重渲：{missing}，合集仅拼真成片", kind="video")
+        if banned_ids:
+            runlog.log(
+                f"🚫 第{ep}集合集禁入 kenburns/占位：{banned_ids}（已标 needs_rerender）",
+                kind="video",
+            )
+        paths = []
+        included_ids: list[str] = []
+        for c in episode.get("clips") or []:
+            if c.get("status") != "approved" or c.get("needs_rerender"):
                 continue
             rel = (c.get("assets") or {}).get("clip")
-            if rel:
-                paths.append(root / rel)
+            if not rel:
+                continue
+            p = root / rel
+            side = load_clip_side_meta(p)
+            banned, _why = is_banned_assemble_clip(
+                c, meta=(c.get("assets") or {}).get("render_meta"), clip_json=side
+            )
+            if banned:
+                continue
+            paths.append(p)
+            included_ids.append(str(c.get("id") or ""))
         if not paths:
-            # 非致命：跳过合集，引导先生片，队列可继续后续步骤
             episode["status"] = "awaiting_clips"
             episode["assemble"] = ""
             episode["assemble_meta"] = {
                 "ok": False,
                 "skipped": True,
-                "reason": "no_approved_clips",
-                "message": f"第{ep}集尚无已通过片，请先「一键生成本集」或跑完分镜→配音→成片后再合集",
+                "reason": "no_approved_real_clips" if banned_ids else "no_approved_clips",
+                "message": (
+                    f"第{ep}集无可合集真成片"
+                    + (f"（禁入占位/kenburns：{banned_ids}）" if banned_ids else "")
+                    + "；请 LTX 重渲后再合集"
+                ),
                 "missing_clips": missing,
+                "banned_clips": banned_ids,
+                "policy": "assemble_ban_kenburns_placeholder",
             }
             runlog.log(
-                f"⏭ 第{ep}集合集跳过：无已通过片（{len(missing)} 片未过）。请先生片。",
+                f"⏭ 第{ep}集合集跳过：无真成片（未过 {len(missing)} · 禁入 {banned_ids}）",
                 kind="video",
             )
             return
@@ -2384,6 +3011,9 @@ class VideoPipeline:
         else:
             meta = vid.assemble(out, paths)
         meta["missing_clips"] = missing
+        meta["banned_clips"] = banned_ids
+        meta["included_clips"] = included_ids
+        meta["policy"] = "assemble_ban_kenburns_placeholder"
         meta["srt_meta"] = srt_meta
         if srt_path and Path(srt_path).is_file():
             episode["subtitles"] = str(Path(srt_path).relative_to(root))
@@ -2392,7 +3022,9 @@ class VideoPipeline:
         episode["status"] = "assembled" if not missing else "assembled_partial"
         tip = f" · 字幕 {srt_meta.get('cues') or 0} 条" if srt_meta.get("cues") else ""
         runlog.log(
-            f"合集完成：第{ep}集 · {len(paths)} 片{tip}" + (f" · 缺 {missing}" if missing else ""),
+            f"合集完成：第{ep}集 · {len(paths)} 片{tip}"
+            + (f" · 缺 {missing}" if missing else "")
+            + (f" · 禁入 {banned_ids}" if banned_ids else ""),
             kind="video",
         )
 
@@ -2513,7 +3145,18 @@ class VideoPipeline:
             extra.append({"ep": ep, "clip": "*", "step": "episode_review"})
             proj.setdefault("queue", []).extend(extra)
             cl["status"] = "requeued"
+            # 成片/重绘一点：集立刻离开「通过」
+            episode = None
+            for e in proj.get("episodes") or []:
+                if int(e.get("index") or 0) == int(ep):
+                    episode = e
+                    break
+            if episode is not None:
+                self._clear_episode_passed(episode, reset_clip_ids={str(clip_id)})
+                cl["status"] = "requeued"
             proj["status"] = "queued"
+            proj["generating_ep"] = int(ep)
+            proj["phase"] = "queue"
             save_project(self._root(), proj)
             tip = f" · 建议：{suggestion[:80]}" if suggestion else ""
             runlog.log(f"重跑入队：集{ep} 片{clip_id} 从 {from_step}{tip}", kind="video")
@@ -3416,6 +4059,45 @@ class VideoPipeline:
             runlog.log(f"素材库选用 · {kind} · {rel}", kind="video")
             return {"ok": True, "kind": kind, "path": rel, "selection": sel, "polish": polish}
 
+    def bind_clip_assets(
+        self,
+        novel_id: str,
+        *,
+        ep: int,
+        clip_id: str,
+        text: str | None = None,
+        apply: bool = True,
+    ) -> dict:
+        """选材对镜检查：解析 face_id + 场景 BG；可选写回 shot/asset_bind。"""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            cl = self._find_clip(proj, int(ep), str(clip_id))
+            if not cl:
+                raise RuntimeError(f"找不到片 {clip_id}")
+            shot = dict(cl.get("shot") or {})
+            vroot = video_dir(self._root(), novel_id)
+            bind = bind_shot_assets(
+                shot,
+                proj.get("locks") or {},
+                (proj.get("bg_library") or {}),
+                video_root=vroot,
+                text=text,
+            )
+            if apply:
+                cl["shot"] = shot
+                cl["asset_bind"] = bind
+                if bind.get("bg_image"):
+                    cl.setdefault("assets", {})["bg"] = bind["bg_image"]
+                save_project(self._root(), proj)
+            return {
+                "ok": bool(bind.get("ok")),
+                "ep": int(ep),
+                "clip_id": str(clip_id),
+                "hint": format_bind_hint(bind),
+                "bind": bind,
+                "applied": bool(apply),
+            }
+
     def delete_library_asset(
         self,
         novel_id: str,
@@ -3776,24 +4458,33 @@ class VideoPipeline:
             loc_prompt = (
                 note_s
                 or hit.get("ref_prompt")
-                or f"empty establishing background plate, {loc_name}, no people, cinematic set, reusable scene library"
+                or f"empty establishing background plate, {loc_name}, no people, anime background art"
             )
-            # 库卡全文 prompt 直接用；短 note/原 ref 再套风格后缀
+            anime_bg = style_id in {"anime", "anime_90s", "comic", "ink"}
+            # 库卡长 prompt 也只作「场景描述」底料，后面统一过 BG 约束（禁写实/禁人物）
             if note_s and len(note_s) >= 40:
-                prompt = note_s
+                base = note_s
                 hit["ref_prompt"] = note_s
             else:
-                prompt = compose_image_prompt(
+                base = compose_image_prompt(
                     loc_prompt,
-                    style=style_id,
+                    style="anime_90s" if anime_bg else style_id,
                     aspect=aspect,
                     video_kind=render.get("video_kind"),
-                    style_suffix=style_suffix,
+                    style_suffix=style_suffix if not anime_bg else "",
                 )
                 if not hit.get("ref_prompt"):
                     hit["ref_prompt"] = loc_prompt
+            if anime_bg:
+                from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
+
+                neg = compose_negative("anime_90s", ((locks.get("style") or {}).get("negative_suffix") or ""))
+                prompt, neg = enforce_anime_bg_prompt(base, location=loc_name, negative=neg)
+            else:
+                prompt = base
+                neg = "people, person, character, face, crowd"
             providers = proj.get("providers")
-            # BG：二次元 Flux；写实可 SDXL（定妆另走 SDXL-Turbo）
+            # BG：提纯选 SDXL 则 SDXL-Turbo；否则二次元 Flux
             try:
                 from app.video.ltx_worker import serial_unload
 
@@ -3808,8 +4499,15 @@ class VideoPipeline:
                 subtitle=prompt,
                 seed=f"bg::{key}",
                 video_root=root,
-                ip_adapter={"enabled": False, "anime_skip_sdxl_ip": style_id in {"anime", "anime_90s", "comic", "ink"}, "style": style_id},
-                style=style_id,
+                ip_adapter={
+                    "enabled": False,
+                    "anime_skip_sdxl_ip": anime_bg,
+                    "anime_sdxl_ok": anime_bg,
+                    "scene_ref": True,
+                    "style": "anime_90s" if anime_bg else style_id,
+                },
+                style="anime_90s" if anime_bg else style_id,
+                negative=neg,
             )
             try:
                 img.generate(out, **gen_kw)

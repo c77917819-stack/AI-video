@@ -257,57 +257,67 @@ class IdeationAgent(Agent):
             "models": {"ideation": model_name},
         }
 
-    def _messages_unified(
+    def _messages_chat_direct(
         self,
         chat: dict,
         *,
         system: str,
-        research: dict,
-        agent_pack: dict,
+        research: dict | None = None,
+        novel_line: str = "",
     ) -> list[dict]:
+        """豆包式直出：不塞工序模板；检索仅静默附在上下文。"""
         from app.contextkit import clock_block
 
         messages = self._chat_messages(chat, system=system)
-        research_brief = (research or {}).get("brief") or clock_block()
-        briefs = (agent_pack or {}).get("briefs") or {}
-        agent_block = "\n\n".join(
-            f"【{name}】\n{text}" for name, text in briefs.items() if text
-        )
-        web_n = int((research or {}).get("web_hits") or 0)
-        explicit = bool((research or {}).get("explicit_web"))
-        fact_rule = (
-            "作者要真实/联网：禁止「虚构设定」；只依据【联网摘要】；"
-            f"本轮网页命中 {web_n} 条；无有效摘要就直说未命中，勿编造。\n"
-            if explicit
-            else "外部事实以检索为准；未检索到的不要假装网上查过。\n"
-        )
-        tip = (
-            "【硬流程】已跑：检索摘要（若有）→ Ideation → 你答复。\n"
-            f"{fact_rule}"
-            "你只输出顾问答复正文（不要写进度句）。格式：\n"
-            "本轮：联网摘要 → 创意分析 → 答复\n"
-            "### 核心冲突\n### 角色要点\n### 建议（下一步）\n"
-            "短篇规范内联进相关节；禁止开篇/章节正文；"
-            "请作者点「根据对话创建书/短篇」落笔。\n\n"
-            f"{research_brief}\n\n"
-            f"【创意分析】\n{agent_block or '（无）'}\n"
-            f"{(agent_pack or {}).get('novel_line') or ''}"
-        )
-        messages.insert(1, {"role": "system", "content": tip})
+        research = research or {}
+        bits: list[str] = [
+            "【对话风格】像即时聊天直接回；短促自然；不要工序条、不要「本轮：…→…」。",
+            "禁止进度话；禁止强制 ### 分节。需要建议时口语说即可。",
+        ]
+        if research.get("used") or research.get("hits") or research.get("explicit_web"):
+            web_n = int(research.get("web_hits") or 0)
+            if research.get("explicit_web"):
+                bits.append(
+                    f"作者要真实/联网：只依据【联网摘要】；网页命中 {web_n} 条；无效就直说未命中。"
+                )
+            else:
+                bits.append("外部事实以检索为准；没检索到的别假装查过。")
+            bits.append((research.get("brief") or clock_block()).strip())
+        elif novel_line:
+            bits.append(novel_line)
+        if novel_line and (research.get("used") or research.get("hits")):
+            bits.append(novel_line)
+        messages.insert(1, {"role": "system", "content": "\n\n".join(b for b in bits if b)})
         return messages
 
     def _prepare_reply(self, text: str) -> tuple[str, list[str], dict, dict, list[str]]:
-        """联网摘要 → Ideation 创意分析 → 顾问答复。"""
+        """默认直出聊天；仅必要时静默搜网（不再每轮跑 Ideation 工序）。"""
         system, used = self._chat_system(text)
         t_search = time.perf_counter()
-        from app.searchkit import needs_explicit_web
+        from app.searchkit import needs_explicit_web, needs_research
 
         force_web = needs_explicit_web(text)
-        research = self._research_context(text, force=force_web)
+        do_search = force_web or needs_research(text)
+        if do_search:
+            research = self._research_context(text, force=force_web)
+        else:
+            from app.contextkit import clock_block
+
+            research = {
+                "used": False,
+                "query": "",
+                "hits": [],
+                "brief": clock_block(),
+                "skills": [],
+                "clock": True,
+                "web_hits": 0,
+                "local_hits": 0,
+                "explicit_web": False,
+            }
         search_ms = int((time.perf_counter() - t_search) * 1000)
         n_hits = len(research.get("hits") or [])
         _chat_consult_log(
-            f"search force={int(force_web)} web={research.get('web_hits', 0)} "
+            f"search do={int(do_search)} force={int(force_web)} web={research.get('web_hits', 0)} "
             f"local={research.get('local_hits', 0)} ms={search_ms} hits={n_hits} "
             f"query={(research.get('query') or '')[:80]}"
         )
@@ -320,6 +330,7 @@ class IdeationAgent(Agent):
                 "web_hits": research.get("web_hits", 0),
                 "local_hits": research.get("local_hits", 0),
                 "force": force_web,
+                "skipped": not do_search,
             }
         )
         if research.get("used") and "research.md" not in used:
@@ -327,13 +338,23 @@ class IdeationAgent(Agent):
             if body:
                 system = system + f"\n\n【按需技能 · research.md】\n{body}"
                 used.append("research.md")
-        # 咨询不再挂 writing.md（正文走创建书/短篇）
         used = [s for s in used if s != "writing.md"]
         novel = self._focus_novel()
-        agent_pack = self._agent_briefs(text, research=research, novel=novel)
-        for row in agent_pack.get("timings") or []:
-            research["timings"].append(row)
-        agents = list(agent_pack.get("agents") or ["Ideation"])
+        novel_line = ""
+        if novel:
+            meta = novel.get("meta") or {}
+            novel_line = (
+                f"在办书：《{meta.get('title') or '未命名'}》·{meta.get('genre') or ''}·"
+                f"{meta.get('format') or ''}"
+            )
+        agent_pack = {
+            "agents": ["顾问"],
+            "briefs": {},
+            "novel_line": novel_line,
+            "timings": [],
+            "models": {},
+        }
+        agents = ["顾问"]
         return system, used, research, agent_pack, agents
 
     def reply(self, chat_id: str, user_text: str, images: list[dict] | None = None) -> dict:
@@ -367,8 +388,11 @@ class IdeationAgent(Agent):
             }
             return self.use("save_chat", chat=chat)
         system, used, research, agent_pack, agents = self._prepare_reply(llm_text)
-        messages = self._messages_unified(
-            chat, system=system, research=research, agent_pack=agent_pack
+        messages = self._messages_chat_direct(
+            chat,
+            system=system,
+            research=research,
+            novel_line=str(agent_pack.get("novel_line") or ""),
         )
         model_name = ""
         try:
@@ -377,11 +401,11 @@ class IdeationAgent(Agent):
             pass
         t_reply = time.perf_counter()
         try:
-            reply = self.ask_text(messages, temperature=0.7)
+            reply = self.ask_text(messages, temperature=0.75)
         except LLMError:
             reply = (
-                "本地模型还没连上。你的话我先记在对话里了。"
-                "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
+                "本地模型还没连上，你的话我先记着。"
+                "可以继续说人物、冲突或调性；想开写就点「根据对话创建书」。"
             )
         reply_ms = int((time.perf_counter() - t_reply) * 1000)
         _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
@@ -392,10 +416,10 @@ class IdeationAgent(Agent):
             "query": research.get("query") or "",
             "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
             "agents": agents,
-            "briefs": agent_pack.get("briefs") or {},
+            "briefs": {},
             "timings": timings,
-            "models": agent_pack.get("models") or {},
-            "flow": "search→ideation→reply",
+            "models": {},
+            "flow": "chat_direct",
         }
         chat["messages"].append(
             {
@@ -409,7 +433,7 @@ class IdeationAgent(Agent):
         return self.use("save_chat", chat=chat)
 
     def reply_stream(self, chat_id: str, user_text: str, images: list[dict] | None = None) -> Iterator[dict]:
-        """先联网+小说Agent汇总（meta）→ 再流式统一回复。"""
+        """豆包式直出：尽快流式回话；搜网仅必要时静默，不展示工序条。"""
         from app.contextkit import answer_clock_plain, is_pure_clock_question
 
         text = (user_text or "").strip()
@@ -426,23 +450,14 @@ class IdeationAgent(Agent):
         llm_text = self._with_image_refs(text, saved_images)
         if is_pure_clock_question(text) and not saved_images:
             reply = answer_clock_plain()
-            yield {
-                "event": "meta",
-                "agents": ["Ideation"],
-                "skills": [],
-                "research": {
-                    "used": True,
-                    "query": "system_clock_Asia/Shanghai",
-                    "sources": ["system_clock:Asia/Shanghai"],
-                },
-            }
+            yield {"event": "meta", "agents": ["顾问"], "skills": [], "flow": "chat_direct"}
             yield {"event": "token", "text": reply}
             chat["messages"].append(
                 {
                     "role": "assistant",
                     "content": reply,
-                    "agent": "Ideation",
-                    "agents": ["Ideation"],
+                    "agent": "顾问",
+                    "agents": ["顾问"],
                     "skills": [],
                 }
             )
@@ -450,13 +465,14 @@ class IdeationAgent(Agent):
                 "query": "system_clock_Asia/Shanghai",
                 "sources": ["Asia/Shanghai 系统时钟"],
                 "clock": True,
+                "flow": "chat_direct",
             }
             saved = self.use("save_chat", chat=chat)
             yield {"event": "done", "chat": saved}
             return
         from app.searchkit import needs_explicit_web, needs_research, rewrite_query
 
-        # 短跟进（如「不要虚构，要真实」）拼上一条用户原话再检索
+        # 短跟进拼上条用户话，便于静默检索（不弹工序 UI）
         search_text = llm_text
         if len(rewrite_query(llm_text)) < 8 or (
             needs_research(llm_text)
@@ -472,29 +488,39 @@ class IdeationAgent(Agent):
 
         force_web = needs_explicit_web(text) or needs_explicit_web(search_text)
         will_search = force_web or needs_research(search_text)
-        flow_label = (
-            "本轮：联网摘要 → 创意分析 → 答复"
-            if will_search
-            else "本轮：创意分析 → 答复"
-        )
-        if will_search:
-            yield {
-                "event": "progress",
-                "step": "search",
-                "label": "联网摘要",
-                "detail": "正在检索并压缩联网摘要…",
-                "flow_label": flow_label,
-                "pct": 15,
-            }
+        # 立刻告诉前端：直出模式，不要工序条
+        yield {
+            "event": "meta",
+            "agents": ["顾问"],
+            "skills": [],
+            "flow": "chat_direct",
+            "flow_label": "",
+            "typing": True,
+        }
+
         system, used = self._chat_system(llm_text)
         t_search = time.perf_counter()
-        research = self._research_context(search_text, force=force_web)
+        if will_search:
+            research = self._research_context(search_text, force=force_web)
+        else:
+            from app.contextkit import clock_block
+
+            research = {
+                "used": False,
+                "query": "",
+                "hits": [],
+                "brief": clock_block(),
+                "skills": [],
+                "clock": True,
+                "web_hits": 0,
+                "local_hits": 0,
+                "explicit_web": False,
+            }
         search_ms = int((time.perf_counter() - t_search) * 1000)
         n_hits = len(research.get("hits") or [])
         _chat_consult_log(
-            f"search force={int(force_web)} web={research.get('web_hits', 0)} "
-            f"local={research.get('local_hits', 0)} ms={search_ms} hits={n_hits} "
-            f"query={(research.get('query') or '')[:80]}"
+            f"stream search do={int(will_search)} force={int(force_web)} "
+            f"web={research.get('web_hits', 0)} ms={search_ms} hits={n_hits}"
         )
         research["timings"] = [
             {
@@ -504,6 +530,7 @@ class IdeationAgent(Agent):
                 "web_hits": research.get("web_hits", 0),
                 "local_hits": research.get("local_hits", 0),
                 "force": force_web,
+                "skipped": not will_search,
             }
         ]
         if research.get("used") and "research.md" not in used:
@@ -513,73 +540,35 @@ class IdeationAgent(Agent):
                 used.append("research.md")
         used = [s for s in used if s != "writing.md"]
 
-        yield {
-            "event": "progress",
-            "step": "ideation",
-            "label": "创意分析",
-            "detail": (
-                f"联网摘要就绪（网页{research.get('web_hits', 0)}/共{n_hits}）· Ideation 分析中…"
-                if will_search
-                else "Ideation 分析中…"
-            ),
-            "flow_label": flow_label,
-            "pct": 45,
-            "ms": search_ms,
-        }
         novel = self._focus_novel()
-        agent_pack = self._agent_briefs(llm_text, research=research, novel=novel)
-        for row in agent_pack.get("timings") or []:
-            research["timings"].append(row)
-        agents = list(agent_pack.get("agents") or ["Ideation"])
-
-        yield {
-            "event": "progress",
-            "step": "reply",
-            "label": "答复",
-            "detail": "正在生成顾问答复…",
-            "flow_label": flow_label,
-            "pct": 75,
-        }
-        messages = self._messages_unified(
-            chat, system=system, research=research, agent_pack=agent_pack
+        novel_line = ""
+        if novel:
+            meta = novel.get("meta") or {}
+            novel_line = (
+                f"在办书：《{meta.get('title') or '未命名'}》·{meta.get('genre') or ''}·"
+                f"{meta.get('format') or ''}"
+            )
+        agents = ["顾问"]
+        messages = self._messages_chat_direct(
+            chat, system=system, research=research, novel_line=novel_line
         )
         model_name = ""
         try:
             model_name = str(getattr(self.llm(), "model", "") or "")
         except Exception:
             pass
-        yield {
-            "event": "meta",
-            "agents": agents,
-            "skills": used,
-            "flow_label": flow_label,
-            "research": {
-                "used": bool(research.get("used")),
-                "query": research.get("query") or "",
-                "sources": [
-                    f"{h.get('source')}:{h.get('title')}"
-                    for h in (research.get("hits") or [])[:8]
-                ],
-                "timings": research.get("timings") or [],
-                "models": agent_pack.get("models") or {},
-                "agent_briefs": {
-                    k: (v[:120] + ("…" if len(v) > 120 else ""))
-                    for k, v in ((agent_pack.get("briefs") or {}).items())
-                },
-            },
-        }
         chunks: list[str] = []
         t_reply = time.perf_counter()
         try:
-            for delta in self.llm().stream_chat_messages(messages, temperature=0.7, max_tokens=2048):
+            for delta in self.llm().stream_chat_messages(messages, temperature=0.75, max_tokens=1200):
                 if not delta:
                     continue
                 chunks.append(delta)
                 yield {"event": "token", "text": delta}
         except LLMError:
             fallback = (
-                "本地模型还没连上。你的话我先记在对话里了。"
-                "可以继续补充人物、冲突和调性；准备好后点「根据对话创建书」。"
+                "本地模型还没连上，你的话我先记着。"
+                "可以继续说人物、冲突或调性；想开写就点「根据对话创建书」。"
             )
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
@@ -596,10 +585,11 @@ class IdeationAgent(Agent):
             "query": research.get("query"),
             "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
             "agents": agents,
-            "briefs": agent_pack.get("briefs") or {},
+            "briefs": {},
             "timings": timings,
-            "models": agent_pack.get("models") or {},
-            "flow": "search→ideation→reply",
+            "models": {},
+            "flow": "chat_direct",
+            "used": bool(research.get("used")),
         }
         chat["messages"].append(
             {

@@ -87,6 +87,74 @@ def enforce_anime_90s_prompt(prompt: str, *, negative: str = "") -> tuple[str, s
     neg_out = compose_negative("anime_90s", ",".join(x for x in (negative, neg) if x))
     return out, neg_out
 
+
+# 场景 BG 专用：不要角色设计词（定妆 suffix 会诱出人物），强制空镜无人
+_ANIME_BG_STYLE = (
+    "1990s mature Japanese anime aesthetic, late-90s cel animation, "
+    "hand-painted anime background art, empty establishing shot, "
+    "soft filmic contrast, subtle film grain, nostalgic TV anime background plate, "
+    "pure 2D anime illustration, not photoreal, not live-action, not real human photo, "
+    "not modern moe, not chibi, not webgen"
+)
+_ANIME_BG_PLATE = (
+    "empty establishing anime background plate, no people, no characters, "
+    "no faces, no crowd, unoccupied set, anime background art only"
+)
+_ANIME_BG_NEG = (
+    "photoreal, photorealistic, live-action, real photo, DSLR, photographic, "
+    "8k photo, cinema still photo, people, person, character, face, human, "
+    "crowd, portrait, cast, figure, modern 2020s anime, moe pastel, chibi, 3d render"
+)
+_ANIME_BG_STRIP = (
+    "detailed adult character design",
+    "adult character design",
+    "character design",
+    "key visual",
+    "portrait",
+    "close-up face",
+    "photorealistic",
+    "photoreal",
+    "live-action cinema",
+    "real human",
+    "DSLR",
+    "film still",
+    "cinematic set",  # 易漂写实片场
+)
+
+
+def enforce_anime_bg_prompt(
+    prompt: str, *, location: str = "", negative: str = ""
+) -> tuple[str, str]:
+    """场景 BG：硬钉空镜/无人/手绘背景，剥角色设计词，禁写实。"""
+    core = (prompt or "").strip()
+    low = core.lower()
+    for bad in _ANIME_BG_STRIP:
+        if bad.lower() in low:
+            # case-insensitive strip
+            idx = low.find(bad.lower())
+            while idx >= 0:
+                core = core[:idx] + core[idx + len(bad) :]
+                low = core.lower()
+                idx = low.find(bad.lower())
+    # 压缩多余逗号空格
+    core = ", ".join(p.strip() for p in core.split(",") if p.strip())
+    bits: list[str] = []
+    if location and location not in core:
+        bits.append(str(location).strip())
+    if "no people" not in low and "no characters" not in low:
+        bits.append(_ANIME_BG_PLATE)
+    if core:
+        bits.append(core)
+    if _ANIME_90S_MUST.lower() not in low and "hand-painted anime background" not in low:
+        bits.append(_ANIME_BG_STYLE)
+    elif "pure 2d anime" not in low and "not photoreal" not in low:
+        bits.append(_PHOTOREAL_BAN)
+    out = ", ".join(b for b in bits if b)
+    neg_out = compose_negative(
+        "anime_90s", ",".join(x for x in (negative, _ANIME_BG_NEG) if x)
+    )
+    return out, neg_out
+
 # --- what kind of video ---
 VIDEO_KINDS: dict[str, dict[str, str]] = {
     "short_drama": {"label": "短剧场次", "hint": "按场次拍成连续短剧片"},
