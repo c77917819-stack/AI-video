@@ -24,24 +24,30 @@ def normalize_clip_sec(value: Any, default: float = DEFAULT_CLIP_SEC) -> float:
 
 def ensure_character_face_lock(ch: dict) -> dict:
     """Force face-lock fields on a character lock entry."""
-    name = (ch.get("name") or "主角").strip() or "主角"
-    face_id = str(ch.get("face_id") or "") or f"face_{name}"
-    # never allow shared placeholders like face_xxx (causes gender/hair bleed)
-    if ("xxx" in face_id.lower()) or face_id in {"face_", "face"} or not face_id.startswith("face_"):
-        face_id = f"face_{name}"
-    elif face_id != f"face_{name}" and not face_id.endswith(name):
-        face_id = f"face_{name}"
-    refs = list(ch.get("ref_images") or [])
-    do_not = list(ch.get("do_not") or [])
-    for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换发型串人", "复用他人参考图", "换种族外貌", "改性别漂移"):
-        if rule not in do_not:
-            do_not.append(rule)
+    from app.video.gates import apply_face_id_mechanism, asset_version, mint_face_id
     from app.video.face_weights import (
         REF_ONLY_WEIGHT_DEFAULT,
         clamp_ref_only,
         default_ip_adapter,
     )
 
+    name = (ch.get("name") or "主角").strip() or "主角"
+    face_id = mint_face_id(name, ch.get("face_id"))
+    refs = list(ch.get("ref_images") or [])
+    do_not = list(ch.get("do_not") or [])
+    for rule in ("随意改脸", "换脸", "换发型到无法辨认", "换发型串人", "复用他人参考图", "换种族外貌", "改性别漂移"):
+        if rule not in do_not:
+            do_not.append(rule)
+    ch.update(
+        {
+            "name": name,
+            "face_id": face_id,
+            "ref_images": refs,
+            "do_not": do_not,
+        }
+    )
+    # 显式 face_id 机制：母版+IP-Adapter（默认）/ LoRA（配置可切）
+    apply_face_id_mechanism(ch, style=ch.get("style"))
     ip = dict(ch.get("ip_adapter") or {})
     base = default_ip_adapter(faceid_ready=bool(ip.get("faceid_enabled")))
     for k, v in base.items():
@@ -49,17 +55,12 @@ def ensure_character_face_lock(ch: dict) -> dict:
     # 旧 0.85 等偏高值夹回 ReferenceOnly 区间
     ip["weight"] = clamp_ref_only(ip.get("weight") or ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
     ip["ref_only_weight"] = clamp_ref_only(ip.get("ref_only_weight") or ip["weight"])
-    ip["model"] = ip.get("model") or "ip-adapter-sdxl"  # vit-h RefOnly；FaceID 另层
-    ch.update(
-        {
-            "name": name,
-            "face_id": face_id,
-            "ref_images": refs,
-            "do_not": do_not,
-            "ip_adapter": ip,
-            "face_lock": True,
-        }
-    )
+    if ch.get("face_id_mechanism") != "lora":
+        ip["model"] = ip.get("model") or "ip-adapter-plus-face"
+    ch["ip_adapter"] = ip
+    ch["face_lock"] = True
+    if ch.get("master_ref") and not ch.get("face_id_version"):
+        ch["face_id_version"] = asset_version(ch["master_ref"]) or "v0-pending"
     if ch.get("gender") or ch.get("age") or ch.get("hair"):
         ch["traits_locked"] = True
     return ch
@@ -126,7 +127,10 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
             {
                 "name": ch.get("name") or name,
                 "face_id": ch.get("face_id"),
+                "master_ref": ch.get("master_ref") or (refs[0] if refs else ""),
                 "ref_images": refs,
+                "asset_version": ch.get("face_id_version") or "",
+                "face_id_mechanism": ch.get("face_id_mechanism") or "ip_adapter",
                 "ip_adapter": ip,
             }
         )

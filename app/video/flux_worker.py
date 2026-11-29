@@ -61,13 +61,16 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": meta["error"], "oom": True}))
             return 3
 
+        from app.video.flux_adapter import flux_steps_hard
+
+        # Flux.1-schnell：步数硬锁 ~4，忽略 CLI 加步提质
         meta = try_generate_flux(
             Path(args.out),
             prompt=args.prompt,
             seed=int(args.seed or 0),
             width=width,
             height=height,
-            steps=int(args.steps),
+            steps=flux_steps_hard(),
         )
         if meta is None:
             print(json.dumps({"ok": False, "error": "flux_weights_missing"}))

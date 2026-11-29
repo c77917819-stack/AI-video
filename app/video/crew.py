@@ -13,24 +13,62 @@ DEFAULT_EPISODE_SEC = 60
 DEFAULT_CLIP_SEC = 10
 
 
+def _chapter_body(ch: dict) -> str:
+    """Chapter body: prefer full text/draft; fall back to summary (split chapters may omit text in index)."""
+    if not isinstance(ch, dict):
+        return ""
+    body = (ch.get("text") or ch.get("draft") or "").strip()
+    if body:
+        return body
+    return (ch.get("summary") or "").strip()
+
+
+def _chapter_chars(ch: dict) -> int:
+    body = _chapter_body(ch)
+    if body:
+        return len(body)
+    try:
+        return max(0, int(ch.get("chars") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def chapter_count(novel: dict) -> int:
-    chs = [
-        c
-        for c in (novel.get("chapters") or [])
-        if (c.get("text") or c.get("draft") or "").strip()
-    ]
+    chs = list(novel.get("chapters") or [])
+    with_body = [c for c in chs if _chapter_body(c) or int(c.get("chars") or 0) > 0]
+    if with_body:
+        return len(with_body)
     if chs:
         return len(chs)
-    meta_n = int((novel.get("meta") or {}).get("chapters") or (novel.get("meta") or {}).get("chapter_count") or 0)
+    meta_n = int(
+        (novel.get("meta") or {}).get("chapters")
+        or (novel.get("meta") or {}).get("chapter_count")
+        or (novel.get("meta") or {}).get("book_chapters")
+        or 0
+    )
     return max(1, meta_n)
 
 
 def _novel_word_count(novel: dict) -> int:
     total = 0
     for ch in novel.get("chapters") or []:
-        body = (ch.get("text") or ch.get("draft") or "").strip()
-        total += len(body)
-    return total
+        n = _chapter_chars(ch)
+        if n:
+            total += n
+            continue
+        total += len(_chapter_body(ch))
+    if total:
+        return total
+    # meta fallback
+    meta = novel.get("meta") or {}
+    for k in ("word_count", "words", "total_chars"):
+        try:
+            v = int(meta.get(k) or 0)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    return 0
 
 
 def suggest_episode_count(novel: dict, *, episode_sec: int = DEFAULT_EPISODE_SEC) -> int:
@@ -97,8 +135,10 @@ def build_episode_ledger(novel: dict, plan: dict) -> list[dict]:
     chs = [
         c
         for c in (novel.get("chapters") or [])
-        if (c.get("text") or c.get("draft") or "").strip()
+        if _chapter_body(c) or int(c.get("chars") or 0) > 0
     ]
+    if not chs:
+        chs = list(novel.get("chapters") or [])
     if not chs:
         return [
             {
@@ -151,14 +191,15 @@ def _clip_text(novel: dict, limit: int = 12000) -> str:
 
     parts = []
     for ch in novel.get("chapters") or []:
-        body = (ch.get("text") or ch.get("draft") or "").strip()
+        body = _chapter_body(ch)
         if not body:
             continue
         parts.append(f"## 第{ch.get('number')}章 {ch.get('title') or ''}\n{body}")
     text = "\n\n".join(parts)
     meta = novel.get("meta") or {}
     head = (
-        f"书名：{meta.get('title') or ''}\n题材：{meta.get('topic') or ''}\n风格：{meta.get('style') or ''}\n\n"
+        f"书名：{meta.get('title') or ''}\n题材：{meta.get('topic') or ''}\n风格：{meta.get('style') or ''}\n"
+        f"字数依据：约 {_novel_word_count(novel)} 字 · {chapter_count(novel)} 章\n\n"
         f"{novel_bible_text(novel)}\n\n"
     )
     return head + text[:limit]

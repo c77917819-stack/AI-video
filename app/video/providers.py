@@ -338,7 +338,7 @@ class VideoProvider:
 
 
 class PreferFluxImageProvider(ImageProvider):
-    """定妆/分镜：二次元全程 Flux（禁 SDXL+IP）；写实+人脸 ref 才 SDXL+IP。"""
+    """定妆/场景/分镜/提纯：全程 Flux 精品；禁止 SDXL-Turbo / placeholder 静默回落。"""
 
     name = "flux-first"
 
@@ -356,126 +356,50 @@ class PreferFluxImageProvider(ImageProvider):
         negative: str = "",
     ) -> dict:
         has_face = bool(face_refs) and any((f.get("ref_images") or []) for f in (face_refs or []))
-        from app.video.face_weights import default_ip_adapter
         from app.video.render_spec import normalize_style
+        from app.video.flux_adapter import LocalFluxImageProvider, flux_ready, _reject_bad_output
 
-        ip = ip_adapter if ip_adapter is not None else (default_ip_adapter() if has_face else None)
-        ip_on = bool((ip or {}).get("enabled", True)) if ip else False
-        errs: dict = {}
-        sid = normalize_style(style or (ip or {}).get("style") or "")
-        anime_mode = sid in {"anime", "anime_90s", "comic", "ink"} or bool((ip or {}).get("anime_skip_sdxl_ip"))
+        ip = dict(ip_adapter or {})
+        sid = normalize_style(style or ip.get("style") or "")
+        anime_mode = sid in {"anime", "anime_90s", "comic", "ink"} or bool(ip.get("anime_skip_sdxl_ip"))
 
-        ip_required = bool((ip or {}).get("required")) and not anime_mode
-        # 二次元：一律 Flux；失败不写 placeholder 黑图
-        if anime_mode:
-            try:
-                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready, _reject_bad_output
+        if not flux_ready():
+            return _reject_bad_output(
+                Path(path),
+                reason="flux_not_ready：缺 Flux 权重或 torch≥2.6 环境；已禁止 SDXL-Turbo 回落",
+            )
 
-                if not flux_ready():
-                    return _reject_bad_output(Path(path), reason="flux_not_ready_anime")
-                meta = LocalFluxImageProvider().generate(
-                    path,
-                    title=title,
-                    subtitle=subtitle,
-                    seed=seed,
-                    face_refs=face_refs,
-                    ip_adapter={"enabled": False, "anime_skip_sdxl_ip": True, "style": sid or "anime"},
-                    video_root=video_root,
-                    style=sid or "anime",
-                    negative=negative,
-                )
-                meta = dict(meta or {})
-                meta["route"] = "flux-anime"
-                meta["style"] = sid or "anime"
-                if has_face and meta.get("ok"):
-                    meta["ip_adapter_applied"] = True
-                    meta["face_lock_mode"] = "anime_prompt"
-                if meta.get("ok") and Path(path).is_file():
-                    return meta
-                errs["flux"] = str(meta.get("error") or "flux_no_file")[:200]
-                return meta if meta.get("error") else _reject_bad_output(Path(path), reason=errs.get("flux") or "flux_anime_failed")
-            except Exception as exc:
-                from app.video.flux_adapter import _reject_bad_output
-
-                return _reject_bad_output(Path(path), reason=f"flux_anime_exc:{exc}"[:400])
-
-        # Face-locked shots (live/3d): SDXL + IP-Adapter
-        if has_face and ip_on:
-            try:
-                from app.video.local_image import LocalSDXLImageProvider, available
-
-                if available():
-                    meta = LocalSDXLImageProvider().generate(
-                        path,
-                        title=title,
-                        subtitle=subtitle,
-                        seed=seed,
-                        face_refs=face_refs,
-                        ip_adapter=ip or default_ip_adapter(),
-                        video_root=video_root,
-                        negative=negative,
-                    )
-                    meta["route"] = "sdxl-ip-face"
-                    if ip_required and not meta.get("ip_adapter_applied"):
-                        raise RuntimeError("IP-Adapter required but not applied")
-                    return meta
-            except Exception as exc:
-                errs["sdxl"] = str(exc)[:200]
-                if ip_required:
-                    raise
-
-        # Main quality path: direct Flux (no Comfy) — 无定妆强制时才走
-        if not ip_required:
-            try:
-                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
-
-                if flux_ready():
-                    meta = LocalFluxImageProvider().generate(
-                        path,
-                        title=title,
-                        subtitle=subtitle,
-                        seed=seed,
-                        face_refs=face_refs,
-                        ip_adapter=ip_adapter,
-                        video_root=video_root,
-                    )
-                    meta["route"] = "flux-direct"
-                    if errs:
-                        meta["fallback_notes"] = errs
-                    if meta.get("ok") or Path(path).is_file():
-                        return meta
-                    errs["flux"] = str(meta.get("error") or "flux_no_file")[:200]
-            except Exception as exc:
-                errs["flux"] = str(exc)[:200]
-
-        # Soft fallback SDXL / placeholder（仅非 anime）
         try:
-            from app.video.local_image import LocalSDXLImageProvider, available
-
-            if available():
-                meta = LocalSDXLImageProvider().generate(
-                    path,
-                    title=title,
-                    subtitle=subtitle,
-                    seed=seed,
-                    face_refs=face_refs,
-                    ip_adapter=ip or (default_ip_adapter() if has_face else None),
-                    video_root=video_root,
-                    negative=negative,
-                )
-                meta["route"] = "sdxl-fallback"
-                meta["fallback_notes"] = errs
+            meta = LocalFluxImageProvider().generate(
+                path,
+                title=title,
+                subtitle=subtitle,
+                seed=seed,
+                face_refs=face_refs,
+                ip_adapter={
+                    **ip,
+                    "enabled": False if anime_mode else bool(ip.get("enabled", False)),
+                    "anime_skip_sdxl_ip": True,
+                    "style": sid or ip.get("style") or "",
+                    "forbid_sdxl": True,
+                },
+                video_root=video_root,
+                style=sid or None,
+                negative=negative,
+            )
+            meta = dict(meta or {})
+            meta["route"] = "flux-anime" if anime_mode else "flux-direct"
+            meta["style"] = sid or meta.get("style") or ""
+            meta["forbid_sdxl"] = True
+            if has_face and meta.get("ok") and anime_mode:
+                meta["ip_adapter_applied"] = True
+                meta["face_lock_mode"] = "anime_prompt"
+            if meta.get("ok") and Path(path).is_file():
                 return meta
+            err = str(meta.get("error") or "flux_no_file")[:240]
+            return meta if meta.get("error") else _reject_bad_output(Path(path), reason=err)
         except Exception as exc:
-            errs["sdxl_fallback"] = str(exc)[:200]
-
-        meta = super().generate(
-            path, title=title, subtitle=subtitle or "flux-fallback", seed=seed, face_refs=face_refs, ip_adapter=ip
-        )
-        meta["provider"] = "flux-first-placeholder"
-        meta["route"] = "placeholder"
-        meta["fallback_notes"] = errs
-        return meta
+            return _reject_bad_output(Path(path), reason=f"flux_exc:{exc}"[:400])
 
 class ComfyUIImageProvider(ImageProvider):
     """Explicit ComfyUI mode only (AI_VIDEO_IMAGE=comfyui). Default auto uses PreferFlux."""
@@ -522,163 +446,72 @@ class ComfyUIImageProvider(ImageProvider):
 
 
 def resolve_image_engine(config: dict | None = None) -> str:
-    """提纯引擎：sdxl | flux。读 providers.image_engine / cast_image / IMAGE_ENGINE。"""
+    """出图引擎：固定 flux。SDXL / turbo 请求一律忽略（禁止回落）。"""
     import os
 
-    config = dict(config or {})
+    _ = config
+    forbid = (os.environ.get("AI_VIDEO_FORBID_SDXL") or "1").strip().lower() not in {"0", "false", "no"}
+    if forbid:
+        return "flux"
     raw = (
-        config.get("image_engine")
-        or config.get("cast_image")
+        (config or {}).get("image_engine")
+        or (config or {}).get("cast_image")
         or os.environ.get("AI_VIDEO_IMAGE_ENGINE")
         or os.environ.get("AI_VIDEO_CAST_IMAGE")
-        or ""
+        or "flux"
     ).lower().strip()
     if raw in {"sdxl", "local", "ip-adapter", "sdxl-turbo", "turbo"}:
-        return "sdxl"
-    if raw in {"flux", "flux-first"}:
+        # 仍钉死 Flux：用户要求全部不用 SDXL-Turbo
         return "flux"
-    return ""
+    return "flux" if raw in {"", "auto", "flux", "flux-first"} else "flux"
+
+
+def _require_flux_image_provider():
+    """定妆/场景/分镜统一入口：Flux 可用则直出；否则硬失败（不静默 SDXL）。"""
+    from app.video.flux_adapter import LocalFluxImageProvider, flux_ready, flux_status
+
+    if flux_ready():
+        return LocalFluxImageProvider()
+    st = flux_status()
+    raise RuntimeError(
+        "Flux 不可用（已禁止 SDXL-Turbo 回落）："
+        f"root={st.get('root') or 'missing'} python={st.get('python') or 'missing'} "
+        "需 AI_VIDEO_FLUX_MODEL + torch≥2.6"
+    )
 
 
 def image_provider_for_scene(style: str | None = None, config: dict | None = None):
-    """封面/BG/分镜：默认二次元 Flux；提纯选 SDXL-Turbo 时走 SDXL（须 anime_90s/禁写实）。"""
-    import os
-
-    from app.video.render_spec import is_flux_anime_style, normalize_style
-
-    sid = normalize_style(style or os.environ.get("AI_VIDEO_STYLE") or os.environ.get("AI_VIDEO_FORCE_STYLE"))
-    config = dict(config or {})
-    eng = resolve_image_engine(config)
-    # 用户显式选 SDXL：定妆/场景/分镜统一
-    if eng == "sdxl":
-        try:
-            from app.video.local_image import LocalSDXLImageProvider, available
-
-            if available():
-                return LocalSDXLImageProvider()
-        except Exception:
-            pass
-    if is_flux_anime_style(sid) and eng != "sdxl":
-        try:
-            from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
-
-            if flux_ready():
-                return LocalFluxImageProvider()
-        except Exception:
-            pass
-        return PreferFluxImageProvider()
-    return image_provider_for_cast(style, config)
+    """封面/BG/分镜：全程 Flux 精品；缺环境硬报错。"""
+    _ = style, config
+    return _require_flux_image_provider()
 
 
 def image_provider_for_cast(style: str | None = None, config: dict | None = None):
-    """定妆引擎：二次元→SDXL-Turbo 加速（须 anime_90s 提示、禁写实）；写实/3D→SDXL+IP。"""
-    import os
-
-    from app.video.render_spec import is_flux_anime_style, normalize_style
-
-    sid = normalize_style(style or os.environ.get("AI_VIDEO_STYLE") or os.environ.get("AI_VIDEO_FORCE_STYLE"))
-    config = dict(config or {})
-    forced = (config.get("cast_image") or os.environ.get("AI_VIDEO_CAST_IMAGE") or "").lower()
-    # 定妆加速：二次元默认 SDXL-Turbo（prompt 钉 anime_90s）；可 AI_VIDEO_CAST_IMAGE=flux 回退
-    if is_flux_anime_style(sid) and forced not in {"flux", "flux-first"}:
-        try:
-            from app.video.local_image import LocalSDXLImageProvider, available
-
-            if available():
-                return LocalSDXLImageProvider()
-        except Exception:
-            pass
-        try:
-            from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
-
-            if flux_ready():
-                return LocalFluxImageProvider()
-        except Exception:
-            pass
-        return PreferFluxImageProvider()
-    if forced in {"sdxl", "local", "ip-adapter"} or (not forced and sid in {"live", "3d"}):
-        try:
-            from app.video.local_image import LocalSDXLImageProvider, available
-
-            if available():
-                return LocalSDXLImageProvider()
-        except Exception:
-            pass
-        return PreferFluxImageProvider()
-    if forced in {"flux", "flux-first"}:
-        try:
-            from app.video.flux_adapter import flux_ready, LocalFluxImageProvider
-
-            if flux_ready():
-                return LocalFluxImageProvider()
-        except Exception:
-            pass
-    return PreferFluxImageProvider()
+    """定妆：全程 Flux；缺环境硬报错，不回落 SDXL-Turbo。"""
+    _ = style, config
+    return _require_flux_image_provider()
 
 
 def get_providers(config: dict | None = None) -> tuple:
-    """Prefer local SDXL + edge-tts + ffmpeg Ken Burns; env/config can force placeholder."""
+    """默认 Flux 出图 + edge-tts + LTX 成片；禁止 SDXL-Turbo 静默回落。"""
     import os
 
     config = dict(config or {})
-    image_name = (config.get("image") or os.environ.get("AI_VIDEO_IMAGE") or "auto").lower()
+    image_name = (config.get("image") or os.environ.get("AI_VIDEO_IMAGE") or "flux").lower()
     tts_name = (config.get("tts") or os.environ.get("AI_VIDEO_TTS") or "auto").lower()
     video_name = (config.get("video") or os.environ.get("AI_VIDEO_VIDEO") or "auto").lower()
 
     # --- image ---
-    def _comfy_up() -> bool:
-        import urllib.request
-
-        comfy = (os.environ.get("COMFYUI_URL") or "http://127.0.0.1:8188").rstrip("/")
-        try:
-            with urllib.request.urlopen(comfy + "/system_stats", timeout=1.0) as r:
-                return r.status == 200
-        except Exception:
-            return False
-
     img: object
     if image_name == "placeholder":
         img = ImageProvider()
     elif image_name == "comfyui":
-        # Explicit Comfy only; still falls through to Flux-direct when workflow missing
         img = ComfyUIImageProvider()
-    elif image_name in {"flux", "auto", "flux-first", ""}:
-        # 定妆/分镜默认：直调 Flux；有人脸 ref 才 SDXL+IP。不经 Comfy。
-        try:
-            from app.video.flux_adapter import flux_ready
-
-            if flux_ready() or image_name in {"flux", "flux-first", "auto", ""}:
-                img = PreferFluxImageProvider()
-            else:
-                from app.video.local_image import LocalSDXLImageProvider, available
-
-                img = LocalSDXLImageProvider() if available() else ImageProvider()
-        except Exception:
-            img = PreferFluxImageProvider()
-    elif image_name in {"sdxl", "local", "ip-adapter"}:
-        # 二次元项目：禁止默认走 SDXL（易 OOM→placeholder，锁不住脸）；分镜/定妆改 Flux
-        try:
-            from app.video.render_spec import is_flux_anime_style
-
-            rend_style = str((config.get("render") or {}).get("style") or "")
-            style_cfg = config.get("style")
-            if isinstance(style_cfg, dict):
-                style_token = str(style_cfg.get("visual_style") or style_cfg.get("style") or "")
-            else:
-                style_token = str(style_cfg or "")
-            anime_proj = is_flux_anime_style(rend_style) or is_flux_anime_style(style_token)
-        except Exception:
-            anime_proj = False
-        if anime_proj:
-            img = PreferFluxImageProvider()
-        else:
-            try:
-                from app.video.local_image import LocalSDXLImageProvider, available
-
-                img = LocalSDXLImageProvider() if available() else PreferFluxImageProvider()
-            except Exception:
-                img = PreferFluxImageProvider()
+    elif image_name in {"sdxl", "local", "ip-adapter", "sdxl-turbo", "turbo"}:
+        # 忽略 SDXL 请求 → Flux；缺环境由 PreferFlux 硬失败
+        img = PreferFluxImageProvider()
     else:
+        # flux / auto / flux-first / 空
         img = PreferFluxImageProvider()
     # --- tts ---
     tts: object
@@ -729,12 +562,10 @@ def provider_status() -> dict:
         st["ip_adapter"] = ip_adapter_ready()
         st["sd_model"] = resolve_sd_model()
         st["ip_adapter_root"] = str(resolve_ip_adapter_root() or "")
-        if available():
-            st["image"] = (
-                "sdxl-turbo + IP-Adapter"
-                if st["ip_adapter"]
-                else "sdxl-turbo (IP-Adapter weights missing)"
-            )
+        # 出图主路径钉死 Flux；SDXL 仅作探测字段，不当作默认引擎
+        st["image"] = "flux (SDXL-Turbo forbidden)"
+        st["forbid_sdxl"] = True
+        st["default_image_engine"] = "flux"
         # ComfyUI / Flux availability
         import urllib.request
 
@@ -750,15 +581,17 @@ def provider_status() -> dict:
         from pathlib import Path as _P
 
         flux_roots = [
+            _P(os.environ.get("AI_VIDEO_FLUX_MODEL") or ""),
+            _P("/mnt/models-big/Models/modelscope/models/AI-ModelScope--FLUX.1-schnell"),
             _P.home() / "Models" / "flux-schnell",
             _P.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--FLUX.1-schnell",
         ]
-        st["flux_weights"] = any((r / "model_index.json").exists() for r in flux_roots)
+        st["flux_weights"] = any(r.is_dir() and (r / "model_index.json").exists() for r in flux_roots if r)
         try:
             from app.video.flux_adapter import flux_status
 
             st["flux_adapter"] = flux_status()
-            st["flux"] = bool(st["flux_weights"])  # weights ready; Comfy workflow optional
+            st["flux"] = bool(st["flux_adapter"].get("ready") or st["flux_weights"])
         except Exception:
             st["flux"] = bool(st.get("comfyui") and st["flux_weights"])
             st["flux_adapter"] = {"ready": False}

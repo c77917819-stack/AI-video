@@ -275,6 +275,8 @@ class VideoConfirmIn(BaseModel):
     resolution: str | None = None  # 720p | 1080p
     style: str | None = None  # live | 3d | anime | comic | ink
     video_kind: str | None = None  # short_drama | trailer | recap | highlight
+    portrait_mode: str | None = None  # full_body | basic | face_body_split
+    parse_episodes: list[int] | None = None  # 按集解析范围；空=全集
     notes: str = ""
 
 
@@ -1428,6 +1430,8 @@ def video_confirm(novel_id: str, body: VideoConfirmIn) -> dict:
             resolution=body.resolution,
             style=body.style,
             video_kind=body.video_kind,
+            portrait_mode=body.portrait_mode,
+            parse_episodes=body.parse_episodes,
             notes=body.notes,
         )
 

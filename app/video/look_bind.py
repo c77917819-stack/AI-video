@@ -192,6 +192,42 @@ def diversify_shot_visual(shot: dict, *, clip_id: str = "", index: int = 0) -> d
     return sh
 
 
+def shot_intent_first_frame_prompt(shot: dict | None = None, *, proj: dict | None = None) -> str:
+    """分镜/首帧：按镜头意图写景别·构图·朝向·姿态，再喂 Flux→LTX（勿空泛形容词堆砌）。"""
+    sh = stamp_look_on_shot(dict(shot or {}), proj=proj, force=True)
+    cam_raw = sh.get("camera")
+    framing = str(sh.get("framing") or "").strip()
+    if not framing and isinstance(cam_raw, str):
+        framing = cam_raw.strip()
+    if not framing:
+        framing = "中景"
+    cam = cam_raw if isinstance(cam_raw, dict) else {}
+    move = str(cam.get("move") or sh.get("suggested_move") or sh.get("movement") or "static").strip()
+    cast = sh.get("cast") or []
+    if isinstance(cast, list):
+        cast_s = "、".join(str(c) for c in cast[:4] if c)
+    else:
+        cast_s = str(cast or "").strip()
+    loc = str(sh.get("location") or sh.get("bg_key") or "").strip()
+    pose = str(sh.get("pose") or sh.get("action") or sh.get("blocking") or "").strip()
+    look = str(sh.get("facing") or sh.get("orientation") or sh.get("eyeline") or "").strip()
+    core = str(sh.get("prompt") or sh.get("visual") or sh.get("summary") or "").strip()
+    intent_bits = [
+        f"shot intent: {framing} framing",
+        f"composition for {framing}",
+        f"camera move cue {move}" if move else "",
+        f"subject facing/orientation: {look}" if look else "clear subject facing toward camera or motivated eyeline",
+        f"pose/blocking: {pose}" if pose else "readable character pose and body staging",
+        f"cast on set: {cast_s}" if cast_s else "",
+        f"locked location: {loc}" if loc else "",
+        "first-frame still for I2V: single decisive moment, no motion blur, no collage",
+    ]
+    extras = ", ".join(b for b in intent_bits if b)
+    if core and extras.lower() not in core.lower():
+        return f"{core}, {extras}"
+    return extras or core or f"{framing} cinematic still"
+
+
 def stamp_look_on_shot(shot: dict, *, proj: dict | None = None, force: bool = True) -> dict:
     """原地写入 camera 字典 + aesthetic；把景别/运镜/调色压进 prompt（去重）。"""
     if not isinstance(shot, dict):

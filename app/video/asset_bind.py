@@ -124,6 +124,8 @@ def bind_shot_assets(
     if bg_rel:
         shot["bg_image"] = bg_rel
 
+    from app.video.gates import asset_version, ltx_input_size, mint_face_id
+
     bound: list[dict] = []
     missing_cast: list[dict] = []
     for name in cast:
@@ -133,49 +135,86 @@ def bind_shot_assets(
         if not ch:
             missing_cast.append({"name": name, "reason": "no_character_lock"})
             continue
-        face_id = ch.get("face_id") or f"face_{ch.get('name') or name}"
+        face_id = mint_face_id(ch.get("name") or name, ch.get("face_id"))
         refs = list(ch.get("ref_images") or [])
+        master = str(ch.get("master_ref") or (refs[0] if refs else "") or "")
         good = [r for r in refs if _ref_exists(root, str(r))]
+        if master and master not in good and _ref_exists(root, master):
+            good.insert(0, master)
         if not good:
             missing_cast.append(
                 {"name": ch.get("name") or name, "reason": "no_ref_image", "face_id": face_id}
             )
             continue
+        ver = (
+            ch.get("face_id_version")
+            or asset_version(master or good[0], video_root=root)
+            or "v0"
+        )
         bound.append(
             {
                 "name": ch.get("name") or name,
                 "face_id": face_id,
+                "master_ref": master or good[0],
                 "ref_images": good,
+                "asset_version": ver,
+                "face_id_mechanism": ch.get("face_id_mechanism") or "ip_adapter",
             }
         )
 
     missing_bg: list[dict] = []
+    bg_ver = ""
     if not loc:
         missing_bg.append({"reason": "no_location"})
     elif not bg_rel or (root is not None and not _ref_exists(root, bg_rel)):
         missing_bg.append({"location": loc, "reason": "no_bg_file", "bg_image": bg_rel or ""})
+    else:
+        bg_ver = asset_version(bg_rel, video_root=root) or "v0"
+        shot["bg_asset_version"] = bg_ver
 
+    ltx_w, ltx_h = ltx_input_size()
+    aspect = str(
+        (locks.get("style") or {}).get("aspect")
+        or shot.get("aspect")
+        or "16:9"
+    )
     ok = (not missing_cast) and bool(bound) and (not missing_bg)
+    # 写回 shot 便于分镜/成片读版本
+    shot["asset_versions"] = {
+        "cast": {b["face_id"]: b.get("asset_version") for b in bound},
+        "bg": bg_ver,
+        "aspect": aspect,
+        "ltx_input": f"{ltx_w}x{ltx_h}",
+    }
     return {
         "ok": ok,
         "mentions": mentions,
         "cast": cast,
         "bound": bound,
         "face_ids": [b["face_id"] for b in bound],
+        "asset_versions": shot["asset_versions"],
         "bg_image": bg_rel,
+        "bg_asset_version": bg_ver,
         "location": loc,
+        "aspect": aspect,
+        "ltx_input": f"{ltx_w}x{ltx_h}",
         "missing_cast": missing_cast,
         "missing_bg": missing_bg,
         "policy": "asset_bind_strict",
-        "note": "分镜/成片须引用素材库定妆 face_id + 场景 BG；缺则先补锁",
+        "note": "分镜/成片须引用素材库定妆 face_id(含版本)+场景 BG 版本；缺则先补锁入库",
     }
 
 
 def format_bind_hint(bind: dict) -> str:
     faces = ",".join(bind.get("face_ids") or []) or "—"
+    vers = bind.get("asset_versions") or {}
+    cast_v = vers.get("cast") if isinstance(vers.get("cast"), dict) else {}
+    vbits = ",".join(f"{k}:{v}" for k, v in list(cast_v.items())[:4]) or "—"
     bg = bind.get("bg_image") or "—"
+    bg_v = bind.get("bg_asset_version") or vers.get("bg") or "—"
     loc = bind.get("location") or "—"
-    return f"对镜 face_ids=[{faces}] BG={bg} loc={loc}"
+    ltx = bind.get("ltx_input") or vers.get("ltx_input") or "—"
+    return f"对镜 face_ids=[{faces}] ver=[{vbits}] BG={bg}@{bg_v} loc={loc} LTX={ltx}"
 
 
 # --- assemble / 失败可重渲闸 ---

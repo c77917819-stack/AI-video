@@ -19,11 +19,19 @@
   let videoPageHistory = []; // stack of prior pages for ← 返回
   /** 提纯页未保存草稿：避免重渲染把输入冲回旧锁定值 */
   let videoPlanDraft = null; // { episode_count, episode_min, note } | null
+  /** 全链路：提纯→定妆入库→对镜→分镜入库→成片；素材库贯穿 2–4 */
+  const VIDEO_FLOW_STEPS = [
+    { id: "purify", label: "①提纯", library: false },
+    { id: "cast", label: "②定妆入库", library: true },
+    { id: "bind", label: "③对镜", library: true },
+    { id: "storyboard", label: "④分镜入库", library: true },
+    { id: "render", label: "⑤成片", library: false },
+  ];
   const VIDEO_PAGES = [
-    ["purify", "提纯"],
-    ["cast", "定妆"],
+    ["purify", "①提纯"],
+    ["cast", "②定妆入库"],
     ["assets", "素材库"],
-    ["episodes", "集列表"],
+    ["episodes", "③对镜·分镜·成片"],
     ["export", "导出"],
   ];
   const VIDEO_PAGE_BACK = {
@@ -577,6 +585,29 @@
     </div>`;
   }
 
+  function videoFlowStrip(activePage) {
+    const map = {
+      purify: "purify",
+      cast: "cast",
+      assets: "cast",
+      episodes: "bind",
+      detail: "storyboard",
+      export: "render",
+    };
+    const cur = map[activePage] || "purify";
+    const idx = Math.max(
+      0,
+      VIDEO_FLOW_STEPS.findIndex((s) => s.id === cur)
+    );
+    const steps = VIDEO_FLOW_STEPS.map((s, i) => {
+      const on = i === idx ? " is-on" : i < idx ? " is-done" : "";
+      const lib = s.library ? `<span class="flow-lib" title="素材库读写">库</span>` : "";
+      return `<li class="video-flow-step${on}" data-flow="${s.id}">${esc(s.label)}${lib}</li>`;
+    }).join("");
+    return `<ol class="video-flow-strip" aria-label="视频全链路">${steps}</ol>
+      <p class="muted video-flow-note">素材库贯穿 ②定妆入库 → ③对镜 → ④分镜入库（读写定妆/BG/分镜版本）；⑤成片喂 LTX。</p>`;
+  }
+
   function videoPageTabs(active) {
     return `<nav class="video-page-tabs" aria-label="本页分页">
       ${VIDEO_PAGES.map(
@@ -756,10 +787,10 @@
         .join("") +
       `<nav class="video-side-jumps video-page-nav" aria-label="视频工作室分页">
          <button type="button" class="ghost" data-vpage="purify">①提纯</button>
-         <button type="button" class="ghost" data-vpage="cast">②定妆</button>
-         <button type="button" class="ghost" data-vpage="assets">③素材库</button>
-         <button type="button" class="ghost" data-vpage="episodes">④集列表</button>
-         <button type="button" class="ghost" data-vpage="export">⑤导出</button>
+         <button type="button" class="ghost" data-vpage="cast">②定妆入库</button>
+         <button type="button" class="ghost" data-vpage="assets">素材库</button>
+         <button type="button" class="ghost" data-vpage="episodes">③对镜·分镜·成片</button>
+         <button type="button" class="ghost" data-vpage="export">导出</button>
        </nav>`;
     $("video-actions").querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -1416,10 +1447,109 @@
 
     let bodyHtml = "";
     if (page === "purify") {
+      const basis = videoState.novel_basis || {};
+      const planWord = Number(basis.word_count || plan0.word_count || 0) || 0;
+      const planCh = Number(basis.chapter_count || plan0.chapter_count || chapN || 0) || 0;
+      const planRationale = String(basis.rationale || plan0.rationale || "").trim();
+      const styleBrief = String(purify.style_brief || "").trim();
+      const payoff = String(purify.payoff || "").trim();
+      const lockChars = castChars || [];
+      const lockLocs = (proj.locks?.locations || []).filter((l) => (l.name || l.bg_key) && (l.name || l.bg_key) !== "bg");
+      const confirmedGate = !!(rend0.confirmed || proj.duration?.confirmed || ["crew", "queued", "running_queue", "done"].includes(st));
+      const portraitDef = rend0.portrait_mode || proj.portrait_mode || "basic";
+      const parseEpsSaved = Array.isArray(proj.parse_episodes)
+        ? proj.parse_episodes.map(Number).filter((n) => n > 0)
+        : Array.isArray(rend0.parse_episodes)
+          ? rend0.parse_episodes.map(Number).filter((n) => n > 0)
+          : [];
+      const parseEpsDefault = parseEpsSaved.length
+        ? parseEpsSaved
+        : Array.from({ length: epInputVal }, (_, i) => i + 1);
+      const basisHtml = `<div class="video-basis-card">
+        <div class="section-h" style="margin:0 0 6px">提纯依据 · 小说体量</div>
+        <p class="video-plan-lead" style="margin:0">全书 <strong>${esc(planCh || "—")}</strong> 章 · 约 <strong>${esc(planWord || "—")}</strong> 字 → 规划 <strong>${esc(epInputVal)}</strong> 集 × <strong>${esc(epMinInputVal)}</strong> 分钟。字数取正文 text/draft，缺则用 summary/chars；约 220 字/分钟估体量，用户锁定集数优先。</p>
+        ${planRationale ? `<p class="muted" style="margin:6px 0 0">算法说明：${esc(planRationale)}</p>` : ""}
+      </div>`;
+      const resultTextHtml = scenes.length || purify.logline || styleBrief
+        ? `<div class="video-purify-result" style="margin-top:14px">
+            <div class="section-h">设定文本 · 确认前可见</div>
+            ${purify.logline || screenplay.logline ? `<p><strong>Logline</strong>：${esc(String(purify.logline || screenplay.logline))}</p>` : ""}
+            ${styleBrief ? `<p><strong>风格简述</strong>：${esc(styleBrief)}</p>` : ""}
+            ${payoff ? `<p><strong>收束</strong>：${esc(payoff)}</p>` : ""}
+            ${review.notes ? `<p class="muted">审注：${esc(review.notes)}</p>` : ""}
+            <details class="ep-script-panel" open>
+              <summary>场次表 · ${esc(scenes.length)} 场（动作 / 对白 / 地点；角色素材确认后才拆）</summary>
+              <div class="ep-script-body">${scenes
+                .slice(0, 24)
+                .map((s, si) => {
+                  const cast = Array.isArray(s.cast) ? s.cast.join("、") : "";
+                  const dlg = Array.isArray(s.dialogue_beats)
+                    ? s.dialogue_beats.filter(Boolean).slice(0, 4).join(" / ")
+                    : String(s.dialogue || "");
+                  const act = String(s.action || s.summary || s.visual || "").trim();
+                  return `<section class="ep-script-scene">
+                    <h4>${esc(s.id || `场${si + 1}`)} · E${esc(s.episode || "?")} · ${esc(s.title || s.location || "场次")}</h4>
+                    <p class="muted">地点：${esc(s.location || s.bg_key || "—")} · 景别 ${esc(s.framing || "—")} · 运镜 ${esc(s.suggested_move || "—")} · ${esc(s.target_sec || s.approx_sec || "—")}s</p>
+                    ${cast ? `<p class="muted">场次出演（名）：${esc(cast)}</p>` : ""}
+                    ${act ? `<p class="ep-script-vis">${esc(act.slice(0, 280))}</p>` : ""}
+                    ${dlg ? `<p class="ep-script-dlg">「${esc(dlg.slice(0, 200))}」</p>` : ""}
+                  </section>`;
+                })
+                .join("") || `<p class="muted">尚无场次——请先运行导演提纯。</p>`}</div>
+            </details>
+          </div>`
+        : `<p class="muted" style="margin-top:10px">尚无设定文本。保存规划 →「运行导演提纯」后这里展示 Logline / 场次。</p>`;
+      const assetsPreviewHtml = confirmedGate
+        ? `<div class="video-purify-assets" style="margin-top:14px">
+            <div class="section-h">主角 / 场景素材 · 生图描述（确认后）</div>
+            <p class="muted">立绘版型 <strong>${esc(rend0.portrait_mode_label || portraitDef)}</strong> · 解析集 ${esc((proj.parse_episodes || parseEpsDefault).join("、") || "—")} · 定妆 ${esc(lockChars.length)} · 场景 ${esc(lockLocs.length)}</p>
+            <details class="ep-script-panel" open>
+              <summary>定妆角色（${esc(lockChars.length)}）· appearance / ref_prompt</summary>
+              <ul class="video-scene-list">${
+                lockChars.length
+                  ? lockChars
+                      .slice(0, 16)
+                      .map((c) => {
+                        const ready = (c.ref_images_ready || c.ref_images || []).length > 0 || c.ref_ready;
+                        const desc = String(c.appearance || c.ref_prompt || "").slice(0, 160);
+                        return `<li><strong>${esc(c.name || "角色")}</strong>${ready ? " · 有图" : " · 缺图"} — ${esc(desc || "（无描述）")}</li>`;
+                      })
+                      .join("")
+                  : `<li class="muted">确认后剧组打包中…</li>`
+              }</ul>
+            </details>
+            <details class="ep-script-panel" open>
+              <summary>场景 BG（${esc(lockLocs.length)}）· ref_prompt</summary>
+              <ul class="video-scene-list">${
+                lockLocs.length
+                  ? lockLocs
+                      .slice(0, 16)
+                      .map((l) => {
+                        const nm = l.name || l.bg_key || "场景";
+                        const ready = (l.ref_images || []).length > 0 || l.ref_image || l.bg_image;
+                        const desc = String(l.ref_prompt || l.mood || "").slice(0, 160);
+                        return `<li><strong>${esc(nm)}</strong>${ready ? " · 有图" : " · 缺图"} — ${esc(desc || "（无描述）")}</li>`;
+                      })
+                      .join("")
+                  : `<li class="muted">确认后按场次 location 补 BG</li>`
+              }</ul>
+            </details>
+          </div>`
+        : `<div class="video-purify-assets is-deferred" style="margin-top:14px">
+            <div class="section-h">主角 / 场景素材</div>
+            <p class="muted">确认「立绘版型 · 画幅 · 按集范围 · 片种/风格/分辨率」并点<strong>确定进入下一步</strong>后，才拆角色/场景并写出图描述。</p>
+          </div>`;
+      const epChecks = Array.from({ length: Math.max(1, epInputVal) }, (_, i) => {
+        const n = i + 1;
+        const on = parseEpsDefault.includes(n);
+        return `<label class="v-parse-ep"><input type="checkbox" name="v-parse-ep" value="${n}"${on ? " checked" : ""}/> 第${n}集</label>`;
+      }).join("");
       bodyHtml = `
         <div class="video-page video-purify-card">
           ${videoPageHeader("提纯 · 规划", { backLabel: "回书桌" })}
-          <div class="section-h">导演提纯 · 规划</div>
+          ${videoFlowStrip("purify")}
+          ${basisHtml}
+          <div class="section-h" style="margin-top:14px">导演提纯 · 规划</div>
           <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
           <div class="video-plan-grid">
             <label class="video-plan-field">目标集数
@@ -1444,105 +1574,116 @@
           <p class="video-ep-stats">
             <strong>${esc(epSuggest)} 集</strong>（已存） · 输入 <strong>${esc(epInputVal)}</strong> 集 · 每集 ${esc(epMinInputVal)} 分钟 · 总 ${esc(totalMinHint)} 分钟
             · 剧本 ${esc(spClipTotal || "—")} 片 · 场次 ${esc(scenes.length)}
+            · 依据 ${esc(planCh || "—")} 章 / ${esc(planWord || "—")} 字
             ${review.pass == null ? "" : ` · AI审 ${review.pass ? "通过" : "需留意"}`}
           </p>
-          ${purify.logline || screenplay.logline ? `<p class="muted">Logline：${esc(String(purify.logline || screenplay.logline).slice(0, 160))}</p>` : ""}
-          ${review.notes ? `<p class="muted">审注：${esc(review.notes)}</p>` : ""}
-          ${
-            scenes.length
-              ? `<ul class="video-scene-list">${scenes
-                  .slice(0, 12)
-                  .map(
-                    (s) =>
-                      `<li>${esc(s.id || s.beat_id || "")} ${esc(s.title || s.summary || s.location || "").slice(0, 80)}</li>`
-                  )
-                  .join("")}</ul>`
-              : ""
-          }
-          <div class="video-confirm-card" style="margin-top:14px">
-            <div class="section-h">通过剧本 · 片种/风格/画幅</div>
+          ${resultTextHtml}
+          <div class="video-confirm-card video-confirm-gate" style="margin-top:14px">
+            <div class="section-h">确定进入下一步 · 确认闸</div>
             <p class="muted">${
-              st === "awaiting_script_review"
-                ? "确认后生成定妆与集列表；不会自动开拍——请到「集列表」进集再生。"
-                : `当前状态 <strong>${esc(st || "—")}</strong> · 可改参数后再次确认。`
+              st === "awaiting_script_review" || !confirmedGate
+                ? "核对立绘版型、画幅（必选）、按集解析范围，以及片种/风格/分辨率。确认后才拆角色与场景并生成图描述。"
+                : `已确认 · 状态 <strong>${esc(st || "—")}</strong> · 可改参数后再次确认。`
             }</p>
-            <p class="video-plan-total" id="v-confirm-plan-sync">将按上方规划：<strong id="v-confirm-ep-ro">${esc(epInputVal)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinInputVal)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epInputVal * epMinInputVal)}</strong> 分钟（只读同步，改集数请改上方）</p>
+            <p class="video-plan-total" id="v-confirm-plan-sync">规划：<strong id="v-confirm-ep-ro">${esc(epInputVal)}</strong> 集 × <strong id="v-confirm-min-ro">${esc(epMinInputVal)}</strong> 分钟 = 总 <strong id="v-confirm-total-hint">${esc(epInputVal * epMinInputVal)}</strong> 分钟</p>
             ${shortSpanHint ? `<p class="muted">${esc(shortSpanHint)}</p>` : ""}
-            <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
-              <label>片种
-                <select id="v-video-kind" style="margin-left:6px">
-                  <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
-                  <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
-                  <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
-                  <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
+            <fieldset class="v-gate-fieldset">
+              <legend>立绘版型</legend>
+              <div class="v-gate-radios" id="v-portrait-mode">
+                <label class="v-gate-radio"><input type="radio" name="v-portrait" value="full_body"${portraitDef === "full_body" ? " checked" : ""}/> 人物立绘<span class="muted">全身站立</span></label>
+                <label class="v-gate-radio"><input type="radio" name="v-portrait" value="basic"${portraitDef === "basic" || !portraitDef ? " checked" : ""}/> 基础角色版<span class="muted">头肩定妆</span></label>
+                <label class="v-gate-radio"><input type="radio" name="v-portrait" value="face_body_split"${portraitDef === "face_body_split" ? " checked" : ""}/> 脸身分离<span class="muted">头肩+无头三视</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="v-gate-fieldset">
+              <legend>画幅 <span class="req">必选</span></legend>
+              <div class="row" style="flex-wrap:wrap;gap:8px">
+                <select id="v-aspect">
+                  <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9 横屏</option>
+                  <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16 竖屏</option>
+                  <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1 方形</option>
+                  <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3 传统</option>
                 </select>
-              </label>
-              <label>风格
-                <select id="v-style" style="margin-left:6px">
-                  <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
-                  <option value="anime"${styleDef === "anime" ? " selected" : ""}>二次元（全程 Flux）</option>
-                  <option value="anime_90s"${styleDef === "anime_90s" ? " selected" : ""}>90年代成熟二次元</option>
-                  <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
-                  <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
-                  <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
-                </select>
-              </label>
-              <label>画幅
-                <select id="v-aspect" style="margin-left:6px">
-                  <option value="16:9"${aspectDef === "16:9" ? " selected" : ""}>16:9</option>
-                  <option value="9:16"${aspectDef === "9:16" ? " selected" : ""}>9:16</option>
-                  <option value="1:1"${aspectDef === "1:1" ? " selected" : ""}>1:1</option>
-                  <option value="4:3"${aspectDef === "4:3" ? " selected" : ""}>4:3</option>
-                </select>
-              </label>
-              <label>分辨率
-                <select id="v-resolution" style="margin-left:6px">
-                  <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
-                  <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
-                </select>
-              </label>
-            </div>
-            <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">
-              <button type="button" class="${st === "awaiting_script_review" ? "primary" : "ghost"}" data-vact="confirm">通过剧本→建集列表</button>
-              <button type="button" class="ghost" data-vpage="cast">下一步：定妆 →</button>
+                <label>分辨率
+                  <select id="v-resolution" style="margin-left:6px">
+                    <option value="720p"${resDef === "720p" ? " selected" : ""}>720p</option>
+                    <option value="1080p"${resDef === "1080p" ? " selected" : ""}>1080p</option>
+                  </select>
+                </label>
+              </div>
+            </fieldset>
+            <fieldset class="v-gate-fieldset">
+              <legend>片种 / 风格</legend>
+              <div class="row" style="flex-wrap:wrap;gap:8px">
+                <label>片种
+                  <select id="v-video-kind" style="margin-left:6px">
+                    <option value="short_drama"${kindDef === "short_drama" ? " selected" : ""}>短剧场次</option>
+                    <option value="trailer"${kindDef === "trailer" ? " selected" : ""}>预告片</option>
+                    <option value="recap"${kindDef === "recap" ? " selected" : ""}>剧情速览</option>
+                    <option value="highlight"${kindDef === "highlight" ? " selected" : ""}>高光混剪</option>
+                  </select>
+                </label>
+                <label>风格
+                  <select id="v-style" style="margin-left:6px">
+                    <option value="live"${styleDef === "live" ? " selected" : ""}>真人</option>
+                    <option value="anime"${styleDef === "anime" ? " selected" : ""}>二次元（全程 Flux）</option>
+                    <option value="anime_90s"${styleDef === "anime_90s" ? " selected" : ""}>90年代成熟二次元</option>
+                    <option value="3d"${styleDef === "3d" ? " selected" : ""}>3D</option>
+                    <option value="comic"${styleDef === "comic" ? " selected" : ""}>漫画</option>
+                    <option value="ink"${styleDef === "ink" ? " selected" : ""}>水墨</option>
+                  </select>
+                </label>
+              </div>
+            </fieldset>
+            <fieldset class="v-gate-fieldset">
+              <legend>解析范围 · 按集勾选</legend>
+              <p class="muted" style="margin:0 0 6px">只拆勾选集的角色与场景资产；默认全选。</p>
+              <div class="v-parse-eps" id="v-parse-eps">${epChecks}</div>
+              <div class="row" style="gap:8px;margin-top:6px">
+                <button type="button" class="ghost" data-parse-all>全选</button>
+                <button type="button" class="ghost" data-parse-none>清空</button>
+              </div>
+            </fieldset>
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:12px">
+              <button type="button" class="${st === "awaiting_script_review" || !confirmedGate ? "primary" : "ghost"}" data-vact="confirm">确定进入下一步</button>
+              <button type="button" class="ghost" data-vpage="cast" ${confirmedGate ? "" : "disabled title=\"确认后才可进定妆\""}>下一步：定妆 →</button>
             </div>
           </div>
+          ${assetsPreviewHtml}
         </div>`;
     } else if (page === "cast") {
       bodyHtml = `
         <div class="video-page video-cast-card">
-          ${videoPageHeader("定妆", { backLabel: "返回提纯" })}
+          ${videoPageHeader("②定妆入库", { backLabel: "返回提纯" })}
+          ${videoFlowStrip("cast")}
           <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
-            <div class="section-h" style="margin:0">定妆 / 场景 BG · ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</div>
+            <div class="section-h" style="margin:0">定妆母版 → 素材库 · ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</div>
             <div class="row" style="gap:8px">
-              <button type="button" class="ghost" data-vpage="assets">素材库 →</button>
-              <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
+              <button type="button" class="ghost" data-vpage="assets">打开素材库</button>
+              <button type="button" class="ghost" data-vpage="episodes">对镜·分镜·成片 →</button>
             </div>
           </div>
-          <p class="muted">${
-            ["anime", "anime_90s", "comic", "ink"].includes(styleDef)
-              ? "二次元定妆：SDXL-Turbo 加速 + anime_90s 后缀（禁写实/禁 IP）；角色差异靠 prompt+独立 seed。"
-              : "写实定妆可用 SDXL+IP 锁脸；二次元请选「90年代成熟二次元」（定妆 SDXL-Turbo）。"
-          } 生成集时自动引用。</p>
+          <p class="muted">Flux.1-schnell ~4 步 · 母版 1024×1024 · face_id=母版+IP-Adapter（主角可切 LoRA）。生成后写入素材库，供③对镜 / ④分镜引用版本号。</p>
           <div class="cast-grid">${castCards}</div>
           <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
-            <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
-            <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
+            <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆入库</button>
+            <button type="button" class="ghost" data-cast-ref-all-force>全部重绘入库</button>
           </div>
         </div>`;
     } else if (page === "assets") {
       bodyHtml = `<div class="video-page" id="v-library-page">
-          ${videoPageHeader("素材库", { backLabel: "返回定妆" })}
+          ${videoPageHeader("素材库（贯穿 ②–④）", { backLabel: "返回定妆入库" })}
+          ${videoFlowStrip("assets")}
         <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
-          <div class="section-h" style="margin:0">定妆图 · 场景BG · 分镜 · BGM</div>
+          <div class="section-h" style="margin:0">定妆 · 场景BG · 分镜首帧 · 版本号</div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="ghost" data-lib-refresh>刷新</button>
-            <button type="button" class="primary" data-lib-ensure-visuals>补齐定妆/场景</button>
+            <button type="button" class="primary" data-lib-ensure-visuals>补齐定妆/场景入库</button>
             <button type="button" class="ghost" data-lib-make-bgm>生成轻底乐</button>
-            <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
+            <button type="button" class="ghost" data-vpage="episodes">对镜·分镜·成片 →</button>
           </div>
         </div>
-        <p class="muted">定妆图 · 场景 BG · 分镜图 · BGM。点缩略图预览，点「选用」写入本项目。</p>
+        <p class="muted">②定妆入库写角色/BG；③对镜绑资产版本；④分镜首帧仍进素材库分镜区。点缩略图预览，点「选用」绑定本项目。</p>
         <div id="v-library-body" class="lib-loading muted">加载素材库…</div>
       </div>`;
     } else if (page === "episodes") {
@@ -1554,7 +1695,8 @@
         : "";
       bodyHtml = listSource.length
         ? `<div class="video-page">
-            ${videoPageHeader("集列表", { backLabel: "返回素材库" })}
+            ${videoPageHeader("③对镜 · ④分镜入库 · ⑤成片", { backLabel: "返回素材库" })}
+            ${videoFlowStrip("episodes")}
             <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
               <div class="section-h" style="margin:0">集列表 · 规划 ${esc(epSuggest)} 集 · 展示 ${esc(listSource.length)}</div>
               <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -1563,7 +1705,7 @@
                 <button type="button" class="ghost" data-vpage="export">导出 →</button>
               </div>
             </div>
-            <p class="video-plan-lead">点进某一集看切片；可用「重写 / 审查」（建议可选）。通过剧本后可一键生成本集。</p>
+            <p class="video-plan-lead">进集：先选材对镜（绑素材库版本）→ 分镜首帧入库 → LTX 成片。未对镜禁出片。</p>
             ${reviewAllHint}
             <div class="video-ep-list">
             ${listSource

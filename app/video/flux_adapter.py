@@ -28,9 +28,20 @@ _LTX_VENV_PY = next(
 )
 _CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
 _FLUX_LOCK = Path(os.environ.get("AI_VIDEO_FLUX_LOCK") or "/tmp/ai-video-flux.lock")
-# 定妆/分镜默认降分辨率，避免双开 + 1024 打崩主机
-_FLUX_W = int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or "768")
-_FLUX_H = int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or "432")
+# 场景/分镜默认按画幅；定妆另走 1024×1024（CAST_REF_*）
+_FLUX_W = int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or "1024")
+_FLUX_H = int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or "576")
+# Flux.1-schnell 纪律：推理步数硬锁 4，禁止加步提质
+_FLUX_STEPS_HARD = 4
+
+
+def flux_steps_hard() -> int:
+    """Always ~4 for schnell. Env override clamped to 3–4 only (never raise for 'quality')."""
+    try:
+        n = int(os.environ.get("AI_VIDEO_FLUX_STEPS") or _FLUX_STEPS_HARD)
+    except ValueError:
+        n = _FLUX_STEPS_HARD
+    return max(3, min(4, n))
 
 
 def flux_concurrency() -> int:
@@ -97,15 +108,61 @@ def release_flux_lock(fd) -> None:
 
 
 def flux_default_size() -> tuple[int, int]:
-    w = max(256, min(1024, int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or _FLUX_W)))
-    h = max(256, min(576, int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or _FLUX_H)))
-    # Flux 要求 8 对齐
+    """场景/分镜默认尺寸（画幅一致）；定妆请用 flux_size_for_role('cast')。"""
+    w = max(256, min(1280, int(os.environ.get("AI_VIDEO_FLUX_WIDTH") or _FLUX_W)))
+    h = max(256, min(1280, int(os.environ.get("AI_VIDEO_FLUX_HEIGHT") or _FLUX_H)))
+    return (w - w % 8, h - h % 8)
+
+
+def flux_size_for_role(
+    role: str = "scene",
+    *,
+    aspect: str | None = None,
+) -> tuple[int, int]:
+    """定妆 1024×1024；分镜首帧=LTX 输入（禁二次缩放）；场景 BG 按画幅。"""
+    role_l = (role or "scene").strip().lower()
+    if role_l in {"cast", "cast_ref", "face", "portrait"}:
+        try:
+            from app.video.face_weights import CAST_REF_HEIGHT, CAST_REF_WIDTH
+
+            w, h = int(CAST_REF_WIDTH), int(CAST_REF_HEIGHT)
+        except Exception:
+            w = int(os.environ.get("AI_VIDEO_FLUX_CAST_WIDTH") or "1024")
+            h = int(os.environ.get("AI_VIDEO_FLUX_CAST_HEIGHT") or "1024")
+        return (max(512, w - w % 8), max(512, h - h % 8))
+
+    # 首帧/分镜：必须等于 LTX 输入分辨率
+    if role_l in {"storyboard", "first_frame", "i2v", "ltx"}:
+        from app.video.gates import ltx_input_size
+
+        return ltx_input_size()
+
+    from app.video.render_spec import normalize_aspect
+
+    a = normalize_aspect(aspect or os.environ.get("AI_VIDEO_ASPECT") or "16:9")
+    # 场景 BG：长边约 1024，比例钉死
+    long_edge = int(os.environ.get("AI_VIDEO_FLUX_LONG_EDGE") or "1024")
+    long_edge = max(512, min(1280, long_edge))
+    ratios = {
+        "16:9": (16, 9),
+        "9:16": (9, 16),
+        "1:1": (1, 1),
+        "4:3": (4, 3),
+    }
+    rw, rh = ratios.get(a, (16, 9))
+    if rw >= rh:
+        w = long_edge
+        h = int(round(long_edge * rh / rw))
+    else:
+        h = long_edge
+        w = int(round(long_edge * rw / rh))
     return (w - w % 8, h - h % 8)
 
 
 def resolve_flux_root() -> Path | None:
     candidates = [
         Path(os.environ.get("AI_VIDEO_FLUX_MODEL") or ""),
+        Path("/mnt/models-big/Models/modelscope/models/AI-ModelScope--FLUX.1-schnell"),
         Path.home() / "Models" / "flux-schnell",
         Path.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--FLUX.1-schnell",
     ]
@@ -243,18 +300,19 @@ class LocalFluxImageProvider:
         if meta_out.is_file():
             meta_out.unlink(missing_ok=True)
         seed_i = abs(hash(seed or title or "flux")) % (2**31 - 1)
-        # 定妆 *_face.png：强制统一分辨率/步数（画质一致；脸差靠 prompt+seed）
+        # 定妆 *_face.png → 1024×1024；场景/分镜按画幅；步数硬锁 schnell≈4
         is_cast_ref = path.name.endswith("_face.png") or bool((ip_adapter or {}).get("cast_ref"))
+        aspect = str(
+            (ip_adapter or {}).get("aspect")
+            or os.environ.get("AI_VIDEO_ASPECT")
+            or "16:9"
+        )
         if is_cast_ref:
-            try:
-                from app.video.face_weights import CAST_REF_HEIGHT, CAST_REF_STEPS, CAST_REF_WIDTH
-
-                fw, fh, steps = int(CAST_REF_WIDTH), int(CAST_REF_HEIGHT), int(CAST_REF_STEPS)
-            except Exception:
-                fw, fh, steps = 768, 432, 4
+            fw, fh = flux_size_for_role("cast")
         else:
-            fw, fh = flux_default_size()
-            steps = 4
+            role = "storyboard" if "storyboard" in path.name.lower() else "scene"
+            fw, fh = flux_size_for_role(role, aspect=aspect)
+        steps = flux_steps_hard()
         fw -= fw % 8
         fh -= fh % 8
         cmd = [
@@ -283,6 +341,7 @@ class LocalFluxImageProvider:
         env["TORCH_CUDNN_V8_API_DISABLED"] = "1"
         env["AI_VIDEO_FLUX_WIDTH"] = str(fw)
         env["AI_VIDEO_FLUX_HEIGHT"] = str(fh)
+        env["AI_VIDEO_FLUX_STEPS"] = str(steps)
         if is_cast_ref:
             env["AI_VIDEO_FLUX_CAST_REF"] = "1"
 
@@ -397,30 +456,7 @@ class LocalFluxImageProvider:
                 except Exception:
                     pass
                 return _reject_bad_output(path, reason=f"flux_oom:{exc}"[:400])
-            # anime：禁止 placeholder / SDXL；删坏图硬失败
-            if anime_mode:
-                return _reject_bad_output(path, reason=f"flux_anime_exc:{exc}"[:400])
-            try:
-                from app.video.local_image import LocalSDXLImageProvider, available
-
-                if available():
-                    meta = LocalSDXLImageProvider().generate(
-                        path,
-                        title=title,
-                        subtitle=subtitle,
-                        seed=seed,
-                        face_refs=face_refs,
-                        ip_adapter=ip_adapter
-                        or __import__(
-                            "app.video.face_weights", fromlist=["default_ip_adapter"]
-                        ).default_ip_adapter(),
-                        video_root=video_root,
-                    )
-                    meta["provider"] = "flux→sdxl"
-                    meta["flux_error"] = str(exc)[:300]
-                    return meta
-            except Exception:
-                pass
+            # 全路径禁 SDXL / placeholder；删坏图硬失败
             return _reject_bad_output(path, reason=f"flux_exc:{exc}"[:400])
 
 def try_generate_flux(
@@ -450,6 +486,9 @@ def try_generate_flux(
     height = int(height or dh)
     width -= width % 8
     height -= height % 8
+    # schnell 纪律：步数硬锁 ~4，忽略加步提质请求（签名保留 steps 参数）
+    _ = steps
+    steps = flux_steps_hard()
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -475,7 +514,7 @@ def try_generate_flux(
         generator = torch.Generator(device="cpu").manual_seed(int(seed) & 0xFFFFFFFF)
         out = pipe(
             prompt=(prompt or "cinematic still")[:800],
-            num_inference_steps=max(1, min(8, int(steps))),
+            num_inference_steps=flux_steps_hard(),
             guidance_scale=0.0,
             width=int(width),
             height=int(height),

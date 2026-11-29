@@ -481,7 +481,14 @@ class LocalSDXLImageProvider:
         negative: str = "",
         style: str | None = None,
     ) -> dict:
-        # 硬闸：二次元默认禁 SDXL；定妆/提纯选 SDXL-Turbo（anime_sdxl_ok）放行
+        # 硬闸：默认禁止 SDXL-Turbo（全站 Flux）；仅 AI_VIDEO_ALLOW_SDXL=1 才放行
+        allow = (os.environ.get("AI_VIDEO_ALLOW_SDXL") or "").strip().lower() in {"1", "true", "yes"}
+        forbid = (os.environ.get("AI_VIDEO_FORBID_SDXL") or "1").strip().lower() not in {"0", "false", "no"}
+        if forbid and not allow:
+            raise RuntimeError(
+                "SDXL-Turbo 已禁用（AI_VIDEO_FORBID_SDXL=1）；定妆/场景/分镜请用 Flux。"
+                "紧急放行设 AI_VIDEO_ALLOW_SDXL=1"
+            )
         try:
             from app.video.render_spec import is_flux_anime_style, normalize_style
 
@@ -491,14 +498,8 @@ class LocalSDXLImageProvider:
                 or os.environ.get("AI_VIDEO_STYLE")
                 or os.environ.get("AI_VIDEO_FORCE_STYLE")
             )
-            allow_anime = bool(
-                (ip_adapter or {}).get("cast_ref")
-                or (ip_adapter or {}).get("anime_cast_sdxl")
-                or (ip_adapter or {}).get("anime_sdxl_ok")
-                or (ip_adapter or {}).get("scene_ref")
-            )
-            if is_flux_anime_style(sid) and not allow_anime:
-                raise RuntimeError(f"anime 未开 SDXL（style={sid}）；设 anime_sdxl_ok 或提纯选 SDXL-Turbo")
+            if is_flux_anime_style(sid) and not allow:
+                raise RuntimeError(f"anime 禁 SDXL（style={sid}）；请用 Flux")
         except RuntimeError:
             raise
         except Exception:

@@ -4,6 +4,56 @@ from __future__ import annotations
 
 from typing import Any
 
+# --- 立绘版型（确认闸 · 小云雀对齐）---
+PORTRAIT_MODES: dict[str, dict[str, str]] = {
+    "full_body": {
+        "label": "人物立绘",
+        "hint": "全身站立正视，头到脚角色设计稿",
+        "prompt": (
+            "full-body standing character design sheet, head to feet visible, "
+            "front view, clean silhouette, identity reference, plain backdrop"
+        ),
+    },
+    "basic": {
+        "label": "基础角色版",
+        "hint": "头肩定妆，正面平光（默认）",
+        "prompt": (
+            "front-facing head-and-shoulders portrait, flat even studio lighting, "
+            "neutral expression, plain seamless backdrop, identity reference sheet"
+        ),
+    },
+    "face_body_split": {
+        "label": "脸身分离",
+        "hint": "头肩特写 + 无头三视图分栏",
+        "prompt": (
+            "character reference split sheet: left panel head-and-shoulders face closeup, "
+            "right panel headless full-body three-view turnaround without head, "
+            "identity-locked wardrobe and proportions, plain backdrop"
+        ),
+    },
+}
+
+
+def normalize_portrait_mode(mode: str | None = None) -> str:
+    m = (mode or "basic").strip().lower()
+    aliases = {
+        "立绘": "full_body",
+        "人物立绘": "full_body",
+        "全身": "full_body",
+        "基础": "basic",
+        "基础角色版": "basic",
+        "脸身分离": "face_body_split",
+        "face_body": "face_body_split",
+        "split": "face_body_split",
+    }
+    m = aliases.get(m, m)
+    return m if m in PORTRAIT_MODES else "basic"
+
+
+def portrait_prompt_bit(mode: str | None = None) -> str:
+    return PORTRAIT_MODES[normalize_portrait_mode(mode)]["prompt"]
+
+
 # --- aspect / resolution ---
 ASPECT_PRESETS: dict[str, dict[str, Any]] = {
     "16:9": {"label": "横屏 16:9", "sizes": {"720p": (1280, 720), "1080p": (1920, 1080)}},
@@ -283,12 +333,17 @@ def apply_confirm_to_project(
     resolution: str | None = None,
     style: str | None = None,
     video_kind: str | None = None,
+    portrait_mode: str | None = None,
+    parse_episodes: list[int] | None = None,
 ) -> dict:
-    """Mutate project with confirmed render choices (集数/画幅/风格/片种)."""
+    """Mutate project with confirmed render choices (集数/画幅/风格/片种/立绘/解析范围)."""
     aspect_n = normalize_aspect(aspect or proj.get("aspect"))
     res_n = normalize_resolution(resolution or (proj.get("render") or {}).get("resolution"))
     style_n = normalize_style(style or (proj.get("render") or {}).get("style"))
     kind_n = normalize_video_kind(video_kind or (proj.get("render") or {}).get("video_kind"))
+    portrait_n = normalize_portrait_mode(
+        portrait_mode or (proj.get("render") or {}).get("portrait_mode")
+    )
     w, h = resolve_size(aspect_n, res_n)
     ep_n = int(
         episode_count
@@ -298,10 +353,28 @@ def apply_confirm_to_project(
         or 1
     )
     ep_n = max(1, min(ep_n, 60))
+    if parse_episodes is not None:
+        parsed = sorted(
+            {
+                max(1, min(ep_n, int(x)))
+                for x in parse_episodes
+                if str(x).strip().lstrip("-").isdigit() and int(x) > 0
+            }
+        )
+        if not parsed:
+            parsed = list(range(1, ep_n + 1))
+    else:
+        prev = proj.get("parse_episodes") or (proj.get("render") or {}).get("parse_episodes")
+        if isinstance(prev, list) and prev:
+            parsed = sorted({max(1, min(ep_n, int(x))) for x in prev if int(x) > 0})
+        else:
+            parsed = list(range(1, ep_n + 1))
 
     proj["aspect"] = aspect_n
     proj["episode_count"] = ep_n
     proj["episode_count_target"] = ep_n
+    proj["parse_episodes"] = parsed
+    proj["portrait_mode"] = portrait_n
     if total_sec:
         proj.setdefault("duration", {})["total_sec"] = int(total_sec)
     else:
@@ -317,6 +390,9 @@ def apply_confirm_to_project(
         "style_label": STYLE_PRESETS[style_n]["label"],
         "video_kind": kind_n,
         "video_kind_label": VIDEO_KINDS[kind_n]["label"],
+        "portrait_mode": portrait_n,
+        "portrait_mode_label": PORTRAIT_MODES[portrait_n]["label"],
+        "parse_episodes": parsed,
         "confirmed": True,
     }
     # 钉死风格，避免后续默认 live 冲掉（定妆/BG/分镜/LTX 都读 style_locked）
@@ -329,17 +405,16 @@ def apply_confirm_to_project(
     style_lock["medium"] = STYLE_PRESETS[style_n]["label"]
     style_lock["resolution"] = res_n
     style_lock["size"] = [w, h]
+    style_lock["portrait_mode"] = portrait_n
+    style_lock["portrait_mode_label"] = PORTRAIT_MODES[portrait_n]["label"]
+    style_lock["portrait_prompt"] = portrait_prompt_bit(portrait_n)
     pos, neg = style_prompt_bits(style_n)
-    if is_flux_anime_style(style_n):
-        style_lock["style_suffix"] = pos
-        style_lock["negative_suffix"] = neg
-        style_lock["cast_engine"] = "flux-anime"
-        style_lock["forbid_sdxl"] = True
-    else:
-        style_lock.setdefault("style_suffix", pos)
-        style_lock.setdefault("negative_suffix", neg)
-        style_lock["cast_engine"] = "sdxl" if style_n in {"live", "3d"} else "flux"
-        style_lock["forbid_sdxl"] = False
+    # 全风格钉死 Flux，禁止 SDXL-Turbo 回落
+    style_lock["style_suffix"] = pos
+    style_lock["negative_suffix"] = neg
+    style_lock["cast_engine"] = "flux-anime" if is_flux_anime_style(style_n) else "flux"
+    style_lock["forbid_sdxl"] = True
+    style_lock["image_engine"] = "flux"
     locks["style"] = style_lock
     proj["locks"] = locks
     # 同步 aesthetic，供分镜/LTX 后缀
@@ -352,7 +427,9 @@ def apply_confirm_to_project(
     proj["purify"] = purify
     providers = dict(proj.get("providers") or {})
     providers["render"] = dict(proj["render"])
-    providers["image"] = "flux" if is_flux_anime_style(style_n) else providers.get("image") or "auto"
+    providers["image"] = "flux"
+    providers["image_engine"] = "flux"
+    providers["cast_image"] = "flux"
     proj["providers"] = providers
     return proj
 
@@ -363,4 +440,7 @@ def options_payload() -> dict:
         "resolutions": ["720p", "1080p"],
         "styles": [{"id": k, "label": v["label"]} for k, v in STYLE_PRESETS.items()],
         "video_kinds": [{"id": k, "label": v["label"], "hint": v["hint"]} for k, v in VIDEO_KINDS.items()],
+        "portrait_modes": [
+            {"id": k, "label": v["label"], "hint": v["hint"]} for k, v in PORTRAIT_MODES.items()
+        ],
     }

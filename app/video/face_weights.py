@@ -75,8 +75,8 @@ CAST_REF_PROMPT_SUFFIX = (
     "no dramatic shadows, no three-quarter glamour angle"
 )
 
-# 定妆统一画质：全角色同分辨率/步数/采样；脸差异只靠 prompt+独立 seed
-CAST_REF_WIDTH = 768
-CAST_REF_HEIGHT = 432
-CAST_REF_STEPS = 4
+# 定妆统一画质：1024×1024 · Flux.1-schnell 硬锁 4 步；脸差异只靠 prompt+独立 seed
+CAST_REF_WIDTH = 1024
+CAST_REF_HEIGHT = 1024
+CAST_REF_STEPS = 4  # schnell 纪律：禁止加步提质
 CAST_REF_GUIDANCE = 0.0  # Flux schnell

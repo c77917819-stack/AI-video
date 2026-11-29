@@ -569,6 +569,7 @@ def ref_prompt_for_character(
     style_label: str = "真人",
     aspect: str = "16:9",
     note: str = "",
+    portrait_mode: str | None = None,
 ) -> str:
     enriched = enrich_character_traits(ch, note=note)
     name = enriched.get("name") or "角色"
@@ -581,6 +582,12 @@ def ref_prompt_for_character(
     wardrobe = _wardrobe_text(enriched)
     gender_en = "female woman" if gender == "女" else "male man"
     from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
+    from app.video.render_spec import normalize_portrait_mode, portrait_prompt_bit
+
+    mode = normalize_portrait_mode(
+        portrait_mode or enriched.get("portrait_mode") or "basic"
+    )
+    framing = portrait_prompt_bit(mode) if mode != "basic" else CAST_REF_PROMPT_SUFFIX
 
     bits = [
         f"solo character face reference sheet of {name}",
@@ -597,7 +604,7 @@ def ref_prompt_for_character(
         f"unique identity token: {enriched.get('face_id') or name}",
         "do not reuse another character's face, hairstyle, wardrobe, or reference image",
         "no shared face across cast, no identical twin look",
-        CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准（画质统一）
+        framing,
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
     if suggestion:
@@ -612,10 +619,15 @@ def prepare_character_lock(
     style_label: str = "真人",
     aspect: str = "16:9",
     note: str = "",
+    portrait_mode: str | None = None,
 ) -> dict:
     """Enrich traits from novel, force unique face_id/seed, rebuild ref_prompt."""
     out = enrich_character_traits(ch, novel, note=note)
-    out["ref_prompt"] = ref_prompt_for_character(out, style_label=style_label, aspect=aspect, note=note)
+    mode = portrait_mode or out.get("portrait_mode")
+    out["portrait_mode"] = mode or "basic"
+    out["ref_prompt"] = ref_prompt_for_character(
+        out, style_label=style_label, aspect=aspect, note=note, portrait_mode=mode
+    )
     out["seed"] = face_seed_key(out)
     do_not = list(out.get("do_not") or [])
     for rule in (

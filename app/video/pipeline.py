@@ -145,12 +145,40 @@ class VideoPipeline:
         except Exception:
             pass
         self._annotate_cast_refs(novel_id, proj)
+        novel_basis: dict[str, Any] = {}
+        try:
+            novel = self.store.load_novel(novel_id)
+            from app.video.crew import chapter_count, compute_episode_plan, _novel_word_count
+
+            ep_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 1)
+            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
+            plan_live = compute_episode_plan(novel, episode_count=ep_n, episode_sec=ep_sec)
+            novel_basis = {
+                "chapter_count": int(plan_live.get("chapter_count") or chapter_count(novel)),
+                "word_count": int(plan_live.get("word_count") or _novel_word_count(novel)),
+                "rationale": plan_live.get("rationale") or "",
+                "title": ((novel.get("meta") or {}).get("title") or proj.get("title") or ""),
+            }
+            # keep plan fields fresh for UI even before director finishes
+            ep_plan = dict(proj.get("episode_plan") or {})
+            for k in ("chapter_count", "word_count", "rationale"):
+                if plan_live.get(k) is not None:
+                    ep_plan[k] = plan_live[k]
+            proj["episode_plan"] = ep_plan
+        except Exception:
+            novel_basis = {
+                "chapter_count": int((proj.get("episode_plan") or {}).get("chapter_count") or 0),
+                "word_count": int((proj.get("episode_plan") or {}).get("word_count") or 0),
+                "rationale": str((proj.get("episode_plan") or {}).get("rationale") or ""),
+                "title": proj.get("title") or "",
+            }
         return {
             "exists": True,
             "eligible": True,
             "project": proj,
             "progress": progress_snapshot(proj),
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+            "novel_basis": novel_basis,
         }
 
     def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:
@@ -1207,6 +1235,8 @@ class VideoPipeline:
         resolution: str | None = None,
         style: str | None = None,
         video_kind: str | None = None,
+        portrait_mode: str | None = None,
+        parse_episodes: list[int] | None = None,
         notes: str = "",
     ) -> dict:
         from app.video.render_spec import apply_confirm_to_project
@@ -1261,6 +1291,8 @@ class VideoPipeline:
                 resolution=resolution,
                 style=style,
                 video_kind=video_kind,
+                portrait_mode=portrait_mode,
+                parse_episodes=parse_episodes,
             )
             # apply_confirm 可能只写 count；再次锁定并同步 purify/plan
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
@@ -1291,6 +1323,26 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id)
         render = proj.get("render") or {}
         purify = crew_mod.normalize_purify_scenes(proj.get("purify") or {})
+        # 按集解析范围：确认闸勾选后只保留这些集的场次进入拆角色/场景
+        parse_eps = proj.get("parse_episodes") or render.get("parse_episodes") or []
+        if parse_eps:
+            want = {int(x) for x in parse_eps if int(x) > 0}
+            scenes_all = list(purify.get("scenes") or purify.get("beats") or [])
+            if scenes_all and want:
+                kept = [
+                    s
+                    for s in scenes_all
+                    if int(s.get("episode") or s.get("ep") or 0) in want
+                    or int(s.get("episode") or s.get("ep") or 0) == 0
+                ]
+                if kept:
+                    purify["scenes"] = kept
+                    if "beats" in purify:
+                        purify["beats"] = kept
+                    runlog.log(
+                        f"解析范围：保留 {len(kept)}/{len(scenes_all)} 场 · 集 {sorted(want)}",
+                        kind="video",
+                    )
         proj["purify"] = purify
         n_scenes = len(purify.get("scenes") or purify.get("beats") or [])
         runlog.log("💡 创意 Agent：卖点/钩子/片种包装", kind="video")
@@ -1394,6 +1446,12 @@ class VideoPipeline:
         style_label = render.get("style_label") or project_style_label(proj)
         style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
         aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+        portrait_mode = (
+            render.get("portrait_mode")
+            or proj.get("portrait_mode")
+            or (locks.get("style") or {}).get("portrait_mode")
+            or "basic"
+        )
         # character face ref cards — 与项目风格同引擎（写实→SDXL）
         img = image_provider_for_cast(style_id, proj.get("providers"))
         vroot = video_dir(self._root(), novel_id)
@@ -1408,7 +1466,13 @@ class VideoPipeline:
         novel_for_cast = novel
         anime_cast = style_id in {"anime", "anime_90s", "comic", "ink"}
         prepared = [
-            prepare_character_lock(ch, novel_for_cast, style_label=style_label, aspect=aspect)
+            prepare_character_lock(
+                ch,
+                novel_for_cast,
+                style_label=style_label,
+                aspect=aspect,
+                portrait_mode=portrait_mode,
+            )
             for ch in (locks.get("characters") or [])
         ]
         prepared = diversify_cast_traits(prepared)
@@ -1420,7 +1484,7 @@ class VideoPipeline:
             safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
             path = refs_dir / f"{safe}_face.png"
             ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
-                ch, style_label=style_label, aspect=aspect
+                ch, style_label=style_label, aspect=aspect, portrait_mode=portrait_mode
             )
             cast_prompt = compose_image_prompt(
                 ref_prompt,
@@ -1447,8 +1511,9 @@ class VideoPipeline:
                     ip_adapter={
                         "enabled": False,
                         "required": False,
-                        "anime_skip_sdxl_ip": anime_cast,
-                        "anime_cast_sdxl": anime_cast,
+                        "anime_skip_sdxl_ip": True,
+                        "anime_cast_sdxl": False,
+                        "forbid_sdxl": True,
                         "cast_ref": True,
                         "style": "anime_90s" if anime_cast else style_id,
                     },
@@ -1467,9 +1532,18 @@ class VideoPipeline:
                 if not dup:
                     break
                 runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
-            ch["ref_images"] = [str(path.relative_to(vroot))]
+            rel_face = str(path.relative_to(vroot))
+            ch["ref_images"] = [rel_face]
+            ch["master_ref"] = rel_face
             ch["face_id"] = face_id
             ch["seed"] = seed_key
+            try:
+                from app.video.gates import apply_face_id_mechanism, asset_version
+
+                ch["face_id_version"] = asset_version(path) or "v0"
+                apply_face_id_mechanism(ch, style=style_id)
+            except Exception:
+                ch.setdefault("face_id_mechanism", "ip_adapter")
         # Scene BG library: dedupe by bg_key / location (reuse across episodes)
         bg_dir = vroot / "locks" / "bgs"
         bg_dir.mkdir(parents=True, exist_ok=True)
@@ -1520,8 +1594,9 @@ class VideoPipeline:
                     negative=bg_neg or "people, person, character, face, crowd",
                     ip_adapter={
                         "enabled": False,
-                        "anime_skip_sdxl_ip": anime_bg,
-                        "anime_sdxl_ok": anime_bg,
+                        "anime_skip_sdxl_ip": True,
+                        "anime_sdxl_ok": False,
+                        "forbid_sdxl": True,
                         "scene_ref": True,
                         "style": "anime_90s" if anime_bg else style_id,
                     },
@@ -2164,7 +2239,21 @@ class VideoPipeline:
                 raise RuntimeError(
                     f"片 {clip_id} 选材对镜缺定妆：{asset_chk.get('missing_cast')}"
                 )
-            face_refs = binding.get("bound") or []
+            face_refs = list(binding.get("bound") or [])
+            # 合并对镜资产版本号（素材库 face_id 版本）
+            ver_map = {
+                b.get("face_id"): b
+                for b in (asset_chk.get("bound") or [])
+                if b.get("face_id")
+            }
+            for fr in face_refs:
+                hit = ver_map.get(fr.get("face_id")) or {}
+                if hit.get("asset_version"):
+                    fr["asset_version"] = hit["asset_version"]
+                if hit.get("master_ref"):
+                    fr["master_ref"] = hit["master_ref"]
+                if hit.get("face_id_mechanism"):
+                    fr["face_id_mechanism"] = hit["face_id_mechanism"]
             bg_rel, bg_path, proj = self._ensure_shot_bg(novel_id, proj, shot, cl)
             asset_chk = bind_shot_assets(
                 shot,
@@ -2253,99 +2342,163 @@ class VideoPipeline:
                         "model": "flux-anime",
                     }
                 )
-                # 二次元分镜强制 Flux prompt-lock；勿因 providers.image=sdxl 掉进 placeholder（锁不住脸）
-                try:
-                    from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
-                    from app.video.providers import PreferFluxImageProvider
+                # 二次元分镜强制 Flux prompt-lock；缺 Flux 硬失败（禁 SDXL）
+                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
 
-                    img = LocalFluxImageProvider() if flux_ready() else PreferFluxImageProvider()
-                except Exception:
-                    img = image_provider_for_scene(style_id, {**(proj.get("providers") or {}), "image_engine": "flux"})
+                if not flux_ready():
+                    raise RuntimeError("Flux 不可用：分镜禁 SDXL-Turbo 回落，请检查 AI_VIDEO_FLUX_MODEL / torch≥2.6")
+                img = LocalFluxImageProvider()
             else:
-                base_ip.update({"enabled": True, "model": "ip-adapter-sdxl", "required": True, "style": style_id})
-                if not faceid_ready:
-                    base_ip["faceid_enabled"] = False
-                    base_ip["faceid_weight"] = 0.0
+                # 写实也走 Flux（禁 SDXL+IP）；定妆图靠 prompt 引用
+                base_ip.update(
+                    {
+                        "enabled": False,
+                        "required": False,
+                        "faceid_enabled": False,
+                        "faceid_weight": 0.0,
+                        "anime_skip_sdxl_ip": True,
+                        "forbid_sdxl": True,
+                        "model": "flux",
+                        "style": style_id,
+                    }
+                )
+                from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
+
+                if not flux_ready():
+                    raise RuntimeError("Flux 不可用：分镜禁 SDXL-Turbo 回落，请检查 AI_VIDEO_FLUX_MODEL / torch≥2.6")
+                img = LocalFluxImageProvider()
             ip = base_ip
             loc = shot.get("location") or shot.get("bg_key") or "scene"
             fr = str(shot.get("framing") or "")
+            from app.video.look_bind import shot_intent_first_frame_prompt
+
+            intent_core = shot_intent_first_frame_prompt(shot, proj=proj)
+            # 首帧按镜头意图（景别/构图/朝向/姿态）写，再喂 LTX；勿空泛堆砌
+            base_vis = intent_core or str(prompt) or fr or clip_id
             bg_hint = (
                 f" | establish ON locked scene BG「{loc}」({bg_rel}); match set lighting; "
                 f"characters from cast face refs only; framing {fr}; distinct staging for {clip_id}"
             )
-            prompt_full = compose_image_prompt(
-                str(prompt) + shot_cast_prompt_suffix(shot, locks) + bg_hint,
-                style=style_id,
-                aspect=rend.get("aspect") or (locks.get("style") or {}).get("aspect"),
-                video_kind=rend.get("video_kind"),
-                style_suffix=style_suffix,
+            aspect_use = rend.get("aspect") or (locks.get("style") or {}).get("aspect") or "16:9"
+            # 首帧尺寸=LTX 输入（禁二次缩放）；定妆另 1024² 入库素材库
+            from app.video.gates import (
+                confirm_first_frame,
+                ltx_input_size,
+                simplify_shot_for_retry,
             )
+
+            ltx_w, ltx_h = ltx_input_size()
+            if isinstance(ip, dict):
+                ip["aspect"] = aspect_use
+                ip["forbid_sdxl"] = True
+                ip["storyboard"] = True
+                ip["ltx_size"] = f"{ltx_w}x{ltx_h}"
             neg = str(shot.get("negative") or "") or compose_negative(
                 style_id, ((locks.get("style") or {}).get("negative_suffix") or "")
             )
-            gen_kw: dict[str, Any] = {
-                "title": clip_id,
-                "subtitle": prompt_full[:1200],
-                "seed": seed,
-                "face_refs": face_refs,
-                "ip_adapter": ip,
-                "video_root": video_dir(self._root(), novel_id),
-            }
-            try:
-                import inspect
+            meta: dict[str, Any] = {}
+            prompt_full = ""
+            gate_ff: dict[str, Any] = {}
+            max_ff = 2  # 失败回 Flux ≤2 轮
+            for attempt in range(0, max_ff + 1):
+                shot_try = shot if attempt == 0 else simplify_shot_for_retry(shot, attempt=attempt)
+                if attempt > 0:
+                    runlog.log(
+                        f"片 {clip_id} 首帧闸失败 → Flux 简化重试 {attempt}/{max_ff}",
+                        kind="video",
+                    )
+                    intent_core = shot_intent_first_frame_prompt(shot_try, proj=proj)
+                    base_vis = intent_core or str(shot_try.get("visual") or prompt) or fr or clip_id
+                prompt_full = compose_image_prompt(
+                    str(base_vis) + shot_cast_prompt_suffix(shot_try, locks) + bg_hint,
+                    style=style_id,
+                    aspect=aspect_use,
+                    video_kind=rend.get("video_kind"),
+                    style_suffix=style_suffix,
+                )
+                if attempt > 0:
+                    prompt_full = (
+                        f"{prompt_full}, {gate_ff.get('simplify_hint') or 'simplified first frame'}"
+                    )[:1200]
+                gen_kw: dict[str, Any] = {
+                    "title": clip_id,
+                    "subtitle": prompt_full[:1200],
+                    "seed": f"{seed}::ff{attempt}",
+                    "face_refs": face_refs,
+                    "ip_adapter": ip,
+                    "video_root": video_dir(self._root(), novel_id),
+                }
+                try:
+                    import inspect
 
-                sig = inspect.signature(img.generate).parameters
-                if "negative" in sig:
-                    gen_kw["negative"] = neg
-                if "style" in sig:
-                    gen_kw["style"] = style_id
-            except (TypeError, ValueError):
-                pass
-            meta = img.generate(path, **gen_kw)
-            meta = dict(meta or {})
-            # 全员 face_id 必须落盘（闸门依据）；不可只留说话人
-            all_face_ids = [f.get("face_id") for f in face_refs if f.get("face_id")]
-            meta["face_ids"] = list(dict.fromkeys(all_face_ids + list(meta.get("face_ids") or [])))
-            if anime_mode:
-                # Flux anime：prompt 锁全员；禁止 SDXL placeholder 冒充锁脸
+                    sig = inspect.signature(img.generate).parameters
+                    if "negative" in sig:
+                        gen_kw["negative"] = neg
+                    if "style" in sig:
+                        gen_kw["style"] = style_id
+                except (TypeError, ValueError):
+                    pass
+                meta = dict(img.generate(path, **gen_kw) or {})
+                all_face_ids = [f.get("face_id") for f in face_refs if f.get("face_id")]
+                meta["face_ids"] = list(dict.fromkeys(all_face_ids + list(meta.get("face_ids") or [])))
                 prov = str(meta.get("provider") or "")
                 err = str(meta.get("error") or "")[:240]
                 ok_file = Path(path).is_file() and Path(path).stat().st_size > 2000
                 if "placeholder" in prov.lower():
-                    raise RuntimeError(
-                        f"片 {clip_id} 二次元分镜落到占位图（provider={prov}），禁止出图"
-                    )
+                    raise RuntimeError(f"片 {clip_id} 分镜落到占位图（provider={prov}），禁止出图")
                 if not ok_file or meta.get("ok") is False:
-                    # 真失败（常 OOM）：暴露原因，勿误报「未用 Flux」
-                    raise RuntimeError(
-                        f"片 {clip_id} Flux 锁脸出图失败（provider={prov or 'missing'}）："
-                        f"{err or ('no_file' if not ok_file else 'ok=false')}"
-                    )
+                    if attempt >= max_ff:
+                        raise RuntimeError(
+                            f"片 {clip_id} Flux 首帧失败（provider={prov or 'missing'}）："
+                            f"{err or 'no_file'} · 已禁 Wan，请改提示词后重试"
+                        )
+                    continue
+                # Flux 路径：母版 face_id 写入即视为锁脸（禁 SDXL IP 静默）
                 meta["ip_adapter_applied"] = True
-                meta["face_lock_mode"] = "anime_prompt"
+                meta["face_lock_mode"] = "anime_prompt" if anime_mode else "flux_master"
                 meta["style"] = style_id
-                meta["anime_mode"] = True
-            elif not meta.get("ip_adapter_applied"):
-                cl["status"] = "face_lock_missing"
-                raise RuntimeError(f"片 {clip_id} 分镜未应用定妆 IP-Adapter，禁止出图")
-            # 强制把场景 BG 压进分镜图（成片 LTX 以分镜为输入）
-            if not self._composite_scene_bg(path, bg_path):
-                raise RuntimeError(f"片 {clip_id} 场景 BG 合成失败：{bg_rel}")
+                meta["anime_mode"] = bool(anime_mode)
+                if not self._composite_scene_bg(path, bg_path):
+                    raise RuntimeError(f"片 {clip_id} 场景 BG 合成失败：{bg_rel}")
+                gate_ff = confirm_first_frame(path, shot=shot_try, proj=proj, meta=meta)
+                meta["first_frame_gate"] = gate_ff
+                meta["first_frame_attempt"] = attempt
+                if gate_ff.get("pass"):
+                    shot = shot_try
+                    break
+                if attempt >= max_ff:
+                    issues = ",".join(gate_ff.get("issues") or []) or "first_frame_gate"
+                    raise RuntimeError(
+                        f"片 {clip_id} 首帧闸未过（{issues}）；已 Flux 简化 {max_ff} 轮仍失败，"
+                        f"请降复杂度/拆段后重渲（无 Wan）"
+                    )
             meta["bg_composited"] = True
             meta["bg_image"] = bg_rel
             meta["bg_resolved"] = True
             meta["cast_forced"] = True
+            meta["asset_versions"] = (cl.get("asset_bind") or {}).get("asset_versions") or shot.get(
+                "asset_versions"
+            )
             meta["ip_ref_only_weight"] = ip.get("ref_only_weight")
             meta["faceid_enabled"] = bool(ip.get("faceid_enabled"))
             meta["visual_diversified"] = True
             meta["seed_policy"] = "face_id::clip_id"
             meta["prompt"] = str(prompt_full or prompt or "")[:2000]
+            meta["ltx_input"] = f"{ltx_w}x{ltx_h}"
             meta["face_refs_used"] = [
-                {"name": f.get("name"), "face_id": f.get("face_id"), "ref_images": f.get("ref_images")}
+                {
+                    "name": f.get("name"),
+                    "face_id": f.get("face_id"),
+                    "ref_images": f.get("ref_images"),
+                    "asset_version": f.get("asset_version"),
+                }
                 for f in face_refs
             ]
-            # 二次元也要全员进提示；缺人硬失败（真锁脸，不是空放行）
-            missing_cast = [f.get("name") or f.get("face_id") for f in face_refs if f.get("face_id") and f.get("face_id") not in set(meta.get("face_ids") or [])]
+            missing_cast = [
+                f.get("name") or f.get("face_id")
+                for f in face_refs
+                if f.get("face_id") and f.get("face_id") not in set(meta.get("face_ids") or [])
+            ]
             if missing_cast:
                 raise RuntimeError(f"片 {clip_id} 定妆 face_id 未写入分镜：缺 {missing_cast}")
             try:
@@ -2353,8 +2506,11 @@ class VideoPipeline:
                     path.with_suffix(".txt").write_text(meta["prompt"], encoding="utf-8")
             except OSError:
                 pass
-            cl.setdefault("assets", {})["storyboard"] = str(path.relative_to(video_dir(self._root(), novel_id)))
+            # 分镜入库素材库分镜区
+            rel_sb = str(path.relative_to(video_dir(self._root(), novel_id)))
+            cl.setdefault("assets", {})["storyboard"] = rel_sb
             cl.setdefault("assets", {})["storyboard_meta"] = meta
+            cl.setdefault("assets", {})["library_storyboard"] = rel_sb
             cl["status"] = "storyboarded"
             if not proj.get("cover"):
                 proj["cover"] = "cover.png"
@@ -2657,11 +2813,16 @@ class VideoPipeline:
             meta = dict(meta or {})
             banned_out, ban_why = is_banned_assemble_clip(cl, meta=meta)
             if not meta.get("ok") or banned_out:
-                msg = str(
+                raw = str(
                     meta.get("error_message")
                     or meta.get("error")
                     or ban_why
-                    or "LTX 成片失败（已禁止回落 Wan/KenBurns）"
+                    or "LTX 成片失败"
+                )
+                # 无 Wan：提示回 Flux 按镜头意图简化首帧后再喂 LTX
+                msg = (
+                    f"{raw} · 已禁止回落 Wan/KenBurns；"
+                    "请回 Flux 按景别/构图/朝向/姿态简化首帧后重渲 LTX"
                 )
                 mark_needs_rerender(cl, reason=msg, meta=meta)
                 cl["status"] = "render_failed"
@@ -4501,8 +4662,9 @@ class VideoPipeline:
                 video_root=root,
                 ip_adapter={
                     "enabled": False,
-                    "anime_skip_sdxl_ip": anime_bg,
-                    "anime_sdxl_ok": anime_bg,
+                    "anime_skip_sdxl_ip": True,
+                    "anime_sdxl_ok": False,
+                    "forbid_sdxl": True,
                     "scene_ref": True,
                     "style": "anime_90s" if anime_bg else style_id,
                 },
@@ -5210,14 +5372,17 @@ class VideoPipeline:
                     "enabled": False,
                     "required": False,
                     "anime_skip_sdxl_ip": True,
-                    "anime_cast_sdxl": True,
+                    "anime_cast_sdxl": False,
+                    "forbid_sdxl": True,
                     "cast_ref": True,
                     "style": "anime_90s",
                 }
                 if anime_mode
                 else {
-                    "enabled": use_self_ip and attempt == 0,
-                    "weight": 0.55,
+                    "enabled": False,
+                    "required": False,
+                    "forbid_sdxl": True,
+                    "anime_skip_sdxl_ip": True,
                     "cast_ref": True,
                     "style": style_id,
                 }
