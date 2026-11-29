@@ -52,7 +52,8 @@ class Orchestrator:
         status = provider_status()
         return {
             "pipeline": (
-                "open→confirm→creative→director(scenes)→crew/locks(voice)→aesthetic→camera"
+                "open→outline(A screenwriter+director)→confirm_outline"
+                "→densify(B slice)→confirm→creative→cast→crew→aesthetic→camera"
                 "→queue(storyboard/image_review/tts/tts_review/render/clip_review)"
                 "→assemble→episode_review→export"
             ),
@@ -61,6 +62,9 @@ class Orchestrator:
             "eligible": "short_story",
             "agents": [
                 "video_director",
+                "video_screenwriter",
+                "video_slice",
+                "video_cast",
                 "video_creative",
                 "video_camera",
                 "video_aesthetic",
@@ -69,6 +73,9 @@ class Orchestrator:
             ],
             "skills": [
                 "video_director.md",
+                "video_screenwriter.md",
+                "video_slice.md",
+                "video_cast.md",
                 "video_creative.md",
                 "video_camera.md",
                 "video_aesthetic.md",

@@ -176,6 +176,107 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
                 done_clips += 1
     qlen = len(queue)
     queue_pct = int(100 * cursor / qlen) if qlen else (100 if project.get("status") == "done" else 0)
+    st = str(project.get("status") or "")
+    phase = str(project.get("phase") or "")
+    # 全链路里程碑（两阶段提纯 → 定妆 → 队列 → 完成）
+    pipe_ids = ["outline", "slice", "confirm", "cast", "queue", "done"]
+    pipe_labels = {
+        "outline": "A·分集规划",
+        "slice": "B·分片分析",
+        "confirm": "确认设定",
+        "cast": "定妆/分镜包装",
+        "queue": "分镜·配音·成片",
+        "done": "完成",
+    }
+    outline_ok = bool(project.get("outline_confirmed")) or st in {
+        "awaiting_parse",
+        "densifying",
+        "awaiting_script_review",
+        "crew",
+        "ready",
+        "queued",
+        "running_queue",
+        "generating",
+        "done",
+    }
+    slice_ok = st in {
+        "awaiting_script_review",
+        "crew",
+        "ready",
+        "queued",
+        "running_queue",
+        "generating",
+        "done",
+    } and (project.get("screenplay") or {}).get("phase") in {"densified", "screenplay", None} and int(
+        (project.get("screenplay") or {}).get("clip_count") or 0
+    ) > 0
+    # 若已确认剧本/建集，视作分片完成
+    if st in {"crew", "ready", "queued", "running_queue", "generating", "done"}:
+        slice_ok = True
+    confirm_ok = bool((project.get("duration") or {}).get("confirmed")) or st in {
+        "crew",
+        "ready",
+        "queued",
+        "running_queue",
+        "generating",
+        "done",
+    }
+    cast_ok = st in {"ready", "queued", "running_queue", "generating", "done"} or (
+        bool((project.get("locks") or {}).get("characters")) and confirm_ok and st != "crew"
+    )
+    if st == "crew":
+        cast_ok = False  # 定妆进行中
+    queue_ok = st == "done" or (total_clips > 0 and done_clips >= total_clips and remaining == 0 and st in {"ready", "done"})
+    done_ok = st == "done"
+    done_flags = {
+        "outline": outline_ok,
+        "slice": slice_ok,
+        "confirm": confirm_ok,
+        "cast": cast_ok or (st in {"ready", "queued", "running_queue", "generating", "done"}),
+        "queue": queue_ok or done_ok,
+        "done": done_ok,
+    }
+    # 当前步：第一个未完成
+    current_pipe = "outline"
+    for pid in pipe_ids:
+        if not done_flags.get(pid):
+            current_pipe = pid
+            break
+    else:
+        current_pipe = "done"
+    # 进行中覆盖（phase/status）
+    if st in {"purifying"} or phase in {"outline", "director", "outline_review"}:
+        current_pipe = "outline"
+        done_flags["outline"] = False
+    elif st in {"densifying"} or phase in {"slice"}:
+        current_pipe = "slice"
+        done_flags["slice"] = False
+    elif st == "awaiting_outline_review":
+        current_pipe = "outline"
+    elif st == "awaiting_parse":
+        current_pipe = "slice"
+    elif st == "awaiting_script_review":
+        current_pipe = "confirm"
+    elif st == "crew" or phase in {"crew_pack"}:
+        current_pipe = "cast"
+        done_flags["cast"] = False
+    elif st in {"queued", "running_queue", "generating"}:
+        current_pipe = "queue"
+    elif st == "done":
+        current_pipe = "done"
+
+    done_n = sum(1 for pid in pipe_ids if done_flags.get(pid) and pid != current_pipe)
+    # 当前步算半格；完成步全计
+    pipe_pct = int(round(100 * (done_n + (0.45 if current_pipe != "done" and not done_ok else 0)) / max(1, len(pipe_ids))))
+    if done_ok:
+        pipe_pct = 100
+    elif total_clips > 0 and current_pipe == "queue":
+        # 队列阶段掺片进度
+        clip_pct = int(100 * min(done_clips, total_clips) / total_clips)
+        pipe_pct = min(99, 70 + int(clip_pct * 0.28))
+
+    step_agents = list(project.get("step_agents") or [])[-8:]
+    last_agent = step_agents[-1] if step_agents else None
     return {
         "status": project.get("status"),
         "phase": project.get("phase"),
@@ -187,8 +288,27 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         "queue_remaining": remaining,
         "queue_cursor": cursor,
         "queue_pct": queue_pct,
+        "pipeline_pct": pipe_pct,
+        "pipeline_current": current_pipe,
+        "pipeline_steps": [
+            {
+                "id": pid,
+                "label": pipe_labels[pid],
+                "state": (
+                    "done"
+                    if done_flags.get(pid) and pid != current_pipe
+                    else ("current" if pid == current_pipe else "todo")
+                ),
+            }
+            for pid in pipe_ids
+        ],
+        "step_agents": step_agents,
+        "current_agent": (last_agent or {}).get("agent") or "",
+        "current_skill": (last_agent or {}).get("skill") or "",
         "current": current,
         "duration": project.get("duration"),
         "error": project.get("error") or "",
         "cover": project.get("cover") or "",
+        "parse_episodes": list(project.get("parse_episodes") or []),
+        "outline_confirmed": bool(project.get("outline_confirmed")),
     }

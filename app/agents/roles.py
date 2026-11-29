@@ -1569,20 +1569,54 @@ class MemoryAgent(Agent):
 
 
 class VideoDirectorAgent(Agent):
-    """短篇视频：提纯 + 时长；实际推理在 video.crew / pipeline。"""
+    """短篇视频：阶段 A 导演场次线索；实际推理在 video.crew / pipeline。"""
 
     name = "video_director"
     skill_file = "video_director.md"
     model_role = "write"
-    allowed_tools = ("get_novel", "video_status", "video_open", "video_run_director", "video_confirm")
+    allowed_tools = (
+        "get_novel",
+        "video_status",
+        "video_open",
+        "video_run_director",
+        "video_confirm_outline",
+        "video_confirm",
+    )
 
     def purify(self, novel_id: str) -> dict:
         self.use("video_open", novel_id=novel_id)
         return self.use("video_run_director", novel_id=novel_id)
 
 
+class VideoScreenwriterAgent(Agent):
+    """阶段 A：分集大纲（标题/目标/钩子/内容纲要）。"""
+
+    name = "video_screenwriter"
+    skill_file = "video_screenwriter.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_open", "video_run_director", "video_confirm_outline")
+
+
+class VideoSliceAgent(Agent):
+    """阶段 B：勾选集 densify 拆片。"""
+
+    name = "video_slice"
+    skill_file = "video_slice.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_densify", "video_confirm")
+
+
+class VideoCastAgent(Agent):
+    """定妆锁脸：外貌 / face_id / 参考图 / IP-Adapter。"""
+
+    name = "video_cast"
+    skill_file = "video_cast.md"
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_confirm", "video_queue_step")
+
+
 class VideoCrewAgent(Agent):
-    """定妆 / 队列 / 重跑；生图 TTS 由本机 provider 执行。"""
+    """剧组拆镜 / 队列 / 重跑；生图 TTS 由本机 provider 执行。"""
 
     name = "video_crew"
     skill_file = "video_crew.md"
@@ -1650,6 +1684,9 @@ class AgentRoster:
         self.short_story = ShortStoryAgent(llm_factory, tools)
         self.memory = MemoryAgent(llm_factory, tools)
         self.video_director = VideoDirectorAgent(llm_factory, tools)
+        self.video_screenwriter = VideoScreenwriterAgent(llm_factory, tools)
+        self.video_slice = VideoSliceAgent(llm_factory, tools)
+        self.video_cast = VideoCastAgent(llm_factory, tools)
         self.video_creative = VideoCreativeAgent(llm_factory, tools)
         self.video_camera = VideoCameraAgent(llm_factory, tools)
         self.video_aesthetic = VideoAestheticAgent(llm_factory, tools)
@@ -1668,6 +1705,9 @@ class AgentRoster:
                 self.short_story,
                 self.memory,
                 self.video_director,
+                self.video_screenwriter,
+                self.video_slice,
+                self.video_cast,
                 self.video_creative,
                 self.video_camera,
                 self.video_aesthetic,

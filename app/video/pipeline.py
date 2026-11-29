@@ -199,19 +199,29 @@ class VideoPipeline:
         sp = proj.get("screenplay") or {}
         eps = list(sp.get("episodes") or []) if isinstance(sp, dict) else []
         if eps and all(str(e.get("script_text") or "").strip() or (e.get("scenes") or []) for e in eps):
-            # 补 script_text
-            changed = False
+            scene_n = sum(len(e.get("scenes") or []) for e in eps)
+            clip_n = sum(
+                len(s.get("clips") or [])
+                for e in eps
+                for s in (e.get("scenes") or [])
+            )
+            need_heal = scene_n > 0 and clip_n < scene_n
             for e in eps:
                 if not str(e.get("script_text") or "").strip():
                     e["script_text"] = crew_mod.format_episode_script_text(e)
-                    changed = True
-            if changed:
-                sp = dict(sp)
-                sp["episodes"] = eps
+                    need_heal = True
+            if need_heal:
+                sp = crew_mod.heal_screenplay_clips(
+                    {**sp, "episodes": eps}, plan=proj.get("episode_plan")
+                )
                 proj["screenplay"] = sp
                 if save and novel_id:
                     save_project(self._root(), proj)
-            return sp
+                return sp
+            proj["screenplay"] = {**sp, "episodes": eps}
+            if save and novel_id:
+                save_project(self._root(), proj)
+            return proj["screenplay"]
         purify = dict(proj.get("purify") or {})
         novel = None
         if novel_id:
@@ -622,6 +632,32 @@ class VideoPipeline:
                 kind="video",
             )
             return proj
+
+    def heal_episode_clips(self, novel_id: str, *, ep: int | None = None) -> dict:
+        """Repair thin episodes: expand screenplay scenes→clips, resync list (一场≥1片)."""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            sp = proj.get("screenplay") or {}
+            if not (sp.get("episodes") or []):
+                self._ensure_screenplay(proj, save=False, novel_id=novel_id)
+                sp = proj.get("screenplay") or {}
+            sp = crew_mod.heal_screenplay_clips(sp, plan=proj.get("episode_plan"))
+            if ep is not None:
+                want = int(ep)
+                eps = []
+                for e in sp.get("episodes") or []:
+                    if int(e.get("index") or 0) == want:
+                        e = crew_mod.expand_episode_scene_clips(
+                            e,
+                            episode_sec=proj.get("episode_sec") or sp.get("episode_sec"),
+                            clip_sec=(proj.get("episode_plan") or {}).get("clip_sec") or 10,
+                        )
+                    eps.append(e)
+                sp["episodes"] = eps
+                sp["clip_count"] = sum(int(e.get("clip_count") or 0) for e in eps)
+            proj["screenplay"] = sp
+            save_project(self._root(), proj)
+        return self.sync_episodes_from_screenplay(novel_id, force=False)
 
     def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
         """Mark which character/location lock refs exist on disk (for UI)."""
@@ -1158,6 +1194,11 @@ class VideoPipeline:
         novel["meta"] = meta
         self.store.save_novel(novel)
 
+    def _push_step_agent(self, proj: dict, *, step: str, agent: str, skill: str) -> None:
+        trail = list(proj.get("step_agents") or [])
+        trail.append({"step": step, "agent": agent, "skill": skill})
+        proj["step_agents"] = trail[-48:]
+
     def run_director(
         self,
         novel_id: str,
@@ -1168,12 +1209,13 @@ class VideoPipeline:
         note: str = "",
         parse_episodes: list[int] | None = None,
     ) -> dict:
+        """阶段 A：编剧+导演规划分集大纲（不要求 parse；拆片在 densify_parse）。"""
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = self.create_or_open(novel_id)
             runlog.bind(novel_id)
             director_note = (note or "").strip()
-            # 提纯前必选解析范围
+            # 阶段 A 不强制 parse；若传入则仅预存，供阶段 B 默认勾选
             parse_eps = sorted(
                 {
                     int(x)
@@ -1181,40 +1223,36 @@ class VideoPipeline:
                     if int(x) > 0
                 }
             )
-            if not parse_eps:
-                raise RuntimeError("请先勾选解析范围（至少 1 集）再运行导演提纯")
-            # 用户填数 / 已锁 target 优先；禁止 suggest 覆盖手动集数
             user_ep = episode_count if episode_count is not None else proj.get("episode_count_target")
-            # 集数至少覆盖勾选集的最大序号
-            need_n = max(parse_eps)
-            if user_ep is None or int(user_ep) < need_n:
-                user_ep = need_n
+            if parse_eps and (user_ep is None or int(user_ep) < max(parse_eps)):
+                user_ep = max(parse_eps)
             plan = crew_mod.compute_episode_plan(
                 novel,
                 episode_count=user_ep,
                 episode_sec=episode_sec or proj.get("episode_sec"),
                 clip_sec=clip_sec,
             )
-            proj["parse_episodes"] = parse_eps
-            rend = dict(proj.get("render") or {})
-            rend["parse_episodes"] = parse_eps
-            proj["render"] = rend
+            if parse_eps:
+                proj["parse_episodes"] = parse_eps
+                rend = dict(proj.get("render") or {})
+                rend["parse_episodes"] = parse_eps
+                proj["render"] = rend
             tip = f" · 意见：{director_note[:80]}" if director_note else ""
             runlog.log(
-                f"🎬 导演：全书拆集 · 目标 {plan['episode_count']} 集 × {plan['episode_sec']}s"
-                f" · 每集约 {plan['clips_per_episode']} 片×{plan['clip_sec']}s{tip}",
+                f"📜 阶段A·编剧/导演：规划 {plan['episode_count']} 集 × {plan['episode_sec']}s{tip}",
                 kind="video",
             )
             self._set_run(
                 novel_id,
                 status="running",
-                step="director",
-                message=f"导演提纯 · {plan['episode_count']}集×{plan['episode_sec']}s",
+                step="outline",
+                message=f"分集规划 · {plan['episode_count']}集×{plan['episode_sec']}s",
                 progress=5,
+                agent="video_director",
+                skill="video_director.md",
             )
             proj["status"] = "purifying"
-            proj["phase"] = "director"
-            # 提纯一开始就锁定用户集数，避免中途 heal/刷新把数改掉
+            proj["phase"] = "outline"
             self._sync_episode_count_fields(
                 proj, int(plan["episode_count"]), ep_sec=int(plan["episode_sec"]), lock=True
             )
@@ -1222,6 +1260,9 @@ class VideoPipeline:
             if director_note:
                 proj["director_note"] = director_note
             save_project(self._root(), proj)
+
+            # 导演 Agent：场次线索 / ledger（video_director skill）
+            runlog.log("🎬 导演 Agent（video_director）：场次与分集线索", kind="video")
             purify = crew_mod.director_purify(
                 self._crew(),
                 novel,
@@ -1232,32 +1273,38 @@ class VideoPipeline:
             )
             if director_note:
                 purify["director_note"] = director_note
+            self._push_step_agent(
+                proj, step="outline_director", agent="video_director", skill="video_director.md"
+            )
             proj["purify"] = purify
-            proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
-            # 以规划目标为准，不用章数污染集数；用户/表单传入的集数锁定
+            proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(
+                novel, plan
+            )
             ep_n = max(1, min(60, int(plan["episode_count"])))
             ep_sec = int(plan["episode_sec"])
             purify["episode_count_suggest"] = ep_n
             purify["episode_count_target"] = ep_n
-            screenplay = crew_mod.build_screenplay(
-                purify,
+
+            # 编剧 Agent：分集大纲（video_screenwriter skill）— 不含拆片
+            runlog.log("✍ 编剧 Agent（video_screenwriter）：分集标题/内容纲要", kind="video")
+            outline = crew_mod.build_episode_outline(
+                novel,
                 plan=plan,
                 ledger=proj.get("episode_ledger"),
-                novel=novel,
+                purify=purify,
             )
-            # 硬闸：提纯后必须有按集剧本
-            if not (screenplay.get("episodes") or []):
-                purify["scenes"] = crew_mod._fallback_scenes(novel, episode_target=ep_n)
-                screenplay = crew_mod.build_screenplay(
-                    purify,
-                    plan=plan,
-                    ledger=proj.get("episode_ledger"),
-                    novel=novel,
-                )
-            for ep in screenplay.get("episodes") or []:
-                if not str(ep.get("script_text") or "").strip():
-                    ep["script_text"] = crew_mod.format_episode_script_text(ep)
-            proj["screenplay"] = screenplay
+            outline = crew_mod.enrich_episode_outline(
+                self._crew(), outline, novel=novel, note=director_note
+            )
+            self._push_step_agent(
+                proj,
+                step="outline_screenwriter",
+                agent="video_screenwriter",
+                skill="video_screenwriter.md",
+            )
+            # 阶段 A 产物：大纲进 screenplay（phase=outline），不写 dense clips
+            proj["episode_outline"] = outline
+            proj["screenplay"] = outline
             proj["purify"] = purify
             dur = purify.get("duration") or {}
             total_sec = ep_n * ep_sec
@@ -1267,35 +1314,246 @@ class VideoPipeline:
                 "episode_sec": ep_sec,
                 "clip_sec": plan["clip_sec"],
                 "clips_per_episode": plan["clips_per_episode"],
-                "suggest": {**(dur if isinstance(dur, dict) else {}), "total_sec_suggest": total_sec, "episode_count": ep_n},
+                "suggest": {
+                    **(dur if isinstance(dur, dict) else {}),
+                    "total_sec_suggest": total_sec,
+                    "episode_count": ep_n,
+                },
                 "confirmed": False,
             }
-            # 提纯用的集数来自表单/已存目标 → 锁定，避免刷新被 heal 打回
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
             self._rebuild_episode_shells(proj, ep_n)
+            proj["status"] = "awaiting_outline_review"
+            proj["phase"] = "outline_review"
+            save_project(self._root(), proj)
+
+            # 市场/用户向校验
+            runlog.log("📊 大纲市场校验（outline_market_review）", kind="video")
+            market = crew_mod.outline_market_review(self._crew(), outline, novel=novel)
+            self._push_step_agent(
+                proj, step="outline_market", agent="video_review", skill="video_review.md"
+            )
+            proj.setdefault("reviews", {})
+            proj["reviews"]["outline"] = {
+                "pass": market.get("pass"),
+                "notes": market.get("notes") or "",
+                "score": market.get("score"),
+                "market_fit": market.get("market_fit") or "",
+                "by": "outline_market_review",
+                "raw": market,
+            }
+            # 兼容旧 UI：script 审暂记为大纲审
+            proj["reviews"]["script"] = {
+                "pass": market.get("pass"),
+                "notes": market.get("notes") or "",
+                "by": "outline_market_review",
+                "raw": market,
+            }
+            save_project(self._root(), proj)
+            runlog.log(
+                f"阶段A完成：{ep_n} 集大纲 · 场次线索 "
+                f"{len(purify.get('scenes') or purify.get('beats') or [])} · "
+                f"市场审={'过' if market.get('pass') else '驳'} · 下一步勾选解析集→分片",
+                kind="video",
+            )
+            self._sync_novel_pointer(novel_id, proj)
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="awaiting_outline_review",
+                message="请确认分集大纲，再勾选解析集做分片",
+                progress=18,
+            )
+            return proj
+
+    def confirm_outline(
+        self,
+        novel_id: str,
+        *,
+        accepted: bool = True,
+        notes: str = "",
+    ) -> dict:
+        """确认阶段 A 大纲 → 进入可分片状态。"""
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            runlog.bind(novel_id)
+            if not accepted:
+                proj["status"] = "purifying"
+                proj["phase"] = "outline"
+                rev = dict((proj.get("reviews") or {}).get("outline") or {})
+                rev["pass"] = False
+                rev["notes"] = notes or "人驳回大纲，请重跑分集规划"
+                proj.setdefault("reviews", {})["outline"] = rev
+                save_project(self._root(), proj)
+                return proj
+            outline = proj.get("episode_outline") or proj.get("screenplay") or {}
+            if not (outline.get("episodes") or []):
+                raise RuntimeError("尚无分集大纲，请先运行分集规划")
+            proj["outline_confirmed"] = True
+            proj["status"] = "awaiting_parse"
+            proj["phase"] = "awaiting_parse"
+            rev = dict((proj.get("reviews") or {}).get("outline") or {})
+            rev["pass"] = True
+            if notes:
+                rev["notes"] = notes
+            proj.setdefault("reviews", {})["outline"] = rev
+            self._push_step_agent(
+                proj, step="confirm_outline", agent="human", skill="purify-two-phase"
+            )
+            save_project(self._root(), proj)
+            runlog.log("人确认分集大纲 · 可勾选解析集做分片分析", kind="video")
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="awaiting_parse",
+                message="勾选解析集后点「分片分析」",
+                progress=22,
+            )
+            return proj
+
+    def densify_parse(
+        self,
+        novel_id: str,
+        *,
+        parse_episodes: list[int] | None = None,
+        note: str = "",
+    ) -> dict:
+        """阶段 B：切片 Agent 对勾选集 densify → awaiting_script_review。"""
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            runlog.bind(novel_id)
+            parse_eps = sorted(
+                {
+                    int(x)
+                    for x in (parse_episodes or proj.get("parse_episodes") or [])
+                    if int(x) > 0
+                }
+            )
+            if not parse_eps:
+                raise RuntimeError("请先勾选解析范围（至少 1 集）再做分片分析")
+            outline = proj.get("episode_outline") or proj.get("screenplay") or {}
+            if not (outline.get("episodes") or []):
+                raise RuntimeError("尚无分集大纲，请先运行分集规划")
+            if not proj.get("outline_confirmed") and proj.get("status") == "awaiting_outline_review":
+                # 允许直接分片时自动确认大纲
+                proj["outline_confirmed"] = True
+            plan = proj.get("episode_plan") or {}
+            ep_sec = int(proj.get("episode_sec") or plan.get("episode_sec") or 120)
+            clip_sec = int(plan.get("clip_sec") or (proj.get("duration") or {}).get("clip_sec") or 10)
+            clips_hint = int(plan.get("clips_per_episode") or max(2, round(ep_sec / max(8, clip_sec))))
+
+            proj["parse_episodes"] = parse_eps
+            rend = dict(proj.get("render") or {})
+            rend["parse_episodes"] = parse_eps
+            proj["render"] = rend
+            proj["status"] = "densifying"
+            proj["phase"] = "slice"
+            self._set_run(
+                novel_id,
+                status="running",
+                step="slice",
+                message=f"分片分析 · 集 {','.join(map(str, parse_eps))}",
+                progress=25,
+                agent="video_slice",
+                skill="video_slice.md",
+            )
+            save_project(self._root(), proj)
+            runlog.log(
+                f"✂ 切片 Agent（video_slice）：解析集 {parse_eps}",
+                kind="video",
+            )
+            self._push_step_agent(
+                proj, step="slice", agent="video_slice", skill="video_slice.md"
+            )
+
+            # 以大纲为底；若仍是 outline，先用 director scenes 建薄剧本再 densify
+            screenplay = dict(outline)
+            if screenplay.get("phase") == "outline" or screenplay.get("format") == "video_episode_outline":
+                purify = proj.get("purify") or {}
+                base = crew_mod.build_screenplay(
+                    purify,
+                    plan=plan,
+                    ledger=proj.get("episode_ledger"),
+                    novel=novel,
+                )
+                # 保留大纲标题/目标/钩子/大纲文
+                by_out = {
+                    int(e.get("index") or 0): e for e in (outline.get("episodes") or []) if e
+                }
+                for ep in base.get("episodes") or []:
+                    oi = by_out.get(int(ep.get("index") or 0)) or {}
+                    if oi.get("title"):
+                        ep["title"] = oi["title"]
+                    if oi.get("goal"):
+                        ep["goal"] = oi["goal"]
+                    if oi.get("hook"):
+                        ep["hook"] = oi["hook"]
+                    if oi.get("outline_text"):
+                        ep["outline_text"] = oi["outline_text"]
+                screenplay = base
+
+            densified_eps = []
+            want = set(parse_eps)
+            for ep in screenplay.get("episodes") or []:
+                ei = int(ep.get("index") or 0)
+                if ei not in want:
+                    densified_eps.append(ep)
+                    continue
+                runlog.log(f"切片·第{ei}集 densify…", kind="video")
+                dense = crew_mod.densify_screenplay_episode(
+                    ep,
+                    clips_target=clips_hint,
+                    clip_sec=clip_sec,
+                    episode_sec=ep_sec,
+                    crew=self._crew(),
+                    note=note or proj.get("director_note") or "",
+                )
+                dense["phase"] = "densified"
+                dense["agent"] = "video_slice"
+                dense["skill"] = "video_slice.md"
+                if not str(dense.get("script_text") or "").strip():
+                    dense["script_text"] = crew_mod.format_episode_script_text(dense)
+                densified_eps.append(dense)
+            screenplay["episodes"] = densified_eps
+            screenplay["format"] = "video_screenplay"
+            screenplay["phase"] = "densified"
+            screenplay["clip_count"] = sum(
+                len(cl)
+                for e in densified_eps
+                for s in (e.get("scenes") or [])
+                for cl in (s.get("clips") or [])
+            )
+            screenplay["parse_episodes"] = parse_eps
+            proj["screenplay"] = screenplay
+            # 同步 purify scenes 为 densify 后的场（供确认后 crew）
+            purify = dict(proj.get("purify") or {})
+            new_scenes = []
+            for e in densified_eps:
+                ei = int(e.get("index") or 0)
+                if ei not in want:
+                    continue
+                for sc in e.get("scenes") or []:
+                    row = dict(sc)
+                    row["episode"] = ei
+                    new_scenes.append(row)
+            if new_scenes:
+                purify["scenes"] = new_scenes
+                proj["purify"] = purify
             proj["status"] = "awaiting_script_review"
             proj["phase"] = "script_review"
             save_project(self._root(), proj)
             review = crew_mod.script_review(self._crew(), purify)
-            proj["reviews"]["script"] = {
+            proj.setdefault("reviews", {})["script"] = {
                 "pass": review.get("pass"),
                 "notes": review.get("notes") or "",
                 "by": "script_reviewer",
                 "raw": review,
             }
             save_project(self._root(), proj)
-            used_eps = sorted(
-                {
-                    int(s.get("episode") or 0)
-                    for s in (purify.get("scenes") or purify.get("beats") or [])
-                    if int(s.get("episode") or 0) > 0
-                }
-            )
             runlog.log(
-                f"提纯完成：{len(purify.get('scenes') or purify.get('beats') or [])} 场 · "
-                f"{proj['episode_count']} 集{used_eps} · 剧本 {screenplay.get('clip_count') or 0} 片 · "
-                f"建议 {proj['duration']['total_sec']}s · "
-                f"AI审={'过' if review.get('pass') else '驳'}",
+                f"阶段B完成：解析 {parse_eps} · 片数 {screenplay.get('clip_count') or 0} · "
+                f"AI审={'过' if review.get('pass') else '驳'} · 可确认设定进定妆",
                 kind="video",
             )
             self._sync_novel_pointer(novel_id, proj)
@@ -1303,8 +1561,8 @@ class VideoPipeline:
                 novel_id,
                 status="idle",
                 step="awaiting_script_review",
-                message="请确认提纯与时长后继续",
-                progress=20,
+                message="分片完成，请确认设定后进定妆/分镜",
+                progress=28,
             )
             return proj
 
@@ -1429,13 +1687,35 @@ class VideoPipeline:
                     )
         proj["purify"] = purify
         n_scenes = len(purify.get("scenes") or purify.get("beats") or [])
-        runlog.log("💡 创意 Agent：卖点/钩子/片种包装", kind="video")
+        runlog.log("💡 创意 Agent（video_creative）：卖点/钩子/片种包装", kind="video")
+        self._set_run(
+            novel_id,
+            status="running",
+            step="creative",
+            message="创意 Agent · video_creative",
+            progress=32,
+            agent="video_creative",
+            skill="video_creative.md",
+        )
+        self._push_step_agent(
+            proj, step="creative", agent="video_creative", skill="video_creative.md"
+        )
         creative = crew_mod.plan_creative(self._crew(), novel, purify, render=render)
         purify["creative"] = creative
         proj["purify"] = purify
         if creative.get("hook"):
             runlog.log(f"钩子：{str(creative.get('hook'))[:80]}", kind="video")
-        runlog.log(f"📝 描述/表演/摄影：按 {n_scenes} 个场景拆镜（含人设）", kind="video")
+        runlog.log(f"📝 剧组（video_crew）：按 {n_scenes} 个场景拆镜", kind="video")
+        self._set_run(
+            novel_id,
+            status="running",
+            step="crew_pack",
+            message="剧组拆镜 · video_crew",
+            progress=34,
+            agent="video_crew",
+            skill="video_crew.md",
+        )
+        self._push_step_agent(proj, step="crew_pack", agent="video_crew", skill="video_crew.md")
         pack = crew_mod.write_crew_pack(self._crew(), novel, purify, render=render)
         pack["creative"] = creative
         # Prefer editable screenplay (集→场→片) as shot source when present
@@ -1445,13 +1725,34 @@ class VideoPipeline:
                 purify,
                 plan=proj.get("episode_plan"),
                 ledger=proj.get("episode_ledger"),
+                novel=novel,
             )
             proj["screenplay"] = screenplay
+        # 硬闸：场→片展开，避免 12 场却 0/1 片
+        screenplay = crew_mod.heal_screenplay_clips(
+            screenplay, plan=proj.get("episode_plan") or {}
+        )
+        proj["screenplay"] = screenplay
         sp_shots = crew_mod.shots_from_screenplay(screenplay) if screenplay.get("episodes") else []
         if sp_shots:
             pack["shots"] = sp_shots
             runlog.log(f"📜 剧本落镜：{len(sp_shots)} 片（来自 screenplay）", kind="video")
-        runlog.log("🎥 运镜 Agent：为每镜写入 Ken Burns / SVD 参数", kind="video")
+        elif pack.get("shots"):
+            runlog.log(
+                f"⚠ screenplay 无片，暂用剧组拆镜 {len(pack.get('shots') or [])}（将按 scene.episode 入桶，不均摊）",
+                kind="video",
+            )
+        runlog.log("🎥 运镜 Agent（video_camera）：Ken Burns / I2V 参数", kind="video")
+        self._set_run(
+            novel_id,
+            status="running",
+            step="camera",
+            message="运镜 Agent · video_camera",
+            progress=36,
+            agent="video_camera",
+            skill="video_camera.md",
+        )
+        self._push_step_agent(proj, step="camera", agent="video_camera", skill="video_camera.md")
         pack["shots"] = crew_mod.plan_camera_moves(self._crew(), purify, list(pack.get("shots") or []))
         # 导演/运镜后：短提示先规则扩写一轮，再交审美审
         from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
@@ -1463,7 +1764,19 @@ class VideoPipeline:
                 pre_short += 1
         if pre_short:
             runlog.log(f"📝 短提示预扩写：{pre_short} 镜（视觉+景别+运镜）", kind="video")
-        runlog.log("🖼 审美 Agent：调色构图 + 审片提示词", kind="video")
+        runlog.log("🖼 审美 Agent（video_aesthetic）：调色构图 + 审片提示词", kind="video")
+        self._set_run(
+            novel_id,
+            status="running",
+            step="aesthetic",
+            message="审美 Agent · video_aesthetic",
+            progress=38,
+            agent="video_aesthetic",
+            skill="video_aesthetic.md",
+        )
+        self._push_step_agent(
+            proj, step="aesthetic", agent="video_aesthetic", skill="video_aesthetic.md"
+        )
         aesthetic = crew_mod.plan_aesthetic(
             self._crew(), novel, purify, list(pack.get("shots") or []), render=render
         )
@@ -1502,7 +1815,17 @@ class VideoPipeline:
             runlog.log("审美提示词：通过", kind="video")
         proj["purify"] = purify
         proj["crew_pack"] = pack
-        runlog.log("🎨 定妆：从小说人设定妆 + IP-Adapter 锁脸", kind="video")
+        runlog.log("🎨 定妆 Agent（video_cast）：人设外貌 + IP-Adapter 锁脸", kind="video")
+        self._set_run(
+            novel_id,
+            status="running",
+            step="cast",
+            message="定妆 Agent · video_cast",
+            progress=40,
+            agent="video_cast",
+            skill="video_cast.md",
+        )
+        self._push_step_agent(proj, step="cast", agent="video_cast", skill="video_cast.md")
         locks = harden_locks(
             crew_mod.build_locks(self._crew(), novel, proj.get("purify") or {}, render=render)
         )
@@ -1851,16 +2174,16 @@ class VideoPipeline:
                 buckets[ep].append(sh)
             else:
                 orphan.append(sh)
-        # sprinkle orphans across episodes contiguously
-        for i, sh in enumerate(orphan):
-            buckets[(i % ep_n) + 1].append(sh)
-        # if some episode empty, rebalance from fullest
+        # 孤儿片：只填入仍空的集，禁止把已有分集的片再均摊打散
+        # （旧逻辑会把 12 片均分到 60 集 → 每集只剩 1 片）
         empty = [i for i, v in buckets.items() if not v]
-        if empty and shots:
-            flat = [sh for i in range(1, ep_n + 1) for sh in buckets[i]]
-            buckets = {i: [] for i in range(1, ep_n + 1)}
-            for i, sh in enumerate(flat):
-                buckets[(i % ep_n) + 1].append(sh)
+        if orphan and empty:
+            for i, sh in enumerate(orphan):
+                buckets[empty[i % len(empty)]].append(sh)
+        elif orphan:
+            # 无空集：并入第 1 集，保留完整片序
+            buckets[1].extend(orphan)
+        # 若几乎所有集仍空、且有片集很少：不要 round-robin 打散；留给「一键生成」按集补
         ledger = {int(e.get("index") or 0): e for e in (proj.get("episode_ledger") or [])}
         episodes = []
         for ei in range(1, ep_n + 1):

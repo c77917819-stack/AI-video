@@ -94,8 +94,10 @@ class ToolKit:
 
         self._add("video_status", "读短篇视频项目进度", "read", self.video_status)
         self._add("video_open", "打开/创建短篇视频项目", "write", self.video_open)
-        self._add("video_run_director", "导演提纯+时长建议", "write", self.video_run_director)
-        self._add("video_confirm", "人确认提纯并建剧组队列", "write", self.video_confirm)
+        self._add("video_run_director", "阶段A：编剧+导演分集规划", "write", self.video_run_director)
+        self._add("video_confirm_outline", "确认分集大纲", "write", self.video_confirm_outline)
+        self._add("video_densify", "阶段B：勾选集分片分析", "write", self.video_densify)
+        self._add("video_confirm", "人确认设定并建剧组/定妆", "write", self.video_confirm)
         self._add("video_queue_step", "推进视频队列若干步", "write", self.video_queue_step)
         self._add("video_retry_clip", "单片从某步重跑入队", "write", self.video_retry_clip)
         self._add("video_generate_episode", "一键生成某一集", "write", self.video_generate_episode)
@@ -621,12 +623,32 @@ class ToolKit:
         episode_count: int | None = None,
         episode_sec: int | None = None,
         note: str = "",
+        parse_episodes: list[int] | None = None,
     ) -> dict:
         return self._require_video().run_director(
             novel_id,
             episode_count=episode_count,
             episode_sec=episode_sec,
             note=note or "",
+            parse_episodes=parse_episodes,
+        )
+
+    def video_confirm_outline(
+        self, novel_id: str, *, accepted: bool = True, notes: str = ""
+    ) -> dict:
+        return self._require_video().confirm_outline(
+            novel_id, accepted=accepted, notes=notes or ""
+        )
+
+    def video_densify(
+        self,
+        novel_id: str,
+        *,
+        parse_episodes: list[int] | None = None,
+        note: str = "",
+    ) -> dict:
+        return self._require_video().densify_parse(
+            novel_id, parse_episodes=parse_episodes, note=note or ""
         )
 
     def video_confirm(

@@ -286,7 +286,17 @@ class VideoDirectorIn(BaseModel):
     episode_sec: int | None = Field(default=None, ge=30, le=600)  # legacy; prefer episode_min
     clip_sec: int | None = Field(default=None, ge=8, le=12)
     note: str = ""  # optional director opinion fed into导演 Agent
-    parse_episodes: list[int] | None = None  # 提纯前必选：按集解析范围
+    parse_episodes: list[int] | None = None  # 可选预存；阶段 B densify 才必选
+
+
+class VideoOutlineConfirmIn(BaseModel):
+    accepted: bool = True
+    notes: str = ""
+
+
+class VideoDensifyIn(BaseModel):
+    parse_episodes: list[int] | None = None  # 必选至少 1 集
+    note: str = ""
 
 
 class VideoPlanIn(BaseModel):
@@ -369,6 +379,16 @@ def _fail(exc: Exception) -> HTTPException:
 def index() -> FileResponse:
     return FileResponse(
         ROOT / "app" / "static" / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/video-vue")
+@app.get("/video-vue/")
+def video_vue_index() -> FileResponse:
+    """Vue3 视频工作室（提纯/定妆/素材/集列表/导出）。"""
+    return FileResponse(
+        ROOT / "app" / "static" / "video-vue" / "index.html",
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
 
@@ -1297,12 +1317,12 @@ class VideoFullRepurifyIn(BaseModel):
     episode_count: int | None = None
     episode_min: int | None = None
     note: str = ""
-    parse_episodes: list[int] | None = None  # 若立刻提纯则必选
+    parse_episodes: list[int] | None = None  # 可选；阶段 A 不强制
 
 
 @app.post("/api/novels/{novel_id}/video/full-repurify")
 def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
-    """全部重新提纯：清空视频产物（保留正文；默认保留定妆/场景库），可选接着跑导演。"""
+    """全部重新提纯：清空视频产物（保留正文；默认保留定妆/场景库），可选接着跑分集规划。"""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
@@ -1326,17 +1346,10 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
     if not body.run_director:
         return {**out, "job_alive": _job_alive(novel_id)}
 
-    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0]
-    if not parse_eps:
-        raise HTTPException(
-            status_code=400,
-            detail="清空已完成；立刻提纯须先勾选解析范围（至少 1 集）。可稍后手动点「运行导演提纯」。",
-        )
-
     if _job_alive(novel_id):
         raise HTTPException(
             status_code=409,
-            detail="清空已完成，但旧任务尚未退出；请稍后手动点「运行导演提纯」。",
+            detail="清空已完成，但旧任务尚未退出；请稍后手动点「分集规划」。",
         )
 
     ep_n = body.episode_count
@@ -1344,6 +1357,7 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
     if body.episode_min is not None:
         ep_sec = int(body.episode_min) * 60
     note = body.note or ""
+    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0] or None
 
     def worker() -> None:
         try:
@@ -1392,14 +1406,13 @@ def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/director")
 def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> dict:
+    """阶段 A：编剧+导演分集规划（不要求 parse）。"""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
-    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0]
-    if not parse_eps:
-        raise HTTPException(status_code=400, detail="请先勾选解析范围（至少 1 集）再运行导演提纯")
+    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0] or None
 
     def worker() -> None:
         ep_sec = body.episode_sec
@@ -1412,6 +1425,41 @@ def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> 
             clip_sec=body.clip_sec,
             note=body.note or "",
             parse_episodes=parse_eps,
+        )
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/confirm-outline")
+def video_confirm_outline(novel_id: str, body: VideoOutlineConfirmIn) -> dict:
+    """确认阶段 A 分集大纲。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.confirm_outline(
+            novel_id, accepted=bool(body.accepted), notes=body.notes or ""
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/densify")
+def video_densify(novel_id: str, body: VideoDensifyIn = VideoDensifyIn()) -> dict:
+    """阶段 B：切片 Agent 对勾选集 densify。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0]
+    if not parse_eps:
+        raise HTTPException(status_code=400, detail="请先勾选解析范围（至少 1 集）再做分片分析")
+
+    def worker() -> None:
+        video_pipe.densify_parse(
+            novel_id, parse_episodes=parse_eps, note=body.note or ""
         )
 
     _start_background(novel_id, worker)
@@ -1460,6 +1508,18 @@ def video_sync_episodes(novel_id: str, force: bool = False) -> dict:
     try:
         store.load_novel(novel_id)
         return video_pipe.sync_episodes_from_screenplay(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/heal-clips")
+def video_heal_clips(novel_id: str, ep: int | None = None) -> dict:
+    """Expand scenes→clips (一场≥1片) and resync episode list."""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.heal_episode_clips(novel_id, ep=ep)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except (RuntimeError, ValueError) as exc:
