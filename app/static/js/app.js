@@ -228,10 +228,78 @@
     return data;
   }
 
-  function syncModelChip() {
-    const model = $("model").value || "未选择模型";
-    const review = $("review-model").value;
-    $("model-chip").textContent = review && review !== model ? `${model} / 审校:${review}` : model;
+  function shortModelName(raw) {
+    let s = String(raw || "").trim();
+    // 误把 base_url 填进模型名时，不展示成「链接」
+    if (/^https?:\/\//i.test(s) || s.includes("/v1")) return "";
+    s = s.replace(/:latest$/i, "");
+    return s;
+  }
+
+  function syncModelChip(extra = {}) {
+    const chip = $("model-chip");
+    if (!chip) return;
+    const model = shortModelName($("model")?.value) || shortModelName(extra.model) || "";
+    const review = shortModelName($("review-model")?.value);
+    const connected = extra.connected;
+    if (connected === false) {
+      chip.textContent = model ? `${model} · 未连通` : "模型未连接";
+      chip.classList.toggle("is-offline", true);
+      chip.classList.toggle("is-online", false);
+      chip.title = extra.error || "Ollama / 模型接口不可用";
+      return;
+    }
+    if (!model) {
+      chip.textContent = connected ? "未选择模型" : "模型加载中…";
+      chip.classList.toggle("is-offline", !connected);
+      chip.classList.toggle("is-online", !!connected);
+      chip.title = "";
+      return;
+    }
+    const label = review && review !== model ? `${model} / 审校:${review}` : model;
+    chip.textContent = connected === true ? label : `${label} · 检测中`;
+    chip.classList.toggle("is-online", connected === true);
+    chip.classList.toggle("is-offline", connected === false);
+    chip.title = connected === true ? "本地模型已连接" : "正在检测模型连接…";
+  }
+
+  async function refreshModelStatus() {
+    const configured = shortModelName($("model")?.value) || "novel-qwen";
+    syncModelChip({ model: configured });
+    try {
+      const data = await api("/api/models");
+      const models = Array.isArray(data?.models) ? data.models : [];
+      const list = $("model-list");
+      if (list) {
+        list.innerHTML = models.map((m) => `<option>${esc(m)}</option>`).join("");
+      }
+      // 设置里若空或填了 URL，回填可用模型名（优先 novel-qwen）
+      const pick =
+        models.find((m) => shortModelName(m) === configured) ||
+        models.find((m) => /novel-qwen/i.test(String(m))) ||
+        models[0] ||
+        "";
+      if (pick && (!$("model")?.value || !shortModelName($("model").value))) {
+        $("model").value = shortModelName(pick) || pick;
+      } else if (pick && shortModelName($("model").value) !== shortModelName(pick)) {
+        // 保持用户配置的短名；仅当列表含同名前缀时同步 chip
+      }
+      if ($("model") && !shortModelName($("model").value) && pick) {
+        $("model").value = shortModelName(pick) || pick;
+      }
+      syncModelChip({
+        connected: models.length > 0,
+        model: shortModelName($("model")?.value) || shortModelName(pick) || configured,
+      });
+      return models;
+    } catch (err) {
+      syncModelChip({
+        connected: false,
+        model: configured,
+        error: err.message || "模型列表失败",
+      });
+      return [];
+    }
   }
 
   function setHashQuiet(next, { replace = false } = {}) {
@@ -1482,7 +1550,7 @@
         ${planRationale ? `<p class="muted" style="margin:6px 0 0">算法说明：${esc(planRationale)}</p>` : ""}
         <p class="video-closeup-density ${cuOver ? "is-alert" : ""}" style="margin:8px 0 0">
           特写密度 ${cuRatioPct != null ? `<strong>${esc(cuRatioPct)}%</strong>` : "—"}
-          （嘴 ${esc(cuDens.mouth_count ?? "—")} / 眨眼 ${esc(cuDens.blink_count ?? "—")} / 场 ${esc(cuDens.total ?? scenes.length || "—")}）
+          （嘴 ${esc(cuDens.mouth_count != null ? cuDens.mouth_count : "—")} / 眨眼 ${esc(cuDens.blink_count != null ? cuDens.blink_count : "—")} / 场 ${esc(cuDens.total != null ? cuDens.total : scenes.length || "—")}）
           ${cuOver ? " · <strong class=\"err\">超阈标红</strong>" : ""}
           ${cuDens.plan_ab ? `<br/><span class="muted">A/B：${esc(cuDens.plan_ab)}</span>` : ""}
         </p>
@@ -1850,6 +1918,22 @@
     });
     panel.querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
+    });
+    panel.querySelectorAll("[data-parse-all]").forEach((btn) => {
+      btn.onclick = () => {
+        panel.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
+          el.checked = true;
+        });
+        status("已全选解析集", "ok");
+      };
+    });
+    panel.querySelectorAll("[data-parse-none]").forEach((btn) => {
+      btn.onclick = () => {
+        panel.querySelectorAll('input[name="v-parse-ep"]').forEach((el) => {
+          el.checked = false;
+        });
+        status("已清空解析集勾选", "ok");
+      };
     });
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
@@ -2765,7 +2849,14 @@
   }
 
   async function runVideoAction(act) {
-    if (!current) return;
+    if (!current) {
+      status("请先打开一本书再操作视频", "err");
+      return;
+    }
+    // 立刻给反馈，避免「点了没反应」
+    if (act === "director") status("已点「运行导演提纯」…");
+    else if (act === "confirm") status("已点「通过剧本→建集列表」…");
+    else if (act === "drain") status("已点「继续跑队列」…");
     if (act === "export") {
       await api(`/api/novels/${current.id}/video/export`, { method: "POST" });
       window.open(`/api/novels/${current.id}/video/export.zip`, "_blank");
@@ -2843,6 +2934,26 @@
       path = `/api/novels/${current.id}/video/confirm`;
       label = "通过剧本→建集列表";
       const { epN, epMin } = readVideoPlanInputs();
+      const confirmBtns = document.querySelectorAll('[data-vact="confirm"]');
+      confirmBtns.forEach((b) => {
+        if (!b.dataset.label) b.dataset.label = b.textContent;
+        b.disabled = true;
+        b.textContent = "建集中…";
+      });
+      syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
+        forceBusy: true,
+        forceShow: true,
+        phase: "confirm",
+        message: `确认剧本 · 建 ${epN} 集…`,
+      });
+      // 确认闸：立绘版型 + 按集解析
+      const portrait =
+        document.querySelector('input[name="v-portrait"]:checked')?.value ||
+        $("v-portrait-mode")?.querySelector("input:checked")?.value ||
+        "basic";
+      const parseEps = Array.from(document.querySelectorAll('input[name="v-parse-ep"]:checked'))
+        .map((el) => Number(el.value))
+        .filter((n) => n > 0);
       body = {
         accepted: true,
         episode_count: epN,
@@ -2851,8 +2962,11 @@
         resolution: $("v-resolution")?.value || "720p",
         style: $("v-style")?.value || "live",
         video_kind: $("v-video-kind")?.value || "short_drama",
+        portrait_mode: portrait,
+        parse_episodes: parseEps.length ? parseEps : undefined,
       };
       try {
+        status(`建集列表：先锁定 ${epN} 集规划…`);
         const saved = await api(`/api/novels/${current.id}/video/plan`, {
           method: "POST",
           body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
@@ -2865,6 +2979,10 @@
           progress: videoState?.progress || {},
         };
       } catch (err) {
+        confirmBtns.forEach((b) => {
+          b.disabled = false;
+          b.textContent = b.dataset.label || "通过剧本→建集列表";
+        });
         status(err.message || "保存规划失败", "err");
         return;
       }
@@ -2925,6 +3043,12 @@
         document.querySelectorAll('[data-vact="director"]').forEach((b) => {
           b.disabled = false;
           b.textContent = b.dataset.label || "运行导演提纯";
+        });
+      }
+      if (act === "confirm") {
+        document.querySelectorAll('[data-vact="confirm"]').forEach((b) => {
+          b.disabled = false;
+          b.textContent = b.dataset.label || "通过剧本→建集列表";
         });
       }
     }
@@ -4433,7 +4557,18 @@
 
   function setBusy(on) {
     document.querySelectorAll("button").forEach((b) => {
-      if (b.id === "open-settings" || b.id === "close-settings") return;
+      if (
+        b.id === "open-settings" ||
+        b.id === "close-settings" ||
+        b.id === "list-models" ||
+        b.id === "save-settings"
+      ) {
+        return;
+      }
+      // 提纯/确认进行中的按钮保留文案，仅保持 disabled
+      if (on && (b.dataset.vact === "director" || b.dataset.vact === "confirm") && b.disabled) {
+        return;
+      }
       b.disabled = !!on;
     });
   }
@@ -5605,14 +5740,22 @@
   };
 
   $("list-models").onclick = async () => {
-    await api("/api/settings", { method: "PUT", body: JSON.stringify(readSettings()) });
     try {
-      const data = await api("/api/models");
-      $("model-list").innerHTML = data.models.map((m) => `<option>${esc(m)}</option>`).join("");
-      if (data.models[0]) $("model").value = data.models[0];
-      syncModelChip();
-      status(data.models.length ? "已读到本地模型" : "接口通了，但没有模型", "ok");
+      await api("/api/settings", { method: "PUT", body: JSON.stringify(readSettings()) });
+    } catch (_) {
+      /* still try list */
+    }
+    try {
+      const models = await refreshModelStatus();
+      if (models[0] && $("model")) {
+        const prefer =
+          models.find((m) => /novel-qwen/i.test(String(m))) || models[0];
+        $("model").value = shortModelName(prefer) || prefer;
+        syncModelChip({ connected: true, model: shortModelName($("model").value) });
+      }
+      status(models.length ? `已连接：${shortModelName($("model")?.value) || models[0]}` : "接口通了，但没有模型", models.length ? "ok" : "err");
     } catch (err) {
+      syncModelChip({ connected: false, error: err.message });
       status(err.message, "err");
     }
   };
@@ -5684,12 +5827,26 @@
 
   (async () => {
     try {
+      $("model-chip") && ($("model-chip").textContent = "模型加载中…");
+      $("status") && ($("status").textContent = "加载中…");
       fillSettings(await api("/api/settings"));
-      await refreshBooks();
-      await refreshChat();
+      // 模型状态与书架分开：互不影响
+      await refreshModelStatus().catch(() => syncModelChip({ connected: false }));
+      try {
+        await refreshBooks();
+      } catch (bookErr) {
+        status(`书架加载失败：${bookErr.message}`, "err");
+      }
+      try {
+        await refreshChat();
+      } catch (_) {
+        /* chat optional at boot */
+      }
       await routeFromHash();
-      status("先对话，再创建书");
+      const chip = $("model-chip")?.textContent || "";
+      status(chip.includes("未连") ? "面板已开，模型未连通 — 可开「模型设置」重试" : "先对话，再创建书");
     } catch (err) {
+      syncModelChip({ connected: false, error: err.message });
       status(err.message, "err");
     }
   })();

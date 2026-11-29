@@ -148,11 +148,21 @@ button:disabled { opacity: 0.45; cursor: wait; transform: none; }
   border: 1px solid #c5ced6;
   border-radius: 999px;
   padding: 5px 11px;
-  max-width: 240px;
+  max-width: 280px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   background: #ffffff;
+}
+.model-chip.is-online {
+  color: #1f6b4a;
+  border-color: #9ccbb3;
+  background: #f3faf6;
+}
+.model-chip.is-offline {
+  color: #9b1c1c;
+  border-color: #e4b4b4;
+  background: #fff7f7;
 }
 
 #app {
