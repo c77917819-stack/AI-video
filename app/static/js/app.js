@@ -4755,13 +4755,16 @@
     const seen = new Set();
     const pushFile = (f) => {
       if (!f || !String(f.type || "").startsWith("image/")) return;
-      const key = `${f.name}|${f.size}|${f.lastModified || 0}|${f.type}`;
+      // clipboard 里 files + items 常是同一张，name/lastModified 可能不一致 → 用 size+type 去重
+      const key = `${f.size}|${f.type}|${f.name || ""}`;
       if (seen.has(key)) return;
       seen.add(key);
       out.push(f);
     };
-    if (dt.files && dt.files.length) {
-      [...dt.files].forEach(pushFile);
+    const fromFiles = dt.files ? [...dt.files].filter((f) => f && String(f.type || "").startsWith("image/")) : [];
+    if (fromFiles.length) {
+      fromFiles.forEach(pushFile);
+      return out;
     }
     if (dt.items && dt.items.length) {
       [...dt.items].forEach((item) => {
@@ -4933,19 +4936,18 @@
     }
   });
 
-  // Ctrl/Cmd+V 粘贴剪贴板图片（可多图）→ 同点选预览逻辑
-  const onChatPasteImages = async (e) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const files = collectImageFilesFromDataTransfer(dt);
-    if (!files.length) return;
-    e.preventDefault();
-    await addChatAttachFiles(files);
-  };
-  $("chat-text").addEventListener("paste", onChatPasteImages);
+  // Ctrl/Cmd+V：只在 .chat-input 绑一次（勿再绑 #chat-text，否则冒泡会加两遍）
   const chatInputRoot = document.querySelector(".chat-input");
   if (chatInputRoot) {
-    chatInputRoot.addEventListener("paste", onChatPasteImages);
+    chatInputRoot.addEventListener("paste", async (e) => {
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const files = collectImageFilesFromDataTransfer(dt);
+      if (!files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      await addChatAttachFiles(files);
+    });
     // 拖拽图片进输入区
     const clearDrag = () => chatInputRoot.classList.remove("is-dragover");
     ["dragenter", "dragover"].forEach((ev) => {
