@@ -4749,6 +4749,32 @@
     }
   }
 
+  function collectImageFilesFromDataTransfer(dt) {
+    if (!dt) return [];
+    const out = [];
+    const seen = new Set();
+    const pushFile = (f) => {
+      if (!f || !String(f.type || "").startsWith("image/")) return;
+      const key = `${f.name}|${f.size}|${f.lastModified || 0}|${f.type}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(f);
+    };
+    if (dt.files && dt.files.length) {
+      [...dt.files].forEach(pushFile);
+    }
+    if (dt.items && dt.items.length) {
+      [...dt.items].forEach((item) => {
+        if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+          try {
+            pushFile(item.getAsFile());
+          } catch (_) {}
+        }
+      });
+    }
+    return out;
+  }
+
   async function sendChatStreaming(message, images = []) {
     // progress → 步骤条 only；气泡等 token 再流式填充
     const payloadImages = (images || [])
@@ -4906,6 +4932,48 @@
       $("chat-send").click();
     }
   });
+
+  // Ctrl/Cmd+V 粘贴剪贴板图片（可多图）→ 同点选预览逻辑
+  const onChatPasteImages = async (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = collectImageFilesFromDataTransfer(dt);
+    if (!files.length) return;
+    e.preventDefault();
+    await addChatAttachFiles(files);
+  };
+  $("chat-text").addEventListener("paste", onChatPasteImages);
+  const chatInputRoot = document.querySelector(".chat-input");
+  if (chatInputRoot) {
+    chatInputRoot.addEventListener("paste", onChatPasteImages);
+    // 拖拽图片进输入区
+    const clearDrag = () => chatInputRoot.classList.remove("is-dragover");
+    ["dragenter", "dragover"].forEach((ev) => {
+      chatInputRoot.addEventListener(ev, (e) => {
+        const types = [...(e.dataTransfer?.types || [])];
+        if (!types.includes("Files")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        chatInputRoot.classList.add("is-dragover");
+      });
+    });
+    ["dragleave", "dragend"].forEach((ev) => {
+      chatInputRoot.addEventListener(ev, (e) => {
+        if (e.target === chatInputRoot || !chatInputRoot.contains(e.relatedTarget)) clearDrag();
+      });
+    });
+    chatInputRoot.addEventListener("drop", async (e) => {
+      clearDrag();
+      const dt = e.dataTransfer;
+      if (!dt) return;
+      const files = collectImageFilesFromDataTransfer(dt);
+      if (!files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      await addChatAttachFiles(files);
+    });
+  }
 
   $("create-from-chat").onclick = async () => {
     try {

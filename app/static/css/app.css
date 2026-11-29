@@ -546,6 +546,13 @@ label {
   margin-top: 12px;
 }
 
+.chat-input.is-dragover {
+  outline: 2px dashed #0f5c66;
+  outline-offset: 4px;
+  border-radius: 12px;
+  background: rgba(15, 92, 102, 0.06);
+}
+
 .chat-compose {
   display: grid;
   grid-template-columns: auto 1fr auto;
