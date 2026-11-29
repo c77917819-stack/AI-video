@@ -21,8 +21,8 @@ export default {
     onMounted(load);
     watch(() => props.novelId, load);
     const casts = computed(() => lib.value?.cast || lib.value?.characters || []);
-    const bgs = computed(() => lib.value?.backgrounds || lib.value?.locations || []);
-    const boards = computed(() => lib.value?.storyboards || lib.value?.frames || []);
+    const bgs = computed(() => lib.value?.bg || lib.value?.backgrounds || lib.value?.locations || []);
+    const boards = computed(() => lib.value?.storyboard || lib.value?.storyboards || lib.value?.frames || []);
     return {
       lib,
       err,

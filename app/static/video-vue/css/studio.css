@@ -611,3 +611,14 @@ button.danger:disabled {
   font-size: 0.9rem;
   color: var(--ink-soft);
 }
+
+.wipe-plan-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem 0.85rem;
+  margin: 0.75rem 0 0.35rem;
+}
+.wipe-plan-grid .field { margin: 0; }
+@media (max-width: 640px) {
+  .wipe-plan-grid { grid-template-columns: 1fr; }
+}

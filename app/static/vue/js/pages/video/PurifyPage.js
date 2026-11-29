@@ -12,6 +12,7 @@ export default {
     project: { type: Object, default: null },
     progress: { type: Object, default: () => ({}) },
     busy: { type: Boolean, default: false },
+    toast: { type: Function, default: null },
   },
   emits: ["plan", "outline", "densify", "confirm", "goto", "full-repurify"],
   setup(props, { emit }) {
@@ -32,7 +33,8 @@ export default {
         )
       )
     );
-    const note = ref(String(proj.value.director_note || ""));
+    // 意见框不预填 director_note（避免 full-repurify 等内部备注）；仅 placeholder
+    const note = ref("");
     const parseEps = ref(defaultParseEps(proj.value, epN.value));
     const portrait = ref(proj.value.render?.portrait_mode || "basic");
     const aspect = ref(proj.value.render?.aspect || "16:9");
@@ -43,24 +45,31 @@ export default {
     const showParse = ref(false);
     const showConfirm = ref(false);
     const showOutline = ref(false);
+    const showPlanRun = ref(false);
     const showWipe = ref(false);
     const wipePhrase = ref("");
     const wipeRunDirector = ref(false);
+
+    function tip(t, k = "") {
+      props.toast?.(t, k);
+    }
 
     watch(
       () => props.project,
       (p) => {
         if (!p) return;
-        epN.value = Number(p.episode_count_target || p.episode_plan?.episode_count || p.episode_count || epN.value) || 1;
-        const sec = Number(p.episode_sec || p.episode_plan?.episode_sec || p.duration?.episode_sec || 120) || 120;
-        epMin.value = Math.max(1, Math.min(10, Math.round(sec / 60) || 2));
-        if (p.director_note != null) note.value = String(p.director_note || "");
+        // 弹框打开时勿用服务端值覆盖用户正在改的字段
+        if (!showPlanRun.value && !showWipe.value) {
+          epN.value = Number(p.episode_count_target || p.episode_plan?.episode_count || p.episode_count || epN.value) || 1;
+          const sec = Number(p.episode_sec || p.episode_plan?.episode_sec || p.duration?.episode_sec || 120) || 120;
+          epMin.value = Math.max(1, Math.min(10, Math.round(sec / 60) || 2));
+          aspect.value = p.render?.aspect || aspect.value;
+          style.value = p.render?.style || style.value;
+          resolution.value = p.render?.resolution || resolution.value;
+          videoKind.value = p.render?.video_kind || videoKind.value;
+          portrait.value = p.render?.portrait_mode || portrait.value;
+        }
         parseEps.value = defaultParseEps(p, epN.value);
-        portrait.value = p.render?.portrait_mode || portrait.value;
-        aspect.value = p.render?.aspect || aspect.value;
-        resolution.value = p.render?.resolution || resolution.value;
-        style.value = p.render?.style || style.value;
-        videoKind.value = p.render?.video_kind || videoKind.value;
       }
     );
 
@@ -103,6 +112,24 @@ export default {
       wipePhrase.value = "";
       wipeRunDirector.value = false;
       showWipe.value = true;
+      tip("请确认清空范围，并填写新集数/分钟/画幅/风格");
+    }
+
+    function openPlanRun() {
+      showPlanRun.value = true;
+      tip(props.busy ? "任务进行中也可改参数；确认后将重新开跑" : "请确认集数、分钟、画幅与风格");
+    }
+
+    function savePlanFromModal() {
+      showPlanRun.value = false;
+      tip("正在保存规划…");
+      emit("plan", payloadBase());
+    }
+
+    function confirmPlanRun() {
+      showPlanRun.value = false;
+      tip(props.busy ? "将按新参数重新开跑分集规划…" : "开始分集规划…");
+      emit("outline", payloadBase());
     }
 
     function runWipe() {
@@ -140,15 +167,17 @@ export default {
       showParse,
       showConfirm,
       showOutline,
+      showPlanRun,
       showWipe,
       wipePhrase,
       wipeRunDirector,
       wipeOk,
       toggleAll,
       openWipe,
+      openPlanRun,
+      savePlanFromModal,
+      confirmPlanRun,
       runWipe,
-      savePlan: () => emit("plan", payloadBase()),
-      runOutline: () => emit("outline", payloadBase()),
       runDensify: () => {
         if (!parseEps.value.length) {
           showParse.value = true;
@@ -174,29 +203,20 @@ export default {
         <strong>全部重新提纯</strong>
         <p>清空规划、分镜/成片、任务、定妆与素材库后从头再来。小说正文保留。</p>
       </div>
-      <button type="button" class="danger wipe-banner-btn" :disabled="busy" @click="openWipe">全部重新提纯</button>
+      <button type="button" class="danger wipe-banner-btn" @click="openWipe">全部重新提纯</button>
     </div>
 
     <h2 class="page-h">提纯</h2>
-    <p class="page-lead">A 分集规划 → B 勾选集分片 → 确认设定进定妆。本页只做规划摘要；选集与确认在弹框完成。</p>
+    <p class="page-lead">A 分集规划 → B 勾选集分片 → 确认设定进定妆。集数/风格在弹框确认后再跑。</p>
 
     <section class="block">
       <h3>A · 分集规划</h3>
-      <div class="grid-2">
-        <label class="field">目标集数
-          <input type="number" min="1" max="60" v-model.number="epN" />
-        </label>
-        <label class="field">每集（分钟）
-          <input type="number" min="1" max="10" v-model.number="epMin" />
-        </label>
-      </div>
-      <p class="muted-line">总 {{ totalMin }} 分钟 · 状态 <strong>{{ st || "—" }}</strong> · {{ parseLabel }}</p>
+      <p class="muted-line">当前 {{ epN }} 集 × {{ epMin }} 分钟 = 总 {{ totalMin }} 分钟 · {{ aspect }} · {{ style }} · 状态 <strong>{{ st || "—" }}</strong> · {{ parseLabel }}</p>
       <label class="field">意见（可选）
-        <textarea rows="2" v-model="note" placeholder="节奏 / 强调…"></textarea>
+        <textarea rows="2" v-model="note" placeholder="节奏 / 强调 / 人物侧重…（勿填内部备注）"></textarea>
       </label>
       <div class="row">
-        <button class="ghost" :disabled="busy" @click="savePlan">保存规划</button>
-        <button class="primary" :disabled="busy" @click="runOutline">分集规划</button>
+        <button class="primary" type="button" @click="openPlanRun">分集规划…</button>
         <button class="ghost" type="button" @click="showOutline = true" :disabled="!episodes.length">查看大纲</button>
       </div>
       <p v-if="outlineReview.notes" class="muted-line">审注：{{ outlineReview.notes }}</p>
@@ -213,7 +233,47 @@ export default {
       </div>
     </section>
 
-    <Modal :open="showWipe" title="全部重新提纯 · 确认清空" @close="showWipe = false">
+    <Modal :open="showPlanRun" title="分集规划 · 确认参数" @close="showPlanRun = false">
+      <p class="muted-line">确认集数、每集分钟、画幅与风格后再开始分集规划。</p>
+      <div class="wipe-plan-grid">
+        <label class="field">目标集数
+          <input type="number" min="1" max="60" v-model.number="epN" />
+        </label>
+        <label class="field">每集（分钟）
+          <input type="number" min="1" max="10" v-model.number="epMin" />
+        </label>
+        <label class="field">画幅
+          <select v-model="aspect"><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option></select>
+        </label>
+        <label class="field">风格
+          <select v-model="style">
+            <option value="live">真人</option>
+            <option value="anime">二次元</option>
+            <option value="anime_90s">90s二次元</option>
+            <option value="3d">3D</option>
+            <option value="comic">漫画</option>
+            <option value="ink">水墨</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted-line">将规划 {{ epN }} 集 × {{ epMin }} 分钟 = 总 {{ totalMin }} 分钟 · {{ aspect }} · {{ style }}</p>
+      <label class="field">意见（可选）
+        <textarea rows="2" v-model="note" placeholder="节奏 / 强调 / 人物侧重…"></textarea>
+      </label>
+      <template #footer>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary">
+            <button class="ghost" type="button" @click="savePlanFromModal">仅保存规划</button>
+          </div>
+          <div class="modal-actions-primary">
+            <button class="ghost" type="button" @click="showPlanRun = false">取消</button>
+            <button class="primary" type="button" @click="confirmPlanRun">确认并开始分集规划</button>
+          </div>
+        </div>
+      </template>
+    </Modal>
+
+    <Modal :open="showWipe" title="全部重新提纯 · 确认清空" wide @close="showWipe = false">
       <p class="wipe-warn">此操作不可撤销。将按以下范围清空后回到可重新提纯状态：</p>
       <ul class="wipe-scope">
         <li><strong>规划</strong> — 分集计划、导演意见、提纯/剧本大纲与审注</li>
@@ -221,13 +281,35 @@ export default {
         <li><strong>任务</strong> — 生产队列与进行中的视频任务（先停后清）</li>
         <li><strong>定妆与素材库</strong> — locks 定妆图、场景 BG、库选态与相关资产</li>
       </ul>
-      <p class="muted-line">保留：小说正文。仅轻量保留画幅/片种/风格偏好（未确认）。</p>
+      <p class="muted-line">保留：小说正文。清空后按下方新规划开跑（未确认）。</p>
+      <div class="wipe-plan-grid">
+        <label class="field">目标集数
+          <input type="number" min="1" max="60" v-model.number="epN" />
+        </label>
+        <label class="field">每集（分钟）
+          <input type="number" min="1" max="10" v-model.number="epMin" />
+        </label>
+        <label class="field">画幅
+          <select v-model="aspect"><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option></select>
+        </label>
+        <label class="field">风格
+          <select v-model="style">
+            <option value="live">真人</option>
+            <option value="anime">二次元</option>
+            <option value="anime_90s">90s二次元</option>
+            <option value="3d">3D</option>
+            <option value="comic">漫画</option>
+            <option value="ink">水墨</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted-line">新规划约 {{ totalMin }} 分钟 · {{ aspect }} · {{ style }}</p>
       <label class="field">请输入确认语「{{ CONFIRM_PHRASE }}」
         <input v-model="wipePhrase" type="text" autocomplete="off" :placeholder="CONFIRM_PHRASE" />
       </label>
       <label class="check-row wipe-check">
         <input v-model="wipeRunDirector" type="checkbox" />
-        <span>清空后立刻跑分集规划（须已选解析集；否则只清空）</span>
+        <span>清空后立刻跑分集规划（须已选解析集；否则只清空并写入新规划）</span>
       </label>
       <template #footer>
         <div class="modal-actions">

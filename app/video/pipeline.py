@@ -742,6 +742,14 @@ class VideoPipeline:
         *,
         confirm: str,
         keep_library: bool = False,
+        episode_count: int | None = None,
+        episode_min: int | None = None,
+        aspect: str | None = None,
+        style: str | None = None,
+        resolution: str | None = None,
+        video_kind: str | None = None,
+        portrait_mode: str | None = None,
+        director_note: str = "",
     ) -> dict:
         """清空该小说视频产物后回到可重新提纯状态。
 
@@ -827,13 +835,23 @@ class VideoPipeline:
             except FileNotFoundError:
                 prev = {}
 
-            # 规划一律清空；仅保留未确认的画幅/片种/风格偏好
+            # 规划清空后写入确认弹框里的新集数/分钟/画幅风格（未确认）
             prev_render = dict(prev.get("render") or {})
             proj = empty_project(novel_id, title=title)
             soft_render = dict(proj.get("render") or {})
             for key in ("aspect", "resolution", "style", "video_kind", "portrait_mode"):
                 if prev_render.get(key) not in (None, ""):
                     soft_render[key] = prev_render[key]
+            if aspect:
+                soft_render["aspect"] = str(aspect)
+            if style:
+                soft_render["style"] = str(style)
+            if resolution:
+                soft_render["resolution"] = str(resolution)
+            if video_kind:
+                soft_render["video_kind"] = str(video_kind)
+            if portrait_mode:
+                soft_render["portrait_mode"] = str(portrait_mode)
             soft_render.pop("confirmed", None)
             soft_render["confirmed"] = False
             proj["render"] = soft_render
@@ -846,9 +864,21 @@ class VideoPipeline:
                 "episode_outline",
             ):
                 proj.pop(k, None)
-            proj["director_note"] = ""
+            proj["director_note"] = str(director_note or "")
             proj["episode_plan"] = {}
             proj["parse_episodes"] = []
+            # 弹框里改过的集数 / 每集分钟 → 写入新规划骨架
+            if episode_count is not None or episode_min is not None:
+                ep_n = int(episode_count) if episode_count is not None else int(
+                    prev.get("episode_count_target") or prev.get("episode_count") or 1
+                )
+                ep_sec = (
+                    max(30, min(600, int(episode_min) * 60))
+                    if episode_min is not None
+                    else int(prev.get("episode_sec") or 120)
+                )
+                self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=False)
+                proj["episode_count_locked"] = False
             if preserved_locks:
                 chars = []
                 for ch in preserved_locks.get("characters") or []:
@@ -1040,6 +1070,86 @@ class VideoPipeline:
         if not eps:
             return False
         return False
+
+    def heal_stale_active_status(self, novel_id: str) -> bool:
+        """When worker thread is dead, unstick purifying/densifying/crew left mid-run."""
+        path = self._root() / "novels" / novel_id / "video" / "project.json"
+        if not path.exists():
+            return False
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            st = str(proj.get("status") or "")
+            changed = False
+            if st == "purifying":
+                outline = proj.get("episode_outline") or proj.get("screenplay") or {}
+                eps = outline.get("episodes") or []
+                if eps:
+                    proj["status"] = "awaiting_outline_review"
+                    proj["phase"] = "outline_review"
+                    self._set_run(
+                        novel_id,
+                        status="idle",
+                        step="awaiting_outline_review",
+                        message="分集大纲已就绪（任务已结束），请确认后勾选解析集",
+                        progress=18,
+                    )
+                else:
+                    proj["status"] = "new"
+                    proj["phase"] = "plan"
+                    self._set_run(
+                        novel_id,
+                        status="idle",
+                        step="idle",
+                        message="分集规划已中断，请打开确认弹框后重跑",
+                        progress=0,
+                    )
+                changed = True
+            elif st == "densifying":
+                proj["status"] = "awaiting_parse"
+                proj["phase"] = "awaiting_parse"
+                self._set_run(
+                    novel_id,
+                    status="idle",
+                    step="awaiting_parse",
+                    message="分片分析已中断，可重新勾选集再跑",
+                    progress=22,
+                )
+                changed = True
+            elif st in {"crew"}:
+                # leave shells; mark ready-ish for UI if locks exist else awaiting confirm
+                if (proj.get("locks") or {}).get("characters"):
+                    proj["status"] = "ready"
+                    proj["phase"] = "ready"
+                    msg = "定妆任务已结束，可继续生成"
+                    step = "ready"
+                    prog = 40
+                else:
+                    proj["status"] = "awaiting_script_review"
+                    proj["phase"] = "script_review"
+                    msg = "设定确认任务已结束，请再确认"
+                    step = "awaiting_script_review"
+                    prog = 28
+                self._set_run(novel_id, status="idle", step=step, message=msg, progress=prog)
+                changed = True
+            elif st in {"queued", "running_queue", "generating"}:
+                q = proj.get("queue") or []
+                cur = int(proj.get("queue_cursor") or 0)
+                if cur >= len(q):
+                    proj["status"] = "ready"
+                    proj["phase"] = "ready"
+                    self._set_run(
+                        novel_id,
+                        status="idle",
+                        step="ready",
+                        message="队列已空（任务进程不在）",
+                        progress=40,
+                        queue_remaining=0,
+                    )
+                    changed = True
+            if changed:
+                save_project(self._root(), proj)
+                self._sync_novel_pointer(novel_id, proj)
+            return changed
 
     @staticmethod
     def _heal_ready_status(proj: dict) -> bool:
@@ -4251,12 +4361,27 @@ class VideoPipeline:
         episode_min: int | None = None,
         episode_sec: int | None = None,
         polish: dict | None = None,
+        aspect: str | None = None,
+        style: str | None = None,
+        resolution: str | None = None,
+        video_kind: str | None = None,
+        portrait_mode: str | None = None,
     ) -> dict:
-        """Persist 集数 / 每集分钟 / 精修（BGM·字幕）；总时长 = 集数 × 每集分钟。"""
+        """Persist 集数 / 每集分钟 / 画幅风格 / 精修；总时长 = 集数 × 每集分钟。"""
         with self._lock(novel_id):
             proj = self.create_or_open(novel_id)
+            rend = dict(proj.get("render") or {})
+            if aspect:
+                rend["aspect"] = str(aspect)
+            if style:
+                rend["style"] = str(style)
+            if resolution:
+                rend["resolution"] = str(resolution)
+            if video_kind:
+                rend["video_kind"] = str(video_kind)
+            if portrait_mode:
+                rend["portrait_mode"] = str(portrait_mode)
             if polish is not None and isinstance(polish, dict):
-                rend = dict(proj.get("render") or {})
                 cur = dict(rend.get("polish") or {})
                 if "bgm_enabled" in polish:
                     cur["bgm_enabled"] = bool(polish["bgm_enabled"])
@@ -4277,8 +4402,9 @@ class VideoPipeline:
                     cur["subtitle_preset"] = preset
                     cur["subtitle"] = {"preset": preset}
                 rend["polish"] = cur
-                proj["render"] = rend
                 proj["polish"] = cur
+            if aspect or style or resolution or video_kind or portrait_mode or polish is not None:
+                proj["render"] = rend
             # 用户填写的集数优先；保存即锁定，heal 不得改数
             if episode_count is not None:
                 ep_n = int(episode_count)

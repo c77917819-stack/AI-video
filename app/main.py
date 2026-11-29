@@ -303,6 +303,12 @@ class VideoPlanIn(BaseModel):
     episode_count: int | None = Field(default=None, ge=1, le=60)
     episode_min: int | None = Field(default=None, ge=1, le=10)
     episode_sec: int | None = Field(default=None, ge=30, le=600)
+    # 分集规划弹框：画幅 / 风格（未确认）
+    aspect: str | None = None
+    style: str | None = None
+    resolution: str | None = None
+    video_kind: str | None = None
+    portrait_mode: str | None = None
     # 精修：BGM / 音效 / 字幕样式（合集时生效）
     bgm_enabled: bool | None = None
     bgm_volume: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -551,6 +557,31 @@ def get_novel(novel_id: str) -> dict:
                 novel = engine.sync_short_story_scale(novel_id, expand_chapters=True)
             except Exception:
                 pass
+    # Attach job_alive; clear zombie video run left by panel restart.
+    run = dict(novel.get("run") or {})
+    alive = _job_alive(novel_id)
+    task = str(run.get("task") or "")
+    agent = str(run.get("agent") or "")
+    videoish = task == "video_pipeline" or agent.startswith("video_") or str(run.get("step") or "") in {
+        "outline",
+        "awaiting_outline_review",
+        "awaiting_parse",
+        "densify",
+        "awaiting_script_review",
+        "crew",
+        "queue",
+    }
+    if not alive and videoish and run.get("status") in {"running", "purifying", "densifying"}:
+        run["status"] = "idle"
+        run["interrupted"] = True
+        run["message"] = run.get("message") or "视频任务已结束（进程不在）"
+        novel["run"] = run
+        try:
+            store.save_novel(novel)
+        except Exception:
+            pass
+    run["job_alive"] = alive
+    novel["run"] = run
     return novel
 
 
@@ -1308,8 +1339,14 @@ def video_status(novel_id: str) -> dict:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    alive = _job_alive(novel_id)
+    if not alive:
+        try:
+            video_pipe.heal_stale_active_status(novel_id)
+        except Exception:
+            pass
     data = video_pipe.status(novel_id)
-    data["job_alive"] = _job_alive(novel_id)
+    data["job_alive"] = alive
     return data
 
 
@@ -1324,16 +1361,21 @@ def video_open(novel_id: str) -> dict:
 class VideoFullRepurifyIn(BaseModel):
     confirm: str = ""  # 必须为「全部重新提纯」
     keep_library: bool = False  # False=连定妆/场景库一起清（默认）
-    run_director: bool = False  # 清空后立刻跑导演提纯
+    run_director: bool = False  # 清空后立刻跑分集规划
     episode_count: int | None = None
     episode_min: int | None = None
     note: str = ""
     parse_episodes: list[int] | None = None  # 可选；阶段 A 不强制
+    aspect: str | None = None
+    style: str | None = None
+    resolution: str | None = None
+    video_kind: str | None = None
+    portrait_mode: str | None = None
 
 
 @app.post("/api/novels/{novel_id}/video/full-repurify")
 def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
-    """全部重新提纯：清规划/分镜成片/任务/定妆与素材库（保留正文）；可选接着跑分集规划。"""
+    """全部重新提纯：清规划/分镜成片/任务/定妆与素材库（保留正文）；可带新集数/风格再开跑。"""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
@@ -1350,6 +1392,14 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
             novel_id,
             confirm=body.confirm or "",
             keep_library=bool(body.keep_library),
+            episode_count=body.episode_count,
+            episode_min=body.episode_min,
+            aspect=body.aspect,
+            style=body.style,
+            resolution=body.resolution,
+            video_kind=body.video_kind,
+            portrait_mode=body.portrait_mode,
+            director_note=body.note or "",
         )
     except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
@@ -1410,6 +1460,11 @@ def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
             episode_min=body.episode_min,
             episode_sec=body.episode_sec,
             polish=polish,
+            aspect=body.aspect,
+            style=body.style,
+            resolution=body.resolution,
+            video_kind=body.video_kind,
+            portrait_mode=body.portrait_mode,
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -1763,6 +1818,18 @@ def video_library(novel_id: str) -> dict:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
+    except Exception as exc:
+        # 空库/半清空态也不应 500；返回空清单便于 UI 继续
+        runlog.log(f"素材库列举失败（已降级空库）：{exc}", kind="error")
+        return {
+            "cast": [],
+            "bg": [],
+            "storyboard": [],
+            "bgm": [],
+            "selected": {},
+            "counts": {"cast": 0, "bg": 0, "storyboard": 0, "bgm": 0},
+            "error": str(exc)[:200],
+        }
 
 
 @app.post("/api/novels/{novel_id}/video/library/select")

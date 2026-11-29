@@ -23,10 +23,21 @@ export async function api(path, opts = {}) {
 export async function waitJob(novelId, { timeoutMs = 45 * 60 * 1000 } = {}) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
+    // Prefer video endpoint: attaches job_alive and heals stale purifying/running.
+    let video = null;
+    try {
+      video = await api(`/api/novels/${novelId}/video`);
+    } catch (_) {
+      video = null;
+    }
     const novel = await api(`/api/novels/${novelId}`);
     const run = novel?.run || {};
-    if (!run.job_alive && run.status !== "running" && run.status !== "purifying") {
-      if (run.status === "error") throw new Error(run.error || run.message || "任务失败");
+    const alive = video?.job_alive === true || run.job_alive === true;
+    // Job thread gone → stop waiting (do not hang on stale run.status=running/purifying).
+    if (!alive) {
+      if (run.status === "error" || video?.project?.status === "error") {
+        throw new Error(run.error || run.message || video?.progress?.error || "任务失败");
+      }
       return novel;
     }
     await new Promise((r) => setTimeout(r, 1200));

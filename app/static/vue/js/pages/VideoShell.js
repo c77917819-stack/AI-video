@@ -38,12 +38,15 @@ export default {
         .filter(Boolean)
         .join(" · ");
     });
-    const taskShow = computed(
-      () =>
-        busy.value ||
-        !!run.value.job_alive ||
-        ["purifying", "densifying", "crew", "queued", "running_queue"].includes(project.value?.status || "")
-    );
+    const taskShow = computed(() => {
+      if (busy.value || !!run.value.job_alive) return true;
+      const st = project.value?.status || "";
+      // 假进度：状态还在跑但进程已死 → 不显示任务条
+      if (!run.value.job_alive && ["purifying", "densifying", "crew", "queued", "running_queue", "generating"].includes(st)) {
+        return false;
+      }
+      return ["purifying", "densifying", "crew", "queued", "running_queue", "generating"].includes(st);
+    });
 
     function tip(t, k = "") {
       props.toast?.(t, k);
@@ -93,7 +96,15 @@ export default {
     async function onPlan(p) {
       await api(`/api/novels/${novelId.value}/video/plan`, {
         method: "POST",
-        body: JSON.stringify({ episode_count: p.episode_count, episode_min: p.episode_min }),
+        body: JSON.stringify({
+          episode_count: p.episode_count,
+          episode_min: p.episode_min,
+          aspect: p.aspect,
+          style: p.style,
+          resolution: p.resolution,
+          video_kind: p.video_kind,
+          portrait_mode: p.portrait_mode,
+        }),
       });
       await refresh();
       tip("规划已保存", "ok");
@@ -173,6 +184,11 @@ export default {
             episode_min: p?.episode_min,
             note: p?.note || "",
             parse_episodes: p?.parse_episodes?.length ? p.parse_episodes : undefined,
+            aspect: p?.aspect,
+            style: p?.style,
+            resolution: p?.resolution,
+            video_kind: p?.video_kind,
+            portrait_mode: p?.portrait_mode,
           }),
         });
         const nDel = (data?.deleted || []).length;
@@ -221,6 +237,7 @@ export default {
       agentLine,
       taskShow,
       run,
+      tip,
       go,
       onPlan,
       onOutline,
@@ -263,11 +280,7 @@ export default {
           <span>{{ s.label }}</span>
         </li>
       </ol>
-      <p v-if="agentLine" class="agent-chip">{{ agentLine }}</p>
-      <div class="side-label">页面</div>
-      <nav class="side-nav">
-        <button v-for="p in PAGES" :key="p.id" type="button" :class="{ 'is-on': page === p.id }" @click="go(p.id)">{{ p.label }}</button>
-      </nav>
+      <p v-if="agentLine && taskShow" class="agent-chip">{{ agentLine }}</p>
     </aside>
     <div class="main">
       <header class="top">
@@ -296,6 +309,7 @@ export default {
           :project="project"
           :progress="progress"
           :busy="busy"
+          :toast="tip"
           @plan="onPlan"
           @outline="onOutline"
           @densify="onDensify"
