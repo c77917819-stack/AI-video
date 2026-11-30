@@ -6,17 +6,162 @@ export const PAGES = [
   { id: "export", label: "导出" },
 ];
 
+/** 侧栏管线节点悬停文案（用户 2026-11-30） */
+export const PIPE_TIPS = {
+  outline: "编剧与市场校验（文本阶段）",
+  slice: "切分镜头与动作复杂度评估",
+  confirm: "角色/场景清单与画幅锁定（冻结主资产）",
+  cast: "Flux 出图入库，绑定 Face_ID 与首帧",
+  queue: "LTX/Hunyuan 动态化 + TTS + 口型合成",
+  done: "全部完成，可导出成片包",
+};
+
+/** Agent / Skill 侧栏展示：不直接露英文 id */
+export const AGENT_ZH = {
+  video_slice: "分片分析",
+  video_director: "导演",
+  video_screenwriter: "编剧",
+  video_review: "审片",
+  video_cast: "定妆",
+  video_crew: "剧组包装",
+  video_camera: "运镜",
+  video_aesthetic: "审美",
+  video_creative: "创意",
+  human: "人工确认",
+};
+
+export const SKILL_ZH = {
+  video_slice: "分片技能",
+  "video_slice.md": "分片技能",
+  video_director: "导演技能",
+  "video_director.md": "导演技能",
+  video_screenwriter: "编剧技能",
+  "video_screenwriter.md": "编剧技能",
+  video_review: "审片技能",
+  "video_review.md": "审片技能",
+  video_cast: "定妆技能",
+  "video_cast.md": "定妆技能",
+  video_crew: "剧组技能",
+  "video_crew.md": "剧组技能",
+  "purify-two-phase": "提纯两阶段",
+  "purify-two-phase.md": "提纯两阶段",
+};
+
+export function agentLabelZh(name) {
+  const raw = String(name || "").trim();
+  if (!raw) return "";
+  const key = raw.replace(/\.md$/i, "");
+  return AGENT_ZH[raw] || AGENT_ZH[key] || (looksEnglishId(raw) ? "视频任务" : raw);
+}
+
+export function skillLabelZh(name) {
+  const raw = String(name || "").trim();
+  if (!raw) return "";
+  const bare = raw.replace(/\.md$/i, "");
+  return SKILL_ZH[raw] || SKILL_ZH[bare] || SKILL_ZH[`${bare}.md`] || (looksEnglishId(bare) ? "技能" : bare);
+}
+
+function looksEnglishId(s) {
+  return /^[a-z][a-z0-9_./-]*$/i.test(String(s || ""));
+}
+
+/** 侧栏 agent chip：分片分析 · 分片技能 · 消息 */
+export function formatAgentLine({ agent, skill, message } = {}) {
+  const a = agentLabelZh(agent);
+  const s = skillLabelZh(skill);
+  const msg = String(message || "").trim();
+  // 避免 agent/skill 汉化后完全重复占两格
+  const parts = [];
+  if (a) parts.push(a);
+  if (s && s !== a) parts.push(s);
+  if (msg) parts.push(msg);
+  return parts.join(" · ");
+}
+
 export const FLOW = [
   { id: "purify", label: "①提纯" },
   { id: "cast", label: "②定妆" },
-  { id: "bind", label: "③对镜·分镜" },
-  { id: "render", label: "④成片" },
+  { id: "bind", label: "③集列表" },
+  { id: "render", label: "④导出" },
 ];
+
+export function statusLabelOf(st) {
+  const s = String(st || "");
+  if (s === "awaiting_outline_review") return "等待审核分集大纲";
+  if (s === "awaiting_parse") return "待勾选解析集";
+  if (s === "awaiting_script_review") return "待确认设定";
+  if (s === "purifying") return "分集规划中";
+  if (s === "densifying") return "分片分析中";
+  if (s === "crew") return "定妆包装中";
+  if (s === "ready") return "待成片队列";
+  if (s === "queued" || s === "running_queue" || s === "generating") return "成片队列进行中";
+  if (s === "done") return "已完成";
+  if (s === "error") return "出错";
+  return s || "—";
+}
+
+export function pageUnlocked(pageId, proj, progress, opts = {}) {
+  const st = String(proj?.status || "");
+  // 分集规划中只锁非提纯 Tab；B 分片(densifying)时定妆/素材库/集列表可并行
+  if (st === "purifying" && pageId !== "purify") return false;
+
+  const confirmed = !!(
+    proj?.duration?.confirmed ||
+    proj?.render?.confirmed ||
+    ["crew", "ready", "queued", "running_queue", "generating", "done"].includes(st)
+  );
+  const inventoryReady = !!(
+    proj?.cast_inventory?.confirmed ||
+    proj?.outline_confirmed ||
+    (proj?.locks?.characters || []).length > 0 ||
+    (proj?.cast_inventory?.characters || []).length > 0 ||
+    ["awaiting_parse", "densifying", "awaiting_script_review"].includes(st)
+  );
+  const hasOutline = !!((proj?.episode_outline || proj?.screenplay || {}).episodes || []).length;
+  const hasEps = (proj?.episodes || []).length > 0;
+  const densified =
+    confirmed ||
+    ["awaiting_script_review", "crew", "ready", "queued", "running_queue", "generating", "done"].includes(st) ||
+    String(proj?.phase || "") === "slice" ||
+    String(proj?.screenplay?.phase || "") === "densified";
+  const filmed = Number(progress?.clips_filmed || 0) > 0;
+  switch (pageId) {
+    case "purify":
+      return true;
+    case "cast":
+    case "assets":
+      // A 冻结出清单后即可进；可与 B 分片并行
+      return densified || confirmed || hasEps || inventoryReady;
+    case "episodes":
+    case "episode":
+      // 大纲待审也可进集列表；B 进行中仍可看
+      return hasOutline || hasEps || confirmed || densified || inventoryReady;
+    case "export":
+      return st === "done" || filmed || ["ready", "queued", "running_queue", "generating"].includes(st);
+    default:
+      return true;
+  }
+}
+
+/** 继续跑队列：按阶段改名或隐藏 */
+export function drainButton(proj) {
+  const st = String(proj?.status || "");
+  if (["queued", "running_queue", "generating"].includes(st)) {
+    return { show: true, label: "继续成片队列" };
+  }
+  if (st === "ready") {
+    return { show: true, label: "开始成片队列" };
+  }
+  if (st === "crew") {
+    return { show: true, label: "继续定妆包装" };
+  }
+  return { show: false, label: "" };
+}
 
 export function pageToFlow(page) {
   if (page === "purify") return "purify";
   if (page === "cast" || page === "assets") return "cast";
-  if (page === "episodes") return "bind";
+  if (page === "episodes" || page === "episode") return "bind";
   return "render";
 }
 
@@ -30,7 +175,7 @@ export function flowState(page, proj) {
   const hasLocks = (proj?.locks?.characters || []).length > 0;
   const hasEps = (proj?.episodes || []).length > 0;
   const done = {
-    purify: confirmed,
+    purify: confirmed || st === "awaiting_outline_review" || st === "awaiting_parse" || st === "densifying" || st === "awaiting_script_review",
     cast: confirmed && (hasLocks || ["ready", "queued", "running_queue", "generating", "done"].includes(st)),
     bind: hasEps && ["ready", "queued", "running_queue", "generating", "done"].includes(st),
     render: st === "done",
@@ -51,4 +196,193 @@ export function defaultParseEps(proj, epN) {
   if (saved.length) return saved;
   const n = Math.max(1, Math.min(60, Number(epN) || 1));
   return Array.from({ length: n }, (_, i) => i + 1);
+}
+
+export function clipRiskTags(clip) {
+  const sh = clip?.shot || clip || {};
+  const b = clip?.asset_bind || {};
+  const fr = String(sh.framing || clip.framing || "");
+  const blob = `${fr} ${sh.visual || clip.visual || ""} ${sh.prompt || ""}`;
+  const tags = [];
+  const mouth = !!(sh.mouth_closeup || b.mouth_closeup || /嘴|口型|mouth/i.test(blob));
+  const eye = !!(sh.blink_shot || b.blink_shot || /眼|眨眼|eye|blink/i.test(blob));
+  const extreme = /大特写|extreme\s*close|ECU|大近景/i.test(blob);
+  const closeup =
+    !!(sh.is_closeup || b.is_closeup) ||
+    /特写|close.?up|\bCU\b|近景脸/i.test(blob) ||
+    mouth ||
+    eye ||
+    extreme;
+
+  // 大特写/嘴/眼 → 红；普通特写 → 橙
+  if (extreme) tags.push({ id: "ecu", label: "大特写", tone: "danger" });
+  if (mouth) tags.push({ id: "mouth", label: "嘴", tone: "danger" });
+  if (eye) tags.push({ id: "eye", label: "眼", tone: "danger" });
+  if (closeup && !extreme && !mouth && !eye) tags.push({ id: "cu", label: "特写", tone: "warn" });
+  else if (closeup && !tags.some((t) => t.id === "cu" || t.id === "ecu")) {
+    // 已有嘴/眼红标时仍可带橙「特写」语义：高风险框用 closeup 判断，不必重复橙标
+  }
+
+  if (clip?.needs_rerender) tags.push({ id: "rerender", label: "须重渲", tone: "danger" });
+  if (b.ok === false) tags.push({ id: "bind", label: "缺绑", tone: "danger" });
+  return tags;
+}
+
+export function isCloseupClip(clip) {
+  const tags = clipRiskTags(clip);
+  if (tags.some((t) => ["cu", "ecu", "mouth", "eye"].includes(t.id))) return true;
+  const sh = clip?.shot || clip || {};
+  return !!(sh.is_closeup || sh.mouth_closeup || sh.blink_shot);
+}
+
+export function isHighRiskCloseup(clip) {
+  // 凡带特写均出红框建议；大特写/嘴/眼为更高危（红标签）
+  return isCloseupClip(clip);
+}
+
+/** 集/片状态汉化 */
+export const EP_STATUS_ZH = {
+  planned: "已规划",
+  planning: "规划中",
+  script: "剧本",
+  ready: "待生成",
+  generating: "生成中",
+  storyboarded: "已分镜",
+  voiced: "已配音",
+  rendered: "已成片",
+  approved: "已通过",
+  assembled: "已合集",
+  done: "完成",
+  error: "出错",
+  failed: "失败",
+};
+
+export function epStatusZh(st) {
+  const s = String(st || "").trim();
+  if (!s || s === "—") return "—";
+  return EP_STATUS_ZH[s] || EP_STATUS_ZH[s.toLowerCase()] || (/^[a-z_]+$/i.test(s) ? "进行中" : s);
+}
+
+const FLUX_SHELL_TOKENS = new Set([
+  "high detail",
+  "consistent character identity",
+  "flux still frame",
+  "still frame for flux",
+  "cinematic shot",
+  "cinematic close-up",
+  "cinematic closeup",
+  "closed mouth",
+  "lips sealed",
+  "eyes open",
+  "neutral expression",
+  "mouth detail",
+  "eye detail",
+  "high quality",
+  "masterpiece",
+  "best quality",
+  "8k",
+  "ultra detailed",
+]);
+
+const FRAMING_EN = {
+  大特写: "extreme close-up",
+  特写: "close-up",
+  近景: "close shot",
+  中近景: "medium close-up",
+  中景: "medium shot",
+  中全景: "medium full shot",
+  全景: "full shot",
+  远景: "wide shot",
+  大远景: "extreme wide shot",
+};
+
+/** 空壳：空/过短/只剩通用词缀 */
+export function isShellFluxPrompt(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return true;
+  const parts = raw
+    .split(/[,;|/]+/)
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (!parts.length) return true;
+  const substance = parts.filter(
+    (p) => !FLUX_SHELL_TOKENS.has(p) && !/^cinematic\s+\w[\w\s-]*$/i.test(p)
+  );
+  const joined = substance.join(" ").trim();
+  if (!joined) return true;
+  if (joined.length < 24 && !/[\u4e00-\u9fff]/.test(joined)) {
+    if (/^(extreme\s+)?(close-?up|medium|full|wide)\s*(shot)?$/i.test(joined)) return true;
+  }
+  return false;
+}
+
+function framingEn(framing) {
+  const fr = String(framing || "").trim();
+  if (!fr) return "cinematic medium shot";
+  for (const [zh, en] of Object.entries(FRAMING_EN)) {
+    if (fr.includes(zh)) return en;
+  }
+  if (/[a-zA-Z]/.test(fr)) return /shot|close/i.test(fr) ? fr : `cinematic ${fr}`;
+  return `cinematic shot (${fr})`;
+}
+
+function castNamesOf(clip) {
+  const sh = clip?.shot || clip || {};
+  const raw = sh.cast || clip?.cast || [];
+  if (typeof raw === "string") {
+    return raw.split(/[,，、/\s]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  if (Array.isArray(raw)) {
+    return raw
+      .map((x) => (typeof x === "object" ? String(x?.name || x?.id || "").trim() : String(x || "").trim()))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function framingZh(framing) {
+  const fr = String(framing || "").trim();
+  if (!fr) return "中景";
+  for (const zh of ["大特写", "特写", "近景", "中近景", "中景", "中全景", "全景", "远景", "大远景"]) {
+    if (fr.includes(zh)) return zh;
+  }
+  return fr;
+}
+
+/**
+ * 默认中文生图 Prompt：主体 / 动作 / 环境（+景别·情绪·闭嘴首帧）。
+ * 禁止空壳；已有非空壳则保留。opts: { styleLabel, styleSuffix, force, cast, location }
+ */
+export function suggestFluxPrompt(clip, opts = {}) {
+  const sh = clip?.shot || clip || {};
+  const existing = String(sh.flux_prompt || clip?.flux_prompt || "").trim();
+  if (existing && !opts.force && !isShellFluxPrompt(existing)) return existing;
+
+  const visual = String(sh.visual || clip?.visual || clip?.action || "").trim();
+  const framing = String(sh.framing || clip?.framing || "").trim();
+  const emotion = String(sh.emotion || clip?.emotion || "").trim();
+  const dialogue = String(sh.dialogue || clip?.dialogue || "").trim();
+  const location = String(
+    opts.location || sh.location || clip?.location || clip?.scene_title || ""
+  ).trim();
+  const cast = Array.isArray(opts.cast) && opts.cast.length ? opts.cast : castNamesOf(clip);
+  const closeup = isCloseupClip(clip);
+  const styleLabel = String(opts.styleLabel || "").trim();
+  const styleSuffix = String(opts.styleSuffix || "").trim();
+
+  const bits = [];
+  bits.push(framingZh(framing));
+  if (cast.length) bits.push(`主体：${cast.slice(0, 4).join("、")}`);
+  if (visual) bits.push(`动作：${visual}`);
+  else if (dialogue) bits.push(`动作：角色反应，潜台词「${dialogue.slice(0, 60)}」`);
+  else bits.push("动作：主体清晰可读，空间关系明确");
+  if (location) bits.push(`环境：${location}`);
+  if (emotion) bits.push(`情绪：${emotion}`);
+  const blob = `${framing} ${visual} ${emotion}`;
+  if (!/光|影|灯|夜|雨|晨|昏|neon|light|shadow/i.test(blob)) bits.push("自然光影");
+  if (closeup) bits.push("中性表情，闭嘴睁眼，首帧静帧");
+  else bits.push("闭嘴首帧，姿势稳定");
+  if (styleLabel) bits.push(styleLabel);
+  if (styleSuffix && !bits.join("，").includes(styleSuffix)) bits.push(styleSuffix);
+  return bits.filter(Boolean).join("，");
 }

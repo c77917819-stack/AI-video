@@ -9,6 +9,7 @@ import PurifyPage from "./pages/video/PurifyPage.js";
 import CastPage from "./pages/video/CastPage.js";
 import AssetsPage from "./pages/video/AssetsPage.js";
 import EpisodesPage from "./pages/video/EpisodesPage.js";
+import EpisodeDetailPage from "./pages/video/EpisodeDetailPage.js";
 import ExportPage from "./pages/video/ExportPage.js";
 import Modal from "./components/Modal.js";
 
@@ -29,6 +30,7 @@ const routes = [
       { path: "cast", name: "video-cast", component: CastPage, props: idProps },
       { path: "assets", name: "video-assets", component: AssetsPage, props: idProps },
       { path: "episodes", name: "video-episodes", component: EpisodesPage, props: idProps },
+      { path: "episodes/:ep", name: "video-episode", component: EpisodeDetailPage, props: idProps },
       { path: "export", name: "video-export", component: ExportPage, props: idProps },
     ],
   },
@@ -37,6 +39,10 @@ const routes = [
   { path: "/book/:id/cast", redirect: (to) => ({ name: "video-cast", params: { id: to.params.id } }) },
   { path: "/book/:id/assets", redirect: (to) => ({ name: "video-assets", params: { id: to.params.id } }) },
   { path: "/book/:id/episodes", redirect: (to) => ({ name: "video-episodes", params: { id: to.params.id } }) },
+  {
+    path: "/book/:id/episodes/:ep",
+    redirect: (to) => ({ name: "video-episode", params: { id: to.params.id, ep: to.params.ep } }),
+  },
   { path: "/book/:id/export", redirect: (to) => ({ name: "video-export", params: { id: to.params.id } }) },
 ];
 

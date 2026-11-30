@@ -18,13 +18,13 @@ from typing import Any
 # --- LTX 输入规格（首帧必须对齐，禁二次缩放）---
 
 def ltx_input_size() -> tuple[int, int]:
-    """AI_VIDEO_LTX_SIZE=WxH → (w,h)；默认 768×512。"""
-    raw = (os.environ.get("AI_VIDEO_LTX_SIZE") or "768x512").strip().lower()
+    """AI_VIDEO_LTX_SIZE=WxH → (w,h)；成片锁定 1080 时默认 1920×1088（8 对齐）。"""
+    raw = (os.environ.get("AI_VIDEO_LTX_SIZE") or "1920x1088").strip().lower()
     m = re.match(r"^(\d+)\s*[x×]\s*(\d+)$", raw)
     if m:
         w, h = int(m.group(1)), int(m.group(2))
         return (max(256, w - w % 8), max(256, h - h % 8))
-    return (768, 512)
+    return (1920, 1088)
 
 
 # --- face_id 机制 ---

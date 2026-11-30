@@ -47,9 +47,9 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         },
         "render": {
             "aspect": "16:9",
-            "resolution": "720p",
-            "width": 1280,
-            "height": 720,
+            "resolution": "1080p",
+            "width": 1920,
+            "height": 1080,
             "style": "live",
             "style_label": "真人",
             "video_kind": "short_drama",
@@ -69,8 +69,8 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
                 "medium": "真人",
                 "aspect": "16:9",
                 "visual_style": "live",
-                "resolution": "720p",
-                "size": [1280, 720],
+                "resolution": "1080p",
+                "size": [1920, 1080],
             },
             "characters": [],
             "locations": [],
@@ -111,9 +111,34 @@ def save_project(store_root: Path, project: dict[str, Any]) -> dict[str, Any]:
     project["updated_at"] = _now()
     folder = video_dir(store_root, novel_id)
     path = folder / "project.json"
-    tmp = folder / "project.json.tmp"
-    tmp.write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    # 唯一 tmp，避免并发 save 互相 replace 掉对方的 .tmp
+    import os
+    import time as _time
+
+    tmp = folder / f"project.json.tmp.{os.getpid()}.{int(_time.time() * 1000)}"
+    payload = json.dumps(project, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    last_err: Exception | None = None
+    for _ in range(5):
+        try:
+            os.replace(tmp, path)
+            last_err = None
+            break
+        except FileNotFoundError as exc:
+            # 偶发：tmp 被别的进程挪走；重写再替
+            last_err = exc
+            tmp.write_text(payload, encoding="utf-8")
+            _time.sleep(0.02)
+        except OSError as exc:
+            last_err = exc
+            _time.sleep(0.02)
+    if last_err is not None:
+        # 最后兜底直写（仍可能竞态，但比 500 整页挂掉好）
+        path.write_text(payload, encoding="utf-8")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return project
 
 
@@ -188,7 +213,11 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         "queue": "分镜·配音·成片",
         "done": "完成",
     }
+    has_outline_eps = bool(
+        (project.get("episode_outline") or project.get("screenplay") or {}).get("episodes")
+    )
     outline_ok = bool(project.get("outline_confirmed")) or st in {
+        "awaiting_outline_review",  # 大纲已出，待人确认（不算假 purifying）
         "awaiting_parse",
         "densifying",
         "awaiting_script_review",
@@ -198,7 +227,7 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         "running_queue",
         "generating",
         "done",
-    }
+    } or (st == "awaiting_outline_review" and has_outline_eps)
     slice_ok = st in {
         "awaiting_script_review",
         "crew",
@@ -244,19 +273,29 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
             break
     else:
         current_pipe = "done"
-    # 进行中覆盖（phase/status）
-    if st in {"purifying"} or phase in {"outline", "director", "outline_review"}:
+    # 进行中覆盖（phase/status）——勿把 outline_review / 待确认当成 purifying 半格假进度
+    if st == "purifying" or (phase in {"outline", "director"} and st not in {
+        "awaiting_outline_review",
+        "awaiting_parse",
+        "awaiting_script_review",
+    }):
         current_pipe = "outline"
         done_flags["outline"] = False
     elif st in {"densifying"} or phase in {"slice"}:
         current_pipe = "slice"
         done_flags["slice"] = False
     elif st == "awaiting_outline_review":
-        current_pipe = "outline"
+        # 大纲已生成：A 步完成，停在「待确认→分片」
+        current_pipe = "slice"
+        done_flags["outline"] = True
+        done_flags["slice"] = False
     elif st == "awaiting_parse":
         current_pipe = "slice"
+        done_flags["outline"] = True
     elif st == "awaiting_script_review":
         current_pipe = "confirm"
+        done_flags["outline"] = True
+        done_flags["slice"] = True
     elif st == "crew" or phase in {"crew_pack"}:
         current_pipe = "cast"
         done_flags["cast"] = False
@@ -270,6 +309,11 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
     pipe_pct = int(round(100 * (done_n + (0.45 if current_pipe != "done" and not done_ok else 0)) / max(1, len(pipe_ids))))
     if done_ok:
         pipe_pct = 100
+    elif st == "awaiting_outline_review":
+        # 明确待确认，避免一直显示 ~8% 假「规划中」
+        pipe_pct = max(pipe_pct, 18)
+    elif st in {"awaiting_parse", "awaiting_script_review"}:
+        pipe_pct = max(pipe_pct, 22 if st == "awaiting_parse" else 28)
     elif total_clips > 0 and current_pipe == "queue":
         # 队列阶段掺片进度
         clip_pct = int(100 * min(done_clips, total_clips) / total_clips)
@@ -311,4 +355,5 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         "cover": project.get("cover") or "",
         "parse_episodes": list(project.get("parse_episodes") or []),
         "outline_confirmed": bool(project.get("outline_confirmed")),
+        "densify_progress": dict(project.get("densify_progress") or {}) or None,
     }

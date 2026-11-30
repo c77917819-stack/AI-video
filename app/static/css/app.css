@@ -168,7 +168,10 @@ button:disabled { opacity: 0.45; cursor: wait; transform: none; }
 #app {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
   display: flex;
+  flex-direction: column;
   padding: 14px;
 }
 
@@ -1944,6 +1947,48 @@ pre {
   font-size: var(--detail-label);
   color: #8a9aa3;
   background: #142028;
+}
+.detail-preview-loading {
+  gap: 0.55rem;
+  color: #c5d5db;
+}
+.flux-spin {
+  width: 1.35rem;
+  height: 1.35rem;
+  margin: 0.25rem auto 0;
+  border: 2px solid rgba(197, 213, 219, 0.25);
+  border-top-color: #7fd0d8;
+  border-radius: 50%;
+  animation: flux-spin 0.75s linear infinite;
+}
+@keyframes flux-spin {
+  to { transform: rotate(360deg); }
+}
+.clip-bind-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.55rem 0.75rem;
+  margin: 0 0 0.65rem;
+}
+.clip-bind-field select {
+  width: 100%;
+  min-height: 2rem;
+}
+.clip-flux-tools {
+  margin: -0.25rem 0 0.55rem;
+}
+.clip-flux-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.55rem;
+}
+.clip-flux-actions .primary,
+.clip-flux-actions .ghost {
+  width: 100%;
+}
+.clip-card.is-locked {
+  outline: 1px solid rgba(15, 92, 102, 0.35);
 }
 .detail-empty {
   margin: 0;

@@ -663,10 +663,24 @@ class VideoPipeline:
         """Mark which character/location lock refs exist on disk (for UI)."""
         vroot = video_dir(self._root(), novel_id)
         locks = proj.get("locks") or {}
+        refs_dir = vroot / "locks" / "refs"
         for ch in locks.get("characters") or []:
             ready = [r for r in (ch.get("ref_images") or []) if r and (vroot / r).is_file()]
+            # 盘上有 {safe}_face.png 但 lock 未挂路径时补挂（避免 UI 仍「待生成」）
+            if not ready:
+                nm = str(ch.get("name") or "").strip()
+                safe = "".join(c for c in nm if c.isalnum() or c in "_-") or "char"
+                disk = refs_dir / f"{safe}_face.png"
+                if disk.is_file() and disk.stat().st_size > 2000:
+                    rel = f"locks/refs/{safe}_face.png"
+                    ch["ref_images"] = [rel]
+                    ch.setdefault("master_ref", rel)
+                    ready = [rel]
             ch["ref_ready"] = bool(ready)
             ch["ref_images_ready"] = ready
+            # 有图默认角色卡 V1（已有 card_version 则保留）
+            if ready and not str(ch.get("card_version") or "").strip():
+                ch["card_version"] = "V1"
             # 定妆卡「重绘建议」回填：locks.ref_prompt → 旁路 .txt / meta
             prompt = (ch.get("ref_prompt") or ch.get("rework_note") or "").strip()
             for rel in ready or (ch.get("ref_images") or []):
@@ -1531,16 +1545,27 @@ class VideoPipeline:
             if notes:
                 rev["notes"] = notes
             proj.setdefault("reviews", {})["outline"] = rev
+            # A 冻结即抽角色+场景清单（不必等 B 分片）；定妆可与 B 并行
+            try:
+                self.seed_cast_inventory(novel_id, proj=proj, save=False)
+            except Exception as exc:
+                runlog.log(f"大纲冻结抽清单失败（可稍后确认设定补）：{exc}", kind="warn")
             self._push_step_agent(
                 proj, step="confirm_outline", agent="human", skill="purify-two-phase"
             )
             save_project(self._root(), proj)
-            runlog.log("人确认分集大纲 · 可勾选解析集做分片分析", kind="video")
+            inv = proj.get("cast_inventory") or {}
+            n_ch = len(inv.get("characters") or (proj.get("locks") or {}).get("characters") or [])
+            n_loc = len(inv.get("locations") or (proj.get("locks") or {}).get("locations") or [])
+            runlog.log(
+                f"人确认分集大纲 · 清单 {n_ch} 角色 / {n_loc} 场景 · 可分片也可定妆",
+                kind="video",
+            )
             self._set_run(
                 novel_id,
                 status="idle",
                 step="awaiting_parse",
-                message="勾选解析集后点「分片分析」",
+                message=f"大纲已冻结 · 清单 {n_ch}角/{n_loc}景 · 可分片或定妆",
                 progress=22,
             )
             return proj
@@ -1551,6 +1576,7 @@ class VideoPipeline:
         *,
         parse_episodes: list[int] | None = None,
         note: str = "",
+        clip_sec: float | None = None,
     ) -> dict:
         """阶段 B：切片 Agent 对勾选集 densify → awaiting_script_review。"""
         with self._lock(novel_id):
@@ -1572,10 +1598,36 @@ class VideoPipeline:
             if not proj.get("outline_confirmed") and proj.get("status") == "awaiting_outline_review":
                 # 允许直接分片时自动确认大纲
                 proj["outline_confirmed"] = True
-            plan = proj.get("episode_plan") or {}
+            plan = dict(proj.get("episode_plan") or {})
             ep_sec = int(proj.get("episode_sec") or plan.get("episode_sec") or 120)
-            clip_sec = int(plan.get("clip_sec") or (proj.get("duration") or {}).get("clip_sec") or 10)
-            clips_hint = int(plan.get("clips_per_episode") or max(2, round(ep_sec / max(8, clip_sec))))
+            # 解析弹框 / 重新解析本集：每片秒数（UI ≤5）写入规划，供 Agent 与集详情默认
+            if clip_sec is not None:
+                try:
+                    clip_sec_n = max(1, min(5, int(round(float(clip_sec)))))
+                except (TypeError, ValueError):
+                    clip_sec_n = 5
+            else:
+                try:
+                    clip_sec_n = int(
+                        plan.get("clip_sec")
+                        or (proj.get("duration") or {}).get("clip_sec")
+                        or (proj.get("duration") or {}).get("clip_sec_default")
+                        or 5
+                    )
+                except (TypeError, ValueError):
+                    clip_sec_n = 5
+                clip_sec_n = max(1, min(5, clip_sec_n))
+            plan["clip_sec"] = clip_sec_n
+            plan["clips_per_episode"] = max(
+                2, int(round(ep_sec / max(3, clip_sec_n)))
+            )
+            proj["episode_plan"] = plan
+            dur = dict(proj.get("duration") or {})
+            dur["clip_sec"] = clip_sec_n
+            dur["clip_sec_default"] = clip_sec_n
+            proj["duration"] = dur
+            clip_sec = clip_sec_n
+            clips_hint = int(plan.get("clips_per_episode") or max(2, round(ep_sec / max(3, clip_sec))))
 
             proj["parse_episodes"] = parse_eps
             rend = dict(proj.get("render") or {})
@@ -1583,11 +1635,43 @@ class VideoPipeline:
             proj["render"] = rend
             proj["status"] = "densifying"
             proj["phase"] = "slice"
+
+            def _ep_clip_n(ep: dict) -> int:
+                n = sum(
+                    len(s.get("clips") or [])
+                    for s in (ep.get("scenes") or [])
+                )
+                return int(n or ep.get("clip_count") or 0)
+
+            by_outline = {
+                int(e.get("index") or 0): e for e in (outline.get("episodes") or []) if e
+            }
+            densify_rows = []
+            for ei in parse_eps:
+                oi = by_outline.get(ei) or {}
+                densify_rows.append(
+                    {
+                        "index": ei,
+                        "title": oi.get("title") or f"第{ei}集",
+                        "state": "pending",
+                        "clip_count": 0,
+                        "summary": str(oi.get("outline_text") or oi.get("goal") or "")[:240],
+                    }
+                )
+            densify_progress = {
+                "status": "running",
+                "total": len(parse_eps),
+                "done": 0,
+                "current": parse_eps[0] if parse_eps else 0,
+                "current_title": (densify_rows[0]["title"] if densify_rows else ""),
+                "episodes": densify_rows,
+            }
+            proj["densify_progress"] = densify_progress
             self._set_run(
                 novel_id,
                 status="running",
                 step="slice",
-                message=f"分片分析 · 集 {','.join(map(str, parse_eps))}",
+                message=f"分片分析 · 正在解析第{parse_eps[0]}集 · 已完成 0/{len(parse_eps)}",
                 progress=25,
                 agent="video_slice",
                 skill="video_slice.md",
@@ -1612,11 +1696,8 @@ class VideoPipeline:
                     novel=novel,
                 )
                 # 保留大纲标题/目标/钩子/大纲文
-                by_out = {
-                    int(e.get("index") or 0): e for e in (outline.get("episodes") or []) if e
-                }
                 for ep in base.get("episodes") or []:
-                    oi = by_out.get(int(ep.get("index") or 0)) or {}
+                    oi = by_outline.get(int(ep.get("index") or 0)) or {}
                     if oi.get("title"):
                         ep["title"] = oi["title"]
                     if oi.get("goal"):
@@ -1629,11 +1710,58 @@ class VideoPipeline:
 
             densified_eps = []
             want = set(parse_eps)
+            row_by = {int(r["index"]): r for r in densify_rows}
+            from app.jobctl import CONTROL, StopJob
+
             for ep in screenplay.get("episodes") or []:
                 ei = int(ep.get("index") or 0)
                 if ei not in want:
                     densified_eps.append(ep)
                     continue
+                CONTROL.wait_while_paused(novel_id)
+                if CONTROL.should_stop(novel_id):
+                    densify_progress["status"] = "cancelled"
+                    densify_progress["current"] = ei
+                    proj["densify_progress"] = densify_progress
+                    proj["status"] = "awaiting_parse"
+                    proj["phase"] = "awaiting_parse"
+                    save_project(self._root(), proj)
+                    self._set_run(
+                        novel_id,
+                        status="idle",
+                        step="awaiting_parse",
+                        message=f"分片已取消 · 完成 {densify_progress['done']}/{densify_progress['total']}",
+                        progress=22,
+                    )
+                    raise StopJob(f"分片分析已取消（停在第{ei}集）")
+                row = row_by.get(ei) or {"index": ei, "title": ep.get("title") or f"第{ei}集"}
+                row["state"] = "running"
+                densify_progress["current"] = ei
+                densify_progress["current_title"] = row.get("title") or ""
+                densify_progress["episodes"] = densify_rows
+                proj["densify_progress"] = densify_progress
+                # 中途落盘，供轮询「正在解析第X集」
+                save_project(self._root(), proj)
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    step="slice",
+                    message=(
+                        f"正在解析第{ei}集 · 已完成 "
+                        f"{densify_progress['done']}/{densify_progress['total']}"
+                    ),
+                    progress=min(
+                        27,
+                        25
+                        + int(
+                            2
+                            * densify_progress["done"]
+                            / max(1, densify_progress["total"])
+                        ),
+                    ),
+                    agent="video_slice",
+                    skill="video_slice.md",
+                )
                 runlog.log(f"切片·第{ei}集 densify…", kind="video")
                 dense = crew_mod.densify_screenplay_episode(
                     ep,
@@ -1646,18 +1774,67 @@ class VideoPipeline:
                 dense["phase"] = "densified"
                 dense["agent"] = "video_slice"
                 dense["skill"] = "video_slice.md"
+                dense["clip_sec"] = clip_sec
+                dense["target_sec"] = dense.get("target_sec") or ep_sec
+                # 各片默认片长跟本次 densify 的 clip_sec（集详情默认同源）
+                for sc in dense.get("scenes") or []:
+                    for cl in sc.get("clips") or []:
+                        try:
+                            prev = float(cl.get("target_sec") or 0)
+                        except (TypeError, ValueError):
+                            prev = 0.0
+                        if prev <= 0 or prev > 5:
+                            cl["target_sec"] = float(clip_sec)
+                # 生图 Prompt：禁空壳；默认中文主体/动作/环境；分片自动绑角色/场景
+                try:
+                    from app.video.flux_prompt import fill_episode_flux_prompts
+
+                    rend = dict(proj.get("render") or {})
+                    locks = dict(proj.get("locks") or {})
+                    style_suf = str(((locks.get("style") or {}).get("style_suffix") or "")).strip()
+                    dense = fill_episode_flux_prompts(
+                        dense,
+                        locks=locks,
+                        style_label=str(rend.get("style_label") or rend.get("style") or ""),
+                        style_suffix=style_suf,
+                        refill_shells=True,
+                    )
+                except Exception:
+                    pass
                 if not str(dense.get("script_text") or "").strip():
                     dense["script_text"] = crew_mod.format_episode_script_text(dense)
+                clip_n = _ep_clip_n(dense)
+                dense["clip_count"] = clip_n
                 densified_eps.append(dense)
+                row["state"] = "done"
+                row["clip_count"] = clip_n
+                row["title"] = dense.get("title") or row.get("title") or f"第{ei}集"
+                densify_progress["done"] = sum(
+                    1 for r in densify_rows if r.get("state") == "done"
+                )
+                densify_progress["episodes"] = densify_rows
+                # 边 densify 边写回 screenplay，便于「查看切片」
+                by_mid = {
+                    int(e.get("index") or 0): e for e in (screenplay.get("episodes") or []) if e
+                }
+                for de in densified_eps:
+                    by_mid[int(de.get("index") or 0)] = de
+                mid_sp = dict(screenplay)
+                mid_sp["episodes"] = [by_mid[k] for k in sorted(by_mid) if k > 0]
+                mid_sp["phase"] = "densifying"
+                mid_sp["format"] = "video_screenplay"
+                mid_sp["clip_count"] = sum(
+                    _ep_clip_n(e) for e in densified_eps if int(e.get("index") or 0) in want
+                )
+                mid_sp["parse_episodes"] = parse_eps
+                proj["screenplay"] = mid_sp
+                proj["densify_progress"] = densify_progress
+                save_project(self._root(), proj)
+
             screenplay["episodes"] = densified_eps
             screenplay["format"] = "video_screenplay"
             screenplay["phase"] = "densified"
-            screenplay["clip_count"] = sum(
-                len(cl)
-                for e in densified_eps
-                for s in (e.get("scenes") or [])
-                for cl in (s.get("clips") or [])
-            )
+            screenplay["clip_count"] = sum(_ep_clip_n(e) for e in densified_eps)
             screenplay["parse_episodes"] = parse_eps
             proj["screenplay"] = screenplay
             # 同步 purify scenes 为 densify 后的场（供确认后 crew）
@@ -1674,6 +1851,11 @@ class VideoPipeline:
             if new_scenes:
                 purify["scenes"] = new_scenes
                 proj["purify"] = purify
+            densify_progress["status"] = "done"
+            densify_progress["current"] = 0
+            densify_progress["done"] = densify_progress["total"]
+            densify_progress["episodes"] = densify_rows
+            proj["densify_progress"] = densify_progress
             proj["status"] = "awaiting_script_review"
             proj["phase"] = "script_review"
             save_project(self._root(), proj)
@@ -1772,6 +1954,11 @@ class VideoPipeline:
             )
             # apply_confirm 可能只写 count；再次锁定并同步 purify/plan
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
+            # 确认设定也补清单（若 A 冻结未写入）
+            try:
+                self.seed_cast_inventory(novel_id, proj=proj, save=False)
+            except Exception as exc:
+                runlog.log(f"确认设定抽清单失败：{exc}", kind="warn")
             render = proj.get("render") or {}
             proj["status"] = "crew"
             proj["phase"] = "crew_pack"
@@ -2600,11 +2787,20 @@ class VideoPipeline:
             proj = load_project(self._root(), novel_id)
             if self._heal_ready_status(proj) and proj.get("status") == "ready" and (proj.get("queue") or []):
                 proj["status"] = "queued"
-            if proj.get("status") not in {"queued", "running_queue", "done", "error", "ready", "crew"}:
-                raise RuntimeError(f"当前状态 {proj.get('status')} 不能跑队列（需先确认提纯）")
-            if proj.get("status") in {"ready", "crew"} and not (proj.get("queue") or []):
+            q_now = proj.get("queue") or []
+            cur_now = int(proj.get("queue_cursor") or 0)
+            st_now = str(proj.get("status") or "")
+            allowed = {"queued", "running_queue", "done", "error", "ready", "crew"}
+            # 大纲已冻结/待分片也可 drain 已入队的分镜（retry 后进程重启常见）
+            if st_now not in allowed:
+                if q_now and cur_now < len(q_now):
+                    proj["status"] = "queued"
+                    st_now = "queued"
+                else:
+                    raise RuntimeError(f"当前状态 {st_now} 不能跑队列（需先确认提纯）")
+            if st_now in {"ready", "crew"} and not q_now:
                 raise RuntimeError("队列为空：请先在集详情点「一键生成本集」")
-            if proj.get("status") == "crew" and (proj.get("queue") or []):
+            if st_now == "crew" and q_now:
                 proj["status"] = "queued"
             if proj.get("status") == "done" and int(proj.get("queue_cursor") or 0) >= len(proj.get("queue") or []):
                 return proj
@@ -4042,7 +4238,11 @@ class VideoPipeline:
         visual: str | None = None,
         dialogue: str | None = None,
         target_sec: float | None = None,
+        flux_prompt: str | None = None,
         note: str = "",
+        cast: list[str] | None = None,
+        location: str | None = None,
+        locked: bool | None = None,
         rewrite: bool = False,
         expand: bool = False,
         regenerate: bool = False,
@@ -4051,6 +4251,16 @@ class VideoPipeline:
         """Edit one screenplay clip; optional LLM rewrite/expand; optional queue regen."""
         from app.video.face_lock import normalize_clip_sec
         from app.video.prompt_expand import expand_shot_inplace, llm_expand_clip, prompt_too_short
+
+        def _clamp_ui_sec(v: float | None) -> float | None:
+            """集详情片长：1–5s，超限夹到 5。"""
+            if v is None:
+                return None
+            try:
+                sec = float(v)
+            except (TypeError, ValueError):
+                return None
+            return max(1.0, min(5.0, sec))
 
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
@@ -4070,8 +4280,12 @@ class VideoPipeline:
                     clip["visual"] = visual
                 if dialogue is not None:
                     clip["dialogue"] = dialogue
-                if target_sec is not None:
-                    clip["target_sec"] = normalize_clip_sec(target_sec)
+                ui_sec = _clamp_ui_sec(target_sec)
+                if ui_sec is not None:
+                    clip["target_sec"] = ui_sec
+                if flux_prompt is not None:
+                    clip["flux_prompt"] = str(flux_prompt).strip()
+                    clip["prompt"] = clip["flux_prompt"] or clip.get("prompt") or ""
                 if suggestion:
                     clip["note"] = suggestion
                 expanded = llm_expand_clip(
@@ -4084,22 +4298,44 @@ class VideoPipeline:
                     clip["visual"] = visual
                 if dialogue is not None:
                     clip["dialogue"] = dialogue
-                if target_sec is not None:
-                    clip["target_sec"] = normalize_clip_sec(target_sec)
+                ui_sec = _clamp_ui_sec(target_sec)
+                if ui_sec is not None:
+                    clip["target_sec"] = ui_sec
+                if flux_prompt is not None:
+                    fp = str(flux_prompt).strip()
+                    clip["flux_prompt"] = fp
+                    if fp:
+                        clip["prompt"] = fp
                 if suggestion:
                     clip["note"] = suggestion
+            # 角色/场景绑定（素材库）；可手改
+            if cast is not None:
+                names = [str(n).strip() for n in cast if str(n).strip()]
+                clip["cast"] = names
+            if location is not None:
+                clip["location"] = str(location).strip()
             # Sync into queued episode clip shot if already built
             live = self._find_clip(proj, ep, clip_id)
             if live is not None:
                 shot = dict(live.get("shot") or {})
                 visual_t = (clip.get("visual") or "").strip()
                 dialogue_t = (clip.get("dialogue") or "").strip()
-                prompt = visual_t or (clip.get("prompt") or "")
+                flux_t = (clip.get("flux_prompt") or "").strip()
+                prompt = flux_t or visual_t or (clip.get("prompt") or "")
                 if dialogue_t and dialogue_t not in prompt:
-                    prompt = f"{prompt}. Dialogue: {dialogue_t}" if prompt else f"Dialogue: {dialogue_t}"
+                    prompt = f"{prompt}。台词：{dialogue_t}" if prompt else f"台词：{dialogue_t}"
                 shot["visual"] = visual_t
                 shot["dialogue"] = dialogue_t
+                if flux_t:
+                    shot["flux_prompt"] = flux_t
                 shot["prompt"] = prompt or shot.get("prompt") or ""
+                if cast is not None:
+                    shot["cast"] = list(clip.get("cast") or [])
+                if location is not None:
+                    shot["location"] = str(clip.get("location") or "").strip()
+                    if shot["location"]:
+                        shot["bg_key"] = shot["location"]
+                # 成片队列仍走 normalize；剧本侧保留 UI 1–5s
                 shot["target_sec"] = normalize_clip_sec(clip.get("target_sec") or 10)
                 if clip.get("emotion"):
                     shot["emotion"] = clip.get("emotion")
@@ -4123,6 +4359,13 @@ class VideoPipeline:
                     "pass": not prompt_too_short(shot.get("prompt") or shot.get("visual")),
                     "expanded": True,
                 }
+                if locked is not None:
+                    live["locked"] = bool(locked)
+                    live["first_frame_locked"] = bool(locked)
+                    if locked and (live.get("assets") or {}).get("storyboard"):
+                        live["status"] = live.get("status") or "storyboarded"
+            elif locked is not None:
+                clip["locked"] = bool(locked)
             save_project(self._root(), proj)
             tip = "扩写" if expand else ("重写" if rewrite else "保存")
             runlog.log(f"剧本片{tip}：集{ep} {clip_id}", kind="video")
@@ -5448,6 +5691,92 @@ class VideoPipeline:
         locs = {n for n in locs if n}
         return {"characters": sorted(names), "locations": sorted(locs)}
 
+    def seed_cast_inventory(
+        self, novel_id: str, *, proj: dict | None = None, save: bool = True
+    ) -> dict:
+        """A 冻结/确认设定：从小说人设+大纲/场次抽角色+场景清单写入 locks（不生图）。
+
+        不必等 B 分片；清单写入后定妆可与 densify 并行。
+        调用方若已持 `_lock(novel_id)`，传入 proj 且 save=False/自行 save。
+        """
+        from app.video.face_lock import harden_locks
+        from app.video.novel_cast import seed_locks_from_novel
+        from app.video.render_spec import project_style_id
+
+        def _apply(p: dict) -> dict:
+            novel = self.store.load_novel(novel_id)
+            style_id = project_style_id(p)
+            aspect = (p.get("render") or {}).get("aspect") or p.get("aspect") or "16:9"
+            locks = dict(p.get("locks") or {})
+            chars = list(locks.get("characters") or [])
+            locs = list(locks.get("locations") or [])
+            if not chars:
+                seeded = seed_locks_from_novel(novel, style=style_id, aspect=aspect)
+                chars = list(seeded.get("characters") or [])
+                if not locs:
+                    locs = list(seeded.get("locations") or [])
+                style = dict(locks.get("style") or {})
+                style.update(seeded.get("style") or {})
+                locks["style"] = style
+            locks["characters"] = chars
+            locks["locations"] = locs
+            p["locks"] = locks
+            # 合并大纲/场次额外名（不覆盖已有图）
+            outline = self.collect_outline_cast_and_locs(novel_id, p)
+            for nm in outline.get("characters") or []:
+                self._ensure_cast_lock_entry(p, nm, novel=novel)
+            locks = dict(p.get("locks") or {})
+            chars = list(locks.get("characters") or [])
+            locs = list(locks.get("locations") or [])
+            by_name = {(l.get("name") or ""): l for l in locs}
+            for loc_name in outline.get("locations") or []:
+                if not loc_name or loc_name in by_name:
+                    continue
+                key = crew_mod.normalize_bg_key(loc_name)
+                entry = {
+                    "id": f"L{len(locs) + 1}",
+                    "name": loc_name,
+                    "bg_key": key,
+                    "ref_images": [],
+                    "ref_ready": False,
+                    "card_version": "",
+                    "ref_prompt": (
+                        f"empty establishing background plate, {loc_name}, "
+                        "no people, anime background art"
+                    ),
+                }
+                locs.append(entry)
+                by_name[loc_name] = entry
+            for ch in chars:
+                if ch.get("ref_ready") or (ch.get("ref_images") or []):
+                    if not (ch.get("card_version") or "").strip():
+                        ch["card_version"] = "V1"
+                else:
+                    ch.setdefault("card_version", "")
+            locks["characters"] = chars
+            locks["locations"] = locs
+            p["locks"] = harden_locks(locks)
+            inv_chars = [c.get("name") for c in chars if c.get("name")]
+            inv_locs = [l.get("name") for l in locs if l.get("name")]
+            p["cast_inventory"] = {
+                "confirmed": True,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "characters": inv_chars,
+                "locations": inv_locs,
+            }
+            if save:
+                save_project(self._root(), p)
+            runlog.log(
+                f"清单入库 · {len(inv_chars)} 角色 / {len(inv_locs)} 场景（待定妆）",
+                kind="video",
+            )
+            return p
+
+        if proj is not None:
+            return _apply(proj)
+        with self._lock(novel_id):
+            return _apply(load_project(self._root(), novel_id))
+
     def ensure_outline_visuals(self, novel_id: str, *, generate: bool = True) -> dict:
         """缺角色定妆 / 缺场景 BG → 建 lock 并用项目风格引擎生成（anime→Flux）。"""
         from app.video.render_spec import project_style_id, apply_confirm_to_project, STYLE_PRESETS
@@ -5730,6 +6059,14 @@ class VideoPipeline:
             proj = load_project(self._root(), novel_id)
             locks = proj.get("locks") or {}
             chars = list(locks.get("characters") or [])
+            if not chars:
+                # 补全缺失前先抽清单（A 冻结后即可批量 Flux）
+                try:
+                    self.seed_cast_inventory(novel_id, proj=proj, save=False)
+                except Exception as exc:
+                    runlog.log(f"定妆前抽清单失败：{exc}", kind="warn")
+                locks = proj.get("locks") or {}
+                chars = list(locks.get("characters") or [])
             target = (name or "").strip()
             if target:
                 hit = self._ensure_cast_lock_entry(proj, target, novel=novel)
@@ -5737,8 +6074,28 @@ class VideoPipeline:
                 names = [hit.get("name") or target]
             else:
                 if not chars:
-                    raise RuntimeError("尚无角色 lock——请先「确认开拍」让剧组定妆，或先跑导演提纯后再确认")
-                names = [c.get("name") or "char" for c in chars]
+                    raise RuntimeError("尚无角色清单——请先冻结大纲或确认设定")
+                vroot = video_dir(self._root(), novel_id)
+                names = []
+                for c in chars:
+                    nm = c.get("name") or "char"
+                    if missing_only and not force:
+                        refs = c.get("ref_images") or []
+                        ok = any((vroot / r).is_file() for r in refs) if refs else False
+                        if ok:
+                            continue
+                    names.append(nm)
+                if not names and missing_only and not force:
+                    save_project(self._root(), proj)
+                    return {
+                        "accepted": True,
+                        "async": True,
+                        "queued": [],
+                        "already_running": [],
+                        "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+                        "message": "无缺失定妆",
+                    }
+                save_project(self._root(), proj)
         queued: list[str] = []
         already: list[str] = []
         with self._cast_lock:
@@ -5959,9 +6316,14 @@ class VideoPipeline:
                 pass
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
-            ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
-                ch, style_label=style_label, aspect=aspect, note=suggestion
-            )
+            # 用户编辑的完整提示词优先落盘并用于本轮 Flux（~4 步）
+            if suggestion and len(suggestion) >= 8:
+                ch["ref_prompt"] = suggestion
+                ref_prompt = suggestion
+            else:
+                ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
+                    ch, style_label=style_label, aspect=aspect, note=suggestion
+                )
             vroot = video_dir(self._root(), novel_id)
             refs_dir = vroot / "locks" / "refs"
             refs_dir.mkdir(parents=True, exist_ok=True)
@@ -6124,6 +6486,18 @@ class VideoPipeline:
                     merged["ref_prompt"] = ref_prompt
                     if suggestion:
                         merged["rework_note"] = suggestion if len(suggestion) < 40 else ""
+                    # 角色卡版本：首次 V1，重绘递增
+                    prev = str(merged.get("card_version") or "").strip().upper()
+                    if force and prev.startswith("V") and prev[1:].isdigit():
+                        merged["card_version"] = f"V{int(prev[1:]) + 1}"
+                    else:
+                        merged["card_version"] = prev if prev.startswith("V") else "V1"
+                    try:
+                        from app.video.gates import asset_version
+
+                        merged["face_id_version"] = asset_version(path) or "v0"
+                    except Exception:
+                        pass
                     chars[i] = merged
                     break
             locks["characters"] = chars

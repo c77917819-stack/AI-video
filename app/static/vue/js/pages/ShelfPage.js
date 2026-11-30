@@ -1,11 +1,15 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, assetUrl } from "../api.js";
+import { statusLabelOf } from "../pipeline.js";
+import Modal from "../components/Modal.js";
 
 const PAGE_SIZE_OPTIONS = [8, 12, 24, 48];
+const DELETE_PHRASE = "删除本书";
 
 export default {
   name: "ShelfPage",
+  components: { Modal },
   props: {
     novels: { type: Array, default: () => [] },
     toast: { type: Function, default: null },
@@ -21,6 +25,10 @@ export default {
     const pageSize = ref(
       PAGE_SIZE_OPTIONS.includes(Number(route.query.size)) ? Number(route.query.size) : 12
     );
+    const showDelete = ref(false);
+    const deleteTarget = ref(null);
+    const deletePhrase = ref("");
+    const deleting = ref(false);
 
     function tip(text, kind = "") {
       props.toast?.(text, kind);
@@ -69,6 +77,7 @@ export default {
       const end = Math.min(total.value, pageSafe.value * pageSize.value);
       return `${start}–${end} / 共 ${total.value} 本`;
     });
+    const deleteOk = computed(() => deletePhrase.value.trim() === DELETE_PHRASE);
 
     function syncQuery() {
       const query = {};
@@ -88,6 +97,40 @@ export default {
 
     function openVideo(id) {
       router.push({ name: "video-purify", params: { id } });
+    }
+
+    function openDelete(item) {
+      deleteTarget.value = item;
+      deletePhrase.value = "";
+      showDelete.value = true;
+    }
+
+    async function confirmDelete() {
+      if (!deleteOk.value || !deleteTarget.value?.id || deleting.value) return;
+      const id = deleteTarget.value.id;
+      const title = deleteTarget.value.title || id;
+      deleting.value = true;
+      tip(`正在删除「${title}」…`);
+      try {
+        const out = await api(`/api/novels/${id}/delete`, {
+          method: "POST",
+          body: JSON.stringify({ confirm: DELETE_PHRASE }),
+        });
+        showDelete.value = false;
+        deleteTarget.value = null;
+        items.value = items.value.filter((b) => b.id !== id);
+        emit("refresh-books");
+        tip(
+          `已删除「${title}」` + (out?.deleted_video ? " · 含视频产物" : ""),
+          "ok"
+        );
+        if (pageSafe.value > totalPages.value) page.value = totalPages.value;
+        syncQuery();
+      } catch (e) {
+        tip(e.message || "删除失败", "err");
+      } finally {
+        deleting.value = false;
+      }
     }
 
     function searchNow() {
@@ -127,8 +170,13 @@ export default {
       load();
     });
 
+    function videoStatus(item) {
+      return statusLabelOf(item?.video?.status) || item?.video?.status || "已建";
+    }
     return {
+      videoStatus,
       PAGE_SIZE_OPTIONS,
+      DELETE_PHRASE,
       loading,
       q,
       page,
@@ -138,9 +186,16 @@ export default {
       totalPages,
       pageSafe,
       rangeLabel,
+      showDelete,
+      deleteTarget,
+      deletePhrase,
+      deleteOk,
+      deleting,
       coverOf,
       openBook,
       openVideo,
+      openDelete,
+      confirmDelete,
       searchNow,
       clearSearch,
       goPage,
@@ -212,11 +267,12 @@ export default {
           <p class="shelf-topic muted">{{ (item.topic || '').slice(0, 64) || '暂无题材摘要' }}</p>
           <div class="shelf-pills">
             <span class="pill">定稿 {{ item.committed || 0 }}/{{ item.chapters || 0 }}</span>
-            <span v-if="item.video?.has_project" class="pill">视频 {{ item.video.status || '已建' }}</span>
+            <span v-if="item.video?.has_project" class="pill">视频 {{ videoStatus(item) }}</span>
           </div>
           <div class="shelf-card-actions" @click.stop>
             <button type="button" class="primary" @click="openBook(item.id)">书桌</button>
             <button type="button" class="ghost" @click="openVideo(item.id)">视频</button>
+            <button type="button" class="danger" @click="openDelete(item)">删除</button>
           </div>
         </div>
       </article>
@@ -227,6 +283,27 @@ export default {
       <span class="shelf-page-num">第 {{ pageSafe }} / {{ totalPages }} 页</span>
       <button type="button" class="ghost" :disabled="pageSafe >= totalPages" @click="goPage(pageSafe + 1)">下一页</button>
     </nav>
+
+    <Modal :open="showDelete" title="删除本书 · 二次确认" @close="showDelete = false">
+      <p class="shelf-del-warn">此操作不可撤销。将永久删除：</p>
+      <ul class="shelf-del-scope">
+        <li><strong>书</strong> — 「{{ deleteTarget?.title || '未命名' }}」正文、章节、书桌数据</li>
+        <li><strong>视频产物</strong> — 该书写下 video/ 规划、分镜、成片、定妆与素材库</li>
+      </ul>
+      <p class="muted-line">书 id：{{ deleteTarget?.id || '—' }}</p>
+      <label class="field">请输入确认语「{{ DELETE_PHRASE }}」
+        <input v-model="deletePhrase" type="text" autocomplete="off" :placeholder="DELETE_PHRASE" />
+      </label>
+      <template #footer>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary"></div>
+          <div class="modal-actions-primary">
+            <button class="ghost" type="button" @click="showDelete = false">取消</button>
+            <button class="danger" type="button" :disabled="!deleteOk || deleting" @click="confirmDelete">确认删除</button>
+          </div>
+        </div>
+      </template>
+    </Modal>
   </div>
   `,
 };

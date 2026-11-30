@@ -220,8 +220,20 @@ def normalize_aspect(aspect: str | None) -> str:
 
 
 def normalize_resolution(resolution: str | None) -> str:
-    r = (resolution or "720p").strip().lower()
-    return r if r in {"720p", "1080p"} else "720p"
+    """成片锁定 1080p（AI_VIDEO_LOCK_RESOLUTION 默认 1080p；可显式传 720p 仅调试）。"""
+    import os
+
+    lock = (os.environ.get("AI_VIDEO_LOCK_RESOLUTION") or "1080p").strip().lower()
+    if lock in {"1080p", "1080", "fhd"}:
+        # 产品默认钉死 1080；显式 720p 仍允许传入覆盖（调试）
+        if resolution is None or str(resolution).strip() == "":
+            return "1080p"
+    r = (resolution or "1080p").strip().lower()
+    if r in {"1080", "fhd"}:
+        r = "1080p"
+    if r in {"720", "hd"}:
+        r = "720p"
+    return r if r in {"720p", "1080p"} else "1080p"
 
 
 def normalize_style(style: str | None) -> str:
@@ -261,7 +273,7 @@ def resolve_size(aspect: str | None = None, resolution: str | None = None) -> tu
     a = normalize_aspect(aspect)
     r = normalize_resolution(resolution)
     sizes = ASPECT_PRESETS[a]["sizes"]
-    return sizes.get(r) or sizes["720p"]
+    return sizes.get(r) or sizes["1080p"]
 
 
 def style_prompt_bits(style: str | None = None) -> tuple[str, str]:
@@ -437,7 +449,7 @@ def apply_confirm_to_project(
 def options_payload() -> dict:
     return {
         "aspects": [{"id": k, "label": v["label"], "sizes": list(v["sizes"].keys())} for k, v in ASPECT_PRESETS.items()],
-        "resolutions": ["720p", "1080p"],
+        "resolutions": ["1080p", "720p"],  # 成片默认/优先 1080p；不依赖 Hunyuan 480p
         "styles": [{"id": k, "label": v["label"]} for k, v in STYLE_PRESETS.items()],
         "video_kinds": [{"id": k, "label": v["label"], "hint": v["hint"]} for k, v in VIDEO_KINDS.items()],
         "portrait_modes": [

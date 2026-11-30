@@ -1,0 +1,801 @@
+import { computed, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { assetUrl } from "../../api.js";
+import {
+  clipRiskTags,
+  epStatusZh,
+  isHighRiskCloseup,
+  isShellFluxPrompt,
+  suggestFluxPrompt,
+  statusLabelOf,
+} from "../../pipeline.js";
+import Modal from "../../components/Modal.js";
+
+const EP_STEPS = ["规划", "剧本", "分镜图", "成片视频", "通过"];
+const REPARSE_SECS = [3, 4, 5];
+
+function isVideoAsset(p) {
+  return !!p && /\.(mp4|webm|mov)(\?|$)/i.test(String(p));
+}
+function isImageAsset(p) {
+  return !!p && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(String(p));
+}
+function clampClipSec(v, fallback = 5) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(5, Math.round(n)));
+}
+function castListOf(v) {
+  if (typeof v === "string") {
+    return v.split(/[,，、/\s]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  if (Array.isArray(v)) {
+    return v
+      .map((x) => (typeof x === "object" ? String(x?.name || x?.id || "").trim() : String(x || "").trim()))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export default {
+  name: "EpisodeDetailPage",
+  components: { Modal },
+  props: {
+    novelId: { type: String, required: true },
+    project: { type: Object, default: null },
+    busy: { type: Boolean, default: false },
+  },
+  emits: ["generate", "goto", "retry-clip", "save-clip", "densify", "lock-frame"],
+  setup(props, { emit }) {
+    const route = useRoute();
+    const router = useRouter();
+    const selectedId = ref("");
+    const draft = ref({
+      visual: "",
+      dialogue: "",
+      note: "",
+      target_sec: 5,
+      flux_prompt: "",
+      cast: "",
+      location: "",
+    });
+    const showReparse = ref(false);
+    const reparseSec = ref(5);
+    const fluxBusy = ref(false);
+    const fluxBusyClip = ref("");
+
+    const epn = computed(() => Math.max(1, Number(route.params.ep) || 1));
+    const prodEp = computed(
+      () => (props.project?.episodes || []).find((e) => Number(e.index) === epn.value) || null
+    );
+    const spEp = computed(() => {
+      const eps =
+        (props.project?.screenplay || {}).episodes ||
+        (props.project?.episode_outline || {}).episodes ||
+        [];
+      return eps.find((e) => Number(e.index) === epn.value) || null;
+    });
+    const clipSec = computed(() =>
+      clampClipSec(
+        props.project?.duration?.clip_sec || props.project?.episode_plan?.clip_sec || 5,
+        5
+      )
+    );
+
+    const castOptions = computed(() => {
+      const chars = props.project?.locks?.characters || [];
+      return chars
+        .map((c) => {
+          const name = String(c.name || "").trim();
+          if (!name) return null;
+          const ver = String(c.card_version || "").trim() || (c.ref_ready || (c.ref_images || []).length ? "V1" : "待生成");
+          return { name, ver, label: `${name} · ${ver}` };
+        })
+        .filter(Boolean);
+    });
+    const locOptions = computed(() => {
+      const locs = props.project?.locks?.locations || [];
+      return locs
+        .map((l) => {
+          const name = String(l.name || "").trim();
+          if (!name) return null;
+          const ready = !!(l.ref_ready || (l.ref_images || []).length);
+          return { name, ver: ready ? "V1" : "待生成", label: `${name} · ${ready ? "V1" : "待生成"}` };
+        })
+        .filter(Boolean);
+    });
+
+    const clips = computed(() => {
+      const unified = [];
+      const prodClips = prodEp.value?.clips || [];
+      if (prodClips.length) {
+        prodClips.forEach((cl, i) => {
+          const shot = cl.shot || {};
+          const row = {
+            raw: cl,
+            id: String(cl.id || `C${i + 1}`),
+            ord: i + 1,
+            status: cl.status || "—",
+            visual: shot.visual || shot.prompt || shot.action || "",
+            dialogue: shot.dialogue || "",
+            framing: shot.framing || "",
+            cast: castListOf(shot.cast || cl.cast),
+            location: String(shot.location || cl.location || "").trim(),
+            target_sec: clampClipSec(shot.target_sec || clipSec.value, clipSec.value),
+            note: cl.manual_rework_note || cl.rework_feedback || shot.note || "",
+            flux_prompt: shot.flux_prompt || cl.flux_prompt || "",
+            storyboard: cl.assets?.storyboard || "",
+            clip: cl.assets?.clip || "",
+            locked: !!(cl.locked || cl.first_frame_locked),
+            provider: (cl.assets?.render_meta || {}).provider || "",
+            renderError:
+              (cl.assets?.render_meta || {}).error_message ||
+              (cl.assets?.render_meta || {}).error ||
+              "",
+            hasProd: true,
+            risks: clipRiskTags(cl),
+          };
+          row.highRisk = isHighRiskCloseup(cl);
+          unified.push(row);
+        });
+        return unified;
+      }
+      let ord = 0;
+      for (const sc of spEp.value?.scenes || []) {
+        for (const cl of sc.clips || []) {
+          ord += 1;
+          const row = {
+            raw: { ...cl, cast: cl.cast || sc.cast, location: cl.location || sc.location },
+            id: String(cl.id || `S${ord}`),
+            ord,
+            status: "剧本",
+            visual: cl.visual || cl.action || "",
+            dialogue: cl.dialogue || "",
+            framing: cl.framing || "",
+            cast: castListOf(cl.cast || sc.cast),
+            location: String(cl.location || sc.location || "").trim(),
+            target_sec: clampClipSec(cl.target_sec || clipSec.value, clipSec.value),
+            note: cl.note || "",
+            flux_prompt: cl.flux_prompt || "",
+            storyboard: "",
+            clip: "",
+            locked: !!cl.locked,
+            provider: "",
+            renderError: "",
+            hasProd: false,
+            risks: clipRiskTags(cl),
+            scene_title: sc.title || sc.location || "",
+          };
+          row.highRisk = isHighRiskCloseup(cl);
+          unified.push(row);
+        }
+      }
+      if (!unified.length && Number(spEp.value?.clip_count || 0) > 0) {
+        const n = Math.min(60, Number(spEp.value.clip_count));
+        for (let i = 1; i <= n; i++) {
+          unified.push({
+            raw: null,
+            id: `E${epn.value}_${i}`,
+            ord: i,
+            status: "规划",
+            visual: "",
+            dialogue: "",
+            framing: "",
+            cast: [],
+            location: "",
+            target_sec: clipSec.value,
+            note: "",
+            flux_prompt: "",
+            storyboard: "",
+            clip: "",
+            locked: false,
+            provider: "",
+            renderError: "",
+            hasProd: false,
+            risks: [],
+            highRisk: false,
+          });
+        }
+      }
+      return unified;
+    });
+
+    const selected = computed(
+      () => clips.value.find((c) => c.id === selectedId.value) || clips.value[0] || null
+    );
+
+    watch(
+      clips,
+      (list) => {
+        if (!list.length) {
+          selectedId.value = "";
+          return;
+        }
+        if (!list.some((c) => c.id === selectedId.value)) {
+          selectedId.value = list[0].id;
+        }
+        // 生图完成后：当前片出现分镜则结束 loading
+        if (fluxBusy.value && fluxBusyClip.value) {
+          const hit = list.find((c) => c.id === fluxBusyClip.value);
+          if (hit?.storyboard) {
+            fluxBusy.value = false;
+            fluxBusyClip.value = "";
+          }
+        }
+      },
+      { immediate: true }
+    );
+
+    watch(
+      () => props.busy,
+      (b) => {
+        if (!b && fluxBusy.value) {
+          // 任务结束但仍无图：稍后由 clips watch 清；若仍无图再等一轮 refresh
+          const hit = clips.value.find((c) => c.id === fluxBusyClip.value);
+          if (hit?.storyboard) {
+            fluxBusy.value = false;
+            fluxBusyClip.value = "";
+          }
+        }
+      }
+    );
+
+    const renderLock = computed(() => {
+      const r = props.project?.render || {};
+      return {
+        style: String(r.style_label || r.style || "—").trim() || "—",
+        aspect: String(r.aspect || props.project?.aspect || "16:9").trim() || "16:9",
+        resolution: String(r.resolution || "—").trim() || "—",
+        locked: !!(r.confirmed || props.project?.duration?.confirmed),
+      };
+    });
+    const fluxOpts = computed(() => {
+      const r = props.project?.render || {};
+      const locks = props.project?.locks || {};
+      return {
+        styleLabel: String(r.style_label || r.style || "").trim(),
+        styleSuffix: String((locks.style || {}).style_suffix || "").trim(),
+      };
+    });
+
+    watch(
+      selected,
+      (cl) => {
+        if (!cl) return;
+        const raw = cl.raw || cl;
+        let fp = String(cl.flux_prompt || "").trim();
+        const cast = cl.cast || [];
+        const location = cl.location || "";
+        if (!fp || isShellFluxPrompt(fp)) {
+          fp =
+            suggestFluxPrompt(raw, {
+              ...fluxOpts.value,
+              force: true,
+              cast,
+              location,
+            }) || "";
+        }
+        draft.value = {
+          visual: cl.visual || "",
+          dialogue: cl.dialogue || "",
+          note: cl.note || "",
+          target_sec: clampClipSec(cl.target_sec, 5),
+          flux_prompt: fp,
+          cast: cast[0] || "",
+          location: location || "",
+        };
+      },
+      { immediate: true }
+    );
+
+    const title = computed(() => {
+      const raw = prodEp.value?.title || spEp.value?.title || "";
+      return String(raw).replace(/^第\s*\d+\s*集\s*[·•\-—]?\s*/u, "").trim();
+    });
+    const summary = computed(
+      () =>
+        String(
+          spEp.value?.outline_text ||
+            spEp.value?.goal ||
+            spEp.value?.hook ||
+            prodEp.value?.summary ||
+            ""
+        ).trim()
+    );
+    const durationSec = computed(
+      () =>
+        Number(spEp.value?.target_sec || prodEp.value?.target_sec || props.project?.episode_sec || 120) ||
+        120
+    );
+
+    const pipe = computed(() => {
+      const list = clips.value;
+      const n = list.length;
+      const hasScript =
+        list.some((c) => !!(c.visual || c.dialogue)) || Number(spEp.value?.clip_count || 0) > 0;
+      const sbN = list.filter((c) =>
+        c.storyboard ||
+        ["storyboarded", "voiced", "rendered", "approved", "assembled"].includes(c.status)
+      ).length;
+      const filmN = list.filter((c) =>
+        c.clip || ["rendered", "approved", "assembled"].includes(c.status)
+      ).length;
+      const passN = list.filter((c) => ["approved", "assembled"].includes(c.status)).length;
+      const assembled = !!prodEp.value?.assemble;
+      const done = [
+        true,
+        hasScript,
+        n > 0 && sbN >= n,
+        n > 0 && (filmN >= n || assembled),
+        assembled || (n > 0 && passN >= n),
+      ];
+      let currentIdx = done.findIndex((d) => !d);
+      if (currentIdx < 0) currentIdx = EP_STEPS.length - 1;
+      return { steps: EP_STEPS, done, currentIdx };
+    });
+
+    const globalPhaseLabel = computed(() => {
+      const st = String(props.project?.status || "");
+      const phase = String(props.project?.phase || props.project?.screenplay?.phase || "");
+      if (st === "densifying" || phase === "densifying") return "分片分析中";
+      if (
+        ["awaiting_script_review", "crew", "ready", "queued", "running_queue", "generating", "done"].includes(
+          st
+        ) ||
+        phase === "densified" ||
+        phase === "slice"
+      ) {
+        return "分片已冻结";
+      }
+      if (st === "awaiting_outline_review" || st === "purifying") return "分集规划";
+      if (st === "awaiting_parse") return "待分片";
+      const zh = statusLabelOf(st);
+      return zh && zh !== "—" ? zh : "本集";
+    });
+    const epStageLabel = computed(() => pipe.value.steps[pipe.value.currentIdx] || "规划");
+    const headingLine = computed(() => {
+      const name = title.value ? ` · ${title.value}` : "";
+      return `第 ${epn.value} 集（${globalPhaseLabel.value} · 当前：${epStageLabel.value}）${name}`;
+    });
+    const statusLine = computed(() => {
+      const raw = prodEp.value?.status || (clips.value.length ? "script" : "planned");
+      return epStatusZh(raw);
+    });
+
+    const railMeta = computed(() => {
+      let tAcc = 0;
+      return clips.value.map((cl) => {
+        const sec = clampClipSec(cl.target_sec, 5);
+        const start = tAcc;
+        tAcc += sec;
+        const hasVid = isVideoAsset(cl.clip);
+        const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
+        let mark = cl.status || "无素材";
+        if (cl.locked) mark = "已锁定首帧";
+        else if (hasVid && hasSb) mark = "分镜图+成片视频";
+        else if (hasVid) mark = "成片视频";
+        else if (hasSb) mark = "分镜图";
+        return {
+          ...cl,
+          mark,
+          start,
+          end: tAcc,
+          hasArt: hasVid || hasSb || !!cl.storyboard,
+        };
+      });
+    });
+
+    const preview = computed(() => {
+      const cl = selected.value;
+      if (!cl) return { kind: "empty", text: "选择左侧切片" };
+      if (fluxBusy.value && fluxBusyClip.value === cl.id) {
+        return { kind: "loading", text: "Flux 生图中…", id: cl.id };
+      }
+      if (isVideoAsset(cl.clip)) {
+        return {
+          kind: "video",
+          src: assetUrl(props.novelId, cl.clip),
+          caption: `成片视频${cl.provider ? ` · ${cl.provider}` : ""} · ${cl.id}`,
+        };
+      }
+      if (cl.renderError) return { kind: "error", text: cl.renderError, id: cl.id };
+      if (cl.storyboard) {
+        return {
+          kind: "image",
+          src: assetUrl(props.novelId, cl.storyboard),
+          caption: `分镜图 · ${cl.id}${cl.locked ? " · 已锁定" : ""}`,
+        };
+      }
+      return { kind: "empty", text: "暂无分镜图 / 成片视频", id: cl.id };
+    });
+
+    const scriptScenes = computed(() => spEp.value?.scenes || []);
+    const canGen = computed(() => !!(prodEp.value?.clips || []).length);
+    const selectedHighRisk = computed(() => !!(selected.value && selected.value.highRisk));
+    const hasStoryboard = computed(() => !!(selected.value && selected.value.storyboard));
+    const isFrameLocked = computed(() => !!(selected.value && selected.value.locked));
+
+    function selectClip(id) {
+      selectedId.value = id;
+    }
+    function back() {
+      router.push({ name: "video-episodes", params: { id: props.novelId } });
+    }
+    function onSecInput() {
+      draft.value.target_sec = clampClipSec(draft.value.target_sec, 5);
+    }
+    function payloadBase() {
+      const cl = selected.value;
+      if (!cl) return null;
+      const sec = clampClipSec(draft.value.target_sec, 5);
+      draft.value.target_sec = sec;
+      const castName = String(draft.value.cast || "").trim();
+      return {
+        ep: epn.value,
+        clip_id: cl.id,
+        visual: draft.value.visual,
+        dialogue: draft.value.dialogue,
+        note: draft.value.note,
+        target_sec: sec,
+        flux_prompt: draft.value.flux_prompt,
+        cast: castName ? [castName] : [],
+        location: String(draft.value.location || "").trim(),
+      };
+    }
+    function saveClip() {
+      const p = payloadBase();
+      if (!p) return;
+      emit("save-clip", p);
+    }
+    function polishFlux() {
+      const cl = selected.value;
+      if (!cl) return;
+      const castName = String(draft.value.cast || "").trim();
+      const location = String(draft.value.location || "").trim();
+      const raw = {
+        ...(cl.raw || cl),
+        visual: draft.value.visual,
+        dialogue: draft.value.dialogue,
+        framing: cl.framing,
+        cast: castName ? [castName] : cl.cast || [],
+        location: location || cl.location || "",
+      };
+      draft.value.flux_prompt =
+        suggestFluxPrompt(raw, {
+          ...fluxOpts.value,
+          force: true,
+          cast: castName ? [castName] : cl.cast || [],
+          location: location || cl.location || "",
+        }) || draft.value.flux_prompt;
+    }
+    function genStoryboard() {
+      const cl = selected.value;
+      const p = payloadBase();
+      if (!cl || !p) return;
+      if (cl.locked) {
+        // 锁定后须先解锁再重生成——由「重新生成」路径处理
+        return;
+      }
+      fluxBusy.value = true;
+      fluxBusyClip.value = cl.id;
+      emit("save-clip", { ...p, _thenStoryboard: true, hasProd: !!cl.hasProd });
+    }
+    function regenStoryboard() {
+      const cl = selected.value;
+      const p = payloadBase();
+      if (!cl || !p) return;
+      fluxBusy.value = true;
+      fluxBusyClip.value = cl.id;
+      emit("save-clip", {
+        ...p,
+        locked: false,
+        _thenStoryboard: true,
+        hasProd: !!cl.hasProd,
+        unlock: true,
+      });
+    }
+    function lockFrame() {
+      const cl = selected.value;
+      const p = payloadBase();
+      if (!cl || !p || !cl.storyboard) return;
+      emit("lock-frame", { ...p, locked: true });
+    }
+    function retry(step) {
+      const cl = selected.value;
+      if (!cl?.hasProd) return;
+      emit("retry-clip", { ep: epn.value, clip_id: cl.id, step });
+    }
+    function openReparse() {
+      reparseSec.value = clipSec.value <= 5 ? clipSec.value : 5;
+      if (!REPARSE_SECS.includes(reparseSec.value)) reparseSec.value = 5;
+      showReparse.value = true;
+    }
+    function confirmReparse() {
+      const sec = clampClipSec(reparseSec.value, 5);
+      showReparse.value = false;
+      emit("densify", {
+        parse_episodes: [epn.value],
+        clip_sec: sec,
+        note: `重新解析第${epn.value}集 · 每片${sec}s`,
+      });
+    }
+    function onBindChange() {
+      // 手改角色/场景后可即时润色中文 prompt（不强制）
+      if (!draft.value.flux_prompt || isShellFluxPrompt(draft.value.flux_prompt)) {
+        polishFlux();
+      }
+    }
+
+    return {
+      epn,
+      title,
+      headingLine,
+      statusLine,
+      renderLock,
+      summary,
+      durationSec,
+      clips,
+      railMeta,
+      selected,
+      draft,
+      preview,
+      pipe,
+      scriptScenes,
+      canGen,
+      prodEp,
+      selectedHighRisk,
+      showReparse,
+      reparseSec,
+      REPARSE_SECS,
+      castOptions,
+      locOptions,
+      hasStoryboard,
+      isFrameLocked,
+      fluxBusy,
+      selectClip,
+      back,
+      saveClip,
+      retry,
+      onSecInput,
+      openReparse,
+      confirmReparse,
+      clipRiskTags,
+      polishFlux,
+      genStoryboard,
+      regenStoryboard,
+      lockFrame,
+      onBindChange,
+      gen: () => emit("generate", epn.value),
+      genForce: () => emit("generate", epn.value, { force: true }),
+    };
+  },
+  template: `
+  <div class="video-page video-detail-page">
+    <header class="video-detail-head">
+      <button type="button" class="ghost video-detail-back" @click="back">← 返回集列表</button>
+      <div class="video-detail-heading">
+        <h2 class="video-page-title page-h" style="margin:0">{{ headingLine }}</h2>
+        <p class="muted video-detail-sub">{{ clips.length }} 片 · {{ Math.round(durationSec) }}s · {{ statusLine }} · 当前「{{ pipe.steps[pipe.currentIdx] }}」</p>
+        <p class="muted-line ep-render-lock" title="确认设定后锁定，集详情只读">
+          风格 {{ renderLock.style }} · 画幅 {{ renderLock.aspect }} · 分辨率 {{ renderLock.resolution }}
+          <span class="ep-lock-tag">{{ renderLock.locked ? '已锁定' : '待确认设定' }}</span>
+        </p>
+        <ol class="ep-steps" aria-label="本集进度">
+          <li v-for="(label, i) in pipe.steps" :key="label" class="ep-step" :class="i < pipe.currentIdx ? 'is-done' : i === pipe.currentIdx ? 'is-current' : 'is-todo'">
+            <span class="ep-step-mark">{{ i < pipe.currentIdx ? '✓' : i === pipe.currentIdx ? '●' : '○' }}</span>
+            <span class="ep-step-label">{{ label }}</span>
+          </li>
+        </ol>
+        <p v-if="summary" class="muted-line" style="margin-top:0.35rem">摘要：{{ summary.slice(0, 220) }}{{ summary.length > 220 ? '…' : '' }}</p>
+      </div>
+      <div class="video-detail-actions row">
+        <button v-if="canGen" class="primary" type="button" :disabled="busy" @click="gen">一键生成本集</button>
+        <button v-if="canGen" class="ghost" type="button" :disabled="busy" @click="genForce">强制重生成</button>
+        <a v-if="prodEp?.assemble" class="ghost" style="padding:0.55rem 0.95rem;border:1px solid var(--line);border-radius:10px;text-decoration:none;color:inherit"
+           :href="'/api/novels/' + novelId + '/video/asset/' + encodeURIComponent(prodEp.assemble)" target="_blank" rel="noopener">打开合集</a>
+        <span v-if="!canGen && !clips.length" class="muted">本集尚无切片</span>
+      </div>
+    </header>
+
+    <details class="ep-script-panel" :open="!!scriptScenes.length">
+      <summary class="ep-script-summary">
+        <span class="ep-script-summary-l">本集剧本 · {{ scriptScenes.length }} 场 · {{ clips.length }} 片</span>
+        <button
+          type="button"
+          class="ghost ep-reparse-btn"
+          :disabled="busy"
+          @click.stop.prevent="openReparse"
+        >重新解析本集</button>
+      </summary>
+      <div class="ep-script-body">
+        <section v-for="(sc, si) in scriptScenes" :key="sc.id || si" class="ep-script-scene">
+          <h4>{{ sc.id || ('场'+(si+1)) }} · {{ sc.title || sc.location || '场次' }}</h4>
+          <p v-if="sc.summary || sc.goal" class="muted">{{ String(sc.summary || sc.goal).slice(0, 200) }}</p>
+          <ol v-if="(sc.clips||[]).length" class="ep-script-clips">
+            <li v-for="(cl, ci) in sc.clips" :key="cl.id || ci">
+              <strong>{{ cl.id || ('片'+(ci+1)) }}</strong>
+              <span v-if="cl.framing" class="muted"> · {{ cl.framing }}</span>
+              <span v-if="clipRiskTags(cl).length" class="risk-tags">
+                <span v-for="t in clipRiskTags(cl)" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
+              </span>
+              <div class="ep-script-vis">{{ cl.visual || cl.action || '（无画面）' }}</div>
+              <div v-if="cl.dialogue" class="ep-script-dlg">「{{ String(cl.dialogue).slice(0, 160) }}」</div>
+            </li>
+          </ol>
+          <p v-else class="muted">本场尚无片</p>
+        </section>
+        <p v-if="!scriptScenes.length" class="muted">本集尚无剧本场次——请回提纯确认，或待分片分析完成。</p>
+      </div>
+    </details>
+
+    <div class="detail-split">
+      <aside class="detail-left" aria-label="全部切片">
+        <nav v-if="railMeta.length" class="clip-rail">
+          <div class="clip-rail-head muted">全部 {{ railMeta.length }} 片 · 点选编辑</div>
+          <div class="clip-rail-list">
+            <button
+              v-for="cl in railMeta"
+              :key="cl.id"
+              type="button"
+              class="clip-rail-item"
+              :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk }"
+              @click="selectClip(cl.id)"
+            >
+              <span class="cr-ord">{{ cl.ord }}</span>
+              <span class="cr-body">
+                <span class="cr-id">{{ cl.id }}</span>
+                <span class="cr-meta muted">{{ cl.mark }} · {{ cl.target_sec }}s · {{ Math.round(cl.start) }}–{{ Math.round(cl.end) }}s</span>
+                <span v-if="cl.risks.length" class="risk-tags">
+                  <span v-for="t in cl.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
+                </span>
+              </span>
+            </button>
+          </div>
+        </nav>
+        <p v-else class="muted detail-empty">本集尚无切片</p>
+      </aside>
+
+      <div class="detail-work" style="display:grid;grid-template-columns:minmax(220px,40%) minmax(0,1fr);grid-template-areas:'preview edit';align-items:stretch;min-width:0">
+        <section class="detail-preview-pane" style="grid-area:preview;min-width:0" aria-label="预览">
+          <div class="detail-preview">
+            <figure v-if="preview.kind==='video'" class="detail-preview-media">
+              <video :src="preview.src" controls playsinline preload="metadata"></video>
+              <figcaption>{{ preview.caption }}</figcaption>
+            </figure>
+            <figure v-else-if="preview.kind==='image'" class="detail-preview-media">
+              <img :src="preview.src" alt="分镜图" />
+              <figcaption>{{ preview.caption }}</figcaption>
+            </figure>
+            <div v-else-if="preview.kind==='loading'" class="detail-preview-empty detail-preview-loading" aria-busy="true">
+              <strong v-if="preview.id">{{ preview.id }}</strong>
+              <span class="flux-spin" aria-hidden="true"></span>
+              <span>{{ preview.text }}</span>
+            </div>
+            <div v-else-if="preview.kind==='error'" class="detail-preview-empty">
+              <strong>{{ preview.id }}</strong>
+              <span class="err">{{ preview.text }}</span>
+            </div>
+            <div v-else class="detail-preview-empty">
+              <strong v-if="preview.id">{{ preview.id }}</strong>
+              <span class="muted">{{ preview.text }}</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="detail-right" style="grid-area:edit;min-width:0" aria-label="画面台词建议">
+          <article v-if="selected" class="detail-editor sp-clip clip-card" :class="{ 'is-high-risk': selectedHighRisk, 'is-locked': isFrameLocked }">
+            <header class="detail-editor-head">
+              <span class="clip-ord">#{{ selected.ord }}</span>
+              <strong class="clip-id">{{ selected.id }}</strong>
+              <span class="muted clip-status">{{ selected.status }}<template v-if="selected.framing"> · {{ selected.framing }}</template><template v-if="isFrameLocked"> · 已锁定</template></span>
+              <span v-if="selected.risks.length" class="risk-tags">
+                <span v-for="t in selected.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
+              </span>
+            </header>
+            <div v-if="selectedHighRisk" class="clip-risk-banner" role="status">
+              ⚠️ 高风险特写：建议 HunyuanVideo，或局部重绘/超分
+            </div>
+
+            <div class="clip-bind-row">
+              <label class="sp-field field clip-bind-field"><span class="sp-label">角色（素材库）</span>
+                <select v-model="draft.cast" :disabled="busy || isFrameLocked" @change="onBindChange">
+                  <option value="">— 未绑定 —</option>
+                  <option v-for="o in castOptions" :key="o.name" :value="o.name">{{ o.label }}</option>
+                </select>
+              </label>
+              <label class="sp-field field clip-bind-field"><span class="sp-label">场景（素材库）</span>
+                <select v-model="draft.location" :disabled="busy || isFrameLocked" @change="onBindChange">
+                  <option value="">— 未绑定 —</option>
+                  <option v-for="o in locOptions" :key="o.name" :value="o.name">{{ o.label }}</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="clip-lr">
+              <div class="clip-lr-main">
+                <label class="sp-field field"><span class="sp-label">画面</span>
+                  <textarea class="sp-visual detail-visual" rows="3" v-model="draft.visual" :disabled="busy || isFrameLocked"></textarea>
+                </label>
+                <label class="sp-field field"><span class="sp-label">生图 Prompt（中文 · 主体/动作/环境）</span>
+                  <textarea class="sp-flux detail-flux" rows="3" v-model="draft.flux_prompt" :disabled="busy || isFrameLocked" placeholder="主体：…，动作：…，环境：…"></textarea>
+                </label>
+                <div class="row clip-flux-tools">
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="polishFlux">润色</button>
+                </div>
+                <label class="sp-field field"><span class="sp-label">台词</span>
+                  <textarea class="sp-dialogue detail-dialogue" rows="2" v-model="draft.dialogue" :disabled="busy || isFrameLocked"></textarea>
+                </label>
+              </div>
+              <aside class="clip-lr-side">
+                <div class="clip-lr-dur">
+                  <span class="sp-label">片长</span>
+                  <input
+                    class="sp-sec"
+                    type="number"
+                    min="1"
+                    max="5"
+                    step="1"
+                    v-model.number="draft.target_sec"
+                    :disabled="busy || isFrameLocked"
+                    @change="onSecInput"
+                    @blur="onSecInput"
+                  />
+                  <span class="muted">秒（≤5）</span>
+                </div>
+                <label class="sp-field field"><span class="sp-label">建议</span>
+                  <textarea class="sp-note clip-note" rows="2" v-model="draft.note" :disabled="busy || isFrameLocked" placeholder="构图、光线、动作…"></textarea>
+                </label>
+                <div class="clip-lr-actions row">
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="saveClip">保存</button>
+                </div>
+                <div class="clip-flux-actions">
+                  <button
+                    v-if="!hasStoryboard"
+                    type="button"
+                    class="primary"
+                    :disabled="busy || fluxBusy || isFrameLocked"
+                    @click="genStoryboard"
+                  >{{ fluxBusy ? '生成中…' : '生成分镜图(Flux)' }}</button>
+                  <template v-else>
+                    <button type="button" class="ghost" :disabled="busy || fluxBusy" @click="regenStoryboard">重新生成</button>
+                    <button
+                      type="button"
+                      class="primary"
+                      :disabled="busy || isFrameLocked || !hasStoryboard"
+                      @click="lockFrame"
+                    >{{ isFrameLocked ? '已锁定首帧' : '确认并锁定首帧' }}</button>
+                  </template>
+                </div>
+                <div v-if="selected.hasProd" class="clip-actions detail-edit-actions clip-lr-actions row" style="margin-top:0.4rem">
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="retry('tts')">TTS</button>
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="retry('render')">成片</button>
+                </div>
+              </aside>
+            </div>
+          </article>
+          <p v-else class="muted">无可编辑切片</p>
+        </section>
+      </div>
+    </div>
+
+    <Modal :open="showReparse" title="重新解析本集" @close="showReparse = false">
+      <p class="muted-line">仅重跑第 {{ epn }} 集分片。请选择每片秒数（默认 ≤5）。</p>
+      <div class="reparse-sec-opts" role="radiogroup" aria-label="每片秒数">
+        <label v-for="s in REPARSE_SECS" :key="s" class="reparse-sec-opt" :class="{ 'is-on': reparseSec === s }">
+          <input type="radio" name="reparse-sec" :value="s" v-model.number="reparseSec" />
+          <span>{{ s }} 秒</span>
+        </label>
+      </div>
+      <template #footer>
+        <div class="modal-actions">
+          <div class="modal-actions-secondary"></div>
+          <div class="modal-actions-primary">
+            <button class="ghost" type="button" @click="showReparse = false">取消</button>
+            <button class="primary" type="button" :disabled="busy" @click="confirmReparse">确认重跑本集</button>
+          </div>
+        </div>
+      </template>
+    </Modal>
+  </div>
+  `,
+};

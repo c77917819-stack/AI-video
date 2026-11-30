@@ -1523,6 +1523,7 @@ def _llm_densify_episode(
 - 本集总时长 ≈ {episode_sec} 秒（所有场 target_sec 之和、所有片 target_sec 之和都应接近此值）
 - 片数、场次数、每片秒数由你决定；禁止整集只有 1 场 1 片
 {hint_line}- 每片 visual ≥60 字，含构图/景别、光影、人物姿态或动作、环境
+- 每片必须给英文 flux_prompt：结合本镜画面、角色、场景，写清主体/动作/环境/光影；特写加 closed mouth / first-frame still；禁止空壳词缀（如仅 high detail / Flux still frame / cinematic shot）
 - 台词加厚：对话/反应/潜台词；不要整集一句敷衍
 人工意见：{note or "无"}
 原集摘要：{json.dumps(brief, ensure_ascii=False)[:4500]}
@@ -1553,6 +1554,7 @@ def _llm_densify_episode(
           "emotion": "",
           "cast": [],
           "location": "",
+          "flux_prompt": "English Flux prompt: subject, action, environment, lighting, closed mouth first frame",
           "target_sec": {int(clip_sec)}
         }}
       ]
@@ -1596,6 +1598,7 @@ def _llm_densify_episode(
                     "location": cl.get("location") or sc.get("location") or "",
                     "bg_key": normalize_bg_key(cl.get("location") or sc.get("location")),
                     "bg_image": "",
+                    "flux_prompt": str(cl.get("flux_prompt") or "").strip(),
                     "target_sec": normalize_clip_sec(cl.get("target_sec") or clip_sec),
                     "note": note[:120] if note else "",
                 }

@@ -110,6 +110,53 @@ def _start_background(novel_id: str, worker) -> None:
         thread.start()
 
 
+def _maybe_redrain_stalled_video_queue(novel_id: str) -> bool:
+    """retry/入队后进程重启 → job_alive 死但 queue 未跑完：自动重踢 drain。"""
+    if _job_alive(novel_id):
+        return False
+    try:
+        from app.video.project import load_project
+
+        if not (store.root / "novels" / novel_id / "video" / "project.json").exists():
+            return False
+        proj = load_project(store.root, novel_id)
+    except Exception:
+        return False
+    st = str(proj.get("status") or "")
+    queue = proj.get("queue") or []
+    cursor = int(proj.get("queue_cursor") or 0)
+    if st not in {"queued", "running_queue"} or cursor >= len(queue):
+        return False
+
+    def worker() -> None:
+        try:
+            runlog.log(
+                f"⟳ 重踢视频队列 · cursor={cursor}/{len(queue)} · {st}",
+                kind="system",
+            )
+            video_pipe.drain_queue(novel_id)
+        except StopJob:
+            runlog.log("视频队列已停止", kind="system")
+        except Exception as exc:
+            runlog.log(f"视频队列重踢失败：{exc}", kind="error")
+            try:
+                video_pipe._set_run(  # noqa: SLF001 — 落盘 run.error 便于面板
+                    novel_id,
+                    status="error",
+                    step="queue",
+                    message=str(exc),
+                    error=str(exc),
+                )
+            except Exception:
+                pass
+
+    try:
+        _start_background(novel_id, worker)
+        return True
+    except HTTPException:
+        return False
+
+
 def _wait_run_started(novel_id: str, timeout: float = 3.0) -> dict:
     deadline = time.time() + timeout
     novel = store.load_novel(novel_id)
@@ -297,6 +344,7 @@ class VideoOutlineConfirmIn(BaseModel):
 class VideoDensifyIn(BaseModel):
     parse_episodes: list[int] | None = None  # 必选至少 1 集
     note: str = ""
+    clip_sec: float | None = Field(default=None, ge=1, le=5)  # 重新解析本集：每片秒数（≤5）
 
 
 class VideoPlanIn(BaseModel):
@@ -350,8 +398,13 @@ class VideoScreenplayClipIn(BaseModel):
     clip_id: str
     visual: str | None = None
     dialogue: str | None = None
-    target_sec: float | None = Field(default=None, ge=8, le=12)
+    # 集详情片长上限 5s（UI 夹紧）；仍兼容旧客户端略宽到 12
+    target_sec: float | None = Field(default=None, ge=1, le=12)
+    flux_prompt: str | None = None  # 生图 Prompt（Flux用，默认中文）
     note: str = ""
+    cast: list[str] | None = None  # 绑定素材库角色名
+    location: str | None = None  # 绑定素材库场景名
+    locked: bool | None = None  # 确认并锁定首帧
     rewrite: bool = False  # LLM rewrite from note
     expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
     regenerate: bool = False  # enqueue video regen after save/rewrite
@@ -536,6 +589,34 @@ def create_novel(body: NovelIn) -> dict:
     if as_int(payload.get("words_per_chapter"), 0) in {0, 1800} and cfg_wpc >= 800:
         payload["words_per_chapter"] = cfg_wpc
     return store.create_novel(payload)
+
+
+class NovelDeleteIn(BaseModel):
+    confirm: str = ""  # 必须为「删除本书」
+
+
+@app.post("/api/novels/{novel_id}/delete")
+def delete_novel(novel_id: str, body: NovelDeleteIn) -> dict:
+    """删除整本书：正文/章节 + video 产物（须二次确认语）。"""
+    if (body.confirm or "").strip() != "删除本书":
+        raise HTTPException(status_code=400, detail='请传 confirm="删除本书" 以二次确认')
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    # 先停后台任务再删盘
+    CONTROL.request_stop(novel_id)
+    deadline = time.time() + 12.0
+    while time.time() < deadline and _job_alive(novel_id):
+        time.sleep(0.2)
+    try:
+        out = store.delete_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"删除失败：{exc}") from exc
+    runlog.log(f"已删除本书 {novel_id} · 视频={'已清' if out.get('deleted_video') else '无'}", kind="system")
+    return out
 
 
 @app.get("/api/novels/{novel_id}")
@@ -1125,6 +1206,15 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
     elif action == "stop":
         state = CONTROL.request_stop(novel_id)
         runlog.log("收到停止指令", kind="system")
+        # 等视频任务退出后回写假 purifying / densifying
+        deadline = time.time() + 8.0
+        while time.time() < deadline and _job_alive(novel_id):
+            time.sleep(0.2)
+        if not _job_alive(novel_id):
+            try:
+                video_pipe.heal_stale_active_status(novel_id)
+            except Exception:
+                pass
     elif action == "skip":
         state = CONTROL.request_skip(novel_id)
         runlog.log("收到跳过当前章指令", kind="system")
@@ -1345,8 +1435,11 @@ def video_status(novel_id: str) -> dict:
             video_pipe.heal_stale_active_status(novel_id)
         except Exception:
             pass
+        # 队列未跑完但后台线程已死（重启/崩线程）→ 自动重踢 drain
+        if _maybe_redrain_stalled_video_queue(novel_id):
+            alive = True
     data = video_pipe.status(novel_id)
-    data["job_alive"] = alive
+    data["job_alive"] = _job_alive(novel_id)
     return data
 
 
@@ -1525,7 +1618,10 @@ def video_densify(novel_id: str, body: VideoDensifyIn = VideoDensifyIn()) -> dic
 
     def worker() -> None:
         video_pipe.densify_parse(
-            novel_id, parse_episodes=parse_eps, note=body.note or ""
+            novel_id,
+            parse_episodes=parse_eps,
+            note=body.note or "",
+            clip_sec=body.clip_sec,
         )
 
     _start_background(novel_id, worker)
@@ -1668,6 +1764,18 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
             video_pipe.drain_queue(novel_id)
         except StopJob:
             runlog.log("视频队列已停止", kind="system")
+        except Exception as exc:
+            runlog.log(f"视频队列 drain 失败：{exc}", kind="error")
+            try:
+                video_pipe._set_run(  # noqa: SLF001
+                    novel_id,
+                    status="error",
+                    step="queue",
+                    message=str(exc),
+                    error=str(exc),
+                )
+            except Exception:
+                pass
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)
@@ -1696,7 +1804,11 @@ def video_screenplay_clip(novel_id: str, body: VideoScreenplayClipIn) -> dict:
             visual=body.visual,
             dialogue=body.dialogue,
             target_sec=body.target_sec,
+            flux_prompt=body.flux_prompt,
             note=body.note or "",
+            cast=body.cast,
+            location=body.location,
+            locked=body.locked,
             rewrite=body.rewrite,
             expand=body.expand,
             regenerate=body.regenerate,

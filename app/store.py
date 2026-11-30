@@ -363,6 +363,28 @@ class Store:
             raise FileNotFoundError(novel_id)
         return path
 
+    def delete_novel(self, novel_id: str) -> dict:
+        """Delete the novel folder (manuscript + video/ + logs under it)."""
+        import shutil
+
+        path = self.novels / novel_id
+        if not path.exists() or not (path / "novel.json").exists():
+            raise FileNotFoundError(novel_id)
+        title = ""
+        try:
+            meta = json.loads((path / "novel.json").read_text(encoding="utf-8")).get("meta") or {}
+            title = str(meta.get("title") or "")
+        except Exception:
+            pass
+        has_video = (path / "video" / "project.json").is_file() or (path / "video").is_dir()
+        shutil.rmtree(path, ignore_errors=False)
+        return {
+            "ok": True,
+            "id": novel_id,
+            "title": title,
+            "deleted_video": bool(has_video),
+        }
+
     def chapters_dir(self, novel_id: str) -> Path:
         path = self.novel_dir(novel_id) / "chapters"
         path.mkdir(parents=True, exist_ok=True)
