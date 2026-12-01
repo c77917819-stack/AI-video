@@ -39,7 +39,10 @@ export default {
           : Array.isArray(c.wardrobe)
             ? c.wardrobe
             : [];
-        const joined = sets.map((x) => String(x || "").trim()).filter(Boolean).join("\n");
+        const joined = sets
+          .map((x) => String(x || "").trim())
+          .filter(Boolean)
+          .join("；");
         wardrobeTexts[key] = joined || String(wardrobeTexts[key] || "");
       }
     }
@@ -225,36 +228,55 @@ export default {
     </div>
     <template v-else>
       <h3 class="cast-sec-h">角色 · {{ chars.length }}</h3>
-      <div class="cast-grid">
-        <article class="cast-card cast-card-edit" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
-          <div class="cast-card-media">
-            <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
-            <div v-else class="cast-media-ph">待生成</div>
-            <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
-          </div>
-          <div class="body">
-            <h4>{{ c.name || "角色" }}</h4>
-            <p class="muted">{{ lockState(c) }} · {{ bodyHint(c) }} · Flux~4步</p>
-            <div class="row cast-body-row">
-              <label class="field">身高 cm
-                <input type="number" min="120" max="220" v-model.number="heights[keyOf(c)]" :disabled="busy" />
-              </label>
-              <label class="field">服装
-                <select v-model="wardrobeModes[keyOf(c)]" :disabled="busy">
-                  <option value="统一">统一（全片一套）</option>
-                  <option value="多套">多套（按集轮换）</option>
-                </select>
-              </label>
+      <div class="cast-grid cast-grid-compact">
+        <article class="cast-card cast-card-edit cast-card-compact" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
+          <div class="cast-card-top">
+            <div class="cast-card-media">
+              <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
+              <div v-else class="cast-media-ph">待生成</div>
+              <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
             </div>
-            <label class="field cast-prompt-field">服装描述（统一一行；多套每行一套）
-              <textarea
-                rows="2"
-                v-model="wardrobeTexts[keyOf(c)]"
-                :disabled="busy"
-                placeholder="白衬衫黑西装 / 或多行多套"
-              ></textarea>
-            </label>
-            <label class="field cast-prompt-field">绘画提示词（英文外貌）
+            <div class="body">
+              <div class="cast-card-head">
+                <h4>{{ c.name || "角色" }}</h4>
+                <p class="muted">{{ lockState(c) }}</p>
+              </div>
+              <div class="row cast-body-row">
+                <label class="field cast-h-field">身高
+                  <input type="number" min="120" max="220" v-model.number="heights[keyOf(c)]" :disabled="busy" />
+                </label>
+                <label class="field cast-w-field">服装
+                  <select v-model="wardrobeModes[keyOf(c)]" :disabled="busy">
+                    <option value="统一">统一</option>
+                    <option value="多套">多套</option>
+                  </select>
+                </label>
+                <label class="field cast-w-text">描述
+                  <input
+                    type="text"
+                    v-model="wardrobeTexts[keyOf(c)]"
+                    :disabled="busy"
+                    placeholder="深色夹克 / 多套用换行"
+                  />
+                </label>
+              </div>
+              <div class="row cast-card-actions">
+                <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
+                  {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
+                </button>
+                <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型</button>
+                <button
+                  type="button"
+                  class="ghost"
+                  :disabled="busy || !hasImg(c)"
+                  @click="toggleLock(c)"
+                >{{ c.master_locked ? "解锁" : "锁定" }}</button>
+              </div>
+            </div>
+          </div>
+          <details class="cast-prompt-fold">
+            <summary>绘画提示词（默认折叠）</summary>
+            <label class="field cast-prompt-field">
               <textarea
                 rows="3"
                 v-model="prompts[keyOf(c)]"
@@ -262,33 +284,33 @@ export default {
                 placeholder="front facing, closed mouth, neutral, open eyes, grey bg…"
               ></textarea>
             </label>
-            <div class="row cast-card-actions">
-              <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
-                {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
-              </button>
-              <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型/服装</button>
-              <button
-                type="button"
-                class="ghost"
-                :disabled="busy || !hasImg(c)"
-                @click="toggleLock(c)"
-              >{{ c.master_locked ? "解锁母版" : "锁定母版" }}</button>
-            </div>
-          </div>
+          </details>
         </article>
       </div>
       <h3 class="cast-sec-h" style="margin-top:1.25rem">场景 · {{ locs.length }}</h3>
-      <div v-if="locs.length" class="cast-grid">
-        <article class="cast-card cast-card-edit" v-for="loc in locs" :key="locKey(loc)">
-          <div class="cast-card-media">
-            <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
-            <div v-else class="cast-media-ph">待生成底图</div>
-            <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
+      <div v-if="locs.length" class="cast-grid cast-grid-compact">
+        <article class="cast-card cast-card-edit cast-card-compact" v-for="loc in locs" :key="locKey(loc)">
+          <div class="cast-card-top">
+            <div class="cast-card-media">
+              <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
+              <div v-else class="cast-media-ph">待生成</div>
+              <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
+            </div>
+            <div class="body">
+              <div class="cast-card-head">
+                <h4>{{ loc.name || "场景" }}</h4>
+                <p class="muted">{{ locState(loc) }} · 项目风格空镜</p>
+              </div>
+              <div class="row cast-card-actions">
+                <button type="button" class="primary" :disabled="busy || !locKey(loc)" @click="redrawLoc(loc)">
+                  {{ hasLocImg(loc) ? "重新绘画" : "生成底图" }}
+                </button>
+              </div>
+            </div>
           </div>
-          <div class="body">
-            <h4>{{ loc.name || "场景" }}</h4>
-            <p class="muted">{{ locState(loc) }} · 跟项目风格空镜</p>
-            <label class="field cast-prompt-field">场景提示词
+          <details class="cast-prompt-fold">
+            <summary>场景提示词（默认折叠）</summary>
+            <label class="field cast-prompt-field">
               <textarea
                 rows="2"
                 v-model="locPrompts[locKey(loc)]"
@@ -296,12 +318,7 @@ export default {
                 placeholder="empty establishing background, no people…"
               ></textarea>
             </label>
-            <div class="row cast-card-actions">
-              <button type="button" class="primary" :disabled="busy || !locKey(loc)" @click="redrawLoc(loc)">
-                {{ hasLocImg(loc) ? "重新绘画" : "生成底图" }}
-              </button>
-            </div>
-          </div>
+          </details>
         </article>
       </div>
       <p v-else class="muted-line">暂无场景名（大纲/场次补齐后会写入）</p>
