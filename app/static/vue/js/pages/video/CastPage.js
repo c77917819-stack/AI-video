@@ -29,7 +29,20 @@ export default {
     const heights = reactive({});
     const wardrobeModes = reactive({});
     const wardrobeTexts = reactive({});
-    const lightbox = reactive({ open: false, src: "", title: "" });
+    const lightbox = reactive({
+      open: false,
+      src: "",
+      title: "",
+      prompt: "",
+      metaLine: "",
+      loadingMeta: false,
+      kind: "", // cast | loc
+      name: "",
+      slotId: "",
+      slotLabel: "",
+      relPath: "",
+      canRegen: false,
+    });
 
     function syncPrompts(list) {
       for (const c of list || []) {
@@ -183,17 +196,102 @@ export default {
       });
     }
 
-    function openLightbox(src, title) {
-      if (!src) return;
+    function relSibling(rel, suffix) {
+      const raw = String(rel || "").trim();
+      if (!raw) return "";
+      const i = raw.lastIndexOf(".");
+      const base = i > 0 ? raw.slice(0, i) : raw;
+      return `${base}${suffix}`;
+    }
+
+    function formatMetaLine(meta) {
+      if (!meta || typeof meta !== "object") return "";
+      const bits = [];
+      if (meta.provider) bits.push(String(meta.provider));
+      if (meta.width && meta.height) bits.push(`${meta.width}×${meta.height}`);
+      if (meta.steps != null) bits.push(`steps ${meta.steps}`);
+      if (meta.seed != null && meta.seed !== "") bits.push(`seed ${meta.seed}`);
+      if (meta.luma != null) bits.push(`luma ${meta.luma}`);
+      if (meta.face_lock_mode) bits.push(String(meta.face_lock_mode));
+      else if (meta.flux_note) bits.push(String(meta.flux_note).slice(0, 48));
+      if (meta.ip_adapter_applied) bits.push("IP on");
+      return bits.filter(Boolean).join(" · ");
+    }
+
+    async function loadLightboxSidecars(relPath, fallbackPrompt) {
+      lightbox.loadingMeta = true;
+      lightbox.prompt = String(fallbackPrompt || "").trim();
+      lightbox.metaLine = "";
+      try {
+        const txtRel = relSibling(relPath, ".txt");
+        const metaRel = relSibling(relPath, ".meta.json");
+        const jobs = [];
+        if (txtRel) {
+          jobs.push(
+            fetch(assetUrl(props.novelId, txtRel), { cache: "no-store" })
+              .then((r) => (r.ok ? r.text() : ""))
+              .then((t) => {
+                const s = String(t || "").trim();
+                if (s) lightbox.prompt = s.slice(0, 4000);
+              })
+              .catch(() => {})
+          );
+        }
+        if (metaRel) {
+          jobs.push(
+            fetch(assetUrl(props.novelId, metaRel), { cache: "no-store" })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((m) => {
+                if (!m) return;
+                lightbox.metaLine = formatMetaLine(m);
+                if (!lightbox.prompt) {
+                  for (const k of ["prompt", "subtitle", "ref_prompt", "final_prompt"]) {
+                    if (typeof m[k] === "string" && m[k].trim()) {
+                      lightbox.prompt = m[k].trim().slice(0, 4000);
+                      break;
+                    }
+                  }
+                }
+              })
+              .catch(() => {})
+          );
+        }
+        await Promise.all(jobs);
+      } finally {
+        lightbox.loadingMeta = false;
+      }
+    }
+
+    function openLightbox(opts = {}) {
+      const src = opts.src || "";
+      if (!src && !opts.allowEmpty) return;
       lightbox.src = src;
-      lightbox.title = title || "";
+      lightbox.title = opts.title || "";
+      lightbox.kind = opts.kind || "";
+      lightbox.name = opts.name || "";
+      lightbox.slotId = opts.slotId || "";
+      lightbox.slotLabel = opts.slotLabel || "";
+      lightbox.relPath = opts.relPath || "";
+      lightbox.canRegen = !!opts.canRegen;
+      lightbox.prompt = String(opts.fallbackPrompt || "").trim();
+      lightbox.metaLine = "";
       lightbox.open = true;
+      if (lightbox.relPath) loadLightboxSidecars(lightbox.relPath, lightbox.prompt);
     }
 
     function closeLightbox() {
       lightbox.open = false;
       lightbox.src = "";
       lightbox.title = "";
+      lightbox.prompt = "";
+      lightbox.metaLine = "";
+      lightbox.loadingMeta = false;
+      lightbox.kind = "";
+      lightbox.name = "";
+      lightbox.slotId = "";
+      lightbox.slotLabel = "";
+      lightbox.relPath = "";
+      lightbox.canRegen = false;
     }
 
     function onLightboxKey(e) {
@@ -204,9 +302,40 @@ export default {
     onUnmounted(() => document.removeEventListener("keydown", onLightboxKey));
 
     function onAlbumSlotClick(c, slot) {
+      const key = keyOf(c);
+      const rel =
+        slot?.path ||
+        (slot?.id === "face" ? c.master_ref || packOf(c).face : "") ||
+        "";
       const src = slotImg(c, slot);
       if (slot?.ready && src) {
-        openLightbox(src, `${c.name || "角色"} · ${slot.label || slot.id}`);
+        openLightbox({
+          src,
+          title: `${c.name || "角色"} · ${slot.label || slot.id}`,
+          kind: "cast",
+          name: c.name || key,
+          slotId: slot.id,
+          slotLabel: slot.label || slot.id,
+          relPath: rel,
+          canRegen: !!key,
+          fallbackPrompt: String(prompts[key] || c.ref_prompt || "").trim(),
+        });
+        return;
+      }
+      // empty slot → still open panel with regen, or kick generate
+      if (key && slot?.id) {
+        openLightbox({
+          src: "",
+          title: `${c.name || "角色"} · ${slot.label || slot.id}（待生成）`,
+          kind: "cast",
+          name: c.name || key,
+          slotId: slot.id,
+          slotLabel: slot.label || slot.id,
+          relPath: rel || `locks/refs/${(c.name || key)}_${slot.id === "w0" ? "ward0" : slot.id}.png`,
+          canRegen: true,
+          allowEmpty: true,
+          fallbackPrompt: String(prompts[key] || c.ref_prompt || "").trim(),
+        });
         return;
       }
       redrawSlot(c, slot);
@@ -232,13 +361,47 @@ export default {
       });
     }
 
+    function regenFromLightbox() {
+      if (!lightbox.canRegen || props.busy) return;
+      if (lightbox.kind === "loc" && lightbox.name) {
+        const loc = locs.value.find((l) => locKey(l) === lightbox.name || l.name === lightbox.name);
+        if (loc) redrawLoc(loc);
+        return;
+      }
+      if (lightbox.kind === "cast" && lightbox.name && lightbox.slotId) {
+        const c = chars.value.find((x) => keyOf(x) === lightbox.name || x.name === lightbox.name);
+        if (c) redrawSlot(c, { id: lightbox.slotId, label: lightbox.slotLabel || lightbox.slotId });
+        else {
+          emit("cast-ref", {
+            name: lightbox.name,
+            force: true,
+            missing_only: false,
+            slot: lightbox.slotId,
+            note: String(prompts[lightbox.name] || "").trim(),
+          });
+        }
+      }
+    }
+
     function redrawOne(c) {
       redrawSlot(c, { id: "face", label: "正面" });
     }
 
     function previewLoc(loc) {
       if (!hasLocImg(loc)) return;
-      openLightbox(locImg(loc), loc.name || "场景");
+      const key = locKey(loc);
+      const rel = (locReadyRefs(loc)[0] || (loc.ref_images || [])[0] || "") || "";
+      openLightbox({
+        src: locImg(loc),
+        title: loc.name || "场景",
+        kind: "loc",
+        name: key,
+        slotId: "",
+        slotLabel: "场景",
+        relPath: rel,
+        canRegen: !!key,
+        fallbackPrompt: String(locPrompts[key] || loc.ref_prompt || "").trim(),
+      });
     }
 
     function redrawLoc(loc) {
@@ -291,6 +454,7 @@ export default {
       closeLightbox,
       onAlbumSlotClick,
       redrawSlot,
+      regenFromLightbox,
       redrawOne,
       redrawLoc,
       previewLoc,
@@ -453,10 +617,32 @@ export default {
       @click.self="closeLightbox"
     >
       <button type="button" class="cast-lightbox-close" aria-label="关闭" @click="closeLightbox">×</button>
-      <figure>
-        <img :src="lightbox.src" :alt="lightbox.title || '定妆'" />
-        <figcaption>{{ lightbox.title }}</figcaption>
-      </figure>
+      <div class="cast-lightbox-panel" @click.stop>
+        <figure class="cast-lightbox-media">
+          <img v-if="lightbox.src" :src="lightbox.src" :alt="lightbox.title || '定妆'" />
+          <div v-else class="cast-lightbox-empty">尚无成图 · 可点重新生成</div>
+          <figcaption>{{ lightbox.title }}</figcaption>
+        </figure>
+        <aside class="cast-lightbox-side">
+          <div class="cast-lightbox-meta" v-if="lightbox.metaLine || lightbox.loadingMeta">
+            <strong>生成信息</strong>
+            <p>{{ lightbox.loadingMeta ? '读取中…' : lightbox.metaLine }}</p>
+          </div>
+          <div class="cast-lightbox-prompt">
+            <strong>绘画提示词</strong>
+            <pre>{{ lightbox.loadingMeta && !lightbox.prompt ? '读取中…' : (lightbox.prompt || '（无旁路 prompt / meta）') }}</pre>
+          </div>
+          <div class="cast-lightbox-actions">
+            <button
+              type="button"
+              class="primary"
+              :disabled="busy || !lightbox.canRegen"
+              @click="regenFromLightbox"
+            >重新生成{{ lightbox.slotLabel ? ' · ' + lightbox.slotLabel : '' }}</button>
+            <button type="button" class="ghost" @click="closeLightbox">关闭</button>
+          </div>
+        </aside>
+      </div>
     </div>
   </div>
   `,
