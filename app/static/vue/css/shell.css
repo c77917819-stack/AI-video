@@ -208,6 +208,125 @@ body:has(.vue-root.is-video) #app {
   cursor: pointer;
 }
 
+/* CapCut topbar — beat app.css #ffffff */
+body:has(.vue-root) .topbar {
+  background: #1e1e1e !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  color: #e8eaed;
+}
+body:has(.vue-root) .topbar .brand h1 {
+  color: #f3f4f6;
+}
+body:has(.vue-root) .topbar .tag,
+body:has(.vue-root) .topbar .muted {
+  color: #9aa0a6;
+}
+body:has(.vue-root) .topbar button.ghost {
+  background: transparent;
+  color: #c5d0d8;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+body:has(.vue-root) .topbar button.ghost:hover {
+  border-color: rgba(6, 182, 212, 0.45);
+  color: #e8eaed;
+  background: rgba(255, 255, 255, 0.04);
+}
+body:has(.vue-root) .model-chip {
+  color: #c5d0d8;
+  border-color: rgba(255, 255, 255, 0.12);
+  background: #2d2d2d;
+}
+body:has(.vue-root) .model-chip.is-online {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+}
+body:has(.vue-root) .model-chip.is-offline {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+}
+body:has(.vue-root) #status {
+  color: #9aa0a6;
+}
+body:has(.vue-root) #status.ok {
+  color: #34d399;
+}
+body:has(.vue-root) #status.err {
+  color: #f87171;
+}
+body:has(.vue-root) button.primary {
+  background: #06b6d4;
+  border-color: #06b6d4;
+  color: #041016;
+}
+body:has(.vue-root) button.ghost {
+  background: transparent;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+body:has(.vue-root) button.ghost.danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.4);
+}
+body:has(.vue-root) button:disabled,
+body:has(.vue-root) button.ghost:disabled,
+body:has(.vue-root) button.primary:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  color: #6b7280;
+  background: #252525;
+  border-color: rgba(255, 255, 255, 0.08);
+  transform: none;
+}
+body:has(.vue-root) button.primary:disabled {
+  color: #6b7280;
+  background: #1f3a40;
+  border-color: rgba(6, 182, 212, 0.2);
+}
+body:has(.vue-root) input,
+body:has(.vue-root) textarea,
+body:has(.vue-root) select {
+  background: #2d2d2d;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+body:has(.vue-root) input::placeholder,
+body:has(.vue-root) textarea::placeholder {
+  color: #8b949e;
+}
+body:has(.vue-root) pre,
+body:has(.vue-root) .panel-pre,
+body:has(.vue-root) .chapter-reader-body {
+  background: #161616 !important;
+  color: #e8eaed !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+}
+body:has(.vue-root) .task-stream {
+  background: #0f1113 !important;
+  color: #e8eaed !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+body:has(.vue-root) .task-stream .kind-error {
+  color: #fca5a5 !important;
+  font-weight: 650;
+}
+body:has(.vue-root) .task-stream .kind-system { color: #93c5fd !important; }
+body:has(.vue-root) .task-stream .kind-agent { color: #86efac !important; }
+body:has(.vue-root) .task-stream .kind-tool { color: #fde68a !important; }
+body:has(.vue-root) .task-stream .kind-output,
+body:has(.vue-root) .task-stream .kind-plan,
+body:has(.vue-root) .task-stream .kind-review,
+body:has(.vue-root) .task-stream .kind-commit {
+  color: #f3f4f6 !important;
+}
+body:has(.vue-root) .muted {
+  color: #9aa0a6;
+}
+body:has(.vue-root) .empty {
+  color: #9aa0a6;
+}
+
 .vue-desk {
   display: grid !important;
   grid-template-columns: minmax(250px, 290px) minmax(0, 1fr) minmax(260px, 300px);
@@ -215,6 +334,15 @@ body:has(.vue-root.is-video) #app {
   flex: 1;
   min-height: calc(100vh - 72px);
   max-height: calc(100vh - 72px);
+  background: #121212 !important;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+}
+.vue-desk#desk,
+#desk.vue-desk.open {
+  background: #121212 !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
 }
 .vue-desk #nav,
 .vue-desk #context {
@@ -226,26 +354,32 @@ body:has(.vue-root.is-video) #app {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
-  border-right: 1px solid var(--line, rgba(255,255,255,0.08));
-  background: #1e1e1e;
+  border-right: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background: #1e1e1e !important;
+  color: #e8eaed;
 }
 .vue-desk #context {
   display: flex;
   flex-direction: column;
   gap: 1rem;
-  border-left: 1px solid var(--line, rgba(255,255,255,0.08));
-  background: #1e1e1e;
+  border-left: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background: #1e1e1e !important;
+  color: #e8eaed;
 }
 .vue-desk .book-head {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
   padding-bottom: 0.85rem;
-  border-bottom: 1px solid var(--line, #c9d3db);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 .vue-desk .book-title-actions {
   gap: 8px;
   margin-top: 0.35rem;
+}
+.vue-desk .book-run-status.is-error {
+  color: #f87171;
+  font-weight: 650;
 }
 .vue-desk .workspace {
   min-height: 0;
@@ -254,21 +388,38 @@ body:has(.vue-root.is-video) #app {
   overflow: hidden;
   padding: 0.85rem 1.15rem 1.15rem;
   gap: 0.85rem;
+  background: #121212 !important;
+  color: #e8eaed;
 }
 .vue-desk .workspace-chrome {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
   padding-bottom: 0.85rem;
-  border-bottom: 1px solid var(--line, #c9d3db);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: transparent;
 }
 .vue-desk .tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 0.45rem;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  background: #1e1e1e !important;
 }
 .vue-desk .tabs button {
   padding: 0.45rem 0.85rem;
+  background: transparent;
+  color: #9aa0a6;
+  border: 0;
+  border-radius: 9px;
+}
+.vue-desk .tabs button.on {
+  background: #2d2d2d !important;
+  color: #e8eaed !important;
+  box-shadow: inset 0 0 0 1px rgba(6, 182, 212, 0.35);
 }
 .vue-desk .toolbar-groups {
   display: flex;
@@ -284,12 +435,17 @@ body:has(.vue-root.is-video) #app {
   font-size: 0.72rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--muted, #5a6a75);
+  color: #9aa0a6;
 }
 .vue-desk .toolbar {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem 0.55rem;
+  margin: 0;
+  padding: 8px;
+  background: #1e1e1e !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
 }
 .vue-desk .toolbar button {
   padding: 0.45rem 0.8rem;
@@ -302,15 +458,19 @@ body:has(.vue-root.is-video) #app {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
+  background: transparent;
+  color: #e8eaed;
 }
 .vue-desk .panel-scroll .section-h {
   margin: 0.55rem 0 0.35rem;
+  color: #f3f4f6;
 }
 .vue-desk .panel-scroll .section-h:first-child {
   margin-top: 0;
 }
 .vue-desk .panel-scroll label {
   margin-top: 0.35rem;
+  color: #c5d0d8;
 }
 .vue-desk .chapter-stack {
   overflow: auto;
@@ -328,27 +488,35 @@ body:has(.vue-root.is-video) #app {
   gap: 0.2rem;
   width: 100%;
   text-align: left;
-  background: transparent;
-  color: inherit;
-  border: 1px solid transparent;
+  background: #2d2d2d !important;
+  color: #e8eaed !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   padding: 0.55rem 0.65rem;
   border-radius: 10px;
 }
+.vue-desk .chapter-item:hover {
+  border-color: rgba(6, 182, 212, 0.35);
+}
 .vue-desk .chapter-item.on {
-  border-color: var(--accent, #0f5c66);
-  background: rgba(15, 92, 102, 0.08);
+  border-color: rgba(6, 182, 212, 0.55);
+  background: rgba(6, 182, 212, 0.12) !important;
 }
 .vue-desk .chapter-editor {
   min-height: 420px;
   font-family: var(--font-read, "Source Serif 4", serif);
   line-height: 1.7;
   margin-top: 0.25rem;
+  background: #2d2d2d;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 .vue-desk .panel-pre {
   white-space: pre-wrap;
   word-break: break-word;
   max-height: none;
   overflow: visible;
+  background: #161616 !important;
+  color: #e8eaed !important;
 }
 .vue-desk .write-tool-jumps {
   display: flex;
@@ -363,12 +531,16 @@ body:has(.vue-root.is-video) #app {
 }
 .vue-desk .note-box {
   min-height: 96px;
+  background: #2d2d2d;
+  color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 .vue-desk .context-block {
   padding: 0.85rem 0.9rem;
-  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
-  background: var(--panel, #2d2d2d);
+  background: #2d2d2d !important;
+  color: #e8eaed;
 }
 .vue-desk .context-stack {
   display: flex;
@@ -379,9 +551,36 @@ body:has(.vue-root.is-video) #app {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  background: #252525 !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 0.7rem 0.8rem;
+  color: #e8eaed;
+}
+.vue-desk .info-block .muted {
+  color: #9aa0a6;
+}
+.vue-desk .panel-title {
+  color: #9aa0a6;
 }
 .vue-desk .task-progress {
   margin-top: 0.15rem;
+  background: #1e1e1e !important;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #e8eaed;
+}
+.vue-desk .task-progress.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.08) !important;
+}
+.vue-desk .task-progress-bar {
+  background: rgba(255, 255, 255, 0.08);
+}
+.vue-desk .task-progress-bar i {
+  background: linear-gradient(90deg, #06b6d4, #8b5cf6);
+}
+.vue-desk .task-progress.is-error .task-progress-bar i {
+  background: linear-gradient(90deg, #f87171, #fb7185);
 }
 .chapter-reader-meta {
   margin: 0 0 0.55rem;
