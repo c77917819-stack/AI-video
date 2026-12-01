@@ -438,8 +438,8 @@ def generate_sdxl_inline(
             # 分镜身份：抬 IP scale（vit-h 非 FaceID-Plus 时 0.38 锁不住五官）
             scale = float(ip_cfg.get("ref_only_weight") or ip_cfg.get("weight") or REF_ONLY_WEIGHT_DEFAULT)
             if storyboard_ip:
-                scale = max(scale, float(ip_cfg.get("faceid_weight") or 0.7), 0.7)
-            scale = min(scale, 0.9)
+                scale = max(scale, float(ip_cfg.get("faceid_weight") or 0.88), 0.88)
+            scale = min(scale, 0.92)
             pipe.set_ip_adapter_scale(scale)
             kwargs["ip_adapter_image"] = ref_img
             applied = True
