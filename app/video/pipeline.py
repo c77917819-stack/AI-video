@@ -2545,25 +2545,20 @@ class VideoPipeline:
                 existing = by_loc_name.get(loc_name) or {}
                 if existing.get("ref_prompt"):
                     loc_prompt = existing["ref_prompt"]
-                anime_bg = style_id in {"anime", "anime_90s", "comic", "ink"}
-                bg_base = compose_image_prompt(
-                    loc_prompt,
-                    style="anime_90s" if anime_bg else style_id,
-                    aspect=aspect,
-                    video_kind=render.get("video_kind"),
-                    style_suffix="" if anime_bg else style_suffix,
-                )
-                bg_neg = ""
-                if anime_bg:
-                    from app.video.render_spec import enforce_anime_bg_prompt
+                # 场景空镜硬钉：禁 compose 写实/人物（prefs scenes=empty set）
+                from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
 
-                    bg_base, bg_neg = enforce_anime_bg_prompt(bg_base, location=loc_name)
+                bg_base, bg_neg = enforce_anime_bg_prompt(
+                    loc_prompt,
+                    location=loc_name,
+                    negative=compose_negative("anime_90s", ""),
+                )
                 bg_kw = dict(
                     title=loc_name,
                     subtitle=bg_base,
                     seed=f"bg::{key}",
                     video_root=vroot,
-                    style="anime_90s" if anime_bg else style_id,
+                    style="anime_90s",
                     negative=bg_neg or "people, person, character, face, crowd",
                     ip_adapter={
                         "enabled": False,
@@ -2571,7 +2566,7 @@ class VideoPipeline:
                         "anime_sdxl_ok": False,
                         "forbid_sdxl": True,
                         "scene_ref": True,
-                        "style": "anime_90s" if anime_bg else style_id,
+                        "style": "anime_90s",
                     },
                 )
                 try:
@@ -5046,9 +5041,30 @@ class VideoPipeline:
         }
         loc_keys = {crew_mod.normalize_bg_key(n) for n in loc_names if n}
 
+        def _is_cast_face_asset(stem: str) -> bool:
+            """定妆脸/特写母版：永不进场景 BG（prefs: BG must not land in cast / 反之亦然）。"""
+            s = (stem or "").strip()
+            if not s:
+                return False
+            if s.endswith("_face") or "_closeup" in s or s.endswith("_neutral"):
+                return True
+            # 角色名本身（locks/refs/李明.png 等）
+            char_names = {
+                c.get("name") for c in (proj.get("locks") or {}).get("characters") or [] if c.get("name")
+            }
+            if s in char_names:
+                return True
+            # 李明_xxx 衍生定妆图
+            for nm in char_names:
+                if s.startswith(f"{nm}_") or s.startswith(f"{nm}-"):
+                    return True
+            return False
+
         def _looks_like_scene_plate(stem: str) -> bool:
             s = (stem or "").strip()
             if not s:
+                return False
+            if _is_cast_face_asset(s):
                 return False
             if s in loc_ids or s in loc_names:
                 return True
@@ -5056,9 +5072,7 @@ class VideoPipeline:
                 return True  # L1 / L2 …
             if crew_mod.normalize_bg_key(s) in loc_keys:
                 return True
-            if s.endswith("_face"):
-                return False
-            # bare location filenames without _face are BG plates misplaced in refs
+            # bare location filenames without face/closeup are BG plates misplaced in refs
             if s in loc_names or any(s == n or n in s or s in n for n in loc_names if n):
                 return True
             return False
@@ -5069,8 +5083,9 @@ class VideoPipeline:
                 p = root / rel
                 if not p.is_file():
                     continue
-                # 角色锁若误挂场景板，仍不当 cast 展示
-                if _looks_like_scene_plate(Path(rel).stem) and not Path(rel).stem.endswith("_face"):
+                stem = Path(rel).stem
+                # 角色锁若误挂场景板，仍不当 cast 展示；face/closeup 保留在 cast
+                if _looks_like_scene_plate(stem) and not _is_cast_face_asset(stem):
                     continue
                 cast.append(
                     {
@@ -5094,21 +5109,21 @@ class VideoPipeline:
                 if rel in seen:
                     continue
                 stem = p.stem
-                if _looks_like_scene_plate(stem) and not stem.endswith("_face"):
+                # 定妆衍生图（_face / _closeup* / 角色名前缀）永不进场景 BG
+                if _is_cast_face_asset(stem):
+                    label = stem.replace("_face", "").split("_closeup")[0]
+                elif _looks_like_scene_plate(stem):
                     misplaced_bg.append(p)
                     continue
-                if not stem.endswith("_face"):
-                    # 无 _face 后缀且不像角色名 → 不当定妆
-                    char_names = {c.get("name") for c in (proj.get("locks") or {}).get("characters") or []}
-                    if stem not in char_names:
-                        misplaced_bg.append(p)
-                        continue
-                label = stem.replace("_face", "")
+                else:
+                    # 无 face/closeup 且不像场景板也不像角色 → 仍勿进 BG，跳过孤图
+                    continue
+                label = stem.replace("_face", "").split("_closeup")[0]
                 ch_hit = next(
                     (
                         c
                         for c in (proj.get("locks") or {}).get("characters") or []
-                        if (c.get("name") or "") == label
+                        if (c.get("name") or "") in {label, stem}
                     ),
                     {},
                 )
@@ -5207,24 +5222,8 @@ class VideoPipeline:
                         "bytes": p.stat().st_size,
                     }
                 )
-        for ep in proj.get("episodes") or []:
-            for cl in ep.get("clips") or []:
-                for key in ("bg", "bg_file"):
-                    rel = (cl.get("assets") or {}).get(key) or ""
-                    if not rel:
-                        continue
-                    p = root / rel
-                    if p.is_file() and not any(x["path"] == rel for x in bgs):
-                        bgs.append(
-                            {
-                                "kind": "bg",
-                                "id": f"bg:{rel}",
-                                "path": rel,
-                                "label": Path(rel).stem,
-                                "selected": selected.get("bg") == rel,
-                                "bytes": p.stat().st_size,
-                            }
-                        )
+        # 不把 episodes/*/clips/*/bg.png 扫进场景库：分镜底图常含人物，易与空镜场景板混淆
+        # 场景 BG 只认 locks/bgs（+ refs 里真正的误放场景板）
 
         boards: list[dict] = []
         seen_sb: set[str] = set()
@@ -5833,36 +5832,24 @@ class VideoPipeline:
             aspect = render.get("aspect") or proj.get("aspect") or "16:9"
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             note_s = (note or "").strip()
+            # 场景永远空镜：不要用成片/定妆 compose（会注入 real human / cinema still）
             loc_prompt = (
                 note_s
                 or hit.get("ref_prompt")
                 or f"empty establishing background plate, {loc_name}, no people, anime background art"
             )
-            anime_bg = style_id in {"anime", "anime_90s", "comic", "ink"}
-            # 库卡长 prompt 也只作「场景描述」底料，后面统一过 BG 约束（禁写实/禁人物）
-            if note_s and len(note_s) >= 40:
-                base = note_s
-                hit["ref_prompt"] = note_s
-            else:
-                base = compose_image_prompt(
-                    loc_prompt,
-                    style="anime_90s" if anime_bg else style_id,
-                    aspect=aspect,
-                    video_kind=render.get("video_kind"),
-                    style_suffix=style_suffix if not anime_bg else "",
-                )
-                if not hit.get("ref_prompt"):
-                    hit["ref_prompt"] = loc_prompt
-            if anime_bg:
-                from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
+            # 剥角色/写实词后再强制空镜钉（prefs：scenes=empty set；BG≠cast）
+            from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
 
-                neg = compose_negative("anime_90s", ((locks.get("style") or {}).get("negative_suffix") or ""))
-                prompt, neg = enforce_anime_bg_prompt(base, location=loc_name, negative=neg)
-            else:
-                prompt = base
-                neg = "people, person, character, face, crowd"
+            base = loc_prompt
+            if not hit.get("ref_prompt") or note_s:
+                hit["ref_prompt"] = loc_prompt if note_s else (hit.get("ref_prompt") or loc_prompt)
+            neg = compose_negative(
+                "anime_90s", ((locks.get("style") or {}).get("negative_suffix") or "")
+            )
+            prompt, neg = enforce_anime_bg_prompt(base, location=loc_name, negative=neg)
             providers = proj.get("providers")
-            # BG：提纯选 SDXL 则 SDXL-Turbo；否则二次元 Flux
+            # BG：场景板强制 scene_ref + anime_90s 空镜，禁写实/禁人物
             try:
                 from app.video.ltx_worker import serial_unload
 
@@ -5871,7 +5858,7 @@ class VideoPipeline:
                 pass
             from app.video.providers import image_provider_for_scene
 
-            img = image_provider_for_scene(style_id, providers)
+            img = image_provider_for_scene("anime_90s", providers)
             gen_kw = dict(
                 title=loc_name,
                 subtitle=prompt,
@@ -5883,9 +5870,9 @@ class VideoPipeline:
                     "anime_sdxl_ok": False,
                     "forbid_sdxl": True,
                     "scene_ref": True,
-                    "style": "anime_90s" if anime_bg else style_id,
+                    "style": "anime_90s",
                 },
-                style="anime_90s" if anime_bg else style_id,
+                style="anime_90s",
                 negative=neg,
             )
             try:

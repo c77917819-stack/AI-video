@@ -8,18 +8,18 @@ export default {
     project: { type: Object, default: null },
     busy: { type: Boolean, default: false },
   },
-  emits: ["cast-ref", "cast-master-lock", "goto"],
+  emits: ["cast-ref", "cast-master-lock", "scene-bg", "goto"],
   setup(props, { emit }) {
     const chars = computed(() => props.project?.locks?.characters || []);
     const locs = computed(() => props.project?.locks?.locations || []);
     const inv = computed(() => props.project?.cast_inventory || null);
-    const missing = computed(() =>
-      chars.value.filter((c) => !(c.ref_images_ready || c.ref_images || []).length && !c.ref_ready)
-    );
+    const missing = computed(() => chars.value.filter((c) => !hasImg(c)));
+    const missingLocs = computed(() => locs.value.filter((l) => !hasLocImg(l)));
     const unlocked = computed(() =>
       chars.value.filter((c) => hasImg(c) && !c.master_locked)
     );
     const prompts = reactive({});
+    const locPrompts = reactive({});
 
     function syncPrompts(list) {
       for (const c of list || []) {
@@ -29,11 +29,43 @@ export default {
         prompts[key] = String(c.ref_prompt || "").trim() || String(prompts[key] || "");
       }
     }
+    function syncLocPrompts(list) {
+      for (const loc of list || []) {
+        const key = locKey(loc);
+        if (!key) continue;
+        locPrompts[key] =
+          String(loc.ref_prompt || "").trim() || String(locPrompts[key] || "");
+      }
+    }
     watch(chars, (list) => syncPrompts(list), { immediate: true, deep: true });
+    watch(locs, (list) => syncLocPrompts(list), { immediate: true, deep: true });
+
+    function readyRefs(c) {
+      // Prefer disk-verified ready list when present (incl. empty array)
+      if (Array.isArray(c.ref_images_ready)) return c.ref_images_ready;
+      if (c.ref_ready === false) return [];
+      return c.ref_images || [];
+    }
 
     function img(c) {
-      const refs = c.ref_images_ready || c.ref_images || [];
-      const path = refs[0] || c.ref_image || "";
+      const refs = readyRefs(c);
+      const path = refs[0] || c.ref_image || c.master_ref || "";
+      return assetUrl(props.novelId, path);
+    }
+
+    function locKey(loc) {
+      return loc.name || loc.bg_key || loc.id || "";
+    }
+
+    function locReadyRefs(loc) {
+      if (Array.isArray(loc.ref_images_ready)) return loc.ref_images_ready;
+      if (loc.ref_ready === false) return [];
+      return loc.ref_images || [];
+    }
+
+    function locImg(loc) {
+      const refs = locReadyRefs(loc);
+      const path = refs[0] || loc.ref_image || loc.bg_image || "";
       return assetUrl(props.novelId, path);
     }
 
@@ -42,7 +74,19 @@ export default {
     }
 
     function hasImg(c) {
-      return !!(c.ref_ready || (c.ref_images_ready || c.ref_images || []).length);
+      if (typeof c.ref_ready === "boolean") return !!c.ref_ready && readyRefs(c).length > 0;
+      return readyRefs(c).length > 0;
+    }
+
+    function hasLocImg(loc) {
+      if (typeof loc.ref_ready === "boolean") {
+        return !!loc.ref_ready && locReadyRefs(loc).length > 0;
+      }
+      return locReadyRefs(loc).length > 0;
+    }
+
+    function locState(loc) {
+      return hasLocImg(loc) ? "有底图" : "待生成底图";
     }
 
     function versionLabel(c) {
@@ -67,6 +111,17 @@ export default {
       });
     }
 
+    function redrawLoc(loc) {
+      const key = locKey(loc);
+      if (!key) return;
+      emit("scene-bg", {
+        name: loc.name || key,
+        path: (locReadyRefs(loc)[0] || (loc.ref_images || [])[0] || "") || "",
+        note: String(locPrompts[key] || "").trim(),
+        force: !hasLocImg(loc),
+      });
+    }
+
     function toggleLock(c) {
       const key = keyOf(c);
       if (!key || !hasImg(c)) return;
@@ -81,16 +136,28 @@ export default {
       locs,
       inv,
       missing,
+      missingLocs,
       unlocked,
       prompts,
+      locPrompts,
       img,
+      locImg,
+      locKey,
       keyOf,
       hasImg,
+      hasLocImg,
+      locState,
       versionLabel,
       lockState,
       redrawOne,
+      redrawLoc,
       toggleLock,
-      refill: () => emit("cast-ref", { missing_only: true }),
+      refill: () => {
+        emit("cast-ref", { missing_only: true });
+        if (missingLocs.value.length) {
+          for (const loc of missingLocs.value) redrawLoc(loc);
+        }
+      },
       redrawAll: () => emit("cast-ref", { force: true, missing_only: false }),
       goAssets: () => emit("goto", "assets"),
       goEps: () => emit("goto", "episodes"),
@@ -100,9 +167,9 @@ export default {
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
     <div class="row" style="margin-bottom:1rem">
-      <button class="primary" :disabled="busy || !chars.length || !missing.length" @click="refill">补全缺失</button>
+      <button class="primary" :disabled="busy || (!missing.length && !missingLocs.length)" @click="refill">补全缺失</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘</button>
       <button class="ghost" @click="goAssets">素材库</button>
       <button class="ghost" @click="goEps">对镜·分镜 →</button>
@@ -116,7 +183,8 @@ export default {
       <div class="cast-grid">
         <article class="cast-card cast-card-edit" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
           <div class="cast-card-media">
-            <img :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
+            <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
+            <div v-else class="cast-media-ph">待生成</div>
             <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
           </div>
           <div class="body">
@@ -143,12 +211,32 @@ export default {
         </article>
       </div>
       <h3 class="cast-sec-h" style="margin-top:1.25rem">场景 · {{ locs.length }}</h3>
-      <ul v-if="locs.length" class="cast-loc-list">
-        <li v-for="loc in locs" :key="loc.id || loc.name">
-          <strong>{{ loc.name || "场景" }}</strong>
-          <span class="muted">{{ (loc.ref_images_ready || loc.ref_images || []).length || loc.ref_ready ? "有底图" : "待生成底图" }}</span>
-        </li>
-      </ul>
+      <div v-if="locs.length" class="cast-grid">
+        <article class="cast-card cast-card-edit" v-for="loc in locs" :key="locKey(loc)">
+          <div class="cast-card-media">
+            <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
+            <div v-else class="cast-media-ph">待生成底图</div>
+            <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
+          </div>
+          <div class="body">
+            <h4>{{ loc.name || "场景" }}</h4>
+            <p class="muted">{{ locState(loc) }} · Flux 场景空镜</p>
+            <label class="field cast-prompt-field">场景提示词
+              <textarea
+                rows="2"
+                v-model="locPrompts[locKey(loc)]"
+                :disabled="busy"
+                placeholder="empty establishing background, no people…"
+              ></textarea>
+            </label>
+            <div class="row cast-card-actions">
+              <button type="button" class="primary" :disabled="busy || !locKey(loc)" @click="redrawLoc(loc)">
+                {{ hasLocImg(loc) ? "重新绘画" : "生成底图" }}
+              </button>
+            </div>
+          </div>
+        </article>
+      </div>
       <p v-else class="muted-line">暂无场景名（大纲/场次补齐后会写入）</p>
     </template>
   </div>

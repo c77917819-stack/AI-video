@@ -646,6 +646,16 @@ input[type="number"], select, textarea {
   background: #fff;
   border: 1px solid var(--line);
 }
+.cast-media-ph {
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  width: 100%;
+  background: linear-gradient(145deg, rgba(40, 48, 62, 0.12), rgba(20, 24, 32, 0.2));
+  color: var(--mute);
+  font-size: 0.85rem;
+  letter-spacing: 0.02em;
+}
 .cast-card-media {
   position: relative;
 }
@@ -667,6 +677,12 @@ input[type="number"], select, textarea {
   letter-spacing: 0.04em;
   background: rgba(15, 92, 102, 0.92);
   color: #f4fbfc;
+}
+.cast-card.is-master-locked {
+  outline: 1px solid color-mix(in srgb, var(--ok, #2a7) 55%, transparent);
+}
+.cast-ver.is-locked {
+  background: color-mix(in srgb, var(--ok, #2a7) 85%, #000);
 }
 .cast-ver.is-pending {
   background: rgba(90, 90, 90, 0.78);

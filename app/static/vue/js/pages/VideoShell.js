@@ -345,6 +345,16 @@ export default {
         note: opts?.note || "",
       });
     }
+    async function onSceneBg(opts) {
+      const nm = opts?.name || "";
+      const label = nm ? `场景底图 · ${nm}` : "场景底图";
+      await runJob(label, `/api/novels/${novelId.value}/video/library/redraw`, {
+        kind: "bg",
+        name: nm,
+        path: opts?.path || "",
+        note: opts?.note || "",
+      });
+    }
     async function onCastMasterLock(opts) {
       const nm = opts?.name || "";
       const locked = !!opts?.locked;
@@ -574,6 +584,7 @@ export default {
       onConfirmOutline,
       onConfirm,
       onCastRef,
+      onSceneBg,
       onCastMasterLock,
       onGenerate,
       onDrain,
@@ -687,6 +698,7 @@ export default {
           @confirm="onConfirm"
           @goto="go"
           @cast-ref="onCastRef"
+          @scene-bg="onSceneBg"
           @cast-master-lock="onCastMasterLock"
           @generate="onGenerate"
           @drain="onDrain"
