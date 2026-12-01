@@ -89,6 +89,12 @@ def harden_locks(locks: dict) -> dict:
     locks["style"] = style
     locks["characters"] = chars
     locks.setdefault("locations", locks.get("locations") or [])
+    try:
+        from app.video.flux_prompt import prune_placeholder_location_locks
+
+        locks = prune_placeholder_location_locks(locks)
+    except Exception:
+        pass
     # 一人一声：edge-tts 声线写入 locks（全片一致）
     locks = assign_voices_to_locks(locks)
     return locks

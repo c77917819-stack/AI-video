@@ -2597,15 +2597,21 @@ class VideoPipeline:
         from app.video.providers import image_provider_for_scene
 
         bg_img = image_provider_for_scene(style_id, proj.get("providers"))
+        from app.video.flux_prompt import is_placeholder_location, location_prompt_to_english
+
+        specific_loc_names = [
+            n for n in dict.fromkeys(scene_locs) if n and not is_placeholder_location(n)
+        ]
         for loc_name in dict.fromkeys(scene_locs):
+            # Skip creating/keeping generic 主场景 when specific locations exist
+            if is_placeholder_location(loc_name) and specific_loc_names:
+                continue
             key = crew_mod.normalize_bg_key(loc_name)
             if key in bg_index:
                 continue
             path = bg_dir / f"{key}.png"
             rel = str(path.relative_to(vroot))
             if not path.is_file():
-                from app.video.flux_prompt import location_prompt_to_english
-
                 existing = by_loc_name.get(loc_name) or {}
                 raw_prompt = (existing.get("ref_prompt") or "").strip() or (
                     f"empty establishing background plate, {loc_name}, no people"
@@ -5259,11 +5265,22 @@ class VideoPipeline:
 
         bgs: list[dict] = []
         bg_dirs = [root / "locks" / "bgs", root / "locks" / "bg"]
+        from app.video.flux_prompt import is_placeholder_location
+
+        specific_locs = [
+            loc
+            for loc in (proj.get("locks") or {}).get("locations") or []
+            if isinstance(loc, dict) and not is_placeholder_location(loc.get("name"))
+        ]
+        hide_placeholder_bg = bool(specific_locs)
         for bg_dir in bg_dirs:
             if not bg_dir.is_dir():
                 continue
             for p in sorted(bg_dir.rglob("*")):
                 if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    continue
+                # Hide generic 主场景 plate when a specific lock BG exists (no dual conflict)
+                if hide_placeholder_bg and is_placeholder_location(p.stem):
                     continue
                 rel = str(p.relative_to(root))
                 # resolve location label
@@ -6644,7 +6661,17 @@ class VideoPipeline:
                 if slot_req:
                     work.append((nm, slot_req))
                 elif force:
-                    work.append((nm, "face"))
+                    # Force full album: face + side + fullbody + wardrobe w0..
+                    from app.video.cast_pack import ASSET_SLOTS
+
+                    sync_asset_pack(hit, vroot)
+                    work.extend((nm, s) for s in ASSET_SLOTS)
+                    w_ids = [
+                        str(a.get("slot") or "")
+                        for a in (hit.get("wardrobe_assets") or [])
+                        if isinstance(a, dict) and a.get("slot")
+                    ] or ["w0"]
+                    work.extend((nm, s) for s in w_ids)
                 else:
                     miss = missing_slots(hit, vroot, include_wardrobe=True)
                     work.extend((nm, s) for s in (miss or ["face"]))
@@ -6656,7 +6683,19 @@ class VideoPipeline:
                     nm = c.get("name") or "char"
                     sync_asset_pack(c, vroot)
                     if force and not missing_only:
-                        work.append((nm, slot_req or "face"))
+                        from app.video.cast_pack import ASSET_SLOTS
+
+                        if slot_req:
+                            work.append((nm, slot_req))
+                        else:
+                            sync_asset_pack(c, vroot)
+                            work.extend((nm, s) for s in ASSET_SLOTS)
+                            w_ids = [
+                                str(a.get("slot") or "")
+                                for a in (c.get("wardrobe_assets") or [])
+                                if isinstance(a, dict) and a.get("slot")
+                            ] or ["w0"]
+                            work.extend((nm, s) for s in w_ids)
                         continue
                     miss = missing_slots(c, vroot, include_wardrobe=True)
                     if missing_only and not force:
@@ -6708,9 +6747,10 @@ class VideoPipeline:
             try:
                 from app.video.flux_adapter import flux_concurrency
 
-                conc = flux_concurrency()
+                # Cast album slots are 1024²; 4-way Flux OOMs a 48GB card — cap cast workers
+                conc = max(1, min(2, int(flux_concurrency())))
             except Exception:
-                conc = 4
+                conc = 1
             alive = [t for t in (self._cast_workers.get(novel_id) or []) if t.is_alive()]
             want = min(conc, len(q)) if q else 0
             while len(alive) < want:

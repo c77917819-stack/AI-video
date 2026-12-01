@@ -540,9 +540,45 @@ def map_location_to_lock(name: str, loc_names: list[str]) -> str:
     return pool[0]
 
 
+def prune_placeholder_location_locks(locks: dict | None) -> dict:
+    """Drop vague 主场景 locks when at least one specific location exists (avoid dual conflicting BGs)."""
+    out = dict(locks or {})
+    locs = [dict(l) for l in (out.get("locations") or []) if isinstance(l, dict)]
+    specific = [l for l in locs if not is_placeholder_location(l.get("name"))]
+    if specific:
+        out["locations"] = specific
+    else:
+        out["locations"] = locs
+    return out
+
+
+def preferred_location_bg_rel(locks: dict | None, location: str = "") -> str:
+    """Best locks/bgs/*.png for a location name (after placeholder collapse)."""
+    locs = (locks or {}).get("locations") or []
+    names = [str(l.get("name") or "").strip() for l in locs if isinstance(l, dict)]
+    target = map_location_to_lock(location, names)
+    for loc in locs:
+        if not isinstance(loc, dict):
+            continue
+        if str(loc.get("name") or "").strip() != target:
+            continue
+        refs = [r for r in (loc.get("ref_images") or []) if isinstance(r, str) and r.strip()]
+        if refs:
+            return refs[0].strip()
+        key = str(loc.get("bg_key") or target).strip()
+        if key:
+            return f"locks/bgs/{key}.png"
+    if target:
+        return f"locks/bgs/{target}.png"
+    return ""
+
+
 def ground_episode_cast_to_locks(episode: dict, locks: dict | None = None) -> dict:
     """分片后：场/片 cast·location 强制落到 locks 真名，供定妆下拉与对镜。"""
+    from app.video.crew import normalize_bg_key
+
     ep = dict(episode or {})
+    locks = prune_placeholder_location_locks(locks)
     char_names = _lock_char_names(locks)
     loc_names = _lock_loc_names(locks)
     scenes_out = []
@@ -562,6 +598,10 @@ def ground_episode_cast_to_locks(episode: dict, locks: dict | None = None) -> di
             sc2["cast"] = sc_cast2
         sc_loc = str(sc2.get("location") or "").strip()
         sc2["location"] = map_location_to_lock(sc_loc, loc_names)
+        sc2["bg_key"] = normalize_bg_key(sc2["location"])
+        bg_rel = preferred_location_bg_rel(locks, sc2["location"])
+        if bg_rel:
+            sc2["bg_image"] = bg_rel
         clips_out = []
         for cl in sc2.get("clips") or []:
             cl2 = dict(cl)
@@ -580,10 +620,28 @@ def ground_episode_cast_to_locks(episode: dict, locks: dict | None = None) -> di
             cl2["cast"] = cl_cast2
             cl_loc = str(cl2.get("location") or "").strip() or sc2.get("location") or ""
             cl2["location"] = map_location_to_lock(str(cl_loc), loc_names)
+            cl2["bg_key"] = normalize_bg_key(cl2["location"])
+            bg_c = preferred_location_bg_rel(locks, cl2["location"])
+            if bg_c:
+                cl2["bg_image"] = bg_c
             clips_out.append(cl2)
         sc2["clips"] = clips_out
         scenes_out.append(sc2)
     ep["scenes"] = scenes_out
+    # flat production clips
+    if ep.get("clips") and isinstance(ep.get("clips"), list):
+        flat = []
+        for cl in ep.get("clips") or []:
+            if not isinstance(cl, dict):
+                continue
+            cl2 = dict(cl)
+            cl2["location"] = map_location_to_lock(str(cl2.get("location") or ""), loc_names)
+            cl2["bg_key"] = normalize_bg_key(cl2["location"])
+            bg_c = preferred_location_bg_rel(locks, cl2["location"])
+            if bg_c:
+                cl2["bg_image"] = bg_c
+            flat.append(cl2)
+        ep["clips"] = flat
     return ep
 
 
