@@ -58,7 +58,13 @@ export default {
       flux_prompt: "",
       cast: "",
       location: "",
+      lip_plan: "latentsync",
     });
+    const LIP_PLAN_OPTS = [
+      { id: "latentsync", label: "TTS + LatentSync（默认）" },
+      { id: "h3", label: "H3 / Hunyuan 原生音画" },
+      { id: "skip", label: "跳过口型" },
+    ];
     const showReparse = ref(false);
     const reparseSec = ref(5);
     const fluxBusy = ref(false);
@@ -169,6 +175,7 @@ export default {
             target_sec: clampClipSec(shot.target_sec || clipSec.value, clipSec.value),
             note: cl.manual_rework_note || cl.rework_feedback || shot.note || "",
             flux_prompt: shot.flux_prompt || cl.flux_prompt || "",
+            lip_plan: String(shot.lip_plan || cl.lip_plan || "latentsync").trim() || "latentsync",
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
             locked: !!(cl.locked || cl.first_frame_locked),
@@ -202,6 +209,7 @@ export default {
             target_sec: clampClipSec(cl.target_sec || clipSec.value, clipSec.value),
             note: cl.note || "",
             flux_prompt: cl.flux_prompt || "",
+            lip_plan: String(cl.lip_plan || "latentsync").trim() || "latentsync",
             storyboard: "",
             clip: "",
             locked: !!cl.locked,
@@ -320,6 +328,15 @@ export default {
               location,
             }) || "";
         }
+        const lipRaw = String(cl.lip_plan || raw?.lip_plan || raw?.shot?.lip_plan || "latentsync")
+          .trim()
+          .toLowerCase();
+        const lip =
+          lipRaw === "h3" || lipRaw === "native_audio"
+            ? "h3"
+            : lipRaw === "skip"
+              ? "skip"
+              : "latentsync";
         draft.value = {
           visual: cl.visual || "",
           dialogue: cl.dialogue || "",
@@ -328,6 +345,7 @@ export default {
           flux_prompt: fp,
           cast: mapBindName(cast[0] || "", castOptions.value, "cast"),
           location: mapBindName(location || "", locOptions.value, "loc"),
+          lip_plan: lip,
         };
       },
       { immediate: true }
@@ -475,6 +493,7 @@ export default {
       const sec = clampClipSec(draft.value.target_sec, 5);
       draft.value.target_sec = sec;
       const castName = String(draft.value.cast || "").trim();
+      const hasDlg = !!String(draft.value.dialogue || "").trim();
       return {
         ep: epn.value,
         clip_id: cl.id,
@@ -485,6 +504,9 @@ export default {
         flux_prompt: draft.value.flux_prompt,
         cast: castName ? [castName] : [],
         location: String(draft.value.location || "").trim(),
+        lip_plan: hasDlg
+          ? String(draft.value.lip_plan || "latentsync").trim() || "latentsync"
+          : String(draft.value.lip_plan || "").trim() || undefined,
       };
     }
     function saveClip() {
@@ -592,6 +614,7 @@ export default {
       showReparse,
       reparseSec,
       REPARSE_SECS,
+      LIP_PLAN_OPTS,
       castOptions,
       locOptions,
       hasStoryboard,
@@ -738,7 +761,7 @@ export default {
               </span>
             </header>
             <div v-if="selectedHighRisk" class="clip-risk-banner" role="status">
-              ⚠️ 高风险特写：建议 HunyuanVideo，或局部重绘/超分
+              ⚠️ 高危特写（原「限」标）：建议 HunyuanVideo 原生音画，或局部重绘/超分
             </div>
 
             <div class="clip-bind-row">
@@ -761,7 +784,7 @@ export default {
                 <label class="sp-field field"><span class="sp-label">画面</span>
                   <textarea class="sp-visual detail-visual" rows="3" v-model="draft.visual" :disabled="busy || isFrameLocked"></textarea>
                 </label>
-                <label class="sp-field field"><span class="sp-label">生图 Prompt（中文 · 主体/动作/环境）</span>
+                <label class="sp-field field"><span class="sp-label">生图 Prompt（可中文编辑 · 后端译英文再送 Flux）</span>
                   <textarea class="sp-flux detail-flux" rows="3" v-model="draft.flux_prompt" :disabled="busy || isFrameLocked" placeholder="主体：…，动作：…，环境：…"></textarea>
                 </label>
                 <div class="row clip-flux-tools">
@@ -769,6 +792,15 @@ export default {
                 </div>
                 <label class="sp-field field"><span class="sp-label">台词</span>
                   <textarea class="sp-dialogue detail-dialogue" rows="2" v-model="draft.dialogue" :disabled="busy || isFrameLocked"></textarea>
+                </label>
+                <label v-if="String(draft.dialogue || '').trim()" class="sp-field field lip-plan-field">
+                  <span class="sp-label">口型 / 音频方案</span>
+                  <select v-model="draft.lip_plan" :disabled="busy || isFrameLocked">
+                    <option v-for="o in LIP_PLAN_OPTS" :key="o.id" :value="o.id">{{ o.label }}</option>
+                  </select>
+                  <span class="muted" style="display:block;margin-top:0.25rem;font-size:0.78rem">
+                    H3=原生音画；TTS+LatentSync=先配音再贴口型。写入 shot.lip_plan。
+                  </span>
                 </label>
               </div>
               <aside class="clip-lr-side">

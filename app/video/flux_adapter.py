@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -274,11 +275,17 @@ class LocalFluxImageProvider:
         try:
             from app.video.render_spec import normalize_style
 
-            anime_mode = normalize_style(
+            style_n = normalize_style(
                 style or (ip_adapter or {}).get("style") or os.environ.get("AI_VIDEO_STYLE")
-            ) in {"anime", "anime_90s", "comic", "ink"} or bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
+            )
+            # 仅真实二次元风格算 anime；forbid_sdxl/Flux 写实路径不得因 anime_skip 误判
+            anime_mode = style_n in {"anime", "anime_90s", "comic", "ink"}
+            if bool((ip_adapter or {}).get("anime_skip_sdxl_ip")) and not bool(
+                (ip_adapter or {}).get("forbid_sdxl")
+            ):
+                anime_mode = anime_mode or style_n in {"anime", "anime_90s", "comic", "ink"}
         except Exception:
-            anime_mode = bool((ip_adapter or {}).get("anime_skip_sdxl_ip"))
+            anime_mode = False
         # 重绘前先腾 GPU：Unsloth LTX 常占满卡，不卸则 Flux 必 OOM
         try:
             from app.video.ltx_runner import unload_unsloth_video
@@ -320,6 +327,35 @@ class LocalFluxImageProvider:
         steps = flux_steps_hard()
         fw -= fw % 8
         fh -= fh % 8
+        # Flux/Comfy：强制纯英文视觉 Prompt（禁中文人名/场景名 token）
+        try:
+            from app.video.flux_prompt import ensure_pure_english_prompt
+
+            prompt_en = ensure_pure_english_prompt(subtitle or title or "cinematic still")
+        except Exception:
+            prompt_en = str(subtitle or title or "cinematic still")
+            prompt_en = re.sub(r"[\u4e00-\u9fff]+", " ", prompt_en)
+            prompt_en = re.sub(r"\s{2,}", " ", prompt_en).strip(" ,") or "cinematic still"
+        # 记录母版路径（Flux 无 IP-Adapter 节点；后验 face_sim）
+        face_ref_paths: list[str] = []
+        for fr in face_refs or []:
+            for rel in (
+                [fr.get("faceid_ref") or fr.get("master_ref") or ""]
+                + list(fr.get("ref_images") or [])
+            ):
+                if not rel:
+                    continue
+                p = Path(rel)
+                if not p.is_absolute() and video_root is not None:
+                    p = Path(video_root) / rel
+                if p.is_file() and str(p) not in face_ref_paths:
+                    face_ref_paths.append(str(p))
+        for rel in list((ip_adapter or {}).get("face_ref_paths") or []):
+            p = Path(rel)
+            if not p.is_absolute() and video_root is not None:
+                p = Path(video_root) / rel
+            if p.is_file() and str(p) not in face_ref_paths:
+                face_ref_paths.append(str(p))
         cmd = [
             str(py),
             "-m",
@@ -327,7 +363,7 @@ class LocalFluxImageProvider:
             "--out",
             str(path),
             "--prompt",
-            (subtitle or title or "cinematic still")[:800],
+            prompt_en[:800],
             "--seed",
             str(seed_i),
             "--width",
@@ -429,18 +465,23 @@ class LocalFluxImageProvider:
             luma = _image_mean_luma(path)
             if luma >= 0 and luma < 12:
                 return _reject_bad_output(path, reason=f"flux_black_image luma={luma:.1f}")
-            meta.setdefault("ip_adapter_applied", bool(anime_mode and face_refs))
+            meta.setdefault("ip_adapter_applied", False)
             meta.setdefault("face_ids", [f.get("face_id") for f in (face_refs or []) if f.get("face_id")])
             meta.setdefault("face_match", None)
             meta["python"] = str(py)
             meta["luma"] = round(luma, 1)
             meta["width"] = fw
             meta["height"] = fh
+            meta["prompt_en"] = prompt_en[:800]
+            meta["face_ref_paths_passed"] = face_ref_paths
             if anime_mode:
                 meta["face_lock_mode"] = "anime_prompt"
                 meta["flux_note"] = "Flux anime · prompt-lock（跳过写实 SDXL IP）"
             else:
-                meta["flux_note"] = "Flux 无 IP-Adapter；写实锁脸分镜请用 SDXL。"
+                meta["face_lock_mode"] = "flux_master_face_sim"
+                meta["flux_note"] = (
+                    "Flux has no IP-Adapter nodes; master face refs recorded for post face_sim bind"
+                )
             if face_refs and path.is_file() and not anime_mode:
                 try:
                     from app.video.face_sim import enrich_meta_face_match
@@ -450,6 +491,22 @@ class LocalFluxImageProvider:
                     )
                 except Exception:
                     pass
+            fm = meta.get("face_match")
+            meta["ip_bind_report"] = {
+                "ok": bool(face_ref_paths) and fm is not None and float(fm) >= 0.55,
+                "mode": meta.get("face_lock_mode"),
+                "ip_adapter_nodes": False,
+                "ip_adapter_applied": False,
+                "face_refs_passed": face_ref_paths,
+                "face_match": fm,
+                "face_match_real": meta.get("face_match_real"),
+                "storyboard": str(path),
+                "note": (
+                    "Flux has no IP-Adapter; face_sim vs master refs"
+                    if face_ref_paths
+                    else "no face refs passed to Flux worker"
+                ),
+            }
             meta_out.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             return meta
         except Exception as exc:

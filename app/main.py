@@ -484,6 +484,7 @@ class VideoScreenplayClipIn(BaseModel):
     note: str = ""
     cast: list[str] | None = None  # 绑定素材库角色名
     location: str | None = None  # 绑定素材库场景名
+    lip_plan: str | None = None  # h3 | latentsync | skip …
     locked: bool | None = None  # 确认并锁定首帧
     rewrite: bool = False  # LLM rewrite from note
     expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
@@ -1918,6 +1919,7 @@ def video_screenplay_clip(novel_id: str, body: VideoScreenplayClipIn) -> dict:
             note=body.note or "",
             cast=body.cast,
             location=body.location,
+            lip_plan=body.lip_plan,
             locked=body.locked,
             rewrite=body.rewrite,
             expand=body.expand,

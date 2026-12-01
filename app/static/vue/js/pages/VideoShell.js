@@ -223,6 +223,7 @@ export default {
           cast: Array.isArray(p.cast) ? p.cast : undefined,
           location: p.location != null ? p.location : undefined,
         };
+        if (p.lip_plan) body.lip_plan = p.lip_plan;
         if (p.locked === false || p.unlock) body.locked = false;
         if (p.locked === true) body.locked = true;
         await api(`/api/novels/${novelId.value}/video/screenplay/clip`, {
@@ -280,6 +281,7 @@ export default {
             flux_prompt: p.flux_prompt,
             cast: Array.isArray(p.cast) ? p.cast : undefined,
             location: p.location != null ? p.location : undefined,
+            lip_plan: p.lip_plan || undefined,
             locked: true,
           }),
         });

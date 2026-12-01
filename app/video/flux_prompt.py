@@ -197,6 +197,12 @@ _SCENE_ACTION_EN = (
     ("推开", "pushes open"),
     ("走进", "walks into"),
     ("走出", "walks out of"),
+    ("坐在办公室的窗边", "sitting by the office window"),
+    ("坐在窗边", "sitting by the window"),
+    ("凝视着外面的天空", "gazing at the sky outside"),
+    ("凝视", "gazing intently"),
+    ("无奈与挣扎", "helpless inner struggle"),
+    ("裁员", "company layoff crisis"),
     ("坐下", "sits down"),
     ("站起", "stands up"),
     ("回头", "turns head"),
@@ -204,6 +210,13 @@ _SCENE_ACTION_EN = (
     ("摇头", "shakes head"),
     ("微笑", "smiles lightly"),
     ("皱眉", "frowns"),
+    ("黑框眼镜", "black-framed glasses"),
+    ("眼镜", "glasses"),
+    ("商务休闲装", "smart casual business attire"),
+    ("灰色毛衣", "grey sweater"),
+    ("深色西裤", "dark dress pants"),
+    ("深色外套", "dark jacket"),
+    ("夹克", "jacket"),
     # Longer phrases first so prefix hits (办公 ⊂ 办公室) do not swallow specificity
     ("办公空间", "modern office interior"),
     ("办公室", "modern office interior"),
@@ -215,6 +228,7 @@ _SCENE_ACTION_EN = (
     ("工位", "office cubicle desk area"),
     ("夜景", "night city view"),
     ("窗外", "outside the window"),
+    ("窗边", "by the window"),
     ("桌上", "on the desk"),
     ("电脑", "computer"),
     ("文件", "documents and papers on desk"),
@@ -235,6 +249,9 @@ _SCENE_ACTION_EN = (
     ("闭嘴", "closed mouth"),
     ("睁眼", "eyes open"),
     ("中性", "neutral expression"),
+    ("姿势稳定", "stable pose"),
+    ("首帧静帧", "still first frame"),
+    ("闭嘴首帧", "closed mouth first frame"),
 )
 
 _PLACEHOLDER_LOCS = {
@@ -336,6 +353,186 @@ def chinese_visual_to_english(text: str) -> str:
     return ", ".join(bits) if bits else "cinematic still, clear subject, readable action"
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_STRUCT_ZH_KEYS = (
+    ("主体", "subject"),
+    ("动作", "action"),
+    ("环境", "environment"),
+    ("情绪", "mood"),
+    ("景别", "framing"),
+    ("台词", "dialogue cue"),
+    ("角色", "character"),
+    ("场景", "location"),
+)
+
+
+def contains_cjk(text: str | None) -> bool:
+    return bool(_CJK_RE.search(str(text or "")))
+
+
+def _ascii_face_token(name: str, face_id: str = "") -> str:
+    token = str(face_id or "").strip()
+    ascii_tok = "".join(c for c in token if c.isascii() and (c.isalnum() or c in "_-"))
+    if ascii_tok.startswith("face_") and len(ascii_tok) > 6:
+        return ascii_tok
+    ascii_name = "".join(c for c in str(name or "") if c.isascii() and c.isalnum())[:16]
+    if ascii_name:
+        return f"face_{ascii_name}"
+    return f"face_{abs(hash(str(name or 'cast'))) % 10_000_000}"
+
+
+def cast_visual_en(name: str, locks: dict | None = None, *, episode_index: int = 1) -> str:
+    """角色名 → 纯英文视觉特征（禁止把「李明」当 prompt token）。"""
+    from app.video.novel_cast import (
+        apply_body_lock_fields,
+        _face_mark_to_en,
+        _hair_to_en,
+        _race_to_en,
+        _wardrobe_to_en,
+        _zh_traits_to_en,
+        height_cm_of,
+        wardrobe_for_episode,
+    )
+
+    raw_name = str(name or "").strip()
+    chars = {
+        str(c.get("name") or "").strip(): c
+        for c in ((locks or {}).get("characters") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    ch = chars.get(raw_name) or {}
+    if not ch:
+        for n, c in chars.items():
+            if raw_name and (raw_name in n or n in raw_name):
+                ch = c
+                break
+    ch_body = apply_body_lock_fields(dict(ch)) if ch else {}
+    gender = (
+        "woman"
+        if ch_body.get("gender") == "女"
+        else ("man" if ch_body.get("gender") == "男" else "young adult")
+    )
+    age = ch_body.get("age")
+    try:
+        age_i = int(age) if age not in (None, "") else None
+    except (TypeError, ValueError):
+        age_i = None
+    hair = _hair_to_en(str(ch_body.get("hair") or "")) or ""
+    face_mark = _face_mark_to_en(str(ch_body.get("face_mark") or ""))
+    race = _race_to_en(ch_body) if ch_body else "East Asian Chinese features"
+    look = _zh_traits_to_en(
+        str(
+            ch_body.get("appearance")
+            or ch_body.get("identity")
+            or ch_body.get("look")
+            or ""
+        )
+    )
+    height_cm = height_cm_of(ch_body) if ch_body else None
+    ward = wardrobe_for_episode(ch_body, episode_index=episode_index) if ch_body else ""
+    ward_en = _wardrobe_to_en(ward) if ward else ""
+    glasses = ""
+    blob = f"{ch_body.get('appearance') or ''} {ch_body.get('look') or ''} {look}"
+    if any(k in blob for k in ("眼镜", "glasses", "spectacles")) or "黑框" in blob:
+        glasses = "wearing black-framed glasses"
+    piece = f"a young Chinese {gender}" if (race and "Chinese" in race) else f"a {gender}"
+    if age_i:
+        piece = f"a {age_i}-year-old Chinese {gender}" if "Chinese" in (race or "") else f"a {age_i}-year-old {gender}"
+    bits = [piece]
+    if race and "Chinese" not in piece:
+        bits.append(race)
+    if hair:
+        bits.append(hair)
+    if face_mark:
+        bits.append(face_mark)
+    if glasses:
+        bits.append(glasses)
+    if height_cm:
+        bits.append(f"height {height_cm}cm")
+    if ward_en:
+        bits.append(f"wearing {ward_en}")
+    elif look:
+        bits.append(look)
+    ascii_tok = _ascii_face_token(raw_name, str(ch_body.get("face_id") or ""))
+    bits.append(f"[identity {ascii_tok}]")
+    if ch_body.get("master_locked"):
+        bits.append("match locked master face reference")
+    return ", ".join(b for b in bits if b)
+
+
+def ensure_pure_english_prompt(
+    text: str | None,
+    *,
+    shot: dict | None = None,
+    locks: dict | None = None,
+) -> str:
+    """Final gate before Flux/Comfy: pure English visual traits; never leave CJK / 人名 tokens."""
+    raw = str(text or "").strip()
+    sh = dict(shot or {})
+    locks = locks or {}
+    try:
+        ep_i = int(sh.get("episode") or sh.get("ep") or 1)
+    except (TypeError, ValueError):
+        ep_i = 1
+
+    # Map structured ZH keys first
+    out = raw
+    for zh, en in _STRUCT_ZH_KEYS:
+        out = out.replace(f"{zh}：", f"{en}: ").replace(f"{zh}:", f"{en}: ")
+
+    # Replace cast names with visual traits (longest first)
+    cast_names = []
+    for n in list(sh.get("cast") or []) + [
+        str(c.get("name") or "") for c in (locks.get("characters") or []) if isinstance(c, dict)
+    ]:
+        n = str(n or "").strip()
+        if n and n not in cast_names:
+            cast_names.append(n)
+    for name in sorted(cast_names, key=len, reverse=True):
+        if name and name in out:
+            out = out.replace(name, cast_visual_en(name, locks, episode_index=ep_i))
+
+    # Replace location lock names
+    loc_names = [
+        str(l.get("name") or "").strip()
+        for l in (locks.get("locations") or [])
+        if isinstance(l, dict) and l.get("name")
+    ]
+    loc_shot = str(sh.get("location") or sh.get("bg_key") or "").strip()
+    if loc_shot and loc_shot not in loc_names:
+        loc_names.append(loc_shot)
+    for name in sorted(loc_names, key=len, reverse=True):
+        if name and name in out:
+            out = out.replace(name, location_prompt_to_english(name, location_name=name).split(",")[0])
+
+    # Lexicon pass for leftover CJK phrases
+    if contains_cjk(out):
+        out = chinese_visual_to_english(out) or out
+
+    # Hard strip any remaining CJK codepoints
+    if contains_cjk(out):
+        out = _CJK_RE.sub(" ", out)
+        out = re.sub(r"\s{2,}", " ", out)
+        out = re.sub(r"\s+,", ",", out)
+        out = re.sub(r",\s*,+", ", ", out).strip(" ,")
+
+    if not out or len(out) < 12:
+        framing = _framing_en(str(sh.get("framing") or ""))
+        cast0 = (list(sh.get("cast") or []) or [""])[0]
+        subj = cast_visual_en(cast0, locks, episode_index=ep_i) if cast0 else "a young adult"
+        loc = location_prompt_to_english(
+            str(sh.get("location") or ""), location_name=str(sh.get("location") or "")
+        )
+        if "office" in loc.lower():
+            out = f"{framing} cinematic still, {subj}, sitting by the office window"
+        else:
+            out = f"{framing} cinematic still, {subj}"
+        if loc:
+            out = f"{out}, {loc.split(',')[0]}"
+        out += ", closed mouth, eyes open, neutral expression"
+    return out
+
+
 def build_storyboard_english_prompt(
     shot: dict | None = None,
     *,
@@ -344,7 +541,6 @@ def build_storyboard_english_prompt(
     clip_id: str = "",
 ) -> str:
     """分镜/库卡重绘：英文视觉 Prompt（中文画面→英文）+ 锁定母版外貌。"""
-    from app.video.novel_cast import _zh_traits_to_en
     from app.video.prompt_expand import framing_bits, move_bits, _framing_label, _move_key
     from app.video.render_spec import STYLE_PRESETS, normalize_style
 
@@ -354,79 +550,29 @@ def build_storyboard_english_prompt(
     visual_raw = str(
         sh.get("flux_prompt") or sh.get("visual") or sh.get("prompt") or sh.get("action") or ""
     ).strip()
-    visual_en = chinese_visual_to_english(visual_raw)
+    # Strip ZH structure keys then translate; never keep cast/location names as tokens
+    visual_work = visual_raw
+    for zh, en in _STRUCT_ZH_KEYS:
+        visual_work = visual_work.replace(f"{zh}：", f"{en}: ").replace(f"{zh}:", f"{en}: ")
+    visual_en = chinese_visual_to_english(visual_work) if contains_cjk(visual_work) else visual_work
     loc = str(sh.get("location") or sh.get("bg_key") or "").strip()
-    loc_en = chinese_visual_to_english(loc) or loc
+    loc_en = location_prompt_to_english(loc, location_name=loc) if loc else ""
+    # Prefer first clause as place bit (avoid dumping full BG ban list into cast prompt)
+    loc_short = loc_en.split(",")[0].strip() if loc_en else ""
     emotion = str(sh.get("emotion") or "").strip()
-    emotion_en = chinese_visual_to_english(emotion) or emotion
+    emotion_en = (
+        chinese_visual_to_english(emotion)
+        if contains_cjk(emotion)
+        else (emotion if emotion and not contains_cjk(emotion) else "")
+    )
 
+    try:
+        ep_i = int(sh.get("episode") or sh.get("ep") or 1)
+    except (TypeError, ValueError):
+        ep_i = 1
     cast_bits: list[str] = []
-    chars = {
-        str(c.get("name") or "").strip(): c
-        for c in ((locks or {}).get("characters") or [])
-        if isinstance(c, dict) and c.get("name")
-    }
     for name in (sh.get("cast") or [])[:4]:
-        ch = chars.get(str(name)) or {}
-        from app.video.novel_cast import (
-            apply_body_lock_fields,
-            _face_mark_to_en,
-            _hair_to_en,
-            _race_to_en,
-            _wardrobe_to_en,
-            height_cm_of,
-            wardrobe_for_episode,
-        )
-
-        ch_body = apply_body_lock_fields(dict(ch))
-        gender = (
-            "woman"
-            if ch_body.get("gender") == "女"
-            else ("man" if ch_body.get("gender") == "男" else "person")
-        )
-        age = ch_body.get("age")
-        try:
-            age_i = int(age) if age not in (None, "") else None
-        except (TypeError, ValueError):
-            age_i = None
-        hair = _hair_to_en(str(ch_body.get("hair") or "")) or ""
-        face_mark = _face_mark_to_en(str(ch_body.get("face_mark") or ""))
-        race = _race_to_en(ch_body)
-        token = str(ch_body.get("face_id") or "").strip()
-        ascii_tok = "".join(c for c in token if c.isascii() and (c.isalnum() or c in "_-"))
-        if not (ascii_tok.startswith("face_") and len(ascii_tok) > 6):
-            ascii_name = "".join(c for c in str(name) if c.isascii() and c.isalnum())[:16]
-            ascii_tok = (
-                f"face_{ascii_name}"
-                if ascii_name
-                else f"face_{abs(hash(str(name))) % 10_000_000}"
-            )
-        height_cm = height_cm_of(ch_body)
-        # episode index from shot when present (for 多套 wardrobe rotation)
-        try:
-            ep_i = int(sh.get("episode") or sh.get("ep") or 1)
-        except (TypeError, ValueError):
-            ep_i = 1
-        ward = wardrobe_for_episode(ch_body, episode_index=ep_i)
-        ward_en = _wardrobe_to_en(ward) if ward else ""
-        piece = f"{gender}"
-        if age_i:
-            piece += f", about {age_i} years old"
-        if race:
-            piece += f", {race}"
-        if hair:
-            piece += f", hairstyle {hair}"
-        if face_mark:
-            piece += f", {face_mark}"
-        if height_cm:
-            piece += f", height {height_cm}cm, same body scale as locked cast"
-        if ward_en:
-            piece += f", wearing {ward_en}"
-        if ascii_tok:
-            piece += f" [identity {ascii_tok}]"
-        if ch_body.get("master_locked"):
-            piece += ", match locked master face reference, keep FaceID/IP-Adapter identity"
-        cast_bits.append(piece)
+        cast_bits.append(cast_visual_en(str(name), locks, episode_index=ep_i))
 
     sid = normalize_style(style_id)
     style_en = (STYLE_PRESETS.get(sid) or STYLE_PRESETS["live"]).get("prompt") or ""
@@ -435,7 +581,7 @@ def build_storyboard_english_prompt(
         f"{framing_en} cinematic still frame",
         f"camera: {move_en}",
         visual_en,
-        f"location: {loc_en}" if loc_en else "",
+        f"location: {loc_short}" if loc_short else "",
         f"mood: {emotion_en}" if emotion_en else "",
         ("cast: " + " / ".join(cast_bits)) if cast_bits else "",
         "closed mouth, eyes open, neutral expression, single decisive moment, no motion blur",
@@ -443,7 +589,8 @@ def build_storyboard_english_prompt(
         style_en,
         "do not render Chinese text or watermarks",
     ]
-    return ", ".join(b for b in bits if b)
+    joined = ", ".join(b for b in bits if b)
+    return ensure_pure_english_prompt(joined, shot=sh, locks=locks)
 
 
 

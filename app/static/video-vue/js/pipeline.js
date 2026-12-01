@@ -200,8 +200,8 @@ export function clipRiskTags(clip) {
   const sh = clip?.shot || clip || {};
   const b = clip?.asset_bind || {};
   const tags = [];
-  if (sh.mouth_closeup || b.mouth_closeup) tags.push({ id: "mouth", label: "高风险特写·嘴", tone: "danger" });
-  else if (sh.blink_shot || b.blink_shot) tags.push({ id: "blink", label: "高风险特写·眨眼", tone: "warn" });
+  if (sh.mouth_closeup || b.mouth_closeup) tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
+  else if (sh.blink_shot || b.blink_shot) tags.push({ id: "blink", label: "高危·眼", tone: "danger" });
   else if (sh.is_closeup || b.is_closeup || /特写|close.?up|CU/i.test(String(sh.framing || ""))) {
     tags.push({ id: "cu", label: "特写", tone: "warn" });
   }

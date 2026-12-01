@@ -136,7 +136,10 @@ _CLOSEUP_FRAMING = re.compile(
 _MOUTH_CU = re.compile(r"(嘴|口型|唇|mouth|lip)", re.I)
 _BLINK_CU = re.compile(r"(眨眼|眨眼特写|blink|eye.?close)", re.I)
 
-LIP_PLANS = frozenset({"latentsync", "skip", "warp", "replace", "external"})
+# h3 / native_audio = Hunyuan native audio; latentsync = TTS + LatentSync post
+LIP_PLANS = frozenset(
+    {"latentsync", "skip", "warp", "replace", "external", "h3", "native_audio", "tts_latentsync"}
+)
 CLOSEUP_DENSITY_WARN = float(os.environ.get("AI_VIDEO_CLOSEUP_DENSITY_WARN") or "0.28")
 
 

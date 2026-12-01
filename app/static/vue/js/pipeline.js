@@ -277,13 +277,12 @@ export function clipRiskTags(clip) {
     eye ||
     extreme;
 
-  // 大特写/嘴/眼 → 红；普通特写 → 橙
-  if (extreme) tags.push({ id: "ecu", label: "大特写", tone: "danger" });
-  if (mouth) tags.push({ id: "mouth", label: "嘴", tone: "danger" });
-  if (eye) tags.push({ id: "eye", label: "眼", tone: "danger" });
-  if (closeup && !extreme && !mouth && !eye) tags.push({ id: "cu", label: "特写", tone: "warn" });
-  else if (closeup && !tags.some((t) => t.id === "cu" || t.id === "ecu")) {
-    // 已有嘴/眼红标时仍可带橙「特写」语义：高风险框用 closeup 判断，不必重复橙标
+  // 高危（原「限」/粉标）：大特写·嘴·眼 → 红「高危」；普通特写 → 橙
+  if (extreme) tags.push({ id: "ecu", label: "高危·大特写", tone: "danger" });
+  if (mouth) tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
+  if (eye) tags.push({ id: "eye", label: "高危·眼", tone: "danger" });
+  if (closeup && !extreme && !mouth && !eye) {
+    tags.push({ id: "cu", label: "特写", tone: "warn" });
   }
 
   if (clip?.needs_rerender) tags.push({ id: "rerender", label: "须重渲", tone: "danger" });

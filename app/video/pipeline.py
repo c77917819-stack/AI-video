@@ -3564,16 +3564,27 @@ class VideoPipeline:
                     raise RuntimeError("Flux 不可用：分镜禁 SDXL-Turbo 回落，请检查 AI_VIDEO_FLUX_MODEL / torch≥2.6")
                 img = LocalFluxImageProvider()
             else:
+                # 写实/3D Flux：禁 SDXL IP，但绝不能标 anime_skip（否则 face_lock 误判 anime_prompt）
                 base_ip.update(
                     {
                         "enabled": False,
                         "required": False,
                         "faceid_enabled": False,
                         "faceid_weight": 0.0,
-                        "anime_skip_sdxl_ip": True,
+                        "anime_skip_sdxl_ip": False,
                         "forbid_sdxl": True,
                         "model": "flux",
                         "style": style_id,
+                        # Flux 无 IP-Adapter 节点：母版路径记入 meta，后验 face_sim 绑脸
+                        "face_ref_paths": [
+                            x
+                            for f in face_refs
+                            for x in (
+                                [f.get("faceid_ref") or f.get("master_ref") or ""]
+                                + list(f.get("ref_images") or [])
+                            )
+                            if x
+                        ],
                     }
                 )
                 from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
@@ -3584,15 +3595,20 @@ class VideoPipeline:
             ip = base_ip
             loc = shot.get("location") or shot.get("bg_key") or "scene"
             fr = str(shot.get("framing") or "")
-            from app.video.flux_prompt import build_storyboard_english_prompt
+            from app.video.flux_prompt import (
+                build_storyboard_english_prompt,
+                ensure_pure_english_prompt,
+                location_prompt_to_english,
+            )
             from app.video.look_bind import shot_intent_first_frame_prompt
 
-            # 中文画面 → 英文视觉 Prompt（挂锁定母版外貌）
+            # 中文画面 → 英文视觉 Prompt（挂锁定母版外貌）；禁把人名/场景名当 token
             en_core = build_storyboard_english_prompt(
                 shot, locks=locks, style_id=style_id, clip_id=str(clip_id or "")
             )
             intent_core = shot_intent_first_frame_prompt(shot, proj=proj)
             base_vis = en_core or intent_core or str(prompt) or fr or clip_id
+            base_vis = ensure_pure_english_prompt(base_vis, shot=shot, locks=locks)
             if speaking and not anime_mode:
                 # LatentSync 需要每帧可检脸：禁止空会议室/远景板
                 face_framing = (
@@ -3603,9 +3619,11 @@ class VideoPipeline:
                     base_vis = f"{face_framing}, {base_vis}"
             shot["flux_prompt_en"] = en_core
             fr = str(shot.get("framing") or fr or "")
+            fr_en = ensure_pure_english_prompt(fr, shot=shot, locks=locks) or "medium shot"
+            loc_en = location_prompt_to_english(str(loc), location_name=str(loc)).split(",")[0]
             bg_hint = (
-                f", establish on locked scene BG ({loc}/{bg_rel}), match set lighting, "
-                f"characters from locked master face refs only, framing {fr}, "
+                f", establish on locked scene BG ({loc_en}), match set lighting, "
+                f"characters from locked master face refs only, framing {fr_en}, "
                 f"distinct staging for {clip_id}"
             )
             aspect_use = project_aspect(proj)
@@ -3649,10 +3667,12 @@ class VideoPipeline:
                     style_suffix=style_suffix,
                     video_kind=rend.get("video_kind"),
                 )
+                prompt_full = ensure_pure_english_prompt(prompt_full, shot=shot_try, locks=locks)
                 if attempt > 0:
                     prompt_full = (
                         f"{prompt_full}, {gate_ff.get('simplify_hint') or 'simplified first frame'}"
                     )[:1200]
+                    prompt_full = ensure_pure_english_prompt(prompt_full, shot=shot_try, locks=locks)
                 if use_faceid_ip and attempt == 0:
                     try:
                         from app.video.ltx_runner import unload_unsloth_video
@@ -3699,9 +3719,16 @@ class VideoPipeline:
                             f"{err or 'no_file'} · 已禁 Wan，请改提示词后重试"
                         )
                     continue
-                # Flux 路径：母版 face_id 写入即视为锁脸（禁 SDXL IP 静默）
-                meta["ip_adapter_applied"] = True
-                meta["face_lock_mode"] = "anime_prompt" if anime_mode else "flux_master"
+                # Flux 写实：无 IP-Adapter 节点；母版路径后验 face_sim。勿标 anime_prompt。
+                if use_faceid_ip:
+                    meta["ip_adapter_applied"] = bool(meta.get("ip_adapter_applied"))
+                    meta["face_lock_mode"] = meta.get("face_lock_mode") or "sdxl_faceid"
+                elif anime_mode:
+                    meta["ip_adapter_applied"] = False
+                    meta["face_lock_mode"] = "anime_prompt"
+                else:
+                    meta["ip_adapter_applied"] = False
+                    meta["face_lock_mode"] = "flux_master_face_sim"
                 meta["style"] = style_id
                 meta["anime_mode"] = bool(anime_mode)
                 if not self._composite_scene_bg(path, bg_path):
@@ -3731,15 +3758,64 @@ class VideoPipeline:
             meta["seed_policy"] = "face_id::clip_id"
             meta["prompt"] = str(prompt_full or prompt or "")[:2000]
             meta["ltx_input"] = f"{ltx_w}x{ltx_h}"
-            meta["face_refs_used"] = [
-                {
-                    "name": f.get("name"),
-                    "face_id": f.get("face_id"),
-                    "ref_images": f.get("ref_images"),
-                    "asset_version": f.get("asset_version"),
-                }
-                for f in face_refs
-            ]
+            vroot_clip = video_dir(self._root(), novel_id)
+            face_refs_used = []
+            bind_paths: list[str] = []
+            for f in face_refs:
+                refs = list(f.get("ref_images") or [])
+                master = f.get("faceid_ref") or f.get("master_ref") or (refs[0] if refs else "")
+                resolved = []
+                for rel in ([master] if master else []) + refs:
+                    if not rel:
+                        continue
+                    p = Path(rel) if Path(rel).is_absolute() else vroot_clip / rel
+                    if p.is_file():
+                        resolved.append(str(p))
+                        bind_paths.append(str(p))
+                face_refs_used.append(
+                    {
+                        "name": f.get("name"),
+                        "face_id": f.get("face_id"),
+                        "master_ref": master,
+                        "ref_images": refs,
+                        "resolved_paths": resolved,
+                        "asset_version": f.get("asset_version"),
+                    }
+                )
+            meta["face_refs_used"] = face_refs_used
+            # Flux 无 IP-Adapter：记录母版是否送达 + face_sim 绑脸成败
+            if not use_faceid_ip and face_refs and Path(path).is_file():
+                try:
+                    from app.video.face_sim import enrich_meta_face_match
+
+                    meta = enrich_meta_face_match(
+                        meta, gen_path=Path(path), face_refs=face_refs, video_root=vroot_clip
+                    )
+                except Exception as _exc:
+                    meta["face_bind_error"] = str(_exc)[:200]
+            fm = meta.get("face_match")
+            bind_ok = bool(bind_paths) and fm is not None and float(fm) >= 0.55
+            meta["ip_bind_report"] = {
+                "ok": bind_ok,
+                "mode": meta.get("face_lock_mode"),
+                "ip_adapter_nodes": bool(use_faceid_ip),
+                "ip_adapter_applied": bool(meta.get("ip_adapter_applied")),
+                "face_refs_passed": bind_paths,
+                "face_match": fm,
+                "face_match_real": meta.get("face_match_real"),
+                "storyboard": str(path),
+                "note": (
+                    "SDXL IP-Adapter applied"
+                    if use_faceid_ip and meta.get("ip_adapter_applied")
+                    else (
+                        "Flux has no IP-Adapter; face_sim vs master refs"
+                        if face_refs
+                        else "no face refs bound"
+                    )
+                ),
+            }
+            shot["ip_bind_report"] = meta["ip_bind_report"]
+            cl["ip_bind_report"] = meta["ip_bind_report"]
             missing_cast = [
                 f.get("name") or f.get("face_id")
                 for f in face_refs
@@ -4711,6 +4787,7 @@ class VideoPipeline:
         note: str = "",
         cast: list[str] | None = None,
         location: str | None = None,
+        lip_plan: str | None = None,
         locked: bool | None = None,
         rewrite: bool = False,
         expand: bool = False,
@@ -4783,6 +4860,19 @@ class VideoPipeline:
                 clip["cast"] = names
             if location is not None:
                 clip["location"] = str(location).strip()
+            if lip_plan is not None:
+                from app.video.gates import LIP_PLANS, normalize_closeup_fields
+
+                plan = str(lip_plan or "").strip().lower()
+                if plan in {"native_audio", "hunyuan", "h3_native"}:
+                    plan = "h3"
+                if plan in {"tts", "tts+latentsync", "tts_latentsync"}:
+                    plan = "latentsync"
+                if plan in LIP_PLANS:
+                    clip["lip_plan"] = plan
+                    # 有台词时默认不要 skip
+                    if plan == "skip" and str(clip.get("dialogue") or "").strip():
+                        pass  # 允许显式跳过
             # Sync into queued episode clip shot if already built
             live = self._find_clip(proj, ep, clip_id)
             if live is not None:
@@ -4804,6 +4894,10 @@ class VideoPipeline:
                     shot["location"] = str(clip.get("location") or "").strip()
                     if shot["location"]:
                         shot["bg_key"] = shot["location"]
+                if clip.get("lip_plan"):
+                    shot["lip_plan"] = clip["lip_plan"]
+                    shot["lip_scheme"] = clip["lip_plan"]
+                    normalize_closeup_fields(shot, style=(proj.get("style_locked") or ""))
                 # 成片队列仍走 normalize；剧本侧保留 UI 1–5s
                 shot["target_sec"] = normalize_clip_sec(clip.get("target_sec") or 10)
                 if clip.get("emotion"):

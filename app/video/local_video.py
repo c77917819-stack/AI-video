@@ -310,7 +310,16 @@ def render_still_motion_clip(
 
         lip: dict = {"ok": False, "lip_plan": lip_plan}
         lip_mode = "latentsync"
-        if lip_plan in {"warp", "replace", "external"}:
+        if lip_plan in {"h3", "native_audio"}:
+            # Hunyuan / H3 原生音画：跳过 TTS→LatentSync 后贴；占位直出当前轨
+            lip_mode = "h3_native"
+            lip = {
+                "ok": True,
+                "soft": False,
+                "lip_plan": lip_plan,
+                "note": "H3/Hunyuan native audio plan（占位：暂用当前成片轨，不跑 LatentSync）",
+            }
+        elif lip_plan in {"warp", "replace", "external"}:
             # 占位：外部/warp 后处理入口（当前直出 LTX+TTS，记方案供审片）
             lip_mode = lip_plan
             lip = {

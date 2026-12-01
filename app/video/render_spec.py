@@ -389,10 +389,26 @@ def sync_render_style_labels(proj: dict) -> dict:
 
 # --- what kind of video ---
 VIDEO_KINDS: dict[str, dict[str, str]] = {
-    "short_drama": {"label": "短剧场次", "hint": "按场次拍成连续短剧片"},
-    "trailer": {"label": "预告片", "hint": "高光预告，节奏更快"},
-    "recap": {"label": "剧情速览", "hint": "旁白推进的章节速览"},
-    "highlight": {"label": "高光混剪", "hint": "冲突与反转高光拼贴"},
+    "short_drama": {
+        "label": "短剧场次",
+        "hint": "按场次拍成连续短剧片",
+        "prompt": "short drama cinematic scene",
+    },
+    "trailer": {
+        "label": "预告片",
+        "hint": "高光预告，节奏更快",
+        "prompt": "trailer highlight mood",
+    },
+    "recap": {
+        "label": "剧情速览",
+        "hint": "旁白推进的章节速览",
+        "prompt": "recap montage mood",
+    },
+    "highlight": {
+        "label": "高光混剪",
+        "hint": "冲突与反转高光拼贴",
+        "prompt": "highlight reel mood",
+    },
 }
 
 
@@ -501,13 +517,21 @@ def compose_image_prompt(
 ) -> str:
     style_bit, _ = style_prompt_bits(style)
     aspect_bit = aspect_prompt_bit(aspect)
-    kind = VIDEO_KINDS[normalize_video_kind(video_kind)]["label"]
+    kind_meta = VIDEO_KINDS[normalize_video_kind(video_kind)]
+    # Flux/Comfy must stay English — never inject Chinese UI labels (短剧场次…)
+    kind_en = (kind_meta.get("prompt") or "cinematic scene").strip()
     core = (base or "").strip() or "cinematic still"
-    bits = [core, style_bit, aspect_bit, f"{kind} mood", "highly detailed"]
+    bits = [core, style_bit, aspect_bit, kind_en, "highly detailed"]
     suf = (style_suffix or "").strip()
     if suf and suf.lower() not in core.lower():
         bits.append(suf)
-    return ", ".join(bits)
+    joined = ", ".join(bits)
+    try:
+        from app.video.flux_prompt import ensure_pure_english_prompt
+
+        return ensure_pure_english_prompt(joined)
+    except Exception:
+        return joined
 
 
 def compose_negative(style: str | None = None, extra: str = "") -> str:
