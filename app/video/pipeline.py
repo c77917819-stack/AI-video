@@ -6746,7 +6746,6 @@ class VideoPipeline:
                 pass
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
-            sug_l = suggestion.lower()
             # 永远从角色锁重建身份块（年龄/种族/发型/五官/身高/服装）；
             # 库卡英文全文只作 supplement，禁止用纯风格词覆盖外貌
             ref_prompt = ref_prompt_for_character(
