@@ -141,7 +141,13 @@ class VideoPipeline:
     def _root(self) -> Path:
         return self.store.root
 
-    def status(self, novel_id: str) -> dict:
+    def status(
+        self,
+        novel_id: str,
+        *,
+        view: str = "shell",
+        detail_ep: int | None = None,
+    ) -> dict:
         if not (self._root() / "novels" / novel_id / "video" / "project.json").exists():
             novel = self.store.load_novel(novel_id)
             fmt = (novel.get("meta") or {}).get("format") or "serial"
@@ -226,14 +232,57 @@ class VideoPipeline:
         prog = progress_snapshot(proj)
         # 本片级进度（集详情预览条）：当前队列头 + 步骤%
         prog["clip_progress"] = self._clip_progress_for(proj, prog.get("current"))
+        from app.video.project import slim_project_for_api
+
+        proj_out = slim_project_for_api(proj, view=view, detail_ep=detail_ep)
         return {
             "exists": True,
             "eligible": True,
-            "project": proj,
+            "project": proj_out,
             "progress": prog,
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
             "novel_basis": novel_basis,
             "closeup_density": closeup_density,
+            "view": str(view or "shell"),
+            "detail_ep": int(detail_ep) if detail_ep else None,
+        }
+
+    def episode_detail(self, novel_id: str, ep: int) -> dict:
+        """Lazy-load one episode (+ matching screenplay episode) with fuller clip prompts."""
+        from app.video.project import slim_project_for_api, _slim_clip, _slim_screenplay
+
+        proj = load_project(self._root(), novel_id)
+        epn = max(1, int(ep or 1))
+        prod = next(
+            (e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == epn),
+            None,
+        )
+        sp = proj.get("screenplay") or {}
+        sp_ep = next(
+            (e for e in (sp.get("episodes") or []) if int(e.get("index") or 0) == epn),
+            None,
+        )
+        # 详情：prompt 放宽，但仍裁掉 render_meta.camera 长日志
+        episode = None
+        if isinstance(prod, dict):
+            episode = {k: prod.get(k) for k in prod if k != "clips"}
+            episode["clips"] = [_slim_clip(c, text_limit=4000) for c in (prod.get("clips") or [])]
+            episode["clip_count"] = len(episode["clips"])
+        screenplay_episode = None
+        if isinstance(sp_ep, dict):
+            wrapped = _slim_screenplay({"episodes": [sp_ep]}, text_limit=2000)
+            eps = wrapped.get("episodes") or []
+            screenplay_episode = eps[0] if eps else sp_ep
+        return {
+            "ep": epn,
+            "episode": episode,
+            "screenplay_episode": screenplay_episode,
+            "clip_sec": (proj.get("duration") or {}).get("clip_sec")
+            or (proj.get("duration") or {}).get("clip_sec_default")
+            or (proj.get("episode_plan") or {}).get("clip_sec")
+            or 10,
+            # 附带瘦身壳，便于详情页一次刷新对齐队列状态
+            "shell": slim_project_for_api(proj, view="shell", detail_ep=epn),
         }
 
     def _clip_progress_for(self, proj: dict, current: dict | None) -> dict | None:
@@ -1833,7 +1882,11 @@ class VideoPipeline:
         note: str = "",
         clip_sec: float | None = None,
     ) -> dict:
-        """阶段 B：切片 Agent 对勾选集 densify → awaiting_script_review。"""
+        """阶段 B：切片 Agent 对勾选集 densify → awaiting_script_review。
+
+        硬门禁：提纯确认后必须先齐「全套定妆 + 全场景 BG」，缺图则阻断分片/分镜。
+        """
+        # --- 闸门 0（不持 densify 长锁）：抽清单 → 生成 → 仍缺则硬阻断 ---
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
@@ -1851,38 +1904,51 @@ class VideoPipeline:
             if not (outline.get("episodes") or []):
                 raise RuntimeError("尚无分集大纲，请先运行分集规划")
             if not proj.get("outline_confirmed"):
-                # 允许直接分片时自动确认大纲（与 confirm_outline 对齐：立刻抽清单）
                 proj["outline_confirmed"] = True
-            # 漏点「确认冻结」时 densify 也必须落角色+场景；有清单也再合大纲名
             try:
                 self.seed_cast_inventory(novel_id, proj=proj, save=False)
             except Exception as exc:
-                runlog.log(f"分片启动抽清单失败（可稍后确认设定补）：{exc}", kind="warn")
-            # 分片一开始就入队定妆 Flux，与 B 并行（场景 BG 等分片结束再补，少抢 GPU）
-            try:
-                save_project(self._root(), proj)
-                self._kick_auto_cast_scene_flux(novel_id, inline=False, scenes=False)
-            except Exception as exc:
-                runlog.log(f"分片启动自动定妆入队失败：{exc}", kind="warn")
+                runlog.log(f"分片启动抽清单失败：{exc}", kind="warn")
+            save_project(self._root(), proj)
+
+        try:
+            self.ensure_pre_storyboard_visuals(
+                novel_id, wait=True, scenes=True, timeout_sec=1800
+            )
+        except Exception as exc:
+            runlog.log(f"分片前开画失败：{exc}", kind="warn")
+        gaps = self.required_visual_gaps(novel_id)
+        if gaps.get("cast") or gaps.get("scenes"):
+            raise RuntimeError(
+                "分片分析已阻断：提纯后须先生成全套定妆（face/全身/侧面/服装）与全部场景底图。"
+                f" 缺定妆 {gaps.get('cast') or []}；缺场景 {gaps.get('scenes') or []}。"
+                "请到定妆页补全或重试「补全缺失」后再解析。"
+            )
+
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            runlog.bind(novel_id)
+            outline = proj.get("episode_outline") or proj.get("screenplay") or {}
             plan = dict(proj.get("episode_plan") or {})
             ep_sec = int(proj.get("episode_sec") or plan.get("episode_sec") or 120)
-            # 解析弹框 / 重新解析本集：每片秒数（UI ≤5）写入规划，供 Agent 与集详情默认
+            # 解析弹框 / 重新解析本集：每片秒数写入规划（与 normalize_clip_sec 约 8–12 对齐）
             if clip_sec is not None:
                 try:
-                    clip_sec_n = max(1, min(5, int(round(float(clip_sec)))))
+                    clip_sec_n = max(1, min(12, int(round(float(clip_sec)))))
                 except (TypeError, ValueError):
-                    clip_sec_n = 5
+                    clip_sec_n = 10
             else:
                 try:
                     clip_sec_n = int(
                         plan.get("clip_sec")
                         or (proj.get("duration") or {}).get("clip_sec")
                         or (proj.get("duration") or {}).get("clip_sec_default")
-                        or 5
+                        or 10
                     )
                 except (TypeError, ValueError):
-                    clip_sec_n = 5
-                clip_sec_n = max(1, min(5, clip_sec_n))
+                    clip_sec_n = 10
+                clip_sec_n = max(1, min(12, clip_sec_n))
             plan["clip_sec"] = clip_sec_n
             plan["clips_per_episode"] = max(
                 2, int(round(ep_sec / max(3, clip_sec_n)))
@@ -2195,8 +2261,14 @@ class VideoPipeline:
                 message="分片完成 · 定妆/场景已自动开画 · 可确认设定",
                 progress=28,
             )
-            # 分片剧本落盘后再扫一轮角色+场景缺图并开画
-            self._kick_auto_cast_scene_flux(novel_id, inline=True, scenes=True)
+            # 分片剧本落盘：抽具名角色 + 全套定妆/场景，齐了再给下游分镜用
+            try:
+                self.ensure_pre_storyboard_visuals(
+                    novel_id, wait=True, scenes=True, timeout_sec=1200
+                )
+            except Exception as exc:
+                runlog.log(f"分片后补齐定妆/场景失败：{exc}", kind="warn")
+                self._kick_auto_cast_scene_flux(novel_id, inline=True, scenes=True)
             return proj
 
     def confirm_script(
@@ -2290,9 +2362,16 @@ class VideoPipeline:
                 novel_id,
                 status="running",
                 step="crew_pack",
-                message="剧组：描述/表演/摄影 + 定妆 lock",
+                message="剧组：先齐定妆/场景再分镜",
                 progress=30,
             )
+            # 确认设定后、crew/分镜前：强制抽齐具名角色并生成全套资产
+            try:
+                self.ensure_pre_storyboard_visuals(
+                    novel_id, wait=True, scenes=True, timeout_sec=1200
+                )
+            except Exception as exc:
+                runlog.log(f"确认设定后补齐定妆/场景失败：{exc}", kind="warn")
             return self._run_crew_and_queue(novel_id)
 
     def _run_crew_and_queue(self, novel_id: str) -> dict:
@@ -3015,18 +3094,19 @@ class VideoPipeline:
                     shot["bg_image"] = bg_rel
                     cl["shot"] = shot
                     cl.setdefault("assets", {})["bg"] = bg_rel
-            missing_cast = [
-                c.get("name")
-                for c in (proj.get("locks") or {}).get("characters") or []
-                if c.get("name") and not (c.get("ref_images") or [])
-            ]
             save_project(self._root(), proj)
-        if missing_cast:
-            runlog.log(f"第{ep}集生成前补定妆：{missing_cast[:8]}", kind="video")
-            try:
-                self.ensure_cast_refs(novel_id, missing_only=True, wait=True)
-            except Exception as exc:
-                runlog.log(f"补定妆未完成（继续生成）：{exc}", kind="video")
+        # 一键生成前：具名角色全套定妆 + 场景 BG 必须先齐（禁止无脸分镜）
+        try:
+            pre = self.ensure_pre_storyboard_visuals(
+                novel_id, wait=True, scenes=True, timeout_sec=1200
+            )
+            if not pre.get("ready"):
+                runlog.log(
+                    f"第{ep}集生成前视觉未齐：cast={pre.get('pending_cast_slots')} bg={pre.get('pending_bg')}",
+                    kind="warn",
+                )
+        except Exception as exc:
+            runlog.log(f"第{ep}集生成前补定妆/场景失败：{exc}", kind="warn")
 
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
@@ -6367,6 +6447,8 @@ class VideoPipeline:
             loc = (sc.get("location") or sc.get("bg_key") or sc.get("name") or "").strip()
             if loc:
                 locs.add(loc)
+        from app.video.novel_cast import extract_named_roles_from_text
+
         sp = proj.get("screenplay") or {}
         for episode in sp.get("episodes") or []:
             for scene in episode.get("scenes") or []:
@@ -6377,6 +6459,16 @@ class VideoPipeline:
                     for n in clip.get("cast") or (clip.get("shot") or {}).get("cast") or []:
                         if isinstance(n, str) and n.strip():
                             names.add(n.strip())
+                    # 画面/对白里点名的角色（如「赵刚走上讲台」）也进定妆，不只看 cast 字段
+                    for nm in extract_named_roles_from_text(
+                        clip.get("visual"),
+                        clip.get("dialogue"),
+                        clip.get("prompt"),
+                        clip.get("action"),
+                        scene.get("summary"),
+                        scene.get("goal"),
+                    ):
+                        names.add(nm)
         for ep in proj.get("episodes") or []:
             for cl in ep.get("clips") or []:
                 shot = cl.get("shot") or {}
@@ -6386,6 +6478,15 @@ class VideoPipeline:
                 loc = (shot.get("location") or shot.get("bg_key") or "").strip()
                 if loc:
                     locs.add(loc)
+                for nm in extract_named_roles_from_text(
+                    shot.get("visual"),
+                    shot.get("dialogue"),
+                    shot.get("prompt"),
+                    shot.get("action"),
+                    cl.get("visual"),
+                    cl.get("dialogue"),
+                ):
+                    names.add(nm)
         # disk orphans
         root = video_dir(self._root(), novel_id)
         refs = root / "locks" / "refs"
@@ -6584,23 +6685,29 @@ class VideoPipeline:
             proj["locks"] = harden_locks(locks)
             save_project(self._root(), proj)
 
-        # 缺图：定妆入队；场景 BG 现画
+        # 缺图：整套定妆 album（face/fullbody/side/wardrobe）入队；场景 BG 现画
+        from app.video.cast_pack import missing_slots, sync_asset_pack
+
         root = video_dir(self._root(), novel_id)
         missing_cast: list[str] = []
+        missing_cast_slots: dict[str, list[str]] = {}
         proj2 = load_project(self._root(), novel_id)
-        for ch in (proj2.get("locks") or {}).get("characters") or []:
+        chars2 = list((proj2.get("locks") or {}).get("characters") or [])
+        for ch in chars2:
             nm = ch.get("name") or ""
             if not nm:
                 continue
-            refs = ch.get("ref_images") or []
-            ok = any((root / r).is_file() for r in refs) if refs else False
-            if not ok:
-                # also accept locks/refs/{safe}_face.png
-                safe = "".join(c for c in nm if c.isalnum() or c in "_-") or "char"
-                if (root / "locks" / "refs" / f"{safe}_face.png").is_file():
-                    ch["ref_images"] = [f"locks/refs/{safe}_face.png"]
-                    continue
+            sync_asset_pack(ch, root)
+            miss = missing_slots(ch, root, include_wardrobe=True)
+            if miss:
                 missing_cast.append(nm)
+                missing_cast_slots[nm] = list(miss)
+        # 写回 asset_pack / ref 探测结果
+        locks2 = dict(proj2.get("locks") or {})
+        locks2["characters"] = chars2
+        proj2["locks"] = locks2
+        save_project(self._root(), proj2)
+
         missing_bg: list[str] = []
         if scenes:
             for loc in (proj2.get("locks") or {}).get("locations") or []:
@@ -6620,6 +6727,7 @@ class VideoPipeline:
         if generate and missing_cast:
             for nm in missing_cast:
                 try:
+                    # missing_only → face/fullbody/side + wardrobe 全缺槽
                     self.enqueue_cast_refs(novel_id, name=nm, force=False, missing_only=True)
                     queued_cast.append(nm)
                 except Exception as exc:
@@ -6633,7 +6741,7 @@ class VideoPipeline:
                     bg_err.append({"bg": loc_name, "error": str(exc)[:160]})
 
         runlog.log(
-            f"outline 补图 · 角色缺{len(missing_cast)}入队{len(queued_cast)} · 场景缺{len(missing_bg)}完成{len(bg_done)} · style={sid}",
+            f"outline 补图 · 角色缺整套{len(missing_cast)}入队{len(queued_cast)} · 场景缺{len(missing_bg)}完成{len(bg_done)} · style={sid}",
             kind="video",
         )
         return {
@@ -6643,12 +6751,131 @@ class VideoPipeline:
             "cast_locks_added": cast_added,
             "loc_locks_added": loc_added,
             "missing_cast": missing_cast,
+            "missing_cast_slots": missing_cast_slots,
             "queued_cast": queued_cast,
             "missing_bg": missing_bg,
             "bg_done": bg_done,
             "errors": bg_err,
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
         }
+
+    def required_visual_gaps(self, novel_id: str) -> dict:
+        """硬门禁用：缺 face/fullbody/side/任一声明服装槽的角色 + 缺底图的场景。"""
+        from app.video.cast_pack import missing_slots, sync_asset_pack
+
+        root = video_dir(self._root(), novel_id)
+        proj = load_project(self._root(), novel_id)
+        cast_gaps: list[str] = []
+        for ch in (proj.get("locks") or {}).get("characters") or []:
+            nm = str(ch.get("name") or "").strip()
+            if not nm:
+                continue
+            sync_asset_pack(ch, root)
+            miss = missing_slots(ch, root, include_wardrobe=True)
+            # 无 wardrobe_assets 时至少要求 ward0 文件
+            if not (ch.get("wardrobe_assets") or []):
+                ward0 = root / "locks" / "refs" / f"{nm}_ward0.png"
+                if not ward0.is_file() and "w0" not in miss:
+                    miss.append("w0")
+            if miss:
+                cast_gaps.append(f"{nm}:{','.join(miss)}")
+        scene_gaps: list[str] = []
+        for loc in (proj.get("locks") or {}).get("locations") or []:
+            loc_name = str(loc.get("name") or "").strip()
+            if not loc_name:
+                continue
+            refs = loc.get("ref_images") or []
+            ok = any((root / r).is_file() for r in refs if r)
+            key = loc.get("bg_key") or crew_mod.normalize_bg_key(loc_name)
+            if not ok and key and (root / "locks" / "bgs" / f"{key}.png").is_file():
+                ok = True
+            if not ok:
+                scene_gaps.append(loc_name)
+        return {"cast": cast_gaps, "scenes": scene_gaps}
+
+    def ensure_pre_storyboard_visuals(
+        self,
+        novel_id: str,
+        *,
+        wait: bool = True,
+        scenes: bool = True,
+        timeout_sec: float = 1200.0,
+    ) -> dict:
+        """提纯确认剧本后、分镜/成片前：抽齐具名角色 + 生成全套定妆与场景 BG。
+
+        wait=True 时阻塞到 album/BG 齐或超时，避免无脸分镜。
+        """
+        try:
+            self.seed_cast_inventory(novel_id, save=True)
+        except Exception as exc:
+            runlog.log(f"分镜前抽清单失败：{exc}", kind="warn")
+        out = self.ensure_outline_visuals(novel_id, generate=True, scenes=scenes)
+        # 再扫一轮：任何缺槽角色强制补全（含已有 face 缺 side 等）
+        try:
+            ens = self.ensure_cast_refs(
+                novel_id, force=False, missing_only=True, wait=bool(wait)
+            )
+            out["ensure_cast_refs"] = {
+                k: ens.get(k) for k in ("queued", "already_running", "message", "waited") if k in ens or True
+            }
+        except Exception as exc:
+            out.setdefault("errors", []).append({"cast_wait": str(exc)[:200]})
+            runlog.log(f"分镜前定妆等待失败：{exc}", kind="warn")
+        if wait:
+            # 超时兜底轮询（ensure_cast_refs wait 可能只等本次入队）
+            deadline = time.time() + max(30.0, float(timeout_sec or 1200))
+            root = video_dir(self._root(), novel_id)
+            from app.video.cast_pack import missing_slots, sync_asset_pack
+
+            while time.time() < deadline:
+                proj = load_project(self._root(), novel_id)
+                pending: list[str] = []
+                for ch in (proj.get("locks") or {}).get("characters") or []:
+                    nm = ch.get("name") or ""
+                    if not nm:
+                        continue
+                    sync_asset_pack(ch, root)
+                    miss = missing_slots(ch, root, include_wardrobe=True)
+                    if miss:
+                        pending.append(f"{nm}:{','.join(miss)}")
+                bg_pending: list[str] = []
+                if scenes:
+                    for loc in (proj.get("locks") or {}).get("locations") or []:
+                        loc_name = loc.get("name") or ""
+                        refs = loc.get("ref_images") or []
+                        ok = any((root / r).is_file() for r in refs) if refs else False
+                        key = loc.get("bg_key") or crew_mod.normalize_bg_key(loc_name)
+                        if not ok and key and (root / "locks" / "bgs" / f"{key}.png").is_file():
+                            ok = True
+                        if loc_name and not ok:
+                            bg_pending.append(loc_name)
+                out["pending_cast_slots"] = pending
+                out["pending_bg"] = bg_pending
+                if not pending and not bg_pending:
+                    out["ready"] = True
+                    runlog.log("分镜前视觉资产已齐（定妆整套 + 场景 BG）", kind="video")
+                    break
+                # 仍缺则再踢一次，避免队列丢任务
+                try:
+                    self.ensure_cast_refs(novel_id, missing_only=True, wait=False)
+                except Exception:
+                    pass
+                if scenes and bg_pending:
+                    for loc_name in list(bg_pending)[:6]:
+                        try:
+                            self._redraw_scene_bg(novel_id, name=loc_name)
+                        except Exception:
+                            pass
+                time.sleep(4.0)
+            else:
+                out["ready"] = False
+                runlog.log(
+                    f"分镜前视觉等待超时 · 仍缺定妆 {out.get('pending_cast_slots')} · 场景 {out.get('pending_bg')}",
+                    kind="warn",
+                )
+        else:
+            out["ready"] = not (out.get("missing_cast") or out.get("missing_bg"))
+        return out
 
     def ensure_library_bgm(self, novel_id: str, *, duration_sec: float = 90.0) -> dict:
         """Generate a soft BGM into locks/audio for the library."""

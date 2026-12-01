@@ -25,10 +25,28 @@ function isVideoAsset(p) {
 function isImageAsset(p) {
   return !!p && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(String(p));
 }
-function clampClipSec(v, fallback = 5) {
+/** Plan/edit clamp：单片约 8–12s（与后端 normalize_clip_sec 对齐），勿再锁死 ≤5。 */
+function clampClipSec(v, fallback = 10) {
   const n = Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(1, Math.min(5, Math.round(n)));
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1, Math.min(12, Math.round(n)));
+}
+/** 展示片长：优先成片真实秒数（render_meta / duration_sec），否则用规划 target_sec。 */
+function clipDurationSec(cl, fallback = 10) {
+  if (!cl) return fallback;
+  const rm = (cl.raw && cl.raw.assets && cl.raw.assets.render_meta) || (cl.assets && cl.assets.render_meta) || {};
+  for (const key of ["seconds", "duration", "duration_sec"]) {
+    const n = Number(rm[key]);
+    if (Number.isFinite(n) && n > 0) return Math.round(n * 10) / 10;
+  }
+  for (const key of ["duration_sec", "target_sec"]) {
+    const n = Number(cl[key]);
+    if (Number.isFinite(n) && n > 0) return Math.round(n * 10) / 10;
+  }
+  const shot = (cl.raw && cl.raw.shot) || cl.shot || {};
+  const planned = Number(shot.target_sec);
+  if (Number.isFinite(planned) && planned > 0) return Math.round(planned * 10) / 10;
+  return fallback;
 }
 function castListOf(v) {
   if (typeof v === "string") {
@@ -57,11 +75,12 @@ export default {
     const route = useRoute();
     const router = useRouter();
     const selectedId = ref("");
+    const previewMediaSec = ref(null);
     const draft = ref({
       visual: "",
       dialogue: "",
       note: "",
-      target_sec: 5,
+      target_sec: 10,
       flux_prompt: "",
       cast: "",
       location: "",
@@ -185,8 +204,11 @@ export default {
     });
     const clipSec = computed(() =>
       clampClipSec(
-        props.project?.duration?.clip_sec || props.project?.episode_plan?.clip_sec || 5,
-        5
+        props.project?.duration?.clip_sec ||
+          props.project?.duration?.clip_sec_default ||
+          props.project?.episode_plan?.clip_sec ||
+          10,
+        10
       )
     );
 
@@ -274,7 +296,15 @@ export default {
             framing: shot.framing || "",
             cast: castListOf(shot.cast || cl.cast),
             location: String(shot.location || cl.location || "").trim(),
-            target_sec: clampClipSec(shot.target_sec || clipSec.value, clipSec.value),
+            target_sec: clipDurationSec(
+              {
+                duration_sec: cl.duration_sec,
+                target_sec: shot.target_sec || cl.target_sec,
+                assets: cl.assets,
+                shot,
+              },
+              clipSec.value
+            ),
             note: cl.manual_rework_note || cl.rework_feedback || shot.note || "",
             flux_prompt: shot.flux_prompt || cl.flux_prompt || "",
             flux_prompt_en: String(
@@ -484,7 +514,7 @@ export default {
           visual: cl.visual || "",
           dialogue: cl.dialogue || "",
           note: cl.note || "",
-          target_sec: clampClipSec(cl.target_sec, 5),
+          target_sec: clampClipSec(clipDurationSec(cl, clipSec.value), clipSec.value),
           flux_prompt: fp,
           cast: mapBindName(cast[0] || "", castOptions.value, "cast"),
           location: mapBindName(location || "", locOptions.value, "loc"),
@@ -519,11 +549,17 @@ export default {
             ""
         ).trim()
     );
-    const durationSec = computed(
-      () =>
+    const durationSec = computed(() => {
+      const sum = (clips.value || []).reduce(
+        (a, c) => a + (Number(clipDurationSec(c, clipSec.value)) || 0),
+        0
+      );
+      if (sum > 0) return sum;
+      return (
         Number(spEp.value?.target_sec || prodEp.value?.target_sec || props.project?.episode_sec || 120) ||
         120
-    );
+      );
+    });
 
     const pipe = computed(() => {
       const list = clips.value;
@@ -582,7 +618,7 @@ export default {
     const railMeta = computed(() => {
       let tAcc = 0;
       return clips.value.map((cl) => {
-        const sec = clampClipSec(cl.target_sec, 5);
+        const sec = clipDurationSec(cl, clipSec.value);
         const start = tAcc;
         tAcc += sec;
         const hasVid = isVideoAsset(cl.clip);
@@ -628,10 +664,12 @@ export default {
         };
       }
       if (isVideoAsset(cl.clip)) {
+        const sec = clipDurationSec(cl, clipSec.value);
         return {
           kind: "video",
           src: assetUrl(props.novelId, cl.clip),
-          caption: `成片视频${cl.provider ? ` · ${cl.provider}` : ""} · ${cl.id}`,
+          caption: `成片视频${cl.provider ? ` · ${cl.provider}` : ""} · ${cl.id} · ${sec}s`,
+          durationSec: sec,
         };
       }
       if (cl.renderError) return { kind: "error", text: cl.renderError, id: cl.id };
@@ -653,17 +691,22 @@ export default {
 
     function selectClip(id) {
       selectedId.value = id;
+      previewMediaSec.value = null;
+    }
+    function onPreviewMeta(ev) {
+      const d = Number(ev?.target?.duration);
+      previewMediaSec.value = Number.isFinite(d) && d > 0 ? Math.round(d * 10) / 10 : null;
     }
     function back() {
       router.push({ name: "video-episodes", params: { id: props.novelId } });
     }
     function onSecInput() {
-      draft.value.target_sec = clampClipSec(draft.value.target_sec, 5);
+      draft.value.target_sec = clampClipSec(draft.value.target_sec, clipSec.value);
     }
     function payloadBase() {
       const cl = selected.value;
       if (!cl) return null;
-      const sec = clampClipSec(draft.value.target_sec, 5);
+      const sec = clampClipSec(draft.value.target_sec, clipSec.value);
       draft.value.target_sec = sec;
       const castName = String(draft.value.cast || "").trim();
       const hasDlg = !!String(draft.value.dialogue || "").trim();
@@ -807,6 +850,8 @@ export default {
       selected,
       draft,
       preview,
+      previewMediaSec,
+      onPreviewMeta,
       pipe,
       scriptScenes,
       canGen,
@@ -934,8 +979,14 @@ export default {
         <section class="detail-preview-pane" style="grid-area:preview;min-width:0" aria-label="预览">
           <div class="detail-preview">
             <figure v-if="preview.kind==='video'" class="detail-preview-media">
-              <video :src="preview.src" controls playsinline preload="metadata"></video>
-              <figcaption>{{ preview.caption }}</figcaption>
+              <video
+                :src="preview.src"
+                controls
+                playsinline
+                preload="metadata"
+                @loadedmetadata="onPreviewMeta"
+              ></video>
+              <figcaption>{{ preview.caption }}<template v-if="previewMediaSec"> · 播放器 {{ previewMediaSec }}s</template></figcaption>
             </figure>
             <figure v-else-if="preview.kind==='image'" class="detail-preview-media">
               <img :src="preview.src" alt="分镜图" />
@@ -1058,14 +1109,14 @@ export default {
                     class="sp-sec"
                     type="number"
                     min="1"
-                    max="5"
+                    max="12"
                     step="1"
                     v-model.number="draft.target_sec"
                     :disabled="busy || isFrameLocked"
                     @change="onSecInput"
                     @blur="onSecInput"
                   />
-                  <span class="muted">秒（≤5）</span>
+                  <span class="muted">秒（成片按实长；规划 8–12）</span>
                 </div>
                 <label class="sp-field field"><span class="sp-label">建议</span>
                   <textarea class="sp-note clip-note" rows="2" v-model="draft.note" :disabled="busy || isFrameLocked" placeholder="构图、光线、动作…"></textarea>

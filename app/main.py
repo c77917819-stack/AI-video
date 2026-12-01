@@ -1531,7 +1531,11 @@ def export_novel(novel_id: str) -> FileResponse:
 
 
 @app.get("/api/novels/{novel_id}/video")
-def video_status(novel_id: str) -> dict:
+def video_status(
+    novel_id: str,
+    view: str = "shell",
+    ep: int | None = None,
+) -> dict:
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
@@ -1545,9 +1549,23 @@ def video_status(novel_id: str) -> dict:
         # 队列未跑完但后台线程已死（重启/崩线程）→ 自动重踢 drain
         if _maybe_redrain_stalled_video_queue(novel_id):
             alive = True
-    data = video_pipe.status(novel_id)
+    data = video_pipe.status(novel_id, view=view or "shell", detail_ep=ep)
     data["job_alive"] = _job_alive(novel_id)
     return data
+
+
+@app.get("/api/novels/{novel_id}/video/episode/{ep}")
+def video_episode_detail(novel_id: str, ep: int) -> dict:
+    """Lazy-load one episode's clips/prompts (keeps /video shell payloads small)."""
+    try:
+        store.load_novel(novel_id)
+        data = video_pipe.episode_detail(novel_id, ep=ep)
+        data["job_alive"] = _job_alive(novel_id)
+        return data
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.post("/api/novels/{novel_id}/video/open")

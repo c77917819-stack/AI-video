@@ -168,6 +168,302 @@ def export_video_zip(store_root: Path, novel_id: str) -> Path:
     return out
 
 
+_RM_KEEP = (
+    "ok",
+    "provider",
+    "seconds",
+    "duration",
+    "duration_sec",
+    "ffmpeg",
+    "title",
+    "lip_sync",
+    "lip_plan",
+    "lip_soft_fail",
+    "video_engine",
+    "i2v",
+    "has_audio",
+    "error",
+    "error_message",
+    "default_engine",
+)
+_SHOT_KEEP = (
+    "scene_id",
+    "beat_id",
+    "shot_id",
+    "episode",
+    "framing",
+    "movement",
+    "suggested_move",
+    "cast",
+    "location",
+    "bg_key",
+    "bg_image",
+    "emotion",
+    "target_sec",
+    "lip_plan",
+)
+_CLIP_TOP = (
+    "id",
+    "status",
+    "locked",
+    "first_frame_locked",
+    "lip_plan",
+    "lip_plan_explicit_skip",
+    "lip_scheme",
+    "error",
+    "scene_id",
+    "beat_id",
+    "location",
+    "bg_key",
+    "bg_image",
+    "manual_rework_note",
+)
+
+
+def _trunc_text(value: Any, limit: int = 240) -> Any:
+    if value is None:
+        return value
+    if not isinstance(value, str):
+        return value
+    s = value
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _slim_render_meta(rm: Any) -> Any:
+    if not isinstance(rm, dict):
+        return rm
+    out = {k: rm[k] for k in _RM_KEEP if k in rm}
+    lsm = rm.get("lip_sync_meta")
+    if isinstance(lsm, dict):
+        out["lip_sync_meta"] = {
+            k: lsm[k] for k in ("ok", "lip_sync", "provider", "lip_plan", "note") if k in lsm
+        }
+        if isinstance(out["lip_sync_meta"].get("note"), str):
+            out["lip_sync_meta"]["note"] = _trunc_text(out["lip_sync_meta"]["note"], 120)
+    return out
+
+
+def _slim_shot(shot: Any, *, text_limit: int = 240) -> Any:
+    if not isinstance(shot, dict):
+        return shot
+    out = {k: shot[k] for k in _SHOT_KEEP if k in shot}
+    for k in ("visual", "prompt", "dialogue", "flux_prompt", "flux_prompt_en", "action", "screenplay_note"):
+        if k in shot and shot[k] is not None:
+            out[k] = _trunc_text(shot[k], text_limit)
+    cam = shot.get("camera")
+    if isinstance(cam, dict):
+        out["camera"] = {k: cam[k] for k in ("move", "intensity") if k in cam}
+    elif isinstance(cam, str):
+        out["camera"] = _trunc_text(cam, 80)
+    return out
+
+
+def _clip_duration_sec(clip: dict[str, Any]) -> float | None:
+    assets = clip.get("assets") if isinstance(clip.get("assets"), dict) else {}
+    rm = assets.get("render_meta") if isinstance(assets.get("render_meta"), dict) else {}
+    for key in ("seconds", "duration", "duration_sec"):
+        try:
+            v = float(rm.get(key))
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    shot = clip.get("shot") if isinstance(clip.get("shot"), dict) else {}
+    for src in (clip.get("target_sec"), shot.get("target_sec"), clip.get("duration_sec")):
+        try:
+            v = float(src)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _slim_clip(clip: Any, *, text_limit: int = 240) -> Any:
+    if not isinstance(clip, dict):
+        return clip
+    out = {k: clip[k] for k in _CLIP_TOP if k in clip}
+    assets_in = clip.get("assets") if isinstance(clip.get("assets"), dict) else {}
+    assets: dict[str, Any] = {}
+    for k, v in assets_in.items():
+        if k == "render_meta":
+            assets[k] = _slim_render_meta(v)
+        elif k == "storyboard_meta" and isinstance(v, dict):
+            sm = {kk: vv for kk, vv in v.items() if kk != "prompt"}
+            if "prompt" in v:
+                sm["prompt"] = _trunc_text(v.get("prompt"), text_limit)
+            assets[k] = sm
+        elif k in {"storyboard", "clip", "tts", "bg", "bg_file", "lip"}:
+            assets[k] = v
+        elif isinstance(v, (str, int, float, bool)) or v is None:
+            assets[k] = _trunc_text(v, text_limit) if isinstance(v, str) else v
+    if assets:
+        out["assets"] = assets
+    if "shot" in clip:
+        out["shot"] = _slim_shot(clip.get("shot"), text_limit=text_limit)
+    ab = clip.get("asset_bind")
+    if isinstance(ab, dict):
+        # 只留绑脸/绑景关键键，丢掉大段日志
+        out["asset_bind"] = {
+            k: ab[k]
+            for k in (
+                "cast",
+                "location",
+                "bg_key",
+                "face_id",
+                "mouth_closeup",
+                "blink_shot",
+                "ip_adapter",
+            )
+            if k in ab
+        }
+    dur = _clip_duration_sec(clip)
+    if dur is not None:
+        out["duration_sec"] = round(float(dur), 2)
+        out.setdefault("target_sec", round(float(dur), 2))
+    elif clip.get("target_sec") is not None:
+        out["target_sec"] = clip.get("target_sec")
+    for k in ("rework_feedback", "rework_feedback_prev"):
+        if clip.get(k):
+            out[k] = _trunc_text(clip.get(k), 160)
+    return out
+
+
+def _slim_screenplay(sp: Any, *, text_limit: int = 200) -> Any:
+    if not isinstance(sp, dict):
+        return sp
+    out = {k: v for k, v in sp.items() if k != "episodes"}
+    eps = []
+    for ep in sp.get("episodes") or []:
+        if not isinstance(ep, dict):
+            continue
+        ee = {k: ep.get(k) for k in ep if k not in {"script_text", "scenes", "log"}}
+        if ep.get("script_text"):
+            ee["script_text"] = _trunc_text(ep.get("script_text"), 400)
+        scenes = []
+        for sc in ep.get("scenes") or []:
+            if not isinstance(sc, dict):
+                continue
+            ss = {k: sc.get(k) for k in sc if k not in {"clips", "log"}}
+            for tk in ("summary", "goal", "script", "outline_text"):
+                if isinstance(ss.get(tk), str):
+                    ss[tk] = _trunc_text(ss.get(tk), text_limit)
+            clips = []
+            for cl in sc.get("clips") or []:
+                if not isinstance(cl, dict):
+                    continue
+                cc = {
+                    k: cl.get(k)
+                    for k in ("id", "target_sec", "framing", "cast", "location", "lip_plan")
+                    if k in cl
+                }
+                for tk in ("visual", "dialogue", "action", "prompt", "flux_prompt"):
+                    if tk in cl and cl.get(tk) is not None:
+                        cc[tk] = _trunc_text(cl.get(tk), text_limit)
+                clips.append(cc)
+            ss["clips"] = clips
+            scenes.append(ss)
+        ee["scenes"] = scenes
+        eps.append(ee)
+    out["episodes"] = eps
+    return out
+
+
+def slim_project_for_api(
+    project: dict[str, Any],
+    *,
+    view: str = "shell",
+    detail_ep: int | None = None,
+) -> dict[str, Any]:
+    """Return a response-only copy: trim prompts/logs for list/shell; keep one episode full when detail_ep set.
+
+    Never persist the result — disk project stays complete.
+    """
+    import copy
+
+    view_n = str(view or "shell").strip().lower() or "shell"
+    if view_n in {"full", "raw", "debug"}:
+        return copy.deepcopy(project)
+
+    proj = copy.deepcopy(project)
+    # crew_pack.shots 前端未用，且常占数百 KB
+    cp = proj.get("crew_pack")
+    if isinstance(cp, dict) and "shots" in cp:
+        shots = cp.get("shots") or []
+        cp = dict(cp)
+        cp["shots_count"] = len(shots) if isinstance(shots, list) else 0
+        cp.pop("shots", None)
+        if isinstance(cp.get("aesthetic"), dict):
+            ae = dict(cp["aesthetic"])
+            ae.pop("per_shot", None)
+            cp["aesthetic"] = ae
+        proj["crew_pack"] = cp
+
+    pu = proj.get("purify")
+    if isinstance(pu, dict):
+        pu = dict(pu)
+        ae = pu.get("aesthetic")
+        if isinstance(ae, dict):
+            ae = dict(ae)
+            ae.pop("per_shot", None)
+            pu["aesthetic"] = ae
+        pu.pop("log", None)
+        pu.pop("raw_log", None)
+        proj["purify"] = pu
+
+    if isinstance(proj.get("screenplay"), dict):
+        proj["screenplay"] = _slim_screenplay(proj.get("screenplay"))
+
+    detail = int(detail_ep) if detail_ep not in (None, "", 0, "0") else None
+    eps_out = []
+    for ep in proj.get("episodes") or []:
+        if not isinstance(ep, dict):
+            continue
+        idx = int(ep.get("index") or 0)
+        clips = list(ep.get("clips") or [])
+        head = {k: ep.get(k) for k in ep if k != "clips"}
+        head["clip_count"] = max(int(ep.get("clip_count") or 0), len(clips))
+        filmed = sum(1 for c in clips if isinstance(c, dict) and (c.get("assets") or {}).get("clip"))
+        head["clips_filmed"] = filmed
+        if detail and idx == detail:
+            # 详情集：仍裁剪 render_meta 大字段，但保留较完整 prompt 供编辑
+            head["clips"] = [_slim_clip(c, text_limit=1200) for c in clips]
+        elif view_n in {"list", "episodes"}:
+            head.pop("clips", None)
+        else:
+            # shell：各集保留瘦身 clips（路径+片长+短提示），避免整包 1MB+
+            head["clips"] = [_slim_clip(c, text_limit=180) for c in clips]
+        eps_out.append(head)
+    proj["episodes"] = eps_out
+
+    # 定妆 prompt 可截断（卡面仍够用）
+    locks = proj.get("locks")
+    if isinstance(locks, dict):
+        locks = dict(locks)
+        chars = []
+        for ch in locks.get("characters") or []:
+            if not isinstance(ch, dict):
+                continue
+            cc = dict(ch)
+            for tk in ("ref_prompt", "prompt", "appearance", "identity"):
+                if isinstance(cc.get(tk), str):
+                    cc[tk] = _trunc_text(cc.get(tk), 400)
+            chars.append(cc)
+        locs = []
+        for loc in locks.get("locations") or []:
+            if not isinstance(loc, dict):
+                continue
+            ll = dict(loc)
+            for tk in ("ref_prompt", "prompt", "mood"):
+                if isinstance(ll.get(tk), str):
+                    ll[tk] = _trunc_text(ll.get(tk), 300)
+            locs.append(ll)
+        locks["characters"] = chars
+        locks["locations"] = locs
+        proj["locks"] = locks
+    return proj
+
+
 def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
     queue = project.get("queue") or []
     cursor = int(project.get("queue_cursor") or 0)

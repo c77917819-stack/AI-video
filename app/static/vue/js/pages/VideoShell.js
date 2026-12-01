@@ -122,15 +122,21 @@ export default {
 
     async function refresh() {
       if (!novelId.value) return;
+      // shell 瘦身 payload；集详情附带 ?ep= 懒加载该集较完整 clips
+      const epQ =
+        page.value === "episode" && route.params.ep
+          ? `&ep=${encodeURIComponent(String(route.params.ep))}`
+          : "";
+      const videoUrl = `/api/novels/${novelId.value}/video?view=shell${epQ}`;
       const [n, v] = await Promise.all([
         api(`/api/novels/${novelId.value}`),
-        api(`/api/novels/${novelId.value}/video`),
+        api(videoUrl),
       ]);
       novel.value = n;
       video.value = v;
       if (!v?.exists) {
         await api(`/api/novels/${novelId.value}/video/open`, { method: "POST", body: "{}" });
-        video.value = await api(`/api/novels/${novelId.value}/video`);
+        video.value = await api(`/api/novels/${novelId.value}/video?view=shell${epQ}`);
       }
       emit("title", n?.meta?.title || "视频工作室");
     }
@@ -207,7 +213,7 @@ export default {
         note: p.note || "",
       };
       if (p.clip_sec != null && p.clip_sec !== "") {
-        const sec = Math.max(1, Math.min(5, Math.round(Number(p.clip_sec) || 5)));
+        const sec = Math.max(1, Math.min(12, Math.round(Number(p.clip_sec) || 10)));
         body.clip_sec = sec;
       }
       await runJob("分片分析", `/api/novels/${novelId.value}/video/densify`, body);

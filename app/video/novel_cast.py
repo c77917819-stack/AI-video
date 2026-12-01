@@ -31,6 +31,132 @@ def _merge_char(base: dict, extra: dict) -> dict:
     return out
 
 
+# 常见姓 + 名；从画面/对白抽「有名有姓」角色（非 cast 字段）
+_CN_SURNAMES = set(
+    "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章"
+    "云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳唐薛伍余米贝姚孟顾尹江钟徐邱骆高夏蔡田樊胡凌"
+    "霍虞万支柯昝管卢莫经房裘缪干解应宗丁宣贲邓郁单杭洪包诸左石崔吉钮龚程嵇邢滑裴陆荣翁"
+)
+# 仅用「人在做事」锚点；勿用单字 和/与/对/向（易误伤「高饱和」「李明面对」）
+_NAMED_ACTION_RE = re.compile(
+    r"^(?:走上|走下|走进|走出|走来|走去|站起|坐在|坐下|站在|看向|看着|望着|转头|"
+    r"开口|说道?|问道?|喊道?|笑道?|回答|宣布|清了清|拍了拍|点了点|挥手|"
+    r"拿起|放下|抬起|盯着|盯住|凝视|面对|对着|对著|推开|推门)"
+)
+# 对白说话人：赵刚：“… / 赵刚道：「… / 赵刚: "
+_NAMED_SPEAKER_RE = re.compile(
+    rf"(?P<name>(?:[{''.join(sorted(_CN_SURNAMES))}])[\u4e00-\u9fff]{{1,2}})"
+    r"(?:道|说|问|喊|笑|答)?\s*[：:]\s*[“\"「]"
+)
+_EXTRA_NICK_RE = re.compile(r"^小[\u4e00-\u9fff]{1,2}$")
+_SKIP_NAME_TOKENS = {
+    "公司",
+    "会议",
+    "同事",
+    "员工",
+    "老板",
+    "经理",
+    "主任",
+    "自己",
+    "大家",
+    "我们",
+    "他们",
+    "她们",
+    "什么",
+    "这个",
+    "那个",
+    "一个",
+    "没有",
+    "可以",
+    "已经",
+    "因为",
+    "所以",
+    "但是",
+    "如果",
+    "开始",
+    "进行",
+    "决定",
+    "工作",
+    "表现",
+    "业务",
+    "模式",
+    "技术",
+    "时代",
+    "压力",
+    "未来",
+    "职业",
+    "生涯",
+    "灯光",
+    "气氛",
+    "讲台",
+    "办公室",
+    "会议室",
+    "高饱",
+    "李明面",
+}
+
+
+def is_extra_nickname(name: str | None) -> bool:
+    """「小王/小李」等路人昵称：不定妆出包，按群演处理。"""
+    n = str(name or "").strip()
+    return bool(n and _EXTRA_NICK_RE.match(n))
+
+
+def extract_named_roles_from_text(*texts: str) -> list[str]:
+    """从画面/对白正文抽有名角色；跳过占位名与「小X」群演昵称。
+
+    优先姓+1字名（李明），避免「李明面」「高饱和」被吃成假名。
+    另抓对白说话人「赵刚：“…」。
+    """
+    from app.video.flux_prompt import _is_placeholder_cast
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _accept(nm: str) -> None:
+        nm = (nm or "").strip()
+        if not nm or nm in seen:
+            return
+        if nm in _SKIP_NAME_TOKENS or is_extra_nickname(nm) or _is_placeholder_cast(nm):
+            return
+        seen.add(nm)
+        found.append(nm)
+
+    blob = "\n".join(str(t or "") for t in texts)
+    if not blob.strip():
+        return found
+    # 1) 对白说话人
+    for m in _NAMED_SPEAKER_RE.finditer(blob):
+        _accept(m.group("name") or "")
+    # 2) 动作锚点（走上讲台…）
+    i = 0
+    n = len(blob)
+    while i < n:
+        ch = blob[i]
+        if ch not in _CN_SURNAMES:
+            i += 1
+            continue
+        matched = None
+        # 短名优先：2 字再 3 字
+        for L in (2, 3):
+            if i + L > n:
+                continue
+            nm = blob[i : i + L]
+            if not all("\u4e00" <= c <= "\u9fff" for c in nm[1:]):
+                continue
+            if nm in _SKIP_NAME_TOKENS or is_extra_nickname(nm) or _is_placeholder_cast(nm):
+                continue
+            if _NAMED_ACTION_RE.match(blob[i + L :]):
+                matched = nm
+                break
+        if matched:
+            _accept(matched)
+            i += len(matched)
+        else:
+            i += 1
+    return found
+
+
 def character_bible(novel: dict | None) -> list[dict[str, Any]]:
     """Merge architecture.characters + memory.characters (+ idea casts if any)."""
     novel = novel or {}
