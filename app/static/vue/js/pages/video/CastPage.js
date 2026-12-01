@@ -825,7 +825,7 @@ export default {
               ? ('生成中…' + (lightbox.slotLabel ? ' · ' + lightbox.slotLabel : ''))
               : ('重新生成' + (lightbox.slotLabel ? ' · ' + lightbox.slotLabel : ''))
             }}</button>
-            <button type="button" class="ghost" :disabled="lightbox.regenerating" @click="closeLightbox">关闭</button>
+            <button type="button" class="ghost" @click="closeLightbox">关闭</button>
           </div>
         </aside>
       </div>
