@@ -633,6 +633,12 @@ def novel_bible_text(novel: dict | None) -> str:
 
 
 _HAIR_EN = {
+    "侧分短发": "side-parted short black hair",
+    "中分短发": "center-parted short black hair",
+    "偏分短发": "side-swept short black hair",
+    "侧分": "side-parted",
+    "中分": "center-parted",
+    "偏分": "side-swept",
     "短发": "short hair",
     "长发": "long hair",
     "中长发": "medium-length hair",
@@ -645,46 +651,157 @@ _HAIR_EN = {
     "寸头": "crew cut",
     "光头": "bald head",
     "微卷发": "slightly wavy hair",
+    "黑发": "black hair",
+    "白发": "white hair",
+    "金发": "blonde hair",
+    "棕发": "brown hair",
 }
-_APPEAR_EN = (
-    ("黑发", "black hair"),
-    ("白发", "white hair"),
-    ("金发", "blonde hair"),
-    ("棕发", "brown hair"),
-    ("眼镜", "wearing glasses"),
-    ("络腮胡", "full beard"),
-    ("胡茬", "stubble beard"),
-    ("清秀", "delicate facial features"),
-    ("英俊", "handsome facial features"),
-    ("成熟", "mature look"),
-    ("年轻", "youthful look"),
-    ("瘦削", "slim face"),
-    ("圆脸", "round face"),
-    ("高鼻", "high nose bridge"),
-    ("单眼皮", "monolid eyes"),
-    ("双眼皮", "double eyelids"),
-    ("西装", "business suit"),
-    ("衬衫", "dress shirt"),
-    ("休闲", "casual clothes"),
-    ("工装", "workwear"),
+_FACE_MARK_EN = {
+    "高颧骨": "high cheekbones",
+    "方脸": "square jawline",
+    "圆脸": "round face",
+    "瓜子脸": "oval face",
+    "长脸": "long face",
+    "瘦削": "slim face",
+    "高鼻": "high nose bridge",
+    "单眼皮": "monolid eyes",
+    "双眼皮": "double eyelids",
+    "浓眉": "thick eyebrows",
+    "剑眉": "straight sharp eyebrows",
+    "眼镜": "wearing glasses",
+    "络腮胡": "full beard",
+    "胡茬": "stubble beard",
+    "清秀": "delicate facial features",
+    "英俊": "handsome facial features",
+    "成熟": "mature look",
+    "年轻": "youthful look",
+}
+_WARDROBE_EN = {
+    "深色夹克": "dark jacket",
+    "黑色夹克": "black jacket",
+    "夹克": "jacket",
+    "深色西装": "dark business suit",
+    "黑西装": "black business suit",
+    "西装": "business suit",
+    "白衬衫": "white dress shirt",
+    "衬衫": "dress shirt",
+    "休闲装": "casual clothes",
+    "休闲": "casual clothes",
+    "工装": "workwear",
+    "风衣": "trench coat",
+    "大衣": "overcoat",
+    "卫衣": "hoodie",
+    "T恤": "t-shirt",
+    "毛衣": "sweater",
+    "连衣裙": "dress",
+    "旗袍": "qipao",
+    "制服": "uniform",
+    "深色": "dark-colored",
+    "浅色": "light-colored",
+    "黑色": "black",
+    "白色": "white",
+    "灰色": "grey",
+    "蓝色": "blue",
+}
+_APPEAR_EN = tuple(
+    sorted(
+        (
+            *_FACE_MARK_EN.items(),
+            *_WARDROBE_EN.items(),
+            ("黑发", "black hair"),
+            ("白发", "white hair"),
+            ("金发", "blonde hair"),
+            ("棕发", "brown hair"),
+            ("东亚", "East Asian features"),
+            ("华人", "Chinese East Asian features"),
+            ("中国人", "Chinese East Asian features"),
+        ),
+        key=lambda kv: -len(kv[0]),
+    )
 )
+
+
+def _map_zh_dict(text: str, table: dict[str, str]) -> list[str]:
+    """Longest-first non-overlapping Chinese→EN map (consume matched spans)."""
+    t = text or ""
+    bits: list[str] = []
+    for zh, en in sorted(table.items(), key=lambda kv: -len(kv[0])):
+        if zh and zh in t and en not in bits:
+            bits.append(en)
+            t = t.replace(zh, " ")
+    return bits
 
 
 def _hair_to_en(hair: str) -> str:
     h = (hair or "").strip()
     if not h:
-        return "short hair"
+        return "short black hair"
     if re.fullmatch(r"[A-Za-z0-9 ,.\-']+", h):
         return h
-    for zh, en in _HAIR_EN.items():
+    # longest-key first so 侧分短发 wins over 短发
+    for zh, en in sorted(_HAIR_EN.items(), key=lambda kv: -len(kv[0])):
         if zh in h:
+            # if we only matched a part modifier, still add length
+            if zh in {"侧分", "中分", "偏分"} and "发" in h:
+                length = "long hair" if "长" in h else "short hair"
+                color = "black hair" if ("黑" in h or "发" in h) else ""
+                return ", ".join(x for x in (en, length if "hair" not in en else "", color) if x)
+            if "hair" not in en and "cut" not in en and "bald" not in en and "ponytail" not in en and "bun" not in en:
+                return f"{en} short black hair"
             return en
-    # keep unknown chinese hair as generic short/long hint
     if "长" in h:
-        return "long hair"
+        return "long black hair"
     if "卷" in h:
-        return "curly hair"
-    return "short hair"
+        return "curly black hair"
+    return "short black hair"
+
+
+def _wardrobe_to_en(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9 ,.\-'/;:()]+", t):
+        return t
+    bits = _map_zh_dict(t, _WARDROBE_EN)
+    if bits:
+        return " ".join(bits) if len(bits) > 1 and bits[0].endswith("-colored") else ", ".join(bits)
+    # last resort: keep a readable English placeholder from common nouns
+    if "衣" in t or "装" in t or "服" in t:
+        return "signature outfit matching locked wardrobe"
+    return "signature everyday outfit"
+
+
+def _face_mark_to_en(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9 ,.\-'/;:()]+", t):
+        return t
+    bits = _map_zh_dict(t, _FACE_MARK_EN)
+    return ", ".join(bits)
+
+
+def _race_to_en(ch: dict) -> str:
+    raw = str(
+        ch.get("race")
+        or ch.get("ethnicity")
+        or ch.get("ancestry")
+        or ch.get("nationality")
+        or ""
+    ).strip()
+    if raw:
+        if re.fullmatch(r"[A-Za-z0-9 ,.\-']+", raw):
+            return raw
+        mapped = _zh_traits_to_en(raw)
+        if mapped:
+            return mapped
+    name = str(ch.get("name") or "")
+    # Chinese / CJK names default to East Asian so Flux does not invent Western faces
+    if re.search(r"[\u4e00-\u9fff]", name) or any(
+        k in raw for k in ("中", "华", "汉", "东亚")
+    ):
+        return "East Asian Chinese features, natural black hair"
+    return "distinct ethnic features matching locked identity"
 
 
 def _zh_traits_to_en(text: str) -> str:
@@ -698,6 +815,11 @@ def _zh_traits_to_en(text: str) -> str:
     for zh, en in _APPEAR_EN:
         if zh in t and en not in bits:
             bits.append(en)
+    # hair phrases not already covered
+    for zh, en in sorted(_HAIR_EN.items(), key=lambda kv: -len(kv[0])):
+        if zh in t and en not in bits and "hair" in en:
+            bits.append(en)
+            break
     # strip CJK / punctuation leftovers; keep ascii fragments
     ascii_bits = re.findall(r"[A-Za-z][A-Za-z0-9 \-']{1,40}", t)
     for a in ascii_bits:
@@ -726,8 +848,9 @@ def ref_prompt_for_character(
     note: str = "",
     portrait_mode: str | None = None,
 ) -> str:
-    """定妆英文提示：中文名→英文外貌；强制正面闭嘴中性睁眼灰底；风格跟项目。"""
+    """定妆英文提示：身份/发型/五官/身高/服装在前，风格在后；中文名不入画面。"""
     enriched = enrich_character_traits(ch, note=note)
+    enriched = apply_body_lock_fields(enriched)
     name = enriched.get("name") or "角色"
     gender = enriched.get("gender") or "男"
     age = enriched.get("age") or 30
@@ -736,21 +859,45 @@ def ref_prompt_for_character(
     except (TypeError, ValueError):
         age_i = 30
     hair_en = _hair_to_en(str(enriched.get("hair") or "短发"))
+    face_mark_en = _face_mark_to_en(str(enriched.get("face_mark") or ""))
+    if not face_mark_en:
+        face_mark_en = _zh_traits_to_en(
+            str(enriched.get("appearance") or enriched.get("identity") or "")
+        )
+    wardrobe_src = wardrobe_for_episode(enriched, episode_index=1)
+    wardrobe_en = _wardrobe_to_en(wardrobe_src or "") or "signature everyday outfit"
     appearance_en = _zh_traits_to_en(
         str(enriched.get("appearance") or enriched.get("identity") or "")
     )
-    face_mark_en = _zh_traits_to_en(str(enriched.get("face_mark") or ""))
-    enriched = apply_body_lock_fields(enriched)
-    wardrobe_src = wardrobe_for_episode(enriched, episode_index=1)
-    wardrobe_en = _zh_traits_to_en(wardrobe_src or "")
+    # appearance often duplicates age/hair/wardrobe — drop already-emitted cues
+    drop_bits = {
+        hair_en,
+        wardrobe_en,
+        face_mark_en,
+        f"{age_i}",
+        "dark jacket",
+        "jacket",
+        "dark-colored",
+        "side-parted short black hair",
+        "short black hair",
+        "high cheekbones",
+    }
+    if appearance_en:
+        parts = [p.strip() for p in appearance_en.split(",") if p.strip()]
+        appearance_en = ", ".join(
+            p for p in parts if p.lower() not in {d.lower() for d in drop_bits if d}
+        )
     height_cm = height_cm_of(enriched)
+    race_en = _race_to_en(enriched)
     gender_en = "adult woman" if gender == "女" else "adult man"
     raw_id = str(enriched.get("face_id") or "").strip()
     ascii_id = "".join(c for c in raw_id if c.isascii() and (c.isalnum() or c in "_-"))
     ascii_name = "".join(c for c in name if c.isascii() and c.isalnum())[:16]
     # 提示里只用 ASCII token；中文名不进画面/不进 prompt 正文
-    token = ascii_id if ascii_id.startswith("face_") and len(ascii_id) > 5 else (
-        f"face_{ascii_name}" if ascii_name else f"face_{abs(hash(name)) % 10_000_000}"
+    token = (
+        ascii_id
+        if ascii_id.startswith("face_") and len(ascii_id) > 6
+        else (f"face_{ascii_name}" if ascii_name else f"face_{abs(hash(name)) % 10_000_000}")
     )
     from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
     from app.video.render_spec import normalize_portrait_mode, portrait_prompt_bit
@@ -760,24 +907,31 @@ def ref_prompt_for_character(
     )
     framing = portrait_prompt_bit(mode) if mode != "basic" else CAST_REF_PROMPT_SUFFIX
     style_en = _style_prompt_en(style_label)
+    body_en = (
+        f"height {height_cm}cm, adult body proportions locked across all episodes"
+        if height_cm
+        else "adult body proportions locked across all episodes"
+    )
+    ward_policy = (
+        "wardrobe policy: single signature outfit locked for whole series"
+        if normalize_wardrobe_mode(enriched.get("wardrobe_mode")) == "统一"
+        else "wardrobe policy: multiple approved outfits, keep same body proportions and face"
+    )
 
+    # 身份块必须在风格词之前，避免 Flux 只吃到 photoreal / anime
     bits = [
         "solo character face identity reference sheet",
         f"identity token {token}",
         f"MUST depict one {gender_en}",
         f"about {age_i} years old",
+        f"ethnicity: {race_en}" if race_en else "",
         f"hairstyle: {hair_en}",
         f"facial features: {face_mark_en}" if face_mark_en else "",
-        f"height {height_cm}cm, consistent body proportions across all episodes"
-        if height_cm
-        else "consistent body proportions across all episodes",
-        f"wearing: {wardrobe_en}" if wardrobe_en else "",
-        (
-            "wardrobe policy: single signature outfit locked for whole series"
-            if normalize_wardrobe_mode(enriched.get("wardrobe_mode")) == "统一"
-            else "wardrobe policy: multiple approved outfits, keep same body proportions and face"
-        ),
-        f"appearance: {appearance_en}" if appearance_en else "",
+        body_en,
+        f"wearing: {wardrobe_en}",
+        ward_policy,
+        f"appearance details: {appearance_en}" if appearance_en else "",
+        "keep same face identity, hairstyle, body scale, and wardrobe across episodes",
         style_en,
         f"{aspect} composition",
         "one person only, distinct unique face identity",
@@ -791,10 +945,15 @@ def ref_prompt_for_character(
     if suggestion:
         low = suggestion.lower()
         if "front facing" in low and "closed mouth" in low and len(suggestion) >= 40:
-            bits.append(suggestion)
+            # 全文提示仍要保住身份块，勿用风格词覆盖
+            bits.append(f"user prompt supplement: {suggestion}")
         else:
-            note_en = _zh_traits_to_en(suggestion) or suggestion
-            # 去掉纯中文名残留
+            note_en = (
+                _wardrobe_to_en(suggestion)
+                or _face_mark_to_en(suggestion)
+                or _zh_traits_to_en(suggestion)
+                or suggestion
+            )
             note_en = re.sub(r"[\u4e00-\u9fff]+", " ", note_en).strip(" ,;")
             if note_en:
                 bits.append(f"user redraw note: {note_en}")

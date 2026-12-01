@@ -285,22 +285,37 @@ def build_storyboard_english_prompt(
         ch = chars.get(str(name)) or {}
         from app.video.novel_cast import (
             apply_body_lock_fields,
+            _face_mark_to_en,
+            _hair_to_en,
+            _race_to_en,
+            _wardrobe_to_en,
             height_cm_of,
             wardrobe_for_episode,
         )
 
         ch_body = apply_body_lock_fields(dict(ch))
-        look = _zh_traits_to_en(
-            str(ch_body.get("appearance") or ch_body.get("identity") or ch_body.get("look") or "")
-        )
         gender = (
             "woman"
             if ch_body.get("gender") == "女"
             else ("man" if ch_body.get("gender") == "男" else "person")
         )
-        hair = _zh_traits_to_en(str(ch_body.get("hair") or "")) or ""
+        age = ch_body.get("age")
+        try:
+            age_i = int(age) if age not in (None, "") else None
+        except (TypeError, ValueError):
+            age_i = None
+        hair = _hair_to_en(str(ch_body.get("hair") or "")) or ""
+        face_mark = _face_mark_to_en(str(ch_body.get("face_mark") or ""))
+        race = _race_to_en(ch_body)
         token = str(ch_body.get("face_id") or "").strip()
         ascii_tok = "".join(c for c in token if c.isascii() and (c.isalnum() or c in "_-"))
+        if not (ascii_tok.startswith("face_") and len(ascii_tok) > 6):
+            ascii_name = "".join(c for c in str(name) if c.isascii() and c.isalnum())[:16]
+            ascii_tok = (
+                f"face_{ascii_name}"
+                if ascii_name
+                else f"face_{abs(hash(str(name))) % 10_000_000}"
+            )
         height_cm = height_cm_of(ch_body)
         # episode index from shot when present (for 多套 wardrobe rotation)
         try:
@@ -308,20 +323,24 @@ def build_storyboard_english_prompt(
         except (TypeError, ValueError):
             ep_i = 1
         ward = wardrobe_for_episode(ch_body, episode_index=ep_i)
-        ward_en = _zh_traits_to_en(ward) if ward else ""
+        ward_en = _wardrobe_to_en(ward) if ward else ""
         piece = f"{gender}"
+        if age_i:
+            piece += f", about {age_i} years old"
+        if race:
+            piece += f", {race}"
         if hair:
-            piece += f" with {hair}"
+            piece += f", hairstyle {hair}"
+        if face_mark:
+            piece += f", {face_mark}"
         if height_cm:
             piece += f", height {height_cm}cm, same body scale as locked cast"
         if ward_en:
             piece += f", wearing {ward_en}"
-        if look:
-            piece += f", {look}"
         if ascii_tok:
             piece += f" [identity {ascii_tok}]"
         if ch_body.get("master_locked"):
-            piece += ", match locked master face reference"
+            piece += ", match locked master face reference, keep FaceID/IP-Adapter identity"
         cast_bits.append(piece)
 
     sid = normalize_style(style_id)

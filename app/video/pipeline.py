@@ -6746,21 +6746,13 @@ class VideoPipeline:
                 pass
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
-            # 完整英文硬约束提示可原样用；否则一律走中文名→英文外貌模板（可带 note）
             sug_l = suggestion.lower()
-            if (
-                suggestion
-                and "front facing" in sug_l
-                and "closed mouth" in sug_l
-                and len(suggestion) >= 40
-            ):
-                ch["ref_prompt"] = suggestion
-                ref_prompt = suggestion
-            else:
-                ref_prompt = ref_prompt_for_character(
-                    ch, style_label=style_label, aspect=aspect, note=suggestion
-                )
-                ch["ref_prompt"] = ref_prompt
+            # 永远从角色锁重建身份块（年龄/种族/发型/五官/身高/服装）；
+            # 库卡英文全文只作 supplement，禁止用纯风格词覆盖外貌
+            ref_prompt = ref_prompt_for_character(
+                ch, style_label=style_label, aspect=aspect, note=suggestion
+            )
+            ch["ref_prompt"] = ref_prompt
             # 重绘后须重新锁定母版才可对镜
             if force or suggestion:
                 ch["master_locked"] = False
@@ -6818,17 +6810,9 @@ class VideoPipeline:
             and not anime_mode
             and len(suggestion) < 40  # 库卡全文 prompt 重绘不走自 IP
         )
-        # 即使用户贴全文英文提示，也必须套上提纯确认风格/画幅
+        # 身份块已在 ref_prompt；这里只钉项目风格/画幅，不丢外貌
         from app.video.render_spec import enforce_project_style_prompt
 
-        if (
-            suggestion
-            and "front facing" in sug_l
-            and "closed mouth" in sug_l
-            and len(suggestion) >= 40
-        ):
-            ref_prompt = suggestion
-            ch["ref_prompt"] = suggestion
         cast_prompt, cast_negative = enforce_project_style_prompt(
             ref_prompt,
             style_id,
@@ -6916,11 +6900,18 @@ class VideoPipeline:
                     else:
                         merged["card_version"] = prev if prev.startswith("V") else "V1"
                     try:
-                        from app.video.gates import asset_version
+                        from app.video.gates import apply_face_id_mechanism, asset_version
 
                         merged["face_id_version"] = asset_version(path) or "v0"
+                        # 写实：母版 + FaceID/IP-Adapter 机制保持开启（分镜对镜用）
+                        apply_face_id_mechanism(merged, style=style_id)
                     except Exception:
-                        pass
+                        merged.setdefault("face_id_mechanism", "ip_adapter")
+                        ip = dict(merged.get("ip_adapter") or {})
+                        if not anime_mode:
+                            ip.setdefault("enabled", True)
+                            ip.setdefault("required", True)
+                        merged["ip_adapter"] = ip
                     chars[i] = merged
                     break
             locks["characters"] = chars
@@ -6936,6 +6927,8 @@ class VideoPipeline:
             "prompt": cast_prompt[:500],
             "gender": ch.get("gender"),
             "hair": ch.get("hair"),
+            "wardrobe": (ch.get("wardrobe_sets") or ch.get("wardrobe") or [None])[0],
+            "height_cm": ch.get("height_cm"),
         }
 
     def ensure_cast_refs(
