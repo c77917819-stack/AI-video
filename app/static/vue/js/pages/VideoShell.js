@@ -67,11 +67,15 @@ export default {
     const flow = computed(() => flowState(page.value, project.value));
     const pipePct = computed(() => Number(progress.value.pipeline_pct) || 0);
     const run = computed(() => novel.value?.run || {});
+    // novel.run.job_alive 与 /video 顶层 job_alive 任一为真都算在跑
+    const jobAlive = computed(
+      () => !!(run.value.job_alive || video.value?.job_alive)
+    );
     const statusLabel = computed(() => statusLabelOf(project.value?.status));
     const statusFlash = computed(() => project.value?.status === "awaiting_outline_review");
     function canGo(pageId) {
       return pageUnlocked(pageId, project.value, progress.value, {
-        jobAlive: !!run.value.job_alive,
+        jobAlive: !!jobAlive.value,
         busy: busy.value,
       });
     }
@@ -79,7 +83,7 @@ export default {
       // 清空视频时不并排展示「成片中 / agent」
       if (wiping.value) return "";
       // 仅任务真正在跑时展示；agent/skill 一律中文，不露英文 id
-      if (!run.value.job_alive && !busy.value) return "";
+      if (!jobAlive.value && !busy.value) return "";
       const r = run.value;
       const p = progress.value;
       const agent = r.agent || p.current_agent || "";
@@ -211,6 +215,8 @@ export default {
     async function onSaveClip(p) {
       const thenSb = !!p?._thenStoryboard;
       tip(thenSb ? "保存并生成分镜…" : "保存片…");
+      // 重新生成：立刻 busy，避免保存→入队之间按钮仍可点、预览仍播旧成片
+      if (thenSb) setBusy(true);
       try {
         const body = {
           ep: p.ep,
@@ -264,6 +270,11 @@ export default {
         }
       } catch (e) {
         tip(e.message || "保存失败", "err");
+      } finally {
+        if (thenSb) {
+          setBusy(false);
+          await refresh().catch(() => {});
+        }
       }
     }
     async function onLockFrame(p) {
@@ -626,7 +637,7 @@ export default {
       wipePhrase,
       wipeOk,
       wiping,
-      jobAlive: computed(() => !!run.value.job_alive),
+      jobAlive,
       deskHref: computed(() => `/#/book/${novelId.value}`),
       title: computed(() => novel.value?.meta?.title || novelId.value || "未选书"),
       metaLine: computed(() => {

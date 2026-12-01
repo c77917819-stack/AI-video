@@ -44,6 +44,7 @@ export default {
     novelId: { type: String, required: true },
     project: { type: Object, default: null },
     busy: { type: Boolean, default: false },
+    jobAlive: { type: Boolean, default: false },
   },
   emits: ["generate", "goto", "retry-clip", "save-clip", "densify", "lock-frame"],
   setup(props, { emit }) {
@@ -69,6 +70,48 @@ export default {
     const reparseSec = ref(5);
     const fluxBusy = ref(false);
     const fluxBusyClip = ref("");
+    const fluxBusyBaselineSb = ref(""); // regen 时旧分镜路径；有图也不能立刻清 loading
+    const fluxBusySawActive = ref(false); // 点过之后须看到 busy/queued 再允许结束
+    const GEN_STATUSES = new Set([
+      "requeued",
+      "queued",
+      "generating",
+      "running",
+      "storyboarding",
+      "pending",
+    ]);
+
+    function clipQueueJobs(clipId) {
+      const q = props.project?.queue || [];
+      return q.filter(
+        (j) =>
+          String(j?.clip || "") === String(clipId || "") &&
+          Number(j?.ep || j?.episode || 0) === Number(epn.value)
+      );
+    }
+    function clipStatusActive(cl) {
+      const st = String(cl?.status || "").trim().toLowerCase();
+      return GEN_STATUSES.has(st);
+    }
+    function clipIsGenerating(cl) {
+      if (!cl) return false;
+      if (fluxBusy.value && fluxBusyClip.value === cl.id) return true;
+      if (clipStatusActive(cl)) return true;
+      if (clipQueueJobs(cl.id).length) return true;
+      return false;
+    }
+    function clipProgressText(cl) {
+      if (!cl) return "生成中…";
+      const st = String(cl.status || "").trim() || "running";
+      const jobs = clipQueueJobs(cl.id);
+      const step = jobs[0]?.step || "";
+      const pct = Number(props.project?.progress?.pipeline_pct);
+      const bits = [`本片 ${cl.id}`, st];
+      if (step) bits.push(`步骤 ${step}`);
+      if (Number.isFinite(pct) && pct > 0) bits.push(`${Math.round(pct)}%`);
+      if (props.busy || props.jobAlive) bits.push("任务运行中");
+      return bits.join(" · ");
+    }
 
     const epn = computed(() => Math.max(1, Number(route.params.ep) || 1));
     const prodEp = computed(
@@ -267,28 +310,49 @@ export default {
         if (!list.some((c) => c.id === selectedId.value)) {
           selectedId.value = list[0].id;
         }
-        // 生图完成后：当前片出现分镜则结束 loading
+        // 生图/成片进行中：有旧分镜也不能清 loading；等状态离开队列且任务结束
         if (fluxBusy.value && fluxBusyClip.value) {
-          const hit = list.find((c) => c.id === fluxBusyClip.value);
-          if (hit?.storyboard) {
-            fluxBusy.value = false;
-            fluxBusyClip.value = "";
-          }
+          maybeClearFluxBusy(list.find((c) => c.id === fluxBusyClip.value));
         }
       },
       { immediate: true }
     );
 
+    function clearFluxBusy() {
+      fluxBusy.value = false;
+      fluxBusyClip.value = "";
+      fluxBusyBaselineSb.value = "";
+      fluxBusySawActive.value = false;
+    }
+    function maybeClearFluxBusy(hit) {
+      if (!fluxBusy.value || !fluxBusyClip.value) return;
+      if (!hit) {
+        clearFluxBusy();
+        return;
+      }
+      const active =
+        clipStatusActive(hit) ||
+        clipQueueJobs(hit.id).length > 0 ||
+        props.busy ||
+        props.jobAlive;
+      if (active) {
+        fluxBusySawActive.value = true;
+        return;
+      }
+      // 尚未进入 busy/queued：保留 loading（避免一点击就被旧 storyboard 清掉）
+      if (!fluxBusySawActive.value) return;
+      const sb = String(hit.storyboard || "");
+      const baseline = String(fluxBusyBaselineSb.value || "");
+      if (!baseline && !sb) return;
+      clearFluxBusy();
+    }
+
     watch(
-      () => props.busy,
-      (b) => {
-        if (!b && fluxBusy.value) {
-          // 任务结束但仍无图：稍后由 clips watch 清；若仍无图再等一轮 refresh
-          const hit = clips.value.find((c) => c.id === fluxBusyClip.value);
-          if (hit?.storyboard) {
-            fluxBusy.value = false;
-            fluxBusyClip.value = "";
-          }
+      () => [props.busy, props.jobAlive],
+      ([b, alive]) => {
+        if ((b || alive) && fluxBusy.value) fluxBusySawActive.value = true;
+        if (!b && !alive && fluxBusy.value) {
+          maybeClearFluxBusy(clips.value.find((c) => c.id === fluxBusyClip.value));
         }
       }
     );
@@ -448,11 +512,19 @@ export default {
       });
     });
 
+    const selectedGenerating = computed(() => clipIsGenerating(selected.value));
+    const selectedProgressText = computed(() => clipProgressText(selected.value));
+
     const preview = computed(() => {
       const cl = selected.value;
       if (!cl) return { kind: "empty", text: "选择左侧切片" };
-      if (fluxBusy.value && fluxBusyClip.value === cl.id) {
-        return { kind: "loading", text: "Flux 生图中…", id: cl.id };
+      // 生成/排队中优先 loading，勿被旧成片/旧分镜盖住
+      if (clipIsGenerating(cl)) {
+        return {
+          kind: "loading",
+          text: clipProgressText(cl),
+          id: cl.id,
+        };
       }
       if (isVideoAsset(cl.clip)) {
         return {
@@ -543,16 +615,22 @@ export default {
         // 锁定后须先解锁再重生成——由「重新生成」路径处理
         return;
       }
+      if (clipIsGenerating(cl)) return;
       fluxBusy.value = true;
       fluxBusyClip.value = cl.id;
+      fluxBusyBaselineSb.value = String(cl.storyboard || "");
+      fluxBusySawActive.value = false;
       emit("save-clip", { ...p, _thenStoryboard: true, hasProd: !!cl.hasProd });
     }
     function regenStoryboard() {
       const cl = selected.value;
       const p = payloadBase();
       if (!cl || !p) return;
+      if (clipIsGenerating(cl)) return;
       fluxBusy.value = true;
       fluxBusyClip.value = cl.id;
+      fluxBusyBaselineSb.value = String(cl.storyboard || "");
+      fluxBusySawActive.value = false;
       emit("save-clip", {
         ...p,
         locked: false,
@@ -620,6 +698,8 @@ export default {
       hasStoryboard,
       isFrameLocked,
       fluxBusy,
+      selectedGenerating,
+      selectedProgressText,
       selectClip,
       back,
       saveClip,
@@ -755,7 +835,7 @@ export default {
             <header class="detail-editor-head">
               <span class="clip-ord">#{{ selected.ord }}</span>
               <strong class="clip-id">{{ selected.id }}</strong>
-              <span class="muted clip-status">{{ selected.status }}<template v-if="selected.framing"> · {{ selected.framing }}</template><template v-if="isFrameLocked"> · 已锁定</template></span>
+              <span class="muted clip-status">{{ selected.status }}<template v-if="selected.framing"> · {{ selected.framing }}</template><template v-if="isFrameLocked"> · 已锁定</template><template v-if="selectedGenerating"> · {{ selectedProgressText }}</template></span>
               <span v-if="selected.risks.length" class="risk-tags">
                 <span v-for="t in selected.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
               </span>
@@ -830,15 +910,21 @@ export default {
                     v-if="!hasStoryboard"
                     type="button"
                     class="primary"
-                    :disabled="busy || fluxBusy || isFrameLocked"
+                    :disabled="busy || selectedGenerating || isFrameLocked"
                     @click="genStoryboard"
-                  >{{ fluxBusy ? '生成中…' : '生成分镜图(Flux)' }}</button>
+                  >{{ selectedGenerating ? '生成中…' : '生成分镜图(Flux)' }}</button>
                   <template v-else>
-                    <button type="button" class="ghost" :disabled="busy || fluxBusy" @click="regenStoryboard">重新生成</button>
+                    <button
+                      type="button"
+                      class="ghost"
+                      :disabled="busy || selectedGenerating"
+                      @click="regenStoryboard"
+                    >{{ selectedGenerating ? '生成中…' : '重新生成' }}</button>
+                    <p v-if="selectedGenerating" class="muted clip-gen-progress" style="margin:0.35rem 0 0;font-size:0.78rem">{{ selectedProgressText }}</p>
                     <button
                       type="button"
                       class="primary"
-                      :disabled="busy || isFrameLocked || !hasStoryboard"
+                      :disabled="busy || selectedGenerating || isFrameLocked || !hasStoryboard"
                       @click="lockFrame"
                     >{{ isFrameLocked ? '已锁定首帧' : '确认并锁定首帧' }}</button>
                   </template>
