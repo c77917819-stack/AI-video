@@ -1510,3 +1510,154 @@ button.confirm,
   border-color: var(--accent) !important;
   color: #041016 !important;
 }
+
+/* ---- Episode list / 分镜·配音·成片 CapCut dark (beat app.css #fff / #fbfcfd) ---- */
+.studio .main,
+.studio .panel,
+.studio .video-page,
+.studio .video-detail-page {
+  background: #121212 !important;
+  color: #e8eaed !important;
+}
+.studio .top {
+  background: rgba(30, 30, 30, 0.96) !important;
+  border-bottom-color: rgba(255, 255, 255, 0.08) !important;
+  color: #e8eaed !important;
+}
+.studio .top-nav button {
+  background: #2d2d2d;
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #e8eaed;
+}
+.studio .top-nav button.is-on {
+  background: #06b6d4 !important;
+  border-color: #06b6d4 !important;
+  color: #041016 !important;
+}
+.studio .ep-row,
+.studio .ep-card,
+.studio .ep-script-panel,
+.studio .clip-rail,
+.studio .clip-rail-head,
+.studio .detail-right,
+.studio .detail-work,
+.studio .detail-preview,
+.studio .detail-editor,
+.studio .clip-card,
+.studio .reparse-sec-opt {
+  background: #1e1e1e !important;
+  color: #e8eaed !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none;
+}
+.studio .ep-row-link:hover:not(.is-empty) {
+  border-color: rgba(6, 182, 212, 0.45) !important;
+  box-shadow: 0 0 0 1px rgba(6, 182, 212, 0.2);
+}
+.studio .ep-card-head,
+.studio .ep-card-body,
+.studio .ep-script-body,
+.studio .clip-rail-list {
+  background: #1e1e1e !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: #e8eaed !important;
+}
+.studio .ep-script-panel > summary,
+.studio .ep-script-scene h4,
+.studio .ep-card-title,
+.studio .detail-editor-head .clip-id,
+.studio .detail-editor-head .clip-ord,
+.studio .cr-ord,
+.studio .cr-id,
+.studio .page-h,
+.studio .video-page-title {
+  color: #e8eaed !important;
+}
+.studio .ep-script-panel > summary::before {
+  color: #06b6d4 !important;
+}
+.studio .ep-script-vis,
+.studio .ep-card-meta,
+.studio .detail-right .sp-field,
+.studio .detail-right .sp-label,
+.studio .cr-meta,
+.studio .ep-step {
+  color: #9aa0a6 !important;
+}
+.studio .ep-script-dlg {
+  color: #67e8f9 !important;
+}
+.studio .ep-step.is-done {
+  color: #06b6d4 !important;
+}
+.studio .ep-step.is-current {
+  color: #e8eaed !important;
+  background: rgba(6, 182, 212, 0.16) !important;
+}
+.studio .ep-step.is-todo {
+  color: #6b7280 !important;
+}
+.studio .ep-step:not(:last-child)::after {
+  color: rgba(255, 255, 255, 0.25) !important;
+}
+.studio .clip-rail-item {
+  color: #e8eaed !important;
+}
+.studio .clip-rail-item:hover {
+  background: rgba(6, 182, 212, 0.1) !important;
+}
+.studio .clip-rail-item.is-on {
+  background: rgba(6, 182, 212, 0.18) !important;
+  border-color: rgba(6, 182, 212, 0.4) !important;
+  box-shadow: inset 2px 0 0 #06b6d4 !important;
+}
+.studio .clip-rail-item.has-art .cr-id {
+  color: #67e8f9 !important;
+}
+.studio .clip-rail-item.is-high-risk,
+.studio .clip-card.is-high-risk {
+  border-color: rgba(248, 113, 113, 0.55) !important;
+}
+.studio .detail-right .sp-field textarea,
+.studio .detail-right .sp-sec,
+.studio .detail-right .sp-field select,
+.studio .detail-right .field select,
+.studio .detail-right .field textarea,
+.studio .detail-right .field input,
+.studio .lip-plan-field select,
+.studio .ep-note-input {
+  background: #2d2d2d !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  color: #e8eaed !important;
+}
+.studio .lip-plan-field {
+  margin-top: 0.15rem;
+}
+.studio .detail-preview-empty,
+.studio .detail-preview-media {
+  background: #121212 !important;
+  color: #9aa0a6 !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+.studio .video-detail-head {
+  border-bottom-color: rgba(255, 255, 255, 0.08) !important;
+}
+.studio .ep-lock-tag {
+  background: #2d2d2d !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #9aa0a6 !important;
+}
+.studio .ghost {
+  background: transparent !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #e8eaed !important;
+}
+.studio .ghost:hover {
+  border-color: rgba(6, 182, 212, 0.45) !important;
+  background: rgba(6, 182, 212, 0.1) !important;
+}
+.studio button.primary {
+  background: #06b6d4 !important;
+  border-color: #06b6d4 !important;
+  color: #041016 !important;
+}
