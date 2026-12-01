@@ -261,28 +261,106 @@ export function formatEpisodeScriptText(ep) {
   return lines.join("\n").trim();
 }
 
+/** 景别档：以 framing 文首为准，勿被陈旧 is_closeup/mouth 标志盖过。 */
+export function framingShotClass(framing) {
+  const fr = String(framing || "").trim();
+  if (!fr) return "";
+  const head = fr.split(/[，,、/|]/)[0].trim();
+  const zh = framingZh(fr);
+  if (/大特写|extreme\s*close|\bECU\b/i.test(head) || zh === "大特写") return "ecu";
+  if (
+    /^(特写|近景特写|大近景)/i.test(head) ||
+    /close[\s-]?up|\bCU\b/i.test(head) ||
+    zh === "特写"
+  ) {
+    return "cu";
+  }
+  if (/^(近景|中近景)/i.test(head) || zh === "近景" || zh === "中近景") return "mcu";
+  if (
+    /^(中景|中全景|全景|远景|大远景)/i.test(head) ||
+    /medium(\s+wide)?\s*shot|wide\s*shot|full\s*shot|long\s*shot/i.test(head) ||
+    ["中景", "中全景", "全景", "远景", "大远景"].includes(zh)
+  ) {
+    return "wide";
+  }
+  return "";
+}
+
+export function clipEngineOf(clip) {
+  const sh = clip?.shot || clip || {};
+  const a = clip?.assets || {};
+  const rm = a.render_meta || {};
+  const eng = String(rm.video_engine || rm.provider || rm.i2v || clip?.provider || "").toLowerCase();
+  const lip = String(
+    clip?.lip_plan || sh.lip_plan || sh.lip_scheme || rm.lip_plan || rm.lip_sync || ""
+  )
+    .trim()
+    .toLowerCase();
+  if (lip === "h3" || lip === "native_audio" || lip === "hunyuan" || /hunyuan|h3/.test(eng)) {
+    return { id: "h3", label: "H3 / Hunyuan", lip: "h3" };
+  }
+  if (/ltx/.test(eng) || eng) {
+    return { id: "ltx", label: eng ? `LTX · ${eng}` : "LTX", lip: lip || "latentsync" };
+  }
+  if (lip === "latentsync" || lip === "skip" || !lip) {
+    return { id: "ltx", label: "LTX", lip: lip || "latentsync" };
+  }
+  return { id: "ltx", label: "LTX", lip: lip || "latentsync" };
+}
+
+/** 下发 Comfy/Flux 的英文 prompt：优先已存英文字段，其次可推算。 */
+export function clipFluxPromptEn(clip, opts = {}) {
+  const sh = clip?.shot || clip || {};
+  const meta = (clip?.assets || {}).storyboard_meta || {};
+  const storedRaw = String(sh.flux_prompt_en || meta.prompt || clip?.flux_prompt_en || "").trim();
+  // 已存纯英文（可含角色专名汉字）优先
+  if (storedRaw && !isShellFluxPrompt(storedRaw)) {
+    const cjkOnly = storedRaw.replace(/[^\u4e00-\u9fff]/g, "");
+    const latin = storedRaw.replace(/[\u4e00-\u9fff]+/g, " ").trim();
+    if (latin.length >= 24) return storedRaw; // 主体已是英文
+  }
+  const fpRaw = String(sh.flux_prompt || clip?.flux_prompt || "").trim();
+  if (fpRaw && !isShellFluxPrompt(fpRaw)) {
+    const latin = fpRaw.replace(/[\u4e00-\u9fff]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    if (latin.length >= 24 && !/[\u4e00-\u9fff]{8,}/.test(fpRaw)) return fpRaw;
+  }
+  return suggestFluxPrompt(clip, { ...opts, force: true }) || storedRaw || fpRaw;
+}
+
 export function clipRiskTags(clip) {
   const sh = clip?.shot || clip || {};
   const b = clip?.asset_bind || {};
   const fr = String(sh.framing || clip.framing || "");
-  const blob = `${fr} ${sh.visual || clip.visual || ""} ${sh.prompt || ""}`;
-  const tags = [];
-  const mouth = !!(sh.mouth_closeup || b.mouth_closeup || /嘴|口型|mouth/i.test(blob));
-  const eye = !!(sh.blink_shot || b.blink_shot || /眼|眨眼|eye|blink/i.test(blob));
-  const extreme = /大特写|extreme\s*close|ECU|大近景/i.test(blob);
+  const shotClass = framingShotClass(fr);
+  const wide = shotClass === "wide";
+  // 中景/全景/远景：不因陈旧 is_closeup/mouth_closeup 打高危
+  const frBlob = fr;
+  const mouthFlag = !!(sh.mouth_closeup || b.mouth_closeup);
+  const eyeFlag = !!(sh.blink_shot || b.blink_shot);
+  const mouth =
+    !wide && (mouthFlag || (/嘴|口型|mouth/i.test(frBlob) && shotClass !== ""));
+  const eye = !wide && (eyeFlag || (/眼|眨眼|eye|blink/i.test(frBlob) && /特写|近景|close/i.test(fr)));
+  const extreme = shotClass === "ecu" || /大特写|extreme\s*close|\bECU\b/i.test(fr);
   const closeup =
-    !!(sh.is_closeup || b.is_closeup) ||
-    /特写|close.?up|\bCU\b|近景脸/i.test(blob) ||
-    mouth ||
-    eye ||
-    extreme;
+    !wide &&
+    (shotClass === "cu" ||
+      shotClass === "mcu" ||
+      extreme ||
+      mouth ||
+      eye ||
+      (!shotClass && !!(sh.is_closeup || b.is_closeup) && /特写|close.?up|\bCU\b|近景/i.test(fr)));
 
-  // 高危（原「限」/粉标）：大特写·嘴·眼 → 红「高危」；普通特写 → 橙
+  const tags = [];
+  // 高危（原「限」）：仅真实特写档 · 大特写/嘴/眼；中景走 LTX 不打高危
   if (extreme) tags.push({ id: "ecu", label: "高危·大特写", tone: "danger" });
-  if (mouth) tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
-  if (eye) tags.push({ id: "eye", label: "高危·眼", tone: "danger" });
-  if (closeup && !extreme && !mouth && !eye) {
-    tags.push({ id: "cu", label: "特写", tone: "warn" });
+  if (mouth && (shotClass === "cu" || shotClass === "ecu" || shotClass === "mcu")) {
+    tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
+  }
+  if (eye && (shotClass === "cu" || shotClass === "ecu" || shotClass === "mcu")) {
+    tags.push({ id: "eye", label: "高危·眼", tone: "danger" });
+  }
+  if (closeup && !extreme && !mouth && !eye && (shotClass === "cu" || shotClass === "mcu")) {
+    tags.push({ id: "cu", label: shotClass === "mcu" ? "近景" : "特写", tone: "warn" });
   }
 
   if (clip?.needs_rerender) tags.push({ id: "rerender", label: "须重渲", tone: "danger" });
@@ -291,15 +369,18 @@ export function clipRiskTags(clip) {
 }
 
 export function isCloseupClip(clip) {
+  const sh = clip?.shot || clip || {};
+  const fr = String(sh.framing || clip?.framing || "");
+  if (framingShotClass(fr) === "wide") return false;
   const tags = clipRiskTags(clip);
   if (tags.some((t) => ["cu", "ecu", "mouth", "eye"].includes(t.id))) return true;
-  const sh = clip?.shot || clip || {};
-  return !!(sh.is_closeup || sh.mouth_closeup || sh.blink_shot);
+  const sc = framingShotClass(fr);
+  return sc === "cu" || sc === "ecu" || sc === "mcu";
 }
 
 export function isHighRiskCloseup(clip) {
-  // 凡带特写均出红框建议；大特写/嘴/眼为更高危（红标签）
-  return isCloseupClip(clip);
+  // 仅大特写/嘴/眼红标触发 Hunyuan 建议；普通「特写/近景」橙标不弹 Hunyuan 横幅
+  return clipRiskTags(clip).some((t) => ["ecu", "mouth", "eye"].includes(t.id));
 }
 
 /** 集/片状态汉化 */
@@ -411,6 +492,17 @@ function framingZh(framing) {
   return fr;
 }
 
+/** 前端下发框：去掉汉字，避免看起来像中文直接喂 Flux/Comfy。 */
+export function stripCjkPrompt(s) {
+  return String(s || "")
+    .replace(/[\u4e00-\u9fff]+/g, " ")
+    .replace(/[，。；：、！？「」『』（）【】]/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+,/g, ",")
+    .replace(/,\s*,+/g, ",")
+    .replace(/^[\s,]+|[\s,]+$/g, "");
+}
+
 /**
  * 分镜英文视觉 Prompt（中文画面→英文；+景别·情绪·闭嘴首帧）。
  * 禁止空壳；已有非空壳英文则保留。opts: { styleLabel, styleSuffix, force, cast, location }
@@ -441,18 +533,32 @@ export function suggestFluxPrompt(clip, opts = {}) {
 
   const bits = [];
   bits.push(`${framingEn(framing)} cinematic still`);
+  // 角色名可保留（身份锚点）；其余字段去汉字，避免整段中文下发
   if (cast.length) bits.push(`cast: ${cast.slice(0, 4).join(", ")}`);
-  if (visual) bits.push(`action: ${visual}`);
-  else if (dialogue) bits.push(`action: character reacts, subtext "${dialogue.slice(0, 60)}"`);
-  else bits.push("action: clear subject, readable spatial relation");
-  if (location) bits.push(`location: ${location}`);
-  if (emotion) bits.push(`mood: ${emotion}`);
+  const actionEn = stripCjkPrompt(visual);
+  if (actionEn) bits.push(`action: ${actionEn}`);
+  else if (dialogue) {
+    const dlgEn = stripCjkPrompt(dialogue) || "spoken line";
+    bits.push(`action: character reacts, subtext "${dlgEn.slice(0, 60)}"`);
+  } else bits.push("action: clear subject, readable spatial relation");
+  const locEn = stripCjkPrompt(location) || location;
+  // 场景名可保留专名；若全是汉字则用 generic office/interior
+  if (location) {
+    bits.push(`location: ${/[\u4e00-\u9fff]/.test(location) && !stripCjkPrompt(location) ? "scene interior" : locEn || "scene interior"}`);
+  }
+  const moodEn = stripCjkPrompt(emotion);
+  if (moodEn) bits.push(`mood: ${moodEn}`);
   const blob = `${framing} ${visual} ${emotion}`;
   if (!/光|影|灯|夜|雨|晨|昏|neon|light|shadow/i.test(blob)) bits.push("natural lighting");
   if (closeup) bits.push("neutral expression, closed mouth, eyes open, still first frame");
   else bits.push("closed mouth first frame, stable pose");
-  if (styleLabel) bits.push(styleLabel);
-  if (styleSuffix && !bits.join(", ").includes(styleSuffix)) bits.push(styleSuffix);
+  if (styleLabel) {
+    const sl = stripCjkPrompt(styleLabel);
+    if (sl) bits.push(sl);
+  }
+  const suffixEn = stripCjkPrompt(styleSuffix);
+  if (suffixEn && !bits.join(", ").includes(suffixEn)) bits.push(suffixEn);
   bits.push("no Chinese text, no watermark, no ghosting");
+  // 不整段 strip：保留 cast 专名；仅清洗各非-cast 字段已在上面完成
   return bits.filter(Boolean).join(", ");
 }

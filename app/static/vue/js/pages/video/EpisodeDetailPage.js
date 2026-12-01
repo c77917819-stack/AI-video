@@ -2,10 +2,13 @@ import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { assetUrl } from "../../api.js";
 import {
+  clipEngineOf,
+  clipFluxPromptEn,
   clipRiskTags,
   epStatusZh,
   isHighRiskCloseup,
   isShellFluxPrompt,
+  stripCjkPrompt,
   suggestFluxPrompt,
   statusLabelOf,
 } from "../../pipeline.js";
@@ -218,11 +221,15 @@ export default {
             target_sec: clampClipSec(shot.target_sec || clipSec.value, clipSec.value),
             note: cl.manual_rework_note || cl.rework_feedback || shot.note || "",
             flux_prompt: shot.flux_prompt || cl.flux_prompt || "",
+            flux_prompt_en: String(
+              shot.flux_prompt_en || (cl.assets?.storyboard_meta || {}).prompt || ""
+            ).trim(),
             lip_plan: String(shot.lip_plan || cl.lip_plan || "latentsync").trim() || "latentsync",
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
             locked: !!(cl.locked || cl.first_frame_locked),
             provider: (cl.assets?.render_meta || {}).provider || "",
+            engine: clipEngineOf(cl),
             renderError:
               (cl.assets?.render_meta || {}).error_message ||
               (cl.assets?.render_meta || {}).error ||
@@ -380,23 +387,37 @@ export default {
       (cl) => {
         if (!cl) return;
         const raw = cl.raw || cl;
-        let fp = String(cl.flux_prompt || "").trim();
         const cast = cl.cast || [];
         const location = cl.location || "";
-        if (!fp || isShellFluxPrompt(fp)) {
+        // 编辑框展示「将下发的英文」；中文画面单独在 visual
+        let fp = clipFluxPromptEn(
+          {
+            ...raw,
+            framing: cl.framing,
+            flux_prompt: cl.flux_prompt,
+            flux_prompt_en: cl.flux_prompt_en,
+          },
+          { ...fluxOpts.value, cast, location }
+        );
+        // 若仍大段中文（非仅角色名），强制重写为英文骨架
+        const cjkRun = (fp.match(/[\u4e00-\u9fff]{6,}/g) || []).join("");
+        if (!fp || isShellFluxPrompt(fp) || cjkRun.length >= 6) {
           fp =
             suggestFluxPrompt(raw, {
               ...fluxOpts.value,
               force: true,
               cast,
               location,
-            }) || "";
+            }) || stripCjkPrompt(fp);
         }
-        const lipRaw = String(cl.lip_plan || raw?.lip_plan || raw?.shot?.lip_plan || "latentsync")
+        const eng = cl.engine || clipEngineOf(raw);
+        const lipRaw = String(
+          eng.lip || cl.lip_plan || raw?.lip_plan || raw?.shot?.lip_plan || "latentsync"
+        )
           .trim()
           .toLowerCase();
         const lip =
-          lipRaw === "h3" || lipRaw === "native_audio"
+          lipRaw === "h3" || lipRaw === "native_audio" || lipRaw === "hunyuan"
             ? "h3"
             : lipRaw === "skip"
               ? "skip"
@@ -414,6 +435,17 @@ export default {
       },
       { immediate: true }
     );
+
+    const selectedEngine = computed(() => {
+      const cl = selected.value;
+      if (!cl) return { id: "ltx", label: "LTX", lip: "latentsync" };
+      return cl.engine || clipEngineOf(cl.raw || cl);
+    });
+    const selectedPromptEn = computed(() => {
+      const cl = selected.value;
+      if (!cl) return "";
+      return String(draft.value.flux_prompt || cl.flux_prompt_en || "").trim();
+    });
 
     const title = computed(() => {
       const raw = prodEp.value?.title || spEp.value?.title || "";
@@ -607,6 +639,28 @@ export default {
           location: location || cl.location || "",
         }) || draft.value.flux_prompt;
     }
+    function setEngine(next) {
+      const cl = selected.value;
+      if (!cl || selectedGenerating.value) return;
+      const id = String(next || "").toLowerCase() === "h3" ? "h3" : "ltx";
+      draft.value.lip_plan = id === "h3" ? "h3" : "latentsync";
+      // 高危特写切引擎后立刻重跑分镜+成片路径
+      const p = payloadBase();
+      if (!p) return;
+      fluxBusy.value = true;
+      fluxBusyClip.value = cl.id;
+      fluxBusyBaselineSb.value = String(cl.storyboard || "");
+      fluxBusySawActive.value = false;
+      emit("save-clip", {
+        ...p,
+        lip_plan: draft.value.lip_plan,
+        locked: false,
+        unlock: true,
+        _thenStoryboard: true,
+        hasProd: !!cl.hasProd,
+        note: id === "h3" ? "切 H3/Hunyuan 原生音画并重生成" : "切 LTX + LatentSync 并重生成",
+      });
+    }
     function genStoryboard() {
       const cl = selected.value;
       const p = payloadBase();
@@ -689,6 +743,9 @@ export default {
       canGen,
       prodEp,
       selectedHighRisk,
+      selectedEngine,
+      selectedPromptEn,
+      setEngine,
       showReparse,
       reparseSec,
       REPARSE_SECS,
@@ -786,12 +843,12 @@ export default {
               :key="cl.id"
               type="button"
               class="clip-rail-item"
-              :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk }"
+              :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk, 'is-locked': cl.locked }"
               @click="selectClip(cl.id)"
             >
               <span class="cr-ord">{{ cl.ord }}</span>
               <span class="cr-body">
-                <span class="cr-id">{{ cl.id }}</span>
+                <span class="cr-id">{{ cl.id }}<span v-if="cl.locked" class="cr-lock-check" title="已锁定首帧">✓</span></span>
                 <span class="cr-meta muted">{{ cl.mark }} · {{ cl.target_sec }}s · {{ Math.round(cl.start) }}–{{ Math.round(cl.end) }}s</span>
                 <span v-if="cl.risks.length" class="risk-tags">
                   <span v-for="t in cl.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
@@ -835,13 +892,22 @@ export default {
             <header class="detail-editor-head">
               <span class="clip-ord">#{{ selected.ord }}</span>
               <strong class="clip-id">{{ selected.id }}</strong>
-              <span class="muted clip-status">{{ selected.status }}<template v-if="selected.framing"> · {{ selected.framing }}</template><template v-if="isFrameLocked"> · 已锁定</template><template v-if="selectedGenerating"> · {{ selectedProgressText }}</template></span>
+              <span class="muted clip-status">{{ selected.status }}<template v-if="selected.framing"> · {{ selected.framing }}</template><template v-if="selected.engine"> · {{ selected.engine.label }}</template><template v-if="isFrameLocked"> · 已锁定 ✓</template><template v-if="selectedGenerating"> · {{ selectedProgressText }}</template></span>
               <span v-if="selected.risks.length" class="risk-tags">
                 <span v-for="t in selected.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
               </span>
             </header>
             <div v-if="selectedHighRisk" class="clip-risk-banner" role="status">
-              ⚠️ 高危特写（原「限」标）：建议 HunyuanVideo 原生音画，或局部重绘/超分
+              ⚠️ 高危特写（景别={{ selected.framing || '特写' }}）：当前引擎 {{ selectedEngine.label }}。
+              可切换 LTX ↔ H3 后重生成，或局部重绘/超分。
+              <div class="row clip-engine-switch" style="margin-top:0.45rem;gap:0.4rem;flex-wrap:wrap">
+                <button type="button" class="ghost" :class="{ 'is-on': selectedEngine.id === 'ltx' }" :disabled="busy || selectedGenerating" @click="setEngine('ltx')">LTX + LatentSync</button>
+                <button type="button" class="ghost" :class="{ 'is-on': selectedEngine.id === 'h3' }" :disabled="busy || selectedGenerating" @click="setEngine('h3')">H3 / Hunyuan 原生</button>
+              </div>
+            </div>
+            <div v-else class="clip-engine-line muted" style="margin:0.35rem 0 0.5rem;font-size:0.78rem">
+              成片引擎：{{ selectedEngine.label }}
+              <template v-if="String(selected.framing || '').includes('中景')"> · 景别中景，不按高危特写处理</template>
             </div>
 
             <div class="clip-bind-row">
@@ -861,14 +927,17 @@ export default {
 
             <div class="clip-lr">
               <div class="clip-lr-main">
-                <label class="sp-field field"><span class="sp-label">画面</span>
+                <label class="sp-field field"><span class="sp-label">画面（中文可编）</span>
                   <textarea class="sp-visual detail-visual" rows="3" v-model="draft.visual" :disabled="busy || isFrameLocked"></textarea>
                 </label>
-                <label class="sp-field field"><span class="sp-label">生图 Prompt（可中文编辑 · 后端译英文再送 Flux）</span>
-                  <textarea class="sp-flux detail-flux" rows="3" v-model="draft.flux_prompt" :disabled="busy || isFrameLocked" placeholder="主体：…，动作：…，环境：…"></textarea>
+                <label class="sp-field field"><span class="sp-label">下发英文 · Comfy/Flux（实际送模；勿只填中文）</span>
+                  <textarea class="sp-flux detail-flux" rows="4" v-model="draft.flux_prompt" :disabled="busy || isFrameLocked" placeholder="medium shot cinematic still, cast: …, action: …"></textarea>
+                  <span class="muted" style="display:block;margin-top:0.25rem;font-size:0.78rem">
+                    上框=中文画面；本框=纯英文下发。润色会按景别重写英文。
+                  </span>
                 </label>
                 <div class="row clip-flux-tools">
-                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="polishFlux">润色</button>
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="polishFlux">润色英文</button>
                 </div>
                 <label class="sp-field field"><span class="sp-label">台词</span>
                   <textarea class="sp-dialogue detail-dialogue" rows="2" v-model="draft.dialogue" :disabled="busy || isFrameLocked"></textarea>

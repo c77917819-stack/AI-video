@@ -1614,6 +1614,19 @@ button.confirm,
 .studio .clip-rail-item.has-art .cr-id {
   color: #67e8f9 !important;
 }
+.studio .clip-rail-item.is-locked .cr-id {
+  color: #3dd68c !important;
+}
+.studio .cr-lock-check {
+  display: inline-block;
+  margin-left: 0.28rem;
+  color: #3dd68c;
+  font-weight: 700;
+}
+.studio .clip-engine-switch button.is-on {
+  border-color: #3b82f6 !important;
+  color: #93c5fd !important;
+}
 .studio .clip-rail-item.is-high-risk,
 .studio .clip-card.is-high-risk {
   border-color: rgba(248, 113, 113, 0.55) !important;

@@ -196,14 +196,37 @@ export function defaultParseEps(proj, epN) {
   return Array.from({ length: n }, (_, i) => i + 1);
 }
 
+function framingShotClassLite(framing) {
+  const fr = String(framing || "").trim();
+  const head = fr.split(/[，,、/|]/)[0].trim();
+  if (/大特写|extreme\s*close|\bECU\b/i.test(head)) return "ecu";
+  if (/^(特写|近景特写)/i.test(head) || /close[\s-]?up|\bCU\b/i.test(head)) return "cu";
+  if (/^(近景|中近景)/i.test(head)) return "mcu";
+  if (/^(中景|中全景|全景|远景|大远景)/i.test(head) || /medium(\s+wide)?\s*shot|wide\s*shot/i.test(head)) {
+    return "wide";
+  }
+  if (fr.includes("中景") || fr.includes("全景") || fr.includes("远景")) return "wide";
+  if (fr.includes("大特写")) return "ecu";
+  if (fr.includes("特写")) return "cu";
+  return "";
+}
+
 export function clipRiskTags(clip) {
   const sh = clip?.shot || clip || {};
   const b = clip?.asset_bind || {};
+  const fr = String(sh.framing || clip.framing || "");
+  const shotClass = framingShotClassLite(fr);
+  const wide = shotClass === "wide";
   const tags = [];
-  if (sh.mouth_closeup || b.mouth_closeup) tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
-  else if (sh.blink_shot || b.blink_shot) tags.push({ id: "blink", label: "高危·眼", tone: "danger" });
-  else if (sh.is_closeup || b.is_closeup || /特写|close.?up|CU/i.test(String(sh.framing || ""))) {
-    tags.push({ id: "cu", label: "特写", tone: "warn" });
+  // 中景/全景：不因陈旧 is_closeup/mouth 打高危
+  if (!wide && (shotClass === "ecu" || /大特写/i.test(fr))) {
+    tags.push({ id: "ecu", label: "高危·大特写", tone: "danger" });
+  } else if (!wide && (sh.mouth_closeup || b.mouth_closeup) && (shotClass === "cu" || shotClass === "ecu" || shotClass === "mcu")) {
+    tags.push({ id: "mouth", label: "高危·嘴", tone: "danger" });
+  } else if (!wide && (sh.blink_shot || b.blink_shot) && (shotClass === "cu" || shotClass === "ecu" || shotClass === "mcu")) {
+    tags.push({ id: "eye", label: "高危·眼", tone: "danger" });
+  } else if (!wide && (shotClass === "cu" || shotClass === "mcu")) {
+    tags.push({ id: "cu", label: shotClass === "mcu" ? "近景" : "特写", tone: "warn" });
   }
   if (clip?.needs_rerender) tags.push({ id: "rerender", label: "须重渲", tone: "danger" });
   if (b.ok === false) tags.push({ id: "bind", label: "缺绑", tone: "danger" });
