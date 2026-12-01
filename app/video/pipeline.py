@@ -6954,8 +6954,8 @@ class VideoPipeline:
                     f"{framing}, no face, no head, garment identity locked"
                 )
             else:
-                # keep identity block; append slot framing
-                ref_prompt = f"{base_prompt}, {framing}"
+                # Front-load slot framing so identity block cannot collapse side/full to face closeup
+                ref_prompt = f"{framing}, {base_prompt}"
             ch["ref_prompt"] = base_prompt if slot_id == "face" else ch.get("ref_prompt") or base_prompt
             # 重绘正面后须重新锁定母版；侧面/全身/服装不解锁 face 母版
             if (force or suggestion) and slot_id == "face":

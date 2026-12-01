@@ -29,17 +29,20 @@ SLOT_PROMPT: dict[str, str] = {
     "face": (
         "front facing head-and-shoulders portrait, closed mouth, lips sealed, "
         "neutral expression, eyes open looking at camera, "
-        "simple solid grey background, flat even studio lighting, identity reference sheet"
+        "simple solid grey background, flat even studio lighting, identity reference sheet, "
+        "no Chinese text, no watermark, no caption"
     ),
     "side": (
         "three-quarter side view head-and-shoulders portrait, ~45 degree profile angle, "
-        "same face identity, closed mouth, eyes open, "
-        "simple solid grey background, flat even studio lighting, identity turnaround ref"
+        "face turned away from camera, ear and cheek visible, same face identity, closed mouth, eyes open, "
+        "simple solid grey background, flat even studio lighting, identity turnaround ref, "
+        "no Chinese text, no watermark, no caption"
     ),
     "fullbody": (
-        "full-body standing character design sheet, head to feet visible, front view, "
-        "clean silhouette, same face identity and wardrobe, "
-        "plain backdrop, identity reference, proportions locked"
+        "FULL BODY standing character design sheet, entire figure head-to-toe in frame, "
+        "feet and shoes visible, front view, not a closeup, not a bust shot, not head-and-shoulders, "
+        "clean silhouette, same face identity and wardrobe, plain grey backdrop, "
+        "proportions locked, no Chinese text, no watermark, no caption, no title overlay"
     ),
 }
 
