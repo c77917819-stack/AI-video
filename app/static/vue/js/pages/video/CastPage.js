@@ -100,7 +100,7 @@ export default {
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
     <div class="row" style="margin-bottom:1rem">
       <button class="primary" :disabled="busy || !chars.length || !missing.length" @click="refill">补全缺失</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘</button>

@@ -306,7 +306,12 @@ export default {
           body: JSON.stringify({ accepted, notes: p?.notes || "" }),
         });
         await refresh();
-        tip(accepted ? "大纲已冻结 · 可勾选集分片" : "已退回 · 请改意见后重新分集规划", "ok");
+        tip(
+          accepted
+            ? "大纲已冻结 · 定妆/场景已自动开画 · 可勾选集分片"
+            : "已退回 · 请改意见后重新分集规划",
+          "ok"
+        );
         if (!accepted) {
           // 退回后可再跑分集规划
         }

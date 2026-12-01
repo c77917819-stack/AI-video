@@ -1732,16 +1732,18 @@ class VideoPipeline:
             n_ch = len(inv.get("characters") or (proj.get("locks") or {}).get("characters") or [])
             n_loc = len(inv.get("locations") or (proj.get("locks") or {}).get("locations") or [])
             runlog.log(
-                f"人确认分集大纲 · 清单 {n_ch} 角色 / {n_loc} 场景 · 可分片也可定妆",
+                f"人确认分集大纲 · 清单 {n_ch} 角色 / {n_loc} 场景 · 自动开画定妆/场景",
                 kind="video",
             )
             self._set_run(
                 novel_id,
                 status="idle",
                 step="awaiting_parse",
-                message=f"大纲已冻结 · 清单 {n_ch}角/{n_loc}景 · 可分片或定妆",
+                message=f"大纲已冻结 · 清单 {n_ch}角/{n_loc}景 · 定妆已自动开画",
                 progress=22,
             )
+            # 提纯/冻结完：立刻排队 Flux（不定妆页点「补全缺失」）
+            self._kick_auto_cast_scene_flux(novel_id, inline=False)
             return proj
 
     def densify_parse(
@@ -1772,14 +1774,17 @@ class VideoPipeline:
             if not proj.get("outline_confirmed"):
                 # 允许直接分片时自动确认大纲（与 confirm_outline 对齐：立刻抽清单）
                 proj["outline_confirmed"] = True
-            # 漏点「确认冻结」时 densify 也必须落角色+场景，定妆才可与 B 并行
+            # 漏点「确认冻结」时 densify 也必须落角色+场景；有清单也再合大纲名
             try:
-                locks0 = (proj.get("locks") or {}).get("characters") or []
-                inv0 = (proj.get("cast_inventory") or {}).get("characters") or []
-                if not locks0 and not inv0:
-                    self.seed_cast_inventory(novel_id, proj=proj, save=False)
+                self.seed_cast_inventory(novel_id, proj=proj, save=False)
             except Exception as exc:
                 runlog.log(f"分片启动抽清单失败（可稍后确认设定补）：{exc}", kind="warn")
+            # 分片一开始就入队定妆 Flux，与 B 并行（场景 BG 等分片结束再补，少抢 GPU）
+            try:
+                save_project(self._root(), proj)
+                self._kick_auto_cast_scene_flux(novel_id, inline=False, scenes=False)
+            except Exception as exc:
+                runlog.log(f"分片启动自动定妆入队失败：{exc}", kind="warn")
             plan = dict(proj.get("episode_plan") or {})
             ep_sec = int(proj.get("episode_sec") or plan.get("episode_sec") or 120)
             # 解析弹框 / 重新解析本集：每片秒数（UI ≤5）写入规划，供 Agent 与集详情默认
@@ -2063,7 +2068,7 @@ class VideoPipeline:
             save_project(self._root(), proj)
             runlog.log(
                 f"阶段B完成：解析 {parse_eps} · 片数 {screenplay.get('clip_count') or 0} · "
-                f"AI审={'过' if review.get('pass') else '驳'} · 可确认设定进定妆",
+                f"AI审={'过' if review.get('pass') else '驳'} · 自动补定妆/场景开画",
                 kind="video",
             )
             self._sync_novel_pointer(novel_id, proj)
@@ -2071,9 +2076,11 @@ class VideoPipeline:
                 novel_id,
                 status="idle",
                 step="awaiting_script_review",
-                message="分片完成，请确认设定后进定妆/分镜",
+                message="分片完成 · 定妆/场景已自动开画 · 可确认设定",
                 progress=28,
             )
+            # 分片剧本落盘后再扫一轮角色+场景缺图并开画
+            self._kick_auto_cast_scene_flux(novel_id, inline=True, scenes=True)
             return proj
 
     def confirm_script(
@@ -6075,7 +6082,41 @@ class VideoPipeline:
         with self._lock(novel_id):
             return _apply(load_project(self._root(), novel_id))
 
-    def ensure_outline_visuals(self, novel_id: str, *, generate: bool = True) -> dict:
+    def _kick_auto_cast_scene_flux(
+        self, novel_id: str, *, inline: bool = False, scenes: bool = True
+    ) -> None:
+        """提纯/分片后自动开画：缺定妆入队 Flux，缺场景 BG 现画（可后台线程）。"""
+
+        def _run() -> None:
+            token = runlog.bind(novel_id)
+            try:
+                out = self.ensure_outline_visuals(
+                    novel_id, generate=True, scenes=scenes
+                )
+                nq = len(out.get("queued_cast") or [])
+                nbg = len(out.get("bg_done") or [])
+                runlog.log(
+                    f"自动开画 · 定妆入队 {nq} · 场景完成 {nbg}"
+                    + ("" if scenes else "（本轮跳过场景）"),
+                    kind="video",
+                )
+            except Exception as exc:
+                runlog.log(f"自动开画失败：{exc}", kind="warn")
+            finally:
+                runlog.unbind(token)
+
+        if inline:
+            _run()
+            return
+        threading.Thread(
+            target=_run,
+            name=f"auto-visuals-{novel_id[:10]}",
+            daemon=True,
+        ).start()
+
+    def ensure_outline_visuals(
+        self, novel_id: str, *, generate: bool = True, scenes: bool = True
+    ) -> dict:
         """缺角色定妆 / 缺场景 BG → 建 lock 并用项目风格引擎生成（anime→Flux）。"""
         from app.video.render_spec import project_style_id, apply_confirm_to_project, STYLE_PRESETS
 
@@ -6095,6 +6136,11 @@ class VideoPipeline:
                     video_kind=(proj.get("render") or {}).get("video_kind") or "short_drama",
                 )
                 sid = project_style_id(proj)
+            # 先保证清单存在（提纯完可能只有大纲）
+            try:
+                self.seed_cast_inventory(novel_id, proj=proj, save=False)
+            except Exception:
+                pass
             outline = self.collect_outline_cast_and_locs(novel_id, proj)
             novel = self.store.load_novel(novel_id)
             cast_added: list[str] = []
@@ -6147,16 +6193,17 @@ class VideoPipeline:
                     continue
                 missing_cast.append(nm)
         missing_bg: list[str] = []
-        for loc in (proj2.get("locks") or {}).get("locations") or []:
-            loc_name = loc.get("name") or ""
-            refs = loc.get("ref_images") or []
-            ok = any((root / r).is_file() for r in refs) if refs else False
-            key = loc.get("bg_key") or crew_mod.normalize_bg_key(loc_name)
-            if not ok and (root / "locks" / "bgs" / f"{key}.png").is_file():
-                loc["ref_images"] = [f"locks/bgs/{key}.png"]
-                ok = True
-            if loc_name and not ok:
-                missing_bg.append(loc_name)
+        if scenes:
+            for loc in (proj2.get("locks") or {}).get("locations") or []:
+                loc_name = loc.get("name") or ""
+                refs = loc.get("ref_images") or []
+                ok = any((root / r).is_file() for r in refs) if refs else False
+                key = loc.get("bg_key") or crew_mod.normalize_bg_key(loc_name)
+                if not ok and (root / "locks" / "bgs" / f"{key}.png").is_file():
+                    loc["ref_images"] = [f"locks/bgs/{key}.png"]
+                    ok = True
+                if loc_name and not ok:
+                    missing_bg.append(loc_name)
 
         queued_cast: list[str] = []
         bg_done: list[str] = []
@@ -6168,7 +6215,7 @@ class VideoPipeline:
                     queued_cast.append(nm)
                 except Exception as exc:
                     bg_err.append({"cast": nm, "error": str(exc)[:160]})
-        if generate and missing_bg:
+        if generate and scenes and missing_bg:
             for loc_name in missing_bg:
                 try:
                     out = self._redraw_scene_bg(novel_id, name=loc_name)
