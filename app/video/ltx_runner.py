@@ -10,7 +10,7 @@ Usage:
 Env:
   AI_VIDEO_LTX_UNSLOTH / UNSLOTH_URL  (default http://127.0.0.1:8888)
   UNSLOTH_API_KEY or file AI_VIDEO_LTX_UNSLOTH_KEY / panel.api_key
-  AI_VIDEO_LTX_UNSLOTH_MODEL (default /mnt/models-extra/ltx-2.5/distilled)
+  AI_VIDEO_LTX_UNSLOTH_MODEL (default /mnt/models-ltx/ltx-2.5/distilled)
 motion_scale hard-clamped to 0.2–0.4.
 """
 
@@ -198,8 +198,8 @@ def resolve_unsloth_key() -> str:
         return key
     for p in (
         Path(os.environ.get("AI_VIDEO_LTX_UNSLOTH_KEY") or ""),
-        Path("/mnt/models-extra/ltx/unsloth-studio/panel.api_key"),
         Path("/mnt/models-ltx/unsloth-studio/panel.api_key"),
+        Path("/mnt/models-extra/ltx/unsloth-studio/panel.api_key"),
         Path.home() / ".unsloth" / "panel.api_key",
     ):
         if p and str(p) and p.is_file():
@@ -215,7 +215,7 @@ def resolve_unsloth_key() -> str:
 def resolve_unsloth_model() -> str:
     return (
         os.environ.get("AI_VIDEO_LTX_UNSLOTH_MODEL")
-        or "/mnt/models-extra/ltx-2.5/distilled"
+        or "/mnt/models-ltx/ltx-2.5/distilled"
     ).strip()
 
 
