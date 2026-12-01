@@ -134,49 +134,86 @@ export default {
         images: images.map((x) => ({ name: x.name, mime: x.mime, url: x.data })),
       };
       chat.value.messages.push(optimistic);
-      chat.value.messages.push({ role: "assistant", content: "…", agent: "顾问" });
+      chat.value.messages.push({
+        role: "assistant",
+        content: "",
+        agent: "顾问",
+        typing: true,
+      });
       const idx = chat.value.messages.length - 1;
       sending.value = true;
       emit("busy", true);
       tip("对方正在输入…");
       await scrollLog();
+      let scrollScheduled = false;
+      const scheduleScroll = () => {
+        if (scrollScheduled) return;
+        scrollScheduled = true;
+        requestAnimationFrame(() => {
+          scrollScheduled = false;
+          scrollLog();
+        });
+      };
+      let gotToken = false;
       try {
-        await streamChat(message, images, {
-          onToken: (t) => {
+        const result = await streamChat(message, images, {
+          onTyping: () => {
             const m = chat.value.messages[idx];
-            if (m.content === "…") m.content = "";
-            m.content += t;
-            scrollLog();
+            if (m && !m.content) m.typing = true;
+          },
+          onToken: (t) => {
+            gotToken = true;
+            const m = chat.value.messages[idx];
+            if (!m) return;
+            m.typing = false;
+            m.content = (m.content || "") + t;
+            scheduleScroll();
           },
           onDone: (c) => {
-            if (c) {
-              chat.value = c;
-              for (const m of chat.value.messages || []) {
-                if (m?.role === "assistant" && typeof m.content === "string") {
-                  m.content = cleanChatText(m.content);
-                }
+            if (!c) return;
+            // Keep live streamed bubble if server chat lags; otherwise swap cleaned history
+            const streamed = String(chat.value.messages[idx]?.content || "");
+            chat.value = c;
+            for (const m of chat.value.messages || []) {
+              if (m?.role === "assistant" && typeof m.content === "string") {
+                m.content = cleanChatText(m.content);
+                m.typing = false;
               }
+            }
+            const last = (chat.value.messages || []).filter((m) => m.role === "assistant").pop();
+            if (last && streamed && (!last.content || last.content.length < streamed.length * 0.5)) {
+              last.content = cleanChatText(streamed);
             }
           },
         });
+        gotToken = gotToken || !!result?.gotToken;
         tip("已回复", "ok");
       } catch (err) {
-        try {
-          chat.value.messages.pop();
-          chat.value.messages.pop();
-          chat.value = await api("/api/chat/message", {
-            method: "POST",
-            body: JSON.stringify({
-              message,
-              images: images.map((x) => ({ name: x.name, mime: x.mime, data: x.data })),
-            }),
-          });
-          tip("已回复", "ok");
-        } catch (e2) {
-          tip(e2.message || err.message, "err");
-          await refreshChat().catch(() => {});
+        // 已有逐字内容时不要整段回退非流式（会像卡住重来）
+        if (gotToken) {
+          const m = chat.value.messages[idx];
+          if (m) m.typing = false;
+          tip(err.message || "连接中断，已保留已输出内容", "err");
+        } else {
+          try {
+            chat.value.messages.pop();
+            chat.value.messages.pop();
+            chat.value = await api("/api/chat/message", {
+              method: "POST",
+              body: JSON.stringify({
+                message,
+                images: images.map((x) => ({ name: x.name, mime: x.mime, data: x.data })),
+              }),
+            });
+            tip("已回复", "ok");
+          } catch (e2) {
+            tip(e2.message || err.message, "err");
+            await refreshChat().catch(() => {});
+          }
         }
       } finally {
+        const m = chat.value.messages[idx];
+        if (m) m.typing = false;
         sending.value = false;
         emit("busy", false);
         await scrollLog();
@@ -229,7 +266,15 @@ export default {
           :class="m.role === 'user' ? 'chat-msg--user' : 'chat-msg--assistant'"
         >
           <div class="chat-msg__role">{{ m.role === 'user' ? '你' : '顾问' }}</div>
-          <div class="chat-msg__text">{{ clean(m.content) || (m.images?.length ? '' : '') }}</div>
+          <div class="chat-msg__text" :class="{ 'is-typing': m.typing && !m.content }">
+            <template v-if="m.typing && !m.content">
+              <span class="chat-typing" aria-label="对方正在输入">
+                <i></i><i></i><i></i>
+              </span>
+            </template>
+            <template v-else>{{ clean(m.content) || (m.images?.length ? '' : '') }}</template>
+            <span v-if="m.typing && m.content" class="chat-caret" aria-hidden="true"></span>
+          </div>
           <div v-if="m.images?.length" class="chat-msg__images">
             <a v-for="(img, j) in m.images" :key="j" :href="img.url || img.data" target="_blank" rel="noopener">
               <img :src="img.url || img.data" :alt="img.name || '附图'" />

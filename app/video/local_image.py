@@ -566,6 +566,20 @@ class LocalSDXLImageProvider:
             pass
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 分镜 FaceID / 定妆：先卸 Unsloth LTX，避免 A800 被占满导致 CUDA OOM「定妆锁脸失败」
+        if bool((ip_adapter or {}).get("storyboard") or (ip_adapter or {}).get("allow_sdxl_faceid")):
+            try:
+                from app.video.ltx_runner import unload_unsloth_video
+
+                unload_unsloth_video("pre_sdxl_faceid")
+            except Exception:
+                pass
+            try:
+                from app.video.ltx_worker import serial_unload
+
+                serial_unload("pre_sdxl_faceid")
+            except Exception:
+                pass
         py = _conda_python()
         if not py:
             from app.video.providers import ImageProvider
@@ -578,14 +592,54 @@ class LocalSDXLImageProvider:
         refs: list[str] = []
         # 二次元定妆：禁 IP 共用参考，纯 prompt+seed
         anime_cast = bool((ip_adapter or {}).get("cast_ref") and (ip_adapter or {}).get("anime_skip_sdxl_ip"))
+        storyboard_faceid = bool(
+            (ip_adapter or {}).get("storyboard") or (ip_adapter or {}).get("allow_sdxl_faceid")
+        )
+
+        def _abs_ref(rel: str) -> Path | None:
+            p = Path(rel)
+            if not p.is_absolute() and video_root is not None:
+                p = Path(video_root) / rel
+            return p if p.exists() and p.stat().st_size > 800 else None
+
         if not anime_cast:
             for fr in face_refs or []:
+                # 分镜 FaceID：只挂 face 母版（+可选服装），勿把全身/侧面相册拆成多张 --ref
+                if storyboard_faceid:
+                    primary = (
+                        fr.get("faceid_ref")
+                        or fr.get("master_ref")
+                        or ((fr.get("ref_images") or [None])[0])
+                    )
+                    # 景别槽可能把 master_ref 指到 side/full；FaceID 仍优先 face 槽文件
+                    face_like = None
+                    for cand in (
+                        fr.get("faceid_ref"),
+                        primary,
+                        *((fr.get("ref_images") or [])),
+                    ):
+                        if not cand:
+                            continue
+                        s = str(cand)
+                        if "_face" in Path(s).stem or s.endswith("_face.png"):
+                            face_like = cand
+                            break
+                    pick = face_like or primary
+                    ap = _abs_ref(str(pick)) if pick else None
+                    if ap is not None:
+                        refs.append(str(ap.resolve()))
+                    wr = fr.get("wardrobe_ref")
+                    if wr:
+                        aw = _abs_ref(str(wr))
+                        if aw is not None:
+                            refs.append(str(aw.resolve()))
+                    continue
                 for rel in fr.get("ref_images") or []:
-                    p = Path(rel)
-                    if not p.is_absolute() and video_root is not None:
-                        p = Path(video_root) / rel
-                    if p.exists():
-                        refs.append(str(p.resolve()))
+                    ap = _abs_ref(str(rel))
+                    if ap is not None:
+                        refs.append(str(ap.resolve()))
+        # 去重保序
+        refs = list(dict.fromkeys(refs))
         meta_out = path.with_suffix(".meta.json")
         try:
             from app.video.face_weights import CAST_REF_HEIGHT, CAST_REF_WIDTH
@@ -684,13 +738,20 @@ class LocalSDXLImageProvider:
             stderr = ""
         except subprocess.CalledProcessError as exc:
             err = str(exc)
-            stderr = (exc.stderr or "")[-800:]
+            stderr = (exc.stderr or "")[-1200:]
         except Exception as exc:
             err = str(exc)
             stderr = ""
 
         if (ip_adapter or {}).get("required"):
-            raise RuntimeError(f"SDXL 定妆锁脸失败（required）：{err}") from None
+            detail = (stderr or "").strip()
+            oom = "OutOfMemoryError" in detail or "CUDA out of memory" in detail
+            hint = (
+                "GPU 显存不足：请先卸 Unsloth/LTX 后再分镜 FaceID（已尝试 pre_sdxl_faceid unload）"
+                if oom
+                else (detail[-500:] if detail else err)
+            )
+            raise RuntimeError(f"SDXL 定妆锁脸失败（required）：{hint}") from None
 
         from app.video.providers import ImageProvider
 

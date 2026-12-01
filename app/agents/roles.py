@@ -487,8 +487,9 @@ class IdeationAgent(Agent):
                 search_text = f"{prev_users[-2]}\n{llm_text}"
 
         force_web = needs_explicit_web(text) or needs_explicit_web(search_text)
+        # 豆包式直出：默认不卡检索；仅「明确联网」或强需研究时后台搜，并持续 ping 防 UI 挂死
         will_search = force_web or needs_research(search_text)
-        # 立刻告诉前端：直出模式，不要工序条
+        # 立刻告诉前端：直出模式，不要工序条；马上进入 typing
         yield {
             "event": "meta",
             "agents": ["顾问"],
@@ -497,11 +498,56 @@ class IdeationAgent(Agent):
             "flow_label": "",
             "typing": True,
         }
+        yield {"event": "typing", "phase": "start"}
 
         system, used = self._chat_system(llm_text)
         t_search = time.perf_counter()
         if will_search:
-            research = self._research_context(search_text, force=force_web)
+            import concurrent.futures
+
+            research = None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self._research_context, search_text, force=force_web)
+                # 最长等待：明确联网 8s，其它 3.5s；超时则降级时钟块，先出字
+                deadline = time.perf_counter() + (8.0 if force_web else 3.5)
+                while research is None:
+                    if fut.done():
+                        try:
+                            research = fut.result()
+                        except Exception as exc:  # noqa: BLE001
+                            from app.contextkit import clock_block
+
+                            research = {
+                                "used": False,
+                                "query": "",
+                                "hits": [],
+                                "brief": clock_block(),
+                                "skills": [],
+                                "clock": True,
+                                "web_hits": 0,
+                                "local_hits": 0,
+                                "explicit_web": force_web,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        break
+                    if time.perf_counter() >= deadline:
+                        from app.contextkit import clock_block
+
+                        research = {
+                            "used": False,
+                            "query": "",
+                            "hits": [],
+                            "brief": clock_block(),
+                            "skills": [],
+                            "clock": True,
+                            "web_hits": 0,
+                            "local_hits": 0,
+                            "explicit_web": force_web,
+                            "timeout": True,
+                        }
+                        break
+                    yield {"event": "ping", "phase": "search", "t": time.time()}
+                    time.sleep(0.28)
         else:
             from app.contextkit import clock_block
 
@@ -517,6 +563,7 @@ class IdeationAgent(Agent):
                 "explicit_web": False,
             }
         search_ms = int((time.perf_counter() - t_search) * 1000)
+        yield {"event": "typing", "phase": "model"}
         n_hits = len(research.get("hits") or [])
         _chat_consult_log(
             f"stream search do={int(will_search)} force={int(force_web)} "

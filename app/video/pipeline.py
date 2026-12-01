@@ -3604,6 +3604,19 @@ class VideoPipeline:
                     prompt_full = (
                         f"{prompt_full}, {gate_ff.get('simplify_hint') or 'simplified first frame'}"
                     )[:1200]
+                if use_faceid_ip and attempt == 0:
+                    try:
+                        from app.video.ltx_runner import unload_unsloth_video
+
+                        unload_unsloth_video("pre_storyboard_sdxl")
+                    except Exception:
+                        pass
+                    try:
+                        from app.video.ltx_worker import serial_unload
+
+                        serial_unload("pre_storyboard_sdxl")
+                    except Exception:
+                        pass
                 gen_kw: dict[str, Any] = {
                     "title": clip_id,
                     "subtitle": prompt_full[:1200],

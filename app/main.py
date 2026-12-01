@@ -633,8 +633,13 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
 
     def generate():
         try:
+            # Immediate SSE comment so proxies/UI don't buffer an empty body
+            yield ": open\n\n"
             for evt in engine.chat_reply_stream(chat_id, message, images=images):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                # Keepalive comment after typing/ping keeps intermediate flush alive
+                if (evt or {}).get("event") in {"typing", "ping"}:
+                    yield ": ka\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
 

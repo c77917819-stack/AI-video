@@ -36,18 +36,23 @@ def main() -> int:
 
     face_ids = [x for x in args.face_ids.split("|") if x]
     face_refs = []
-    if args.ref and not face_ids:
-        face_refs = [{"face_id": f"face_{i}", "name": f"char{i}", "ref_images": [r]} for i, r in enumerate(args.ref)]
-    elif face_ids or args.ref:
-        n = max(len(face_ids), len(args.ref))
+    # FaceID/IP：多张 --ref 属于同一角色（face + wardrobe），勿拆成 face_1/2/3 假人
+    if face_ids and args.ref:
         face_refs = [
             {
-                "face_id": face_ids[i] if i < len(face_ids) else f"face_{i}",
-                "name": face_ids[i] if i < len(face_ids) else f"char{i}",
-                "ref_images": [args.ref[i]] if i < len(args.ref) else [],
+                "face_id": face_ids[0],
+                "name": face_ids[0],
+                "ref_images": list(args.ref),
             }
-            for i in range(n)
         ]
+        for fid in face_ids[1:]:
+            face_refs.append({"face_id": fid, "name": fid, "ref_images": []})
+    elif args.ref and not face_ids:
+        face_refs = [
+            {"face_id": "face_0", "name": "char0", "ref_images": list(args.ref)}
+        ]
+    elif face_ids:
+        face_refs = [{"face_id": fid, "name": fid, "ref_images": []} for fid in face_ids]
 
     neg = (args.negative or "").strip() or (
         "blurry, low quality, watermark, text, deformed face, different person"

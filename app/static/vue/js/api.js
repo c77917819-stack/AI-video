@@ -62,7 +62,7 @@ export function cleanChatText(s) {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
 }
 
-/** SSE chat stream; calls onToken / onDone / onError */
+/** SSE chat stream; onToken / onDone / onError / onTyping / onMeta（豆包式逐字） */
 export async function streamChat(message, images = [], hooks = {}) {
   const payloadImages = (images || [])
     .filter((x) => x && x.data)
@@ -86,35 +86,52 @@ export async function streamChat(message, images = [], hooks = {}) {
   let gotToken = false;
   let gotDone = false;
   let chat = null;
+
+  const dispatch = (evt) => {
+    if (!evt || typeof evt !== "object") return;
+    const kind = evt.event || "";
+    if (kind === "token" && evt.text) {
+      gotToken = true;
+      hooks.onToken?.(evt.text);
+    } else if (kind === "done") {
+      gotDone = true;
+      chat = evt.chat || null;
+      hooks.onDone?.(chat);
+    } else if (kind === "error") {
+      throw new Error(evt.message || "对话失败");
+    } else if (kind === "typing" || kind === "ping") {
+      hooks.onTyping?.(evt);
+    } else if (kind === "meta") {
+      hooks.onMeta?.(evt);
+      if (evt.typing) hooks.onTyping?.(evt);
+    }
+  };
+
+  const consumeFrame = (frame) => {
+    for (let raw of String(frame || "").split("\n")) {
+      raw = raw.replace(/\r$/, "").trim();
+      if (!raw || raw.startsWith(":") || !raw.startsWith("data:")) continue;
+      try {
+        dispatch(JSON.parse(raw.slice(5).trim()));
+      } catch (_) {
+        /* ignore incomplete JSON */
+      }
+    }
+  };
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     while (true) {
-      const nl = buf.indexOf("\n");
-      if (nl < 0) break;
-      let line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      line = line.replace(/\r$/, "").trim();
-      if (!line || line.startsWith(":") || !line.startsWith("data:")) continue;
-      let evt;
-      try {
-        evt = JSON.parse(line.slice(5).trim());
-      } catch (_) {
-        continue;
-      }
-      if (evt.event === "token" && evt.text) {
-        gotToken = true;
-        hooks.onToken?.(evt.text);
-      } else if (evt.event === "done") {
-        gotDone = true;
-        chat = evt.chat || null;
-        hooks.onDone?.(chat);
-      } else if (evt.event === "error") {
-        throw new Error(evt.message || "对话失败");
-      }
+      const sep = buf.indexOf("\n\n");
+      if (sep < 0) break;
+      consumeFrame(buf.slice(0, sep));
+      buf = buf.slice(sep + 2);
     }
   }
+  if (buf.trim()) consumeFrame(buf);
+
   if (!gotToken && !gotDone) throw new Error("流式无内容");
   return { gotToken, chat };
 }
