@@ -1617,6 +1617,9 @@ button.confirm,
 .studio .clip-rail-item.is-locked .cr-id {
   color: #3dd68c !important;
 }
+.studio .clip-rail-item.is-generating .cr-meta {
+  color: #67e8f9 !important;
+}
 .studio .cr-lock-check {
   display: inline-block;
   margin-left: 0.28rem;

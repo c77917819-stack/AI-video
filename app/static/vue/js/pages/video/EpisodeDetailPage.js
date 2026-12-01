@@ -87,35 +87,50 @@ export default {
       "pending",
     ]);
 
+    function queueCursor() {
+      const c = Number(props.project?.queue_cursor ?? props.progress?.queue_cursor ?? 0);
+      return Number.isFinite(c) && c > 0 ? c : 0;
+    }
+    /** 仅未跑完的队列项（cursor 及之后）；勿把已完成历史项算成「生成中」。 */
     function clipQueueJobs(clipId) {
       const q = props.project?.queue || [];
-      return q.filter(
+      const cur = queueCursor();
+      return q.slice(cur).filter(
         (j) =>
           String(j?.clip || "") === String(clipId || "") &&
           Number(j?.ep || j?.episode || 0) === Number(epn.value)
       );
     }
-    function clipStatusActive(cl) {
-      const st = String(cl?.status || "").trim().toLowerCase();
-      return GEN_STATUSES.has(st);
-    }
     function clipIsGenerating(cl) {
       if (!cl) return false;
       if (fluxBusy.value && fluxBusyClip.value === cl.id) return true;
-      const jobs = clipQueueJobs(cl.id);
-      if (jobs.length) return true;
-      const st = String(cl.status || "").trim().toLowerCase();
-      // 陈旧 requeued：已有成片/分镜且不在队列 → 不当生成中（避免 SC01 假 spinner）
-      if (st === "requeued" || st === "queued" || st === "pending") {
-        const cur = props.progress?.current || {};
-        const isCur =
-          String(cur.clip || "") === String(cl.id) &&
-          Number(cur.ep || cur.episode || 0) === Number(epn.value);
-        if (!isCur) return false;
-        return !!(props.busy || props.jobAlive);
+      // 只认：本片仍在 pending 队列，或 progress.current 正是本片
+      if (clipQueueJobs(cl.id).length) return true;
+      const cur = props.progress?.current || {};
+      const isCur =
+        String(cur.clip || "") === String(cl.id) &&
+        Number(cur.ep || cur.episode || 0) === Number(epn.value) &&
+        String(cur.clip || "") !== "*";
+      if (isCur && (props.busy || props.jobAlive || props.project?.status === "running_queue")) {
+        return true;
       }
-      if (clipStatusActive(cl)) return true;
       return false;
+    }
+    function clipDisplayMark(cl) {
+      if (!cl) return "无素材";
+      if (clipIsGenerating(cl)) return "生成中";
+      if (cl.locked) return "已锁定首帧";
+      const hasVid = isVideoAsset(cl.clip);
+      const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
+      if (hasVid && hasSb) return "分镜图+成片视频";
+      if (hasVid) return "成片视频";
+      if (hasSb) return "分镜图";
+      const st = String(cl.status || "").trim().toLowerCase();
+      // 陈旧 queued/requeued：未在 pending 队列则不显示成生成中
+      if (["requeued", "queued", "pending", "requeued_review", "requeued_face", "generating", "running"].includes(st)) {
+        return hasSb || hasVid ? "待更新" : "待生成";
+      }
+      return epStatusZh(cl.status) || cl.status || "无素材";
     }
     function clipProgressInfo(cl) {
       if (!cl) {
@@ -555,14 +570,13 @@ export default {
         tAcc += sec;
         const hasVid = isVideoAsset(cl.clip);
         const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
-        let mark = cl.status || "无素材";
-        if (cl.locked) mark = "已锁定首帧";
-        else if (hasVid && hasSb) mark = "分镜图+成片视频";
-        else if (hasVid) mark = "成片视频";
-        else if (hasSb) mark = "分镜图";
+        const generating = clipIsGenerating(cl);
         return {
           ...cl,
-          mark,
+          mark: clipDisplayMark(cl),
+          generating,
+          // 列表展示状态：生成中仅 pending 本片；其余用素材真相，避免全员 queued→生成中
+          statusShow: generating ? "生成中" : clipDisplayMark(cl),
           start,
           end: tAcc,
           hasArt: hasVid || hasSb || !!cl.storyboard,
@@ -878,13 +892,13 @@ export default {
               :key="cl.id"
               type="button"
               class="clip-rail-item"
-              :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk, 'is-locked': cl.locked }"
+              :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk, 'is-locked': cl.locked, 'is-generating': cl.generating }"
               @click="selectClip(cl.id)"
             >
               <span class="cr-ord">{{ cl.ord }}</span>
               <span class="cr-body">
                 <span class="cr-id">{{ cl.id }}<span v-if="cl.locked" class="cr-lock-check" title="已锁定首帧">✓</span></span>
-                <span class="cr-meta muted">{{ cl.mark }} · {{ cl.target_sec }}s · {{ Math.round(cl.start) }}–{{ Math.round(cl.end) }}s</span>
+                <span class="cr-meta muted">{{ cl.statusShow }} · {{ cl.target_sec }}s · {{ Math.round(cl.start) }}–{{ Math.round(cl.end) }}s</span>
                 <span v-if="cl.risks.length" class="risk-tags">
                   <span v-for="t in cl.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
                 </span>
