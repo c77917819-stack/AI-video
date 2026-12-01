@@ -7,13 +7,37 @@ import re
 from pathlib import Path
 from typing import Any
 
-ASSET_SLOTS: tuple[str, ...] = ("face", "side", "fullbody")
+# Generation / queue order (user): 正面 → 全身 → 侧面
+# face master → fullbody (IP face) → side (IP face+fullbody)
+ASSET_SLOTS: tuple[str, ...] = ("face", "fullbody", "side")
 
 SLOT_LABELS: dict[str, str] = {
     "face": "正面",
-    "side": "侧面",
     "fullbody": "全身",
+    "side": "侧面",
 }
+
+# Explicit rank for queue sort / dependency (wardrobe after body pack)
+_SLOT_RANK: dict[str, int] = {
+    "face": 0,
+    "fullbody": 1,
+    "side": 2,
+}
+
+
+def album_slot_rank(slot: str | None = None) -> int:
+    """Lower = earlier. Wardrobe slots follow body pack."""
+    s = normalize_slot(slot)
+    if s in _SLOT_RANK:
+        return _SLOT_RANK[s]
+    if is_wardrobe_slot(s):
+        return 10 + wardrobe_slot_index(s)
+    return 50
+
+
+def sort_album_work(work: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Stable sort: per character, 正面→全身→侧面→服装."""
+    return sorted(work, key=lambda it: (it[0], album_slot_rank(it[1]), it[1]))
 
 # Wardrobe image slots are dynamic (w0..wn) — clothing refs, not text-only.
 
@@ -27,24 +51,245 @@ _MEDIUM = re.compile(r"中景|半身|中近|腰上|medium|bust|cowboy|three[\s-]
 
 SLOT_PROMPT: dict[str, str] = {
     "face": (
-        "front facing head-and-shoulders portrait, closed mouth, lips sealed, "
-        "neutral expression, eyes open looking at camera, "
-        "simple solid grey background, flat even studio lighting, identity reference sheet, "
-        "no Chinese text, no watermark, no caption"
+        "single front-facing head-and-shoulders portrait, one person only, "
+        "closed mouth, lips sealed, neutral expression, eyes open looking at camera, "
+        "simple solid grey background, flat even studio lighting, "
+        "no Chinese text, no watermark, no caption, no collage"
     ),
     "side": (
-        "three-quarter side view head-and-shoulders portrait, ~45 degree profile angle, "
-        "face turned away from camera, ear and cheek visible, same face identity, closed mouth, eyes open, "
-        "simple solid grey background, flat even studio lighting, identity turnaround ref, "
-        "no Chinese text, no watermark, no caption"
+        "single true side-profile head-and-shoulders portrait, one person only, "
+        "head turned 85-90 degrees, ear clearly visible, natural neck anatomy, "
+        "shoulders aligned, no broken neck, no elongated neck, closed mouth, eyes open, "
+        "simple solid grey studio background, "
+        "no Chinese text, no watermark, no caption, no collage, no multi-view sheet"
     ),
     "fullbody": (
-        "FULL BODY standing character design sheet, entire figure head-to-toe in frame, "
-        "feet and shoes visible, front view, not a closeup, not a bust shot, not head-and-shoulders, "
-        "clean silhouette, same face identity and wardrobe, plain grey backdrop, "
-        "proportions locked, no Chinese text, no watermark, no caption, no title overlay"
+        "ONE single full-body standing portrait only, exactly one human figure in frame, "
+        "head clearly visible, head-to-toe including feet, front three-quarter view, "
+        "natural proportions, arms at sides, centered, "
+        "STRICTLY forbidden: character sheet, multi-panel, turnaround, collage, split views, "
+        "grid, multiple clones, front-and-back pair, reference board, "
+        "plain grey studio backdrop, no Chinese text, no watermark, no caption"
     ),
 }
+
+_ALBUM_BAN = (
+    "no multi-panel, no collage, no grid layout, no turnaround sheet, no character design sheet, "
+    "no split screen, no duplicate figures, no twin clones, no reference board, "
+    "no front-and-back pair, no multiple people, no extra limbs, no missing head, no headless body, "
+    "no Chinese text, no watermark, no caption overlay"
+)
+
+_ALBUM_NEGATIVE = (
+    "multi-panel, collage, grid, turnaround, character sheet, reference sheet, "
+    "split view, multiple figures, duplicate person, twin, clone army, "
+    "front and back pair, model sheet, concept art board"
+)
+
+_FACE_ONLY_PHRASES = (
+    "solo character face identity reference sheet",
+    "character reference split sheet",
+    "left panel head-and-shoulders",
+    "right panel headless",
+    "full-body three-view turnaround",
+    "turnaround without head",
+    "identity reference sheet",
+    "front facing head-and-shoulders portrait",
+    "looking at camera",
+)
+
+
+def _strip_face_only_phrases(text: str) -> str:
+    t = str(text or "")
+    low = t.lower()
+    for ph in _FACE_ONLY_PHRASES:
+        # case-insensitive remove
+        idx = low.find(ph.lower())
+        while idx >= 0:
+            t = t[:idx] + t[idx + len(ph) :]
+            low = t.lower()
+            idx = low.find(ph.lower())
+    t = re.sub(r"\s*,\s*,+", ", ", t)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ,")
+    return t
+
+
+def _ref_ready(vroot: Path | None, rel: str | None) -> bool:
+    if not vroot or not rel:
+        return False
+    p = Path(vroot) / str(rel)
+    try:
+        return p.is_file() and p.stat().st_size > 2000
+    except OSError:
+        return False
+
+
+def album_ip_ref_chain(
+    slot: str | None,
+    pack: dict | None = None,
+    *,
+    vroot: Path | None = None,
+    name: str = "",
+) -> list[str]:
+    """Album IP-Adapter refs: fullbody←face; side←face+fullbody (dual). Face/wardrobe: none/optional."""
+    s = normalize_slot(slot)
+    pk = dict(pack or {})
+    face_rel = str(pk.get("face") or (slot_rel_path(name, "face") if name else "")).strip()
+    full_rel = str(pk.get("fullbody") or (slot_rel_path(name, "fullbody") if name else "")).strip()
+    if s == "fullbody":
+        return [face_rel] if _ref_ready(vroot, face_rel) else []
+    if s == "side":
+        refs: list[str] = []
+        if _ref_ready(vroot, face_rel):
+            refs.append(face_rel)
+        if _ref_ready(vroot, full_rel):
+            refs.append(full_rel)
+        return refs
+    # face master / wardrobe: no chain IP (wardrobe stays clothing-only prompt)
+    return []
+
+
+def identity_lock_bits(ch: dict | None = None) -> str:
+    """Compact face-master identity string for side/full/wardrobe prompts."""
+    c = dict(ch or {})
+    bits: list[str] = []
+    gender = str(c.get("gender") or "").strip()
+    age = c.get("age")
+    hair = str(c.get("hair") or "").strip()
+    face = str(c.get("face") or c.get("face_mark") or c.get("facial_features") or "").strip()
+    height = c.get("height_cm") or c.get("height")
+    blob = " ".join(
+        str(c.get(k) or "")
+        for k in ("appearance", "identity", "ref_prompt", "hair", "face_mark", "wardrobe")
+    )
+    if gender:
+        bits.append("adult woman" if gender == "女" else "adult man")
+    if age not in (None, ""):
+        bits.append(f"about {age} years old")
+    if hair:
+        bits.append(f"hairstyle {hair}")
+    if face:
+        bits.append(f"facial features {face}")
+    if "眼镜" in blob or "glasses" in blob.lower():
+        bits.append("wearing the same black rectangular glasses as the face master")
+    if height:
+        try:
+            bits.append(f"height {int(height)}cm")
+        except (TypeError, ValueError):
+            pass
+    bits.append(
+        "MUST match face master identity exactly: same face shape, hair, glasses, skin tone, and age"
+    )
+    return ", ".join(bits)
+
+
+def compose_album_slot_prompt(
+    *,
+    slot: str | None,
+    base_prompt: str = "",
+    ch: dict | None = None,
+    wardrobe_label: str = "",
+) -> str:
+    """Build side/fullbody/wardrobe prompt locked to face master; ban multi-panel/style drift."""
+    from app.video.novel_cast import _wardrobe_to_en
+
+    s = normalize_slot(slot)
+    framing = slot_prompt_bit(s)
+    ident = identity_lock_bits(ch)
+    base = _strip_face_only_phrases(base_prompt)
+    if s == "face":
+        return ", ".join(x for x in (base or framing, _ALBUM_BAN) if x)
+    if is_wardrobe_slot(s):
+        ward_en = _wardrobe_to_en(wardrobe_label) if wardrobe_label else ""
+        ward_en = ward_en or "signature everyday outfit matching face master"
+        # Never inject face/hair/glasses identity — that forces a portrait.
+        body_hint = ""
+        c = dict(ch or {})
+        gender = str(c.get("gender") or "").strip()
+        if gender == "女":
+            body_hint = "female adult body proportions on headless mannequin"
+        elif gender:
+            body_hint = "male adult body proportions on headless mannequin"
+        return ", ".join(
+            x
+            for x in (
+                framing,
+                f"one single outfit only: {ward_en}",
+                body_hint,
+                "headless mannequin OR flat-lay garment plate only",
+                "crop at neck stump, zero face, zero head, zero hair, zero glasses, zero portrait",
+                "same fabric color and cut as face-master wardrobe",
+                "match project CGI/3D material look of the face master plate",
+                "NOT a person portrait, NOT face close-up, NOT character sheet, "
+                "NOT photoreal product catalog collage, NOT multiple outfits, NOT mixed art styles",
+                _ALBUM_BAN,
+            )
+            if x
+        )
+    # side / fullbody: framing first, then compact identity, light base traits, hard bans
+    single = "exactly one person, single figure only, never a multi-panel sheet"
+    return ", ".join(
+        x
+        for x in (
+            framing,
+            single,
+            ident,
+            base[:500] if base else "",
+            "locked to face master reference, consistent identity across album slots",
+            _ALBUM_BAN,
+        )
+        if x
+    )
+
+
+def album_slot_negative(slot: str | None = None, base_negative: str = "") -> str:
+    """Extra negatives for album slots — kill multi-panel sheets."""
+    s = normalize_slot(slot)
+    bits = [str(base_negative or "").strip(), _ALBUM_NEGATIVE]
+    if s in {"fullbody", "side"}:
+        bits.append("multiple people, character turnaround, orthographic views")
+    return ", ".join(b for b in bits if b)
+
+
+def looks_like_multi_panel_sheet(path: Path | str | None) -> bool:
+    """Heuristic: several horizontal content clusters ⇒ reference sheet, not single figure."""
+    if not path:
+        return False
+    p = Path(path)
+    try:
+        if not p.is_file() or p.stat().st_size < 2000:
+            return False
+        from PIL import Image
+        import numpy as np
+
+        arr = np.asarray(Image.open(p).convert("L"), dtype=np.float32)
+        h, w = arr.shape
+        if w < 200 or h < 200:
+            return False
+        # Content = not near-white studio void
+        content = (arr < 245).astype(np.float32)
+        col = content.mean(axis=0)
+        k = max(9, w // 64)
+        ker = np.ones(k, dtype=np.float32) / float(k)
+        sm = np.convolve(col, ker, mode="same")
+        thr = max(0.12, float(sm.mean()) * 0.45)
+        # Count separated content islands across width
+        islands = 0
+        in_island = False
+        min_w = max(24, w // 16)
+        run = 0
+        for v in sm:
+            if v >= thr:
+                run += 1
+                if not in_island and run >= min_w:
+                    islands += 1
+                    in_island = True
+            else:
+                run = 0
+                in_island = False
+        return islands >= 3
+    except Exception:
+        return False
 
 
 def normalize_slot(slot: str | None = None) -> str:
@@ -108,9 +353,9 @@ def slot_prompt_bit(slot: str | None = None) -> str:
     s = normalize_slot(slot)
     if is_wardrobe_slot(s):
         return (
-            "clothing-only outfit reference sheet, no face, no head, "
-            "mannequin or flat-lay garment display, locked wardrobe identity, "
-            "plain grey backdrop, product-ref lighting"
+            "single clothing-only wardrobe plate, no face, no head, "
+            "ONE headless mannequin wearing the locked outfit, "
+            "plain grey studio backdrop, clean CGI material lighting"
         )
     return SLOT_PROMPT.get(s) or SLOT_PROMPT["face"]
 

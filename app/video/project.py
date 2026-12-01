@@ -319,6 +319,16 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         clip_pct = int(100 * min(done_clips, total_clips) / total_clips)
         pipe_pct = min(99, 70 + int(clip_pct * 0.28))
 
+    # A 进行中：用 purify_progress.pct 覆盖里程碑半格，给任务条真实%
+    pp = project.get("purify_progress") or {}
+    if st == "purifying" and isinstance(pp, dict):
+        try:
+            live = int(pp.get("pct") or 0)
+        except (TypeError, ValueError):
+            live = 0
+        if live > 0:
+            pipe_pct = max(pipe_pct, min(18, live))
+
     step_agents = list(project.get("step_agents") or [])[-8:]
     last_agent = step_agents[-1] if step_agents else None
     return {
@@ -334,6 +344,7 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         "queue_pct": queue_pct,
         "pipeline_pct": pipe_pct,
         "pipeline_current": current_pipe,
+        "purify_progress": dict(pp) if isinstance(pp, dict) and pp else None,
         "pipeline_steps": [
             {
                 "id": pid,

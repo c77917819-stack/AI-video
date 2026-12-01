@@ -3,8 +3,8 @@ import { assetUrl } from "../../api.js";
 
 const BODY_SLOTS = [
   { id: "face", label: "正面" },
-  { id: "side", label: "侧面" },
   { id: "fullbody", label: "全身" },
+  { id: "side", label: "侧面" },
 ];
 
 export default {
@@ -24,6 +24,42 @@ export default {
     const unlocked = computed(() =>
       chars.value.filter((c) => hasImg(c) && !c.master_locked)
     );
+    const STYLE_LABELS = {
+      live: "真人",
+      "3d": "3D",
+      anime: "二次元",
+      anime_90s: "90年代二次元",
+      comic: "漫画",
+      ink: "水墨",
+    };
+    const styleLockedId = computed(() => {
+      const p = props.project || {};
+      const raw =
+        p.style_locked ||
+        p.render?.style ||
+        p.locks?.style?.visual_style ||
+        "";
+      return String(raw || "").trim().toLowerCase();
+    });
+    const styleLockedLabel = computed(() => {
+      const p = props.project || {};
+      const fromRender = String(p.render?.style_label || "").trim();
+      const fromLocks = String(p.locks?.style?.visual_style_label || p.locks?.style?.medium || "").trim();
+      const id = styleLockedId.value;
+      if (fromRender) return fromRender;
+      if (fromLocks) return fromLocks;
+      if (id && STYLE_LABELS[id]) return STYLE_LABELS[id];
+      return id ? id.toUpperCase() : "未锁定";
+    });
+    const styleLockedChip = computed(() => {
+      const id = styleLockedId.value;
+      const label = styleLockedLabel.value;
+      if (!id && label === "未锁定") return "风格未锁定";
+      const idShow = id === "3d" ? "3D" : id || "";
+      return idShow && label && label.toLowerCase() !== idShow.toLowerCase()
+        ? `风格锁定 · ${label}（${idShow}）`
+        : `风格锁定 · ${label || idShow}`;
+    });
     const prompts = reactive({});
     const locPrompts = reactive({});
     const heights = reactive({});
@@ -433,6 +469,9 @@ export default {
       missing,
       missingLocs,
       unlocked,
+      styleLockedId,
+      styleLockedLabel,
+      styleLockedChip,
       prompts,
       locPrompts,
       heights,
@@ -475,6 +514,10 @@ export default {
   <div>
     <h2 class="page-h">定妆入库</h2>
     <p class="page-lead">资产包：正面/侧面/全身 + 服装参考图。分镜按景别选槽；FaceID 用正面，服装用 wardrobe_id 双绑。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <div class="cast-style-lock-row" aria-label="项目风格锁定（只读）">
+      <span class="cast-style-lock-chip" :title="'style_locked=' + (styleLockedId || '—')">{{ styleLockedChip }}</span>
+      <span class="muted cast-style-lock-hint">只读 · 跟提纯确认，定妆/场景重绘跟此锁定</span>
+    </div>
     <div class="row" style="margin-bottom:1rem">
       <button class="primary" :disabled="busy || (!missing.length && !missingLocs.length)" @click="refill">补全缺失</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘正面</button>
@@ -520,7 +563,7 @@ export default {
             <div class="cast-card-meta">
               <div class="cast-card-head">
                 <h4>{{ c.name || "角色" }}</h4>
-                <p class="muted">{{ lockState(c) }} · FaceID+服装双绑</p>
+                <p class="muted">{{ lockState(c) }} · FaceID+服装双绑 · {{ styleLockedLabel }}</p>
               </div>
               <div class="row cast-body-row">
                 <label class="field cast-h-field">身高
@@ -584,7 +627,7 @@ export default {
             <div class="cast-card-meta">
               <div class="cast-card-head">
                 <h4>{{ loc.name || "场景" }}</h4>
-                <p class="muted">{{ locState(loc) }} · 项目风格空镜</p>
+                <p class="muted">{{ locState(loc) }} · {{ styleLockedChip }} · 空镜</p>
               </div>
             </div>
             <div class="cast-card-actions">
@@ -624,6 +667,10 @@ export default {
           <figcaption>{{ lightbox.title }}</figcaption>
         </figure>
         <aside class="cast-lightbox-side">
+          <div class="cast-lightbox-style" aria-label="项目风格锁定（只读）">
+            <strong>项目风格</strong>
+            <p><span class="cast-style-lock-chip">{{ styleLockedChip }}</span> <span class="muted">只读</span></p>
+          </div>
           <div class="cast-lightbox-meta" v-if="lightbox.metaLine || lightbox.loadingMeta">
             <strong>生成信息</strong>
             <p>{{ lightbox.loadingMeta ? '读取中…' : lightbox.metaLine }}</p>

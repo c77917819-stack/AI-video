@@ -176,7 +176,12 @@ def resolve_flux_python() -> Path | None:
     """Prefer torch>=2.6 python (ltx-venv); base conda 2.5 会让 diffusers 禁用 torch → 黑图/placeholder。"""
     env = (os.environ.get("AI_VIDEO_FLUX_PYTHON") or "").strip()
     cands = [Path(env)] if env else []
-    cands += [_LTX_VENV_PY, _CONDA_PY]
+    cands += [
+        Path("/mnt/models-big/ai-video-torch26/bin/python"),
+        Path.home() / "Models" / "ai-video-torch26" / "bin" / "python",
+        _LTX_VENV_PY,
+        _CONDA_PY,
+    ]
     for py in cands:
         if not py or not py.is_file():
             continue

@@ -17,7 +17,26 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 _LOCAL_CANDIDATES = [
     Path.home() / "Models" / "sdxl-turbo",
     Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "sdxl-turbo",
+    Path.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--sdxl-turbo",
+    Path("/mnt/models-ltx/models-home/modelscope/models/AI-ModelScope--sdxl-turbo"),
+    Path("/mnt/models-big/Models/modelscope/models/AI-ModelScope--sdxl-turbo"),
+    Path("/mnt/models-extra/ltx/models-home/modelscope/models/AI-ModelScope--sdxl-turbo"),
 ]
+
+
+def _is_sdxl_turbo_root(root: Path) -> bool:
+    """Accept SDXL-Turbo dirs only — never SVD / Flux / video pipelines."""
+    name = root.name.lower()
+    blob = str(root).lower()
+    if any(bad in blob for bad in ("stable-video", "img2vid", "flux", "svd", "ltx-video")):
+        return False
+    if "sdxl-turbo" not in blob and "sdxl_turbo" not in name:
+        # still allow explicit env paths without the name, checked by caller
+        return False
+    if not (root / "model_index.json").exists() or not (root / "unet").is_dir():
+        return False
+    unet = root / "unet"
+    return bool(any(unet.glob("*.safetensors")) or any(unet.glob("*.bin")))
 
 
 def resolve_sd_model() -> str:
@@ -26,17 +45,27 @@ def resolve_sd_model() -> str:
     if env:
         return env
     for cand in _LOCAL_CANDIDATES:
-        if (cand / "model_index.json").exists() and (cand / "unet").exists():
-            # require at least one unet weight
-            unet = cand / "unet"
-            if any(unet.glob("*.safetensors")) or any(unet.glob("*.bin")):
-                return str(cand)
-    # ModelScope snapshot layout: .../AI-ModelScope/sdxl-turbo/<rev>/
-    ms_root = Path.home() / "Models" / "modelscope"
-    if ms_root.is_dir():
+        if _is_sdxl_turbo_root(cand):
+            return str(cand)
+        # ModelScope may nest snapshots under the turbo dir
+        if cand.is_dir():
+            for idx in cand.glob("**/model_index.json"):
+                if _is_sdxl_turbo_root(idx.parent):
+                    return str(idx.parent)
+    # ModelScope / HF hub: only match *sdxl-turbo* paths
+    search_roots = [
+        Path.home() / "Models" / "modelscope",
+        Path.home() / "Models" / "hf" / "hub",
+        Path("/mnt/models-ltx/models-home/modelscope"),
+        Path("/mnt/models-ltx/models-home/hf/hub"),
+        Path("/mnt/models-big/Models/modelscope"),
+    ]
+    for ms_root in search_roots:
+        if not ms_root.is_dir():
+            continue
         for idx in ms_root.rglob("model_index.json"):
             root = idx.parent
-            if (root / "unet").is_dir() and any((root / "unet").glob("*.safetensors")):
+            if _is_sdxl_turbo_root(root):
                 return str(root)
     return "stabilityai/sdxl-turbo"
 
@@ -63,20 +92,35 @@ _IP_WEIGHT_NAME = "ip-adapter_sdxl_vit-h.safetensors"
 
 def resolve_ip_adapter_root() -> Path | None:
     """Return directory that contains sdxl_models/<weight> (local mirror preferred)."""
+    env = (os.environ.get("AI_VIDEO_IP_ADAPTER") or os.environ.get("IP_ADAPTER_ROOT") or "").strip()
     candidates = [
+        Path(env) if env else None,
         IP_ADAPTER_DIR,
         Path.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--IP-Adapter" / "snapshots" / "master",
         Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "IP-Adapter",
+        # Self-hosted LTX box mirrors
+        Path("/mnt/models-ltx/models-home/modelscope/models/AI-ModelScope--IP-Adapter/snapshots/master"),
+        Path("/mnt/models-extra/modelscope/models/AI-ModelScope--IP-Adapter/snapshots/master"),
+        Path("/mnt/models-big/Models/modelscope/models/AI-ModelScope--IP-Adapter/snapshots/master"),
     ]
-    # HF hub snapshot layouts
-    hf = Path.home() / "Models" / "hf" / "hub"
-    if hf.is_dir():
-        for snap in hf.glob("models--h94--IP-Adapter/snapshots/*"):
-            candidates.append(snap)
+    # HF hub snapshot layouts (home + models-ltx)
+    for hf in (
+        Path.home() / "Models" / "hf" / "hub",
+        Path("/mnt/models-ltx/models-home/hf/hub"),
+        Path("/mnt/models-big/Models/hf/hub"),
+    ):
+        if hf.is_dir():
+            for snap in hf.glob("models--h94--IP-Adapter/snapshots/*"):
+                candidates.append(snap)
     for root in candidates:
+        if root is None:
+            continue
         weight = root / "sdxl_models" / _IP_WEIGHT_NAME
-        if weight.exists() and weight.stat().st_size > 1_000_000:
-            return root
+        try:
+            if weight.exists() and weight.stat().st_size > 1_000_000:
+                return root
+        except OSError:
+            continue
     return None
 
 

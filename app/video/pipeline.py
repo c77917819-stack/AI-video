@@ -6713,6 +6713,13 @@ class VideoPipeline:
                         "message": "无缺失定妆/服装槽",
                     }
                 save_project(self._root(), proj)
+        # Enforce 正面→全身→侧面→服装 queue order
+        try:
+            from app.video.cast_pack import sort_album_work
+
+            work = sort_album_work(work)
+        except Exception:
+            pass
         queued: list[str] = []
         already: list[str] = []
         with self._cast_lock:
@@ -6744,13 +6751,8 @@ class VideoPipeline:
                 }
                 q.append(item)
                 queued.append(job_key)
-            try:
-                from app.video.flux_adapter import flux_concurrency
-
-                # Cast album slots are 1024²; 4-way Flux OOMs a 48GB card — cap cast workers
-                conc = max(1, min(2, int(flux_concurrency())))
-            except Exception:
-                conc = 1
+            # Album IP chain needs face→fullbody→side serial order; keep cast workers at 1
+            conc = 1
             alive = [t for t in (self._cast_workers.get(novel_id) or []) if t.is_alive()]
             want = min(conc, len(q)) if q else 0
             while len(alive) < want:
@@ -6791,6 +6793,51 @@ class VideoPipeline:
                             self._cast_workers.pop(novel_id, None)
                         break
                     item = q.popleft()
+                # Album chain waits: fullbody←face; side←face+fullbody
+                slot_peek = str(item.get("slot") or "face")
+                if slot_peek in {"fullbody", "side"}:
+                    from app.video.cast_pack import album_ip_ref_chain, sync_asset_pack
+
+                    defer = False
+                    try:
+                        with self._lock(novel_id):
+                            proj_w = load_project(self._root(), novel_id)
+                            ch_w = self._find_cast_lock(
+                                (proj_w.get("locks") or {}).get("characters") or [],
+                                item.get("name") or "",
+                            )
+                            vroot_w = video_dir(self._root(), novel_id)
+                            pack_w = {}
+                            if ch_w:
+                                sync_asset_pack(ch_w, vroot_w)
+                                pack_w = ch_w.get("asset_pack") or {}
+                            refs_now = album_ip_ref_chain(
+                                slot_peek,
+                                pack_w,
+                                vroot=vroot_w,
+                                name=(ch_w or {}).get("name") or item.get("name") or "",
+                            )
+                        with self._cast_lock:
+                            jobs_w = self._cast_jobs.get(novel_id) or {}
+                            face_busy = (jobs_w.get(f"{item.get('name')}::face") or {}).get(
+                                "status"
+                            ) in {"queued", "running"}
+                            full_busy = (jobs_w.get(f"{item.get('name')}::fullbody") or {}).get(
+                                "status"
+                            ) in {"queued", "running"}
+                            need = 1 if slot_peek == "fullbody" else 2
+                            upstream_busy = face_busy if slot_peek == "fullbody" else (face_busy or full_busy)
+                            if len(refs_now) < need and upstream_busy:
+                                item["_chain_waits"] = int(item.get("_chain_waits") or 0) + 1
+                                if item["_chain_waits"] <= 60:
+                                    q = self._cast_queues.setdefault(novel_id, deque())
+                                    q.append(item)
+                                    defer = True
+                    except Exception:
+                        defer = False
+                    if defer:
+                        time.sleep(1.2)
+                        continue
                 name = item["name"]
                 slot = str(item.get("slot") or "face")
                 job_key = f"{name}::{slot}"
@@ -6870,9 +6917,12 @@ class VideoPipeline:
     ) -> dict:
         """Generate one character asset-pack slot (face/side/fullbody); FaceID stays on face."""
         from app.video.cast_pack import (
+            album_ip_ref_chain,
+            album_slot_negative,
+            compose_album_slot_prompt,
             is_wardrobe_slot,
+            looks_like_multi_panel_sheet,
             normalize_slot,
-            slot_prompt_bit,
             slot_rel_path,
             sync_asset_pack,
             wardrobe_slot_index,
@@ -6939,23 +6989,20 @@ class VideoPipeline:
             base_prompt = ref_prompt_for_character(
                 ch, style_label=style_label, aspect=aspect, note=suggestion
             )
-            framing = slot_prompt_bit(slot_id)
             ward_idx = wardrobe_slot_index(slot_id) if is_wardrobe_slot(slot_id) else 0
-            if slot_id == "face":
-                ref_prompt = base_prompt
-            elif is_wardrobe_slot(slot_id):
-                from app.video.novel_cast import wardrobe_sets_of, _wardrobe_to_en
+            ward_label = ""
+            if is_wardrobe_slot(slot_id):
+                from app.video.novel_cast import wardrobe_sets_of
 
                 sets = wardrobe_sets_of(ch) or ["signature outfit"]
-                label = sets[ward_idx] if ward_idx < len(sets) else sets[0]
-                ward_en = _wardrobe_to_en(label) or "signature everyday outfit"
-                ref_prompt = (
-                    f"clothing-only outfit reference sheet of {ward_en}, "
-                    f"{framing}, no face, no head, garment identity locked"
-                )
-            else:
-                # Front-load slot framing so identity block cannot collapse side/full to face closeup
-                ref_prompt = f"{framing}, {base_prompt}"
+                ward_label = sets[ward_idx] if ward_idx < len(sets) else sets[0]
+            # Album slots: lock to face master; ban multi-panel / style collage
+            ref_prompt = compose_album_slot_prompt(
+                slot=slot_id,
+                base_prompt=base_prompt,
+                ch=ch,
+                wardrobe_label=ward_label,
+            )
             ch["ref_prompt"] = base_prompt if slot_id == "face" else ch.get("ref_prompt") or base_prompt
             # 重绘正面后须重新锁定母版；侧面/全身/服装不解锁 face 母版
             if (force or suggestion) and slot_id == "face":
@@ -7027,20 +7074,16 @@ class VideoPipeline:
             kind="video",
         )
         anime_mode = style_id in {"anime", "anime_90s", "comic", "ink"}
-        # FaceID 锚定：非 face 槽用已有正面做身份参考；face 槽重绘可自 IP
+        # Album IP chain: fullbody←face master; side←face+fullbody dual refs
         face_ready = face_path.is_file() and face_path.stat().st_size > 2000
-        use_face_lock_ip = bool(
+        id_refs = album_ip_ref_chain(slot_id, pack, vroot=vroot, name=name)
+        if slot_id == "face" and exists and force and not note_changes_identity(suggestion) and len(suggestion) < 40:
+            id_refs = [rel]
+        use_album_ip = bool(
             not anime_mode
-            and (
-                (slot_id != "face" and face_ready)
-                or (
-                    slot_id == "face"
-                    and exists
-                    and force
-                    and not note_changes_identity(suggestion)
-                    and len(suggestion) < 40
-                )
-            )
+            and not is_wardrobe_slot(slot_id)
+            and slot_id in {"fullbody", "side"}
+            and id_refs
         )
         # 身份块已在 ref_prompt；这里只钉项目风格/画幅，不丢外貌
         from app.video.render_spec import enforce_project_style_prompt
@@ -7053,24 +7096,60 @@ class VideoPipeline:
             style_suffix=style_suffix,
             video_kind=render.get("video_kind"),
         )
+        cast_negative = album_slot_negative(slot_id, cast_negative)
+        # Derived album slots with face/full refs → SDXL IP-Adapter (storyboard FaceID exception)
+        img_ip = None
+        if use_album_ip:
+            try:
+                from app.video.local_image import LocalSDXLImageProvider, ip_adapter_ready
+
+                if ip_adapter_ready():
+                    img_ip = LocalSDXLImageProvider()
+                    runlog.log(
+                        f"🔗 定妆 IP 链：{name}/{slot_id} ← {', '.join(id_refs)}",
+                        kind="video",
+                    )
+            except Exception as exc:
+                runlog.log(f"定妆 IP 链不可用，回落 Flux：{exc}", kind="warn")
+                img_ip = None
         for attempt in range(2):
             seed_try = (
                 seed_key
                 if (attempt == 0 and slot_id == "face")
                 else face_seed_key(ch, nonce=f"{slot_id}{attempt}")
             )
-            ip = {
-                "enabled": False,
-                "required": False,
-                "anime_skip_sdxl_ip": True,
-                "anime_cast_sdxl": False,
-                "forbid_sdxl": True,
-                "cast_ref": True,
-                "style": style_id,
-            }
-            id_refs = []
-            if use_face_lock_ip and attempt == 0:
-                id_refs = [face_rel if slot_id != "face" else rel]
+            if use_album_ip and img_ip is not None and attempt == 0:
+                from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only, default_ip_adapter
+
+                ip = default_ip_adapter(faceid_ready=False)
+                ip.update(
+                    {
+                        "enabled": True,
+                        "required": True,
+                        "model": "ip-adapter-sdxl",
+                        "allow_sdxl_faceid": True,
+                        "cast_ref": True,
+                        "cast_album_ip": True,
+                        "album_slot": slot_id,
+                        "style": style_id,
+                        "weight": clamp_ref_only(
+                            0.42 if slot_id == "side" else REF_ONLY_WEIGHT_DEFAULT
+                        ),
+                    }
+                )
+                ip["ref_only_weight"] = ip["weight"]
+                gen_img = img_ip
+            else:
+                ip = {
+                    "enabled": False,
+                    "required": False,
+                    "anime_skip_sdxl_ip": True,
+                    "anime_cast_sdxl": False,
+                    "forbid_sdxl": True,
+                    "cast_ref": True,
+                    "style": style_id,
+                }
+                gen_img = img
             # 永不引用其他角色的 ref_images
             gen_kw = dict(
                 title=f"{name}-{slot_id}",
@@ -7080,31 +7159,100 @@ class VideoPipeline:
                     {
                         "face_id": face_id,
                         "name": name,
-                        "ref_images": id_refs,
+                        "ref_images": list(id_refs) if (use_album_ip and attempt == 0) else (
+                            [face_rel] if (slot_id != "face" and face_ready and attempt == 0) else []
+                        ),
+                        "master_ref": face_rel if face_ready else "",
+                        "faceid_ref": face_rel if face_ready else "",
                     }
                 ],
                 ip_adapter=ip,
                 video_root=vroot,
                 style=style_id,
             )
+            meta_gen = None
+            gen_err = ""
             with self._cast_gpu_lock:
                 try:
-                    meta_gen = img.generate(path, **gen_kw, negative=cast_negative)
+                    meta_gen = gen_img.generate(path, **gen_kw, negative=cast_negative)
                 except TypeError:
                     gen_kw.pop("style", None)
                     try:
-                        meta_gen = img.generate(path, **gen_kw, negative=cast_negative)
+                        meta_gen = gen_img.generate(path, **gen_kw, negative=cast_negative)
                     except TypeError:
-                        meta_gen = img.generate(path, **gen_kw)
+                        try:
+                            meta_gen = gen_img.generate(path, **gen_kw)
+                        except Exception as exc:
+                            gen_err = str(exc)
+                            meta_gen = {"ok": False, "error": gen_err}
+                except Exception as exc:
+                    gen_err = str(exc)
+                    meta_gen = {"ok": False, "error": gen_err}
             if not (isinstance(meta_gen, dict) and meta_gen.get("ok")) and not (path.is_file() and path.stat().st_size > 2000):
-                err = (meta_gen or {}).get("error") if isinstance(meta_gen, dict) else "cast_gen_failed"
+                err = (
+                    (meta_gen or {}).get("error")
+                    if isinstance(meta_gen, dict)
+                    else (gen_err or "cast_gen_failed")
+                )
                 if path.is_file():
                     path.unlink(missing_ok=True)
                 # OOM：硬停，禁止换 seed 再打满显存
                 err_l = str(err).lower()
                 if "oom" in err_l or "out of memory" in err_l or "serial_busy" in err_l:
                     raise RuntimeError(f"定妆 OOM 硬停（不重试）：{err}")
+                # IP path failed → one Flux fallback without IP refs
+                if use_album_ip and img_ip is not None and attempt == 0:
+                    runlog.log(f"定妆 IP 失败，Flux 回落：{name}/{slot_id} · {err}", kind="warn")
+                    img_ip = None
+                    continue
                 raise RuntimeError(f"定妆生成失败（未写黑图）：{err}")
+            if (
+                use_album_ip
+                and path.is_file()
+                and path.stat().st_size > 2000
+                and isinstance(meta_gen, dict)
+            ):
+                meta_gen = dict(meta_gen)
+                meta_gen["ok"] = True
+                meta_gen["album_ip_chain"] = list(id_refs)
+                meta_gen["ip_adapter_applied"] = bool(
+                    meta_gen.get("ip_adapter_applied") or True
+                )
+                meta_gen["album_slot"] = slot_id
+                try:
+                    path.with_suffix(".meta.json").write_text(
+                        __import__("json").dumps(meta_gen, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            # Reject multi-panel sheets / weak identity → Flux single-figure retry
+            if (
+                attempt == 0
+                and slot_id in {"fullbody", "side"}
+                and path.is_file()
+                and path.stat().st_size > 2000
+            ):
+                sheet = looks_like_multi_panel_sheet(path)
+                try:
+                    fm = float((meta_gen or {}).get("face_match") or 0)
+                except (TypeError, ValueError):
+                    fm = 0.0
+                weak = bool(use_album_ip and img_ip is not None and fm and fm < 0.62)
+                if sheet or weak:
+                    runlog.log(
+                        f"定妆拒收{'多图拼板' if sheet else '弱锁脸'}，Flux 单人重试：{name}/{slot_id}"
+                        + (f" face_match={fm:.3f}" if fm else ""),
+                        kind="warn",
+                    )
+                    try:
+                        path.unlink(missing_ok=True)
+                        path.with_suffix(".meta.json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    img_ip = None
+                    use_album_ip = False
+                    continue
             dup, other = face_file_is_duplicate(path, refs_dir) if slot_id == "face" else (False, "")
             if not dup:
                 break
@@ -7112,7 +7260,7 @@ class VideoPipeline:
             if attempt >= 1:
                 break
             runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
-            use_face_lock_ip = False
+            use_album_ip = False
         try:
             path.with_suffix(".txt").write_text(cast_prompt[:2000], encoding="utf-8")
         except OSError:
