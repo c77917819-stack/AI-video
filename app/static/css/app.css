@@ -2768,6 +2768,7 @@ pre {
 }
 
 .cast-lightbox-media {
+  position: relative;
   margin: 0;
   min-width: 0;
   display: flex;
@@ -2783,6 +2784,28 @@ pre {
   border-radius: 10px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
   background: #111;
+  transition: opacity 0.2s ease;
+}
+
+.cast-lightbox img.is-dim {
+  opacity: 0.45;
+}
+
+.cast-lightbox-loading {
+  position: absolute;
+  inset: 12% 10% auto;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  min-height: 48px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: rgba(18, 18, 18, 0.82);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  color: #e8eaed;
+  font-size: 13px;
+  letter-spacing: 0.02em;
+  pointer-events: none;
 }
 
 .cast-lightbox-empty {

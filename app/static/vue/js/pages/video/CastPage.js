@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, reactive, watch } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { assetUrl } from "../../api.js";
 
 const BODY_SLOTS = [
@@ -13,6 +13,8 @@ export default {
     novelId: { type: String, required: true },
     project: { type: Object, default: null },
     busy: { type: Boolean, default: false },
+    jobAlive: { type: Boolean, default: false },
+    toast: { type: Function, default: null },
   },
   emits: ["cast-ref", "cast-master-lock", "cast-body-lock", "scene-bg", "goto"],
   setup(props, { emit }) {
@@ -78,7 +80,15 @@ export default {
       slotLabel: "",
       relPath: "",
       canRegen: false,
+      regenerating: false,
+      regenNote: "",
     });
+    const regenSawBusy = ref(false);
+    let regenWatchTimer = 0;
+
+    function tip(msg, kind) {
+      if (typeof props.toast === "function") props.toast(msg, kind);
+    }
 
     function syncPrompts(list) {
       for (const c of list || []) {
@@ -311,6 +321,13 @@ export default {
       lightbox.canRegen = !!opts.canRegen;
       lightbox.prompt = String(opts.fallbackPrompt || "").trim();
       lightbox.metaLine = "";
+      lightbox.regenerating = false;
+      lightbox.regenNote = "";
+      regenSawBusy.value = false;
+      if (regenWatchTimer) {
+        clearTimeout(regenWatchTimer);
+        regenWatchTimer = 0;
+      }
       lightbox.open = true;
       if (lightbox.relPath) loadLightboxSidecars(lightbox.relPath, lightbox.prompt);
     }
@@ -328,6 +345,72 @@ export default {
       lightbox.slotLabel = "";
       lightbox.relPath = "";
       lightbox.canRegen = false;
+      lightbox.regenerating = false;
+      lightbox.regenNote = "";
+      regenSawBusy.value = false;
+      if (regenWatchTimer) {
+        clearTimeout(regenWatchTimer);
+        regenWatchTimer = 0;
+      }
+    }
+
+    function currentLightboxAsset() {
+      if (lightbox.kind === "loc" && lightbox.name) {
+        const loc = locs.value.find((l) => locKey(l) === lightbox.name || l.name === lightbox.name);
+        if (!loc) return { src: "", rel: lightbox.relPath || "" };
+        const rel = (locReadyRefs(loc)[0] || (loc.ref_images || [])[0] || "") || lightbox.relPath || "";
+        return { src: rel ? assetUrl(props.novelId, rel) : "", rel };
+      }
+      if (lightbox.kind === "cast" && lightbox.name && lightbox.slotId) {
+        const c = chars.value.find((x) => keyOf(x) === lightbox.name || x.name === lightbox.name);
+        if (!c) return { src: "", rel: lightbox.relPath || "" };
+        const slot = albumSlots(c).find((s) => s.id === lightbox.slotId) || {
+          id: lightbox.slotId,
+          path: "",
+        };
+        const rel =
+          slot.path ||
+          (slot.id === "face" ? c.master_ref : "") ||
+          lightbox.relPath ||
+          "";
+        return { src: rel ? assetUrl(props.novelId, rel) : "", rel };
+      }
+      return { src: "", rel: lightbox.relPath || "" };
+    }
+
+    function finishLightboxRegen(ok, errMsg) {
+      if (!lightbox.regenerating) return;
+      lightbox.regenerating = false;
+      lightbox.regenNote = "";
+      regenSawBusy.value = false;
+      if (regenWatchTimer) {
+        clearTimeout(regenWatchTimer);
+        regenWatchTimer = 0;
+      }
+      const label = lightbox.slotLabel || lightbox.title || "定妆";
+      if (!ok) {
+        tip(errMsg || `重新生成失败 · ${label}`, "err");
+        return;
+      }
+      const next = currentLightboxAsset();
+      if (next.rel) lightbox.relPath = next.rel;
+      if (next.src) lightbox.src = next.src;
+      if (lightbox.relPath) loadLightboxSidecars(lightbox.relPath, lightbox.prompt);
+      tip(`重新生成完成 · ${label}`, "ok");
+    }
+
+    function beginLightboxRegen(note) {
+      lightbox.regenerating = true;
+      lightbox.regenNote = note || "排队生成中…";
+      regenSawBusy.value = !!(props.busy || props.jobAlive);
+      tip(lightbox.regenNote);
+      if (regenWatchTimer) clearTimeout(regenWatchTimer);
+      // If parent never flips busy (emit dropped), clear stuck loading
+      regenWatchTimer = setTimeout(() => {
+        if (lightbox.regenerating && !props.busy && !props.jobAlive && !regenSawBusy.value) {
+          finishLightboxRegen(false, "重新生成未启动，请重试");
+        }
+      }, 8000);
     }
 
     function onLightboxKey(e) {
@@ -335,7 +418,13 @@ export default {
     }
 
     onMounted(() => document.addEventListener("keydown", onLightboxKey));
-    onUnmounted(() => document.removeEventListener("keydown", onLightboxKey));
+    onUnmounted(() => {
+      document.removeEventListener("keydown", onLightboxKey);
+      if (regenWatchTimer) {
+        clearTimeout(regenWatchTimer);
+        regenWatchTimer = 0;
+      }
+    });
 
     function onAlbumSlotClick(c, slot) {
       const key = keyOf(c);
@@ -398,10 +487,13 @@ export default {
     }
 
     function regenFromLightbox() {
-      if (!lightbox.canRegen || props.busy) return;
+      if (!lightbox.canRegen || props.busy || lightbox.regenerating) return;
+      const label = lightbox.slotLabel || lightbox.title || "定妆";
+      beginLightboxRegen(`重新生成 · ${label}…`);
       if (lightbox.kind === "loc" && lightbox.name) {
         const loc = locs.value.find((l) => locKey(l) === lightbox.name || l.name === lightbox.name);
         if (loc) redrawLoc(loc);
+        else finishLightboxRegen(false, "场景不存在");
         return;
       }
       if (lightbox.kind === "cast" && lightbox.name && lightbox.slotId) {
@@ -416,8 +508,40 @@ export default {
             note: String(prompts[lightbox.name] || "").trim(),
           });
         }
+        return;
       }
+      finishLightboxRegen(false, "无法重新生成");
     }
+
+    watch(
+      () => [props.busy, props.jobAlive],
+      ([busy, alive], [prevBusy, prevAlive]) => {
+        if (!lightbox.regenerating) return;
+        if (busy || alive) {
+          regenSawBusy.value = true;
+          lightbox.regenNote = `生成中…${lightbox.slotLabel ? " · " + lightbox.slotLabel : ""}`;
+          tip(lightbox.regenNote);
+          return;
+        }
+        if (regenSawBusy.value || prevBusy || prevAlive) {
+          finishLightboxRegen(true);
+        }
+      }
+    );
+
+    watch(
+      () => props.project,
+      () => {
+        if (!lightbox.open || !lightbox.regenerating) return;
+        const next = currentLightboxAsset();
+        // While regenerating, only refresh when we already saw busy and job settled;
+        // mid-flight path flicker is ignored until busy falls.
+        if (!props.busy && !props.jobAlive && regenSawBusy.value && next.src) {
+          finishLightboxRegen(true);
+        }
+      },
+      { deep: true }
+    );
 
     function redrawOne(c) {
       redrawSlot(c, { id: "face", label: "正面" });
@@ -661,9 +785,20 @@ export default {
     >
       <button type="button" class="cast-lightbox-close" aria-label="关闭" @click="closeLightbox">×</button>
       <div class="cast-lightbox-panel" @click.stop>
-        <figure class="cast-lightbox-media">
-          <img v-if="lightbox.src" :src="lightbox.src" :alt="lightbox.title || '定妆'" />
+        <figure class="cast-lightbox-media" :class="{ 'is-loading': lightbox.regenerating }">
+          <img
+            v-if="lightbox.src"
+            :src="lightbox.src"
+            :alt="lightbox.title || '定妆'"
+            :class="{ 'is-dim': lightbox.regenerating }"
+          />
           <div v-else class="cast-lightbox-empty">尚无成图 · 可点重新生成</div>
+          <div
+            v-if="lightbox.regenerating"
+            class="cast-lightbox-loading"
+            role="status"
+            aria-live="polite"
+          >{{ lightbox.regenNote || '生成中…' }}</div>
           <figcaption>{{ lightbox.title }}</figcaption>
         </figure>
         <aside class="cast-lightbox-side">
@@ -683,10 +818,14 @@ export default {
             <button
               type="button"
               class="primary"
-              :disabled="busy || !lightbox.canRegen"
+              :disabled="busy || lightbox.regenerating || !lightbox.canRegen"
+              :aria-busy="lightbox.regenerating ? 'true' : 'false'"
               @click="regenFromLightbox"
-            >重新生成{{ lightbox.slotLabel ? ' · ' + lightbox.slotLabel : '' }}</button>
-            <button type="button" class="ghost" @click="closeLightbox">关闭</button>
+            >{{ lightbox.regenerating
+              ? ('生成中…' + (lightbox.slotLabel ? ' · ' + lightbox.slotLabel : ''))
+              : ('重新生成' + (lightbox.slotLabel ? ' · ' + lightbox.slotLabel : ''))
+            }}</button>
+            <button type="button" class="ghost" :disabled="lightbox.regenerating" @click="closeLightbox">关闭</button>
           </div>
         </aside>
       </div>
