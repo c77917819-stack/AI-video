@@ -4270,12 +4270,21 @@ class VideoPipeline:
             )
             sb_meta = (cl.get("assets") or {}).get("storyboard_meta") or {}
             # LatentSync applied inside LocalVideoProvider (TTS→LatentSync→FFmpeg).
-            # Soft mode may mark lip_sync=skipped (e.g. anime Face not detected).
+            # Soft-fail：lip_sync=skipped + lip_sync_meta.soft → 记警告，不杀整队。
             lip = str(meta.get("lip_sync") or "")
-            if lip not in ("latentsync", "skipped", "warp", "replace", "external"):
+            lip_meta = meta.get("lip_sync_meta") if isinstance(meta.get("lip_sync_meta"), dict) else {}
+            if lip not in ("latentsync", "skipped", "warp", "replace", "external", "h3_native"):
                 raise RuntimeError(
                     f"集{ep} 片{clip_id} · 口型方案未生效（{lip or meta.get('error') or 'missing'}）"
                 )
+            if lip_meta.get("soft") and not lip_meta.get("ok"):
+                note = str(lip_meta.get("note") or lip_meta.get("error") or "latentsync_soft_fail")[:300]
+                runlog.log(
+                    f"⚠️ 集{ep} 片{clip_id} · 口型 soft-fail，成片已用 LTX 原片继续：{note}",
+                    kind="warn",
+                )
+                meta["lip_soft_fail"] = True
+                meta["lip_soft_fail_note"] = note
             # 成片审要读到二次元锁脸标记；从分镜 meta 继承，避免 render_meta 空导致误闸回修
             meta["face_ids"] = list(sb_meta.get("face_ids") or meta.get("face_ids") or [])
             meta["ip_adapter_applied"] = bool(

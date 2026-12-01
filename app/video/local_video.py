@@ -328,13 +328,13 @@ def render_still_motion_clip(
                 "lip_plan": lip_plan,
                 "note": f"动漫特写口型方案={lip_plan}（不 soft skip）；可接外部口型/替换镜",
             }
-        elif lip_plan == "skip" and soft_env and not anime_cu:
+        elif lip_plan == "skip" and (soft_env or not anime_cu):
             lip_mode = "skipped"
             lip = {
                 "ok": False,
                 "soft": True,
-                "reason": "AI_VIDEO_LATENTSYNC_SOFT=1",
-                "note": "非特写 soft skip；动漫特写须 warp/replace/external",
+                "reason": "lip_plan_skip" if not soft_env else "AI_VIDEO_LATENTSYNC_SOFT=1",
+                "note": "跳过口型，直出 LTX+TTS",
             }
         else:
             try:
@@ -342,16 +342,53 @@ def render_still_motion_clip(
 
                 lip = apply_lip_sync(clip_mp4=raw, audio=Path(audio), out_mp4=lip_raw, seed=seed_i, hard=True)
                 if not lip.get("ok"):
-                    return _hard_fail(lip.get("error") or "latentsync_failed", code="latentsync_failed")
-                lip["lip_plan"] = "latentsync"
-                if (camera or {}).get("mouth_supersample"):
-                    lip["mouth_supersample"] = True
-                    lip["note"] = (str(lip.get("note") or "") + " · 嘴部超分标注").strip(" ·")
-            except Exception as lip_exc:
-                return _hard_fail(lip_exc, code="latentsync_failed")
+                    # 默认 soft-fail：口型失败不整队致死，保留 LTX 原片继续队列
+                    err = str(lip.get("error") or lip.get("detail") or "latentsync_failed")[:400]
+                    lip_mode = "skipped"
+                    lip = {
+                        "ok": False,
+                        "soft": True,
+                        "lip_plan": "latentsync",
+                        "error": err,
+                        "reason": "latentsync_soft_fail",
+                        "note": f"LatentSync 失败已跳过，保留 LTX 原片并继续队列：{err}"[:500],
+                        "detail": lip if isinstance(lip, dict) else {"error": err},
+                    }
+                    try:
+                        from app import runlog
 
-        # FFmpeg: lipsynced if ok else LTX raw + TTS
-        src_for_mux = lip_raw if (lip_mode == "latentsync" and lip_raw.is_file()) else raw
+                        runlog.log(f"⚠️ LatentSync soft-fail · {err}", kind="warn")
+                    except Exception:
+                        pass
+                else:
+                    lip["lip_plan"] = "latentsync"
+                    if (camera or {}).get("mouth_supersample"):
+                        lip["mouth_supersample"] = True
+                        lip["note"] = (str(lip.get("note") or "") + " · 嘴部超分标注").strip(" ·")
+            except Exception as lip_exc:
+                err = str(lip_exc)[:400]
+                lip_mode = "skipped"
+                lip = {
+                    "ok": False,
+                    "soft": True,
+                    "lip_plan": "latentsync",
+                    "error": err,
+                    "reason": "latentsync_soft_fail",
+                    "note": f"LatentSync 异常已跳过，保留 LTX 原片并继续队列：{err}"[:500],
+                }
+                try:
+                    from app import runlog
+
+                    runlog.log(f"⚠️ LatentSync soft-fail · exception · {err}", kind="warn")
+                except Exception:
+                    pass
+
+        # FFmpeg: lipsynced if ok else LTX raw + TTS（soft-fail 走 raw）
+        src_for_mux = (
+            lip_raw
+            if (lip_mode == "latentsync" and lip.get("ok") and lip_raw.is_file())
+            else raw
+        )
         _mux_stretch_with_audio(ffmpeg, src_for_mux, audio, path, sec)
         for p in (raw, lip_raw):
             try:
