@@ -375,8 +375,10 @@ export const CLIP_STEP_LABEL = {
 };
 
 /**
- * 本片进度：优先 API progress.clip_progress，否则用 queue 头步骤推算。
- * opts: { ep, progress, queueJobs }
+ * 本片进度：
+ * - 未轮到（pending 但非 current）→ waiting，不显示假的 storyboard 8%
+ * - 进行中 → pct 按已完成 CLIP_STEPS 推进（storyboard→…→clip_review）
+ * opts: { ep, progress, queueJobs, queueAhead }
  */
 export function clipProgressOf(clip, opts = {}) {
   const cl = clip || {};
@@ -386,27 +388,64 @@ export function clipProgressOf(clip, opts = {}) {
   const cp = prog.clip_progress || null;
   const cur = prog.current || {};
   const jobs = Array.isArray(opts.queueJobs) ? opts.queueJobs : [];
+  const ahead = Number(opts.queueAhead);
   const isCurrent =
     !!id &&
     ((cp && String(cp.clip) === id && Number(cp.ep) === ep) ||
       (String(cur.clip || "") === id && Number(cur.ep || cur.episode || 0) === ep));
+  const waiting = !isCurrent && jobs.length > 0;
+  const nSteps = CLIP_STEPS.length || 6;
+
+  if (waiting) {
+    const aheadN = Number.isFinite(ahead) && ahead >= 0 ? ahead : null;
+    const bits = [`本片 ${id || "—"}`, "排队等待"];
+    if (aheadN != null) bits.push(`前方 ${aheadN} 步`);
+    bits.push(`本片待跑 ${jobs.length} 步`);
+    const head = prog.current || {};
+    if (head.clip && head.clip !== "*") {
+      bits.push(`当前 ${head.clip}·${CLIP_STEP_LABEL[head.step] || head.step || ""}`);
+    }
+    return {
+      pct: 0,
+      step: "",
+      stepLabel: "排队等待",
+      status: "waiting",
+      isCurrent: false,
+      waiting: true,
+      queueJobs: jobs.length,
+      queueAhead: aheadN,
+      steps: CLIP_STEPS.map((s) => ({
+        id: s,
+        label: CLIP_STEP_LABEL[s] || s,
+        state: "todo",
+      })),
+      text: bits.filter(Boolean).join(" · "),
+    };
+  }
 
   let step = "";
   if (isCurrent && cp?.step) step = String(cp.step);
   else if (isCurrent && cur.step) step = String(cur.step);
   else if (jobs[0]?.step) step = String(jobs[0].step);
 
-  const stepLabel = CLIP_STEP_LABEL[step] || step || (jobs.length ? "排队" : "生成中");
-  let pct = Number(isCurrent && cp?.pct != null ? cp.pct : CLIP_STEP_PCT[step]);
-  if (!Number.isFinite(pct) || pct <= 0) pct = jobs.length ? 6 : 4;
-  if (!isCurrent && jobs.length) {
-    // 未轮到本片：按步骤基线打七折，避免假满格
-    pct = Math.max(4, Math.min(Math.round(pct * 0.7), 40));
-  }
-  pct = Math.max(1, Math.min(99, Math.round(pct)));
-
   const idx = CLIP_STEPS.indexOf(step);
-  const steps = (cp?.steps && isCurrent ? cp.steps : null) ||
+  // 已完成步数 = 当前步之前；当前步计半格 → pct 随 CLIP_STEPS 推进
+  let pct = 0;
+  if (idx >= 0) {
+    pct = Math.round((100 * (idx + 0.5)) / nSteps);
+  } else if (isCurrent && cp?.pct != null && Number.isFinite(Number(cp.pct))) {
+    pct = Math.round(Number(cp.pct));
+  } else if (isCurrent) {
+    pct = 4;
+  }
+  // 与后端 CLIP_STEP_PCT 对齐取较大值，避免回退
+  const band = Number(CLIP_STEP_PCT[step]);
+  if (Number.isFinite(band) && band > pct) pct = band;
+  pct = Math.max(0, Math.min(99, Math.round(pct)));
+
+  const stepLabel = CLIP_STEP_LABEL[step] || step || (isCurrent ? "生成中" : "—");
+  const steps =
+    (cp?.steps && isCurrent ? cp.steps : null) ||
     CLIP_STEPS.map((s, i) => ({
       id: s,
       label: CLIP_STEP_LABEL[s] || s,
@@ -416,7 +455,6 @@ export function clipProgressOf(clip, opts = {}) {
   const st = String(cl.status || "").trim() || (isCurrent ? "running" : "queued");
   const bits = [`本片 ${id || "—"}`, st, stepLabel];
   if (isCurrent) bits.push("进行中");
-  else if (jobs.length) bits.push(`队列 ${jobs.length} 步`);
   bits.push(`${pct}%`);
 
   return {
@@ -425,6 +463,7 @@ export function clipProgressOf(clip, opts = {}) {
     stepLabel,
     status: st,
     isCurrent,
+    waiting: false,
     queueJobs: jobs.length,
     steps,
     text: bits.join(" · "),

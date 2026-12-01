@@ -91,15 +91,27 @@ export default {
       const c = Number(props.project?.queue_cursor ?? props.progress?.queue_cursor ?? 0);
       return Number.isFinite(c) && c > 0 ? c : 0;
     }
+    function pendingQueue() {
+      const q = props.project?.queue || [];
+      return q.slice(queueCursor());
+    }
     /** 仅未跑完的队列项（cursor 及之后）；勿把已完成历史项算成「生成中」。 */
     function clipQueueJobs(clipId) {
-      const q = props.project?.queue || [];
-      const cur = queueCursor();
-      return q.slice(cur).filter(
+      return pendingQueue().filter(
         (j) =>
           String(j?.clip || "") === String(clipId || "") &&
           Number(j?.ep || j?.episode || 0) === Number(epn.value)
       );
+    }
+    /** 本片首个 pending 任务之前还有多少步（其他片/合集）。 */
+    function clipQueueAhead(clipId) {
+      const pending = pendingQueue();
+      const idx = pending.findIndex(
+        (j) =>
+          String(j?.clip || "") === String(clipId || "") &&
+          Number(j?.ep || j?.episode || 0) === Number(epn.value)
+      );
+      return idx < 0 ? 0 : idx;
     }
     function clipIsGenerating(cl) {
       if (!cl) return false;
@@ -116,9 +128,13 @@ export default {
       }
       return false;
     }
+    function clipIsWaiting(cl) {
+      if (!cl || !clipIsGenerating(cl)) return false;
+      return !!clipProgressInfo(cl).waiting;
+    }
     function clipDisplayMark(cl) {
       if (!cl) return "无素材";
-      if (clipIsGenerating(cl)) return "生成中";
+      if (clipIsGenerating(cl)) return clipIsWaiting(cl) ? "排队等待" : "生成中";
       if (cl.locked) return "已锁定首帧";
       const hasVid = isVideoAsset(cl.clip);
       const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
@@ -149,6 +165,7 @@ export default {
         ep: epn.value,
         progress: props.progress || {},
         queueJobs: clipQueueJobs(cl.id),
+        queueAhead: clipQueueAhead(cl.id),
       });
     }
     function clipProgressText(cl) {
@@ -571,12 +588,14 @@ export default {
         const hasVid = isVideoAsset(cl.clip);
         const hasSb = isImageAsset(cl.storyboard) || (!!cl.storyboard && !isVideoAsset(cl.storyboard));
         const generating = clipIsGenerating(cl);
+        const waiting = generating && clipIsWaiting(cl);
         return {
           ...cl,
           mark: clipDisplayMark(cl),
           generating,
-          // 列表展示状态：生成中仅 pending 本片；其余用素材真相，避免全员 queued→生成中
-          statusShow: generating ? "生成中" : clipDisplayMark(cl),
+          waiting,
+          // 列表：进行中=生成中；仅排队=排队等待；其余用素材真相
+          statusShow: generating ? (waiting ? "排队等待" : "生成中") : clipDisplayMark(cl),
           start,
           end: tAcc,
           hasArt: hasVid || hasSb || !!cl.storyboard,
@@ -603,6 +622,8 @@ export default {
           stepLabel: info.stepLabel,
           status: info.status,
           isCurrent: info.isCurrent,
+          waiting: !!info.waiting,
+          queueAhead: info.queueAhead,
           steps: info.steps,
         };
       }
@@ -923,18 +944,22 @@ export default {
             <div v-else-if="preview.kind==='loading'" class="detail-preview-empty detail-preview-loading" aria-busy="true">
               <strong v-if="preview.id">{{ preview.id }}</strong>
               <span class="flux-spin" aria-hidden="true"></span>
-              <span class="clip-prog-step">{{ preview.stepLabel || '生成中' }} · {{ preview.status }}<template v-if="preview.isCurrent"> · 进行中</template></span>
+              <span class="clip-prog-step">
+                <template v-if="preview.waiting">排队等待<template v-if="preview.queueAhead != null"> · 前方 {{ preview.queueAhead }} 步</template></template>
+                <template v-else>{{ preview.stepLabel || '生成中' }} · {{ preview.status }}<template v-if="preview.isCurrent"> · 进行中</template></template>
+              </span>
               <div
                 class="clip-prog-bar"
+                :class="{ 'is-waiting': preview.waiting }"
                 role="progressbar"
-                :aria-valuenow="preview.pct || 0"
+                :aria-valuenow="preview.waiting ? 0 : (preview.pct || 0)"
                 aria-valuemin="0"
                 aria-valuemax="100"
               >
-                <i :style="{ width: Math.max(4, Math.min(100, preview.pct || 4)) + '%' }"></i>
+                <i :style="{ width: (preview.waiting ? 0 : Math.max(4, Math.min(100, preview.pct || 4))) + '%' }"></i>
               </div>
-              <span class="clip-prog-pct">{{ Math.round(preview.pct || 0) }}%</span>
-              <ol v-if="preview.steps && preview.steps.length" class="clip-prog-steps">
+              <span class="clip-prog-pct">{{ preview.waiting ? '等待中' : (Math.round(preview.pct || 0) + '%') }}</span>
+              <ol v-if="!preview.waiting && preview.steps && preview.steps.length" class="clip-prog-steps">
                 <li
                   v-for="s in preview.steps"
                   :key="s.id"

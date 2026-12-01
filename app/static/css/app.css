@@ -2021,12 +2021,19 @@ pre {
   background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
 }
+.clip-prog-bar.is-waiting {
+  background: rgba(251, 191, 36, 0.18);
+}
 .clip-prog-bar > i {
   display: block;
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, #0891b2, #67e8f9);
   transition: width 0.35s ease;
+}
+.clip-prog-bar.is-waiting > i {
+  width: 0 !important;
+  background: transparent;
 }
 .clip-prog-pct {
   font-variant-numeric: tabular-nums;
