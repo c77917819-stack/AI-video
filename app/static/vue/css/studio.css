@@ -497,9 +497,12 @@ button.danger:disabled {
   padding: 0;
   border: 0;
   background: var(--panel-2, #edf1f4);
-  cursor: pointer;
+  cursor: zoom-in;
   min-height: 72px;
   overflow: hidden;
+}
+.cast-album-slot:not(.is-ready) {
+  cursor: pointer;
 }
 .cast-album-slot img {
   display: block;
@@ -524,13 +527,39 @@ button.danger:disabled {
   font-size: 0.6rem;
   background: rgba(20, 24, 32, 0.72);
   color: #f4fbfc;
+  pointer-events: none;
 }
 .cast-album-slot.is-wardrobe .cast-album-tag {
   background: rgba(15, 92, 102, 0.88);
 }
-.cast-album-slot:disabled {
+.cast-album-redraw {
+  position: absolute;
+  top: 0.15rem;
+  right: 0.15rem;
+  z-index: 2;
+  width: 1.35rem;
+  height: 1.35rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(20, 24, 32, 0.72);
+  color: #f4fbfc;
+  font-size: 0.75rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.cast-album-slot:hover .cast-album-redraw,
+.cast-album-slot:focus-within .cast-album-redraw {
+  opacity: 1;
+}
+.cast-album-redraw:disabled {
   cursor: not-allowed;
-  opacity: 0.7;
+  opacity: 0.35;
+}
+.cast-card-media.is-previewable {
+  cursor: zoom-in;
 }
 .cast-card-compact .cast-ver {
   top: 0.35rem;

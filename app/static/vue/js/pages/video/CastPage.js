@@ -1,4 +1,4 @@
-import { computed, reactive, watch } from "vue";
+import { computed, onMounted, onUnmounted, reactive, watch } from "vue";
 import { assetUrl } from "../../api.js";
 
 const BODY_SLOTS = [
@@ -29,6 +29,7 @@ export default {
     const heights = reactive({});
     const wardrobeModes = reactive({});
     const wardrobeTexts = reactive({});
+    const lightbox = reactive({ open: false, src: "", title: "" });
 
     function syncPrompts(list) {
       for (const c of list || []) {
@@ -182,7 +183,37 @@ export default {
       });
     }
 
-    function redrawSlot(c, slot) {
+    function openLightbox(src, title) {
+      if (!src) return;
+      lightbox.src = src;
+      lightbox.title = title || "";
+      lightbox.open = true;
+    }
+
+    function closeLightbox() {
+      lightbox.open = false;
+      lightbox.src = "";
+      lightbox.title = "";
+    }
+
+    function onLightboxKey(e) {
+      if (e.key === "Escape" && lightbox.open) closeLightbox();
+    }
+
+    onMounted(() => document.addEventListener("keydown", onLightboxKey));
+    onUnmounted(() => document.removeEventListener("keydown", onLightboxKey));
+
+    function onAlbumSlotClick(c, slot) {
+      const src = slotImg(c, slot);
+      if (slot?.ready && src) {
+        openLightbox(src, `${c.name || "角色"} · ${slot.label || slot.id}`);
+        return;
+      }
+      redrawSlot(c, slot);
+    }
+
+    function redrawSlot(c, slot, ev) {
+      if (ev?.stopPropagation) ev.stopPropagation();
       const key = keyOf(c);
       if (!key || !slot?.id) return;
       const needUnlock = slot.id === "face" && c.master_locked;
@@ -203,6 +234,11 @@ export default {
 
     function redrawOne(c) {
       redrawSlot(c, { id: "face", label: "正面" });
+    }
+
+    function previewLoc(loc) {
+      if (!hasLocImg(loc)) return;
+      openLightbox(locImg(loc), loc.name || "场景");
     }
 
     function redrawLoc(loc) {
@@ -250,9 +286,14 @@ export default {
       locState,
       versionLabel,
       lockState,
+      lightbox,
+      openLightbox,
+      closeLightbox,
+      onAlbumSlotClick,
       redrawSlot,
       redrawOne,
       redrawLoc,
+      previewLoc,
       toggleLock,
       refill: () => {
         emit("cast-ref", { missing_only: true });
@@ -285,20 +326,30 @@ export default {
       <div class="cast-grid cast-grid-compact">
         <article class="cast-card cast-card-edit cast-card-compact" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
           <div class="cast-album" role="group" :aria-label="(c.name || '角色') + ' 资产包'">
-            <button
+            <div
               v-for="slot in albumSlots(c)"
               :key="slot.id"
-              type="button"
               class="cast-album-slot"
               :class="{ 'is-ready': slot.ready, 'is-wardrobe': slot.kind === 'wardrobe' }"
-              :disabled="busy || !keyOf(c)"
-              :title="(slot.ready ? '重绘' : '生成') + ' · ' + slot.label"
-              @click="redrawSlot(c, slot)"
+              role="button"
+              tabindex="0"
+              :title="slot.ready ? ('点击放大 · ' + slot.label) : ('生成 · ' + slot.label)"
+              @click="onAlbumSlotClick(c, slot)"
+              @keydown.enter.prevent="onAlbumSlotClick(c, slot)"
+              @keydown.space.prevent="onAlbumSlotClick(c, slot)"
             >
               <img v-if="slot.ready && slotImg(c, slot)" :src="slotImg(c, slot)" :alt="slot.label" @error="$event.target.style.opacity=0.25" />
               <div v-else class="cast-album-ph">{{ slot.ready ? slot.label : '待生成' }}</div>
               <span class="cast-album-tag">{{ slot.label }}</span>
-            </button>
+              <button
+                v-if="slot.ready"
+                type="button"
+                class="cast-album-redraw"
+                :disabled="busy || !keyOf(c)"
+                :title="'重绘 · ' + slot.label"
+                @click="redrawSlot(c, slot, $event)"
+              >↻</button>
+            </div>
             <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
           </div>
           <div class="cast-card-below">
@@ -355,7 +406,12 @@ export default {
       <h3 class="cast-sec-h" style="margin-top:1.25rem">场景 · {{ locs.length }}</h3>
       <div v-if="locs.length" class="cast-grid cast-grid-compact">
         <article class="cast-card cast-card-edit cast-card-compact" v-for="loc in locs" :key="locKey(loc)">
-          <div class="cast-card-media">
+          <div
+            class="cast-card-media"
+            :class="{ 'is-previewable': hasLocImg(loc) }"
+            :title="hasLocImg(loc) ? '点击放大预览' : ''"
+            @click="previewLoc(loc)"
+          >
             <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
             <div v-else class="cast-media-ph">待生成</div>
             <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
@@ -388,6 +444,20 @@ export default {
       </div>
       <p v-else class="muted-line">暂无场景名（大纲/场次补齐后会写入）</p>
     </template>
+    <div
+      v-if="lightbox.open"
+      class="cast-lightbox on"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="lightbox.title || '定妆预览'"
+      @click.self="closeLightbox"
+    >
+      <button type="button" class="cast-lightbox-close" aria-label="关闭" @click="closeLightbox">×</button>
+      <figure>
+        <img :src="lightbox.src" :alt="lightbox.title || '定妆'" />
+        <figcaption>{{ lightbox.title }}</figcaption>
+      </figure>
+    </div>
   </div>
   `,
 };
