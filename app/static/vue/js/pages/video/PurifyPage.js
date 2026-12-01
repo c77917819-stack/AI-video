@@ -70,8 +70,8 @@ export default {
       () => props.project,
       (p) => {
         if (!p) return;
-        // 弹框打开时勿用服务端值覆盖用户正在改的字段
-        if (!showPlanRun.value && !showWipe.value && !showParse.value) {
+        // 弹框打开时勿用服务端值覆盖用户正在改的字段（含确认设定）
+        if (!showPlanRun.value && !showWipe.value && !showParse.value && !showConfirm.value) {
           epN.value = Number(p.episode_count_target || p.episode_plan?.episode_count || p.episode_count || epN.value) || 1;
           const sec = Number(p.episode_sec || p.episode_plan?.episode_sec || p.duration?.episode_sec || 120) || 120;
           epMin.value = Math.max(1, Math.min(10, Math.round(sec / 60) || 2));

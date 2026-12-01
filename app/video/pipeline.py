@@ -895,7 +895,10 @@ class VideoPipeline:
                 prev = {}
 
             # 规划清空后写入确认弹框里的新集数/分钟/画幅风格（未确认）
+            # Capture wipe-modal style before locks.style dict shadows the arg.
+            style_arg = str(style).strip() if style not in (None, "") else ""
             prev_render = dict(prev.get("render") or {})
+            prev_style_locked = str(prev.get("style_locked") or "").strip()
             proj = empty_project(novel_id, title=title)
             soft_render = dict(proj.get("render") or {})
             for key in ("aspect", "resolution", "style", "video_kind", "portrait_mode"):
@@ -903,8 +906,8 @@ class VideoPipeline:
                     soft_render[key] = prev_render[key]
             if aspect:
                 soft_render["aspect"] = str(aspect)
-            if style:
-                soft_render["style"] = str(style)
+            if style_arg:
+                soft_render["style"] = style_arg
             if resolution:
                 soft_render["resolution"] = str(resolution)
             if video_kind:
@@ -913,6 +916,16 @@ class VideoPipeline:
                 soft_render["portrait_mode"] = str(portrait_mode)
             soft_render.pop("confirmed", None)
             soft_render["confirmed"] = False
+            # Prefer wipe-modal style; else keep previous style_locked so UI/confirm
+            # do not fall back to empty_project live.
+            from app.video.render_spec import STYLE_PRESETS, normalize_style
+
+            carry_style = style_arg or prev_style_locked or soft_render.get("style")
+            if carry_style:
+                sid = normalize_style(carry_style)
+                soft_render["style"] = sid
+                soft_render["style_label"] = STYLE_PRESETS[sid]["label"]
+                proj["style_locked"] = sid
             proj["render"] = soft_render
             # 明确清规划字段（empty 之外再钉死）
             for k in (
@@ -991,7 +1004,7 @@ class VideoPipeline:
             proj.pop("densify_progress", None)
             proj.pop("outline_confirmed", None)
             proj.pop("cover_gate", None)
-            proj.pop("style_locked", None)
+            # style_locked already set from wipe modal / prev; never clear to live here
             dur = dict(proj.get("duration") or {})
             dur["confirmed"] = False
             proj["duration"] = dur
@@ -4917,7 +4930,13 @@ class VideoPipeline:
             if aspect:
                 rend["aspect"] = str(aspect)
             if style:
-                rend["style"] = str(style)
+                from app.video.render_spec import STYLE_PRESETS, normalize_style
+
+                sid = normalize_style(style)
+                rend["style"] = sid
+                rend["style_label"] = STYLE_PRESETS[sid]["label"]
+                # Explicit plan/confirm choice must stick; do not leave stale live lock.
+                proj["style_locked"] = sid
             if resolution:
                 rend["resolution"] = str(resolution)
             if video_kind:

@@ -531,7 +531,16 @@ def apply_confirm_to_project(
     """Mutate project with confirmed render choices (集数/画幅/风格/片种/立绘/解析范围)."""
     aspect_n = normalize_aspect(aspect or proj.get("aspect"))
     res_n = normalize_resolution(resolution or (proj.get("render") or {}).get("resolution"))
-    style_n = normalize_style(style or (proj.get("render") or {}).get("style"))
+    # Explicit style wins; if omitted, keep style_locked (confirm modal) before render/live.
+    style_raw = style if style is not None and str(style).strip() else None
+    if style_raw is None:
+        style_n = normalize_style(
+            proj.get("style_locked")
+            or (proj.get("render") or {}).get("style")
+            or ((proj.get("locks") or {}).get("style") or {}).get("visual_style")
+        )
+    else:
+        style_n = normalize_style(style_raw)
     kind_n = normalize_video_kind(video_kind or (proj.get("render") or {}).get("video_kind"))
     portrait_n = normalize_portrait_mode(
         portrait_mode or (proj.get("render") or {}).get("portrait_mode")
