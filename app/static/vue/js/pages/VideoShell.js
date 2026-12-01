@@ -626,7 +626,12 @@ export default {
         const r = project.value?.render || {};
         const n = project.value?.episode_count_target || project.value?.episode_count || "—";
         const clips = progress.value.clips_total || 0;
-        return `${r.aspect || "16:9"} · ${r.style_label || r.style || "风格"} · ${n}集 · ${clips}片 · ${statusLabel.value}`;
+        const styleShow =
+          r.style_label ||
+          project.value?.style_locked ||
+          r.style ||
+          "风格";
+        return `${r.aspect || "16:9"} · ${styleShow} · ${n}集 · ${clips}片 · ${statusLabel.value}`;
       }),
     };
   },

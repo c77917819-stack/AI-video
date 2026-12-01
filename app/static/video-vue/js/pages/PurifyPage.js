@@ -40,7 +40,7 @@ export default {
     const portrait = ref(proj.value.render?.portrait_mode || "basic");
     const aspect = ref(proj.value.render?.aspect || "16:9");
     const resolution = ref(proj.value.render?.resolution || "720p");
-    const style = ref(proj.value.render?.style || "live");
+    const style = ref(proj.value.style_locked || proj.value.render?.style || "live");
     const videoKind = ref(proj.value.render?.video_kind || "short_drama");
 
     const showParse = ref(false);
@@ -65,7 +65,7 @@ export default {
           const sec = Number(p.episode_sec || p.episode_plan?.episode_sec || p.duration?.episode_sec || 120) || 120;
           epMin.value = Math.max(1, Math.min(10, Math.round(sec / 60) || 2));
           aspect.value = p.render?.aspect || aspect.value;
-          style.value = p.render?.style || style.value;
+          style.value = p.style_locked || p.render?.style || style.value;
           resolution.value = p.render?.resolution || resolution.value;
           videoKind.value = p.render?.video_kind || videoKind.value;
           portrait.value = p.render?.portrait_mode || portrait.value;
@@ -449,12 +449,12 @@ export default {
         </label>
         <label class="field">风格
           <select v-model="style">
-            <option value="live">真人</option>
-            <option value="anime">二次元</option>
-            <option value="anime_90s">90s二次元</option>
-            <option value="3d">3D</option>
-            <option value="comic">漫画</option>
-            <option value="ink">水墨</option>
+            <option value="live">1 · 真人</option>
+            <option value="anime">2 · 二次元</option>
+            <option value="anime_90s">3 · 90s二次元</option>
+            <option value="3d">4 · 3D</option>
+            <option value="comic">5 · 漫画</option>
+            <option value="ink">6 · 水墨</option>
           </select>
         </label>
       </div>
@@ -496,12 +496,12 @@ export default {
         </label>
         <label class="field">风格
           <select v-model="style">
-            <option value="live">真人</option>
-            <option value="anime">二次元</option>
-            <option value="anime_90s">90s二次元</option>
-            <option value="3d">3D</option>
-            <option value="comic">漫画</option>
-            <option value="ink">水墨</option>
+            <option value="live">1 · 真人</option>
+            <option value="anime">2 · 二次元</option>
+            <option value="anime_90s">3 · 90s二次元</option>
+            <option value="3d">4 · 3D</option>
+            <option value="comic">5 · 漫画</option>
+            <option value="ink">6 · 水墨</option>
           </select>
         </label>
       </div>
@@ -572,12 +572,12 @@ export default {
         </label>
         <label class="field">风格
           <select v-model="style">
-            <option value="live">真人</option>
-            <option value="anime">二次元</option>
-            <option value="anime_90s">90s二次元</option>
-            <option value="3d">3D</option>
-            <option value="comic">漫画</option>
-            <option value="ink">水墨</option>
+            <option value="live">1 · 真人</option>
+            <option value="anime">2 · 二次元</option>
+            <option value="anime_90s">3 · 90s二次元</option>
+            <option value="3d">4 · 3D</option>
+            <option value="comic">5 · 漫画</option>
+            <option value="ink">6 · 水墨</option>
           </select>
         </label>
       </div>
