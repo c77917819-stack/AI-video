@@ -3435,6 +3435,8 @@ class VideoPipeline:
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             anime_mode = style_id in {"anime", "anime_90s", "comic", "ink"}
             # 对白/口型镜：强制近景带脸 framing，避免空场景板 → LatentSync Face not detected
+            import re as _re_fr
+
             from app.video.gates import is_closeup_shot, normalize_closeup_fields
 
             dialogue = str(
@@ -3446,18 +3448,38 @@ class VideoPipeline:
             ).strip()
             speaking = bool(dialogue) or bool(shot.get("needs_lip")) or str(
                 shot.get("lip_plan") or shot.get("lip_scheme") or ""
-            ).strip().lower() in {"latentsync", "warp", "replace", "external"}
+            ).strip().lower() in {"latentsync", "warp", "replace", "external", "h3", "native_audio", "tts_latentsync"}
             if speaking and not anime_mode:
                 normalize_closeup_fields(shot, style=style_id)
                 if str(shot.get("lip_plan") or "").strip().lower() in {"", "skip"}:
                     shot["lip_plan"] = "latentsync"
-                if not is_closeup_shot(shot):
+                shot["is_closeup"] = True
+                shot["mouth_closeup"] = True
+                shot["lip_post"] = shot.get("lip_post") or "latentsync"
+                # 高危口型镜不得仍标「中景」：景别与 高危 标签对齐
+                fr0 = str(shot.get("framing") or "")
+                if (not is_closeup_shot(shot)) or _re_fr.search(
+                    r"中景|中全景|全景|远景|medium(\s+wide)?|wide|full\s*shot", fr0, _re_fr.I
+                ):
                     shot["framing"] = "近景特写，肩以上，面部清晰占画面主体"
-                    shot["is_closeup"] = True
-                    shot["mouth_closeup"] = True
-                    shot["lip_post"] = "latentsync"
                 cl["shot"] = shot
-            # FaceID / SDXL-IP：仅在显式放行时用；默认/风格 forbid_sdxl → Flux 母版锁脸
+            elif (shot.get("mouth_closeup") or shot.get("is_closeup") or shot.get("blink_shot")) and not anime_mode:
+                # 已标高危但景别仍中/远景 → 纠正标签，避免 UI「中景 + 高危」矛盾
+                fr0 = str(shot.get("framing") or "")
+                if _re_fr.search(
+                    r"中景|中全景|全景|远景|medium(\s+wide)?|wide|full\s*shot", fr0, _re_fr.I
+                ) or not fr0.strip():
+                    shot["framing"] = (
+                        "大特写，眼部细节"
+                        if shot.get("blink_shot")
+                        else (
+                            "近景特写，嘴部清晰"
+                            if shot.get("mouth_closeup")
+                            else "近景特写，肩以上，面部清晰占画面主体"
+                        )
+                    )
+                    cl["shot"] = shot
+            # FaceID / SDXL-IP：Flux 无 IP 节点。有锁定母版时优先 SDXL IP 喂脸+服装+场景（无视全局 forbid_sdxl）
             import os as _os
 
             forbid_sdxl_env = (_os.environ.get("AI_VIDEO_FORBID_SDXL") or "1").strip().lower() not in {
@@ -3474,35 +3496,33 @@ class VideoPipeline:
                 "true",
                 "yes",
             } or bool(style_lock.get("allow_sdxl_faceid"))
-            forbid_sdxl = (forbid_sdxl_env or forbid_sdxl_style) and not allow_sdxl_faceid
-            faceid_ready = False
-            if not anime_mode and not forbid_sdxl:
-                try:
-                    from app.video.face_lock import faceid_weights_ready
-
-                    faceid_ready = bool(faceid_weights_ready())
-                except Exception:
-                    faceid_ready = False
-            base_ip = default_ip_adapter(faceid_ready=faceid_ready and not anime_mode and not forbid_sdxl)
-            fails = int(cl.get("face_fail_count") or 0)
-            if fails > 0 and not anime_mode and not forbid_sdxl:
-                base_ip = bump_weights_on_retry(base_ip, attempt=fails)
-            base_ip["weight"] = clamp_ref_only(base_ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
-            base_ip["ref_only_weight"] = base_ip["weight"]
-            # 锁定母版：默认 Flux；仅 allow_sdxl_faceid 时走 SDXL IP
             locked_masters = [
                 f
                 for f in face_refs
-                if f.get("master_ref") or f.get("ref_images")
+                if f.get("master_ref") or f.get("faceid_ref") or f.get("ref_images")
             ]
-            use_faceid_ip = bool(locked_masters) and not anime_mode and not forbid_sdxl
             try:
                 from app.video.local_image import ip_adapter_ready
 
                 ip_ready = bool(ip_adapter_ready())
             except Exception:
                 ip_ready = False
-            if use_faceid_ip and ip_ready:
+            # 锁定母版 + IP 就绪 → 强制 SDXL FaceID/IP（Flux 无法挂 --ref）
+            identity_needs_sdxl = bool(locked_masters) and not anime_mode and ip_ready
+            if identity_needs_sdxl:
+                allow_sdxl_faceid = True
+            forbid_sdxl = (forbid_sdxl_env or forbid_sdxl_style) and not allow_sdxl_faceid
+            # IP-Adapter SDXL vit-h 就绪即视为可锁脸（FaceID-Plus 权重可选）
+            faceid_ready = bool(ip_ready and not anime_mode and (identity_needs_sdxl or not forbid_sdxl))
+            base_ip = default_ip_adapter(faceid_ready=faceid_ready)
+            fails = int(cl.get("face_fail_count") or 0)
+            if fails > 0 and faceid_ready:
+                base_ip = bump_weights_on_retry(base_ip, attempt=fails)
+            base_ip["weight"] = clamp_ref_only(base_ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
+            base_ip["ref_only_weight"] = base_ip["weight"]
+            use_faceid_ip = bool(identity_needs_sdxl)
+            if use_faceid_ip:
+                # IP 只挂脸+服装（场景 BG 后置合成，勿进 IP 以免冲淡身份）
                 base_ip.update(
                     {
                         "enabled": True,
@@ -3511,7 +3531,12 @@ class VideoPipeline:
                         "allow_sdxl_faceid": True,
                         "storyboard": True,
                         "style": style_id,
-                        # FaceID 永远吃 face 槽；服装图双绑；构图槽另记 shot_refs
+                        "forbid_sdxl": False,
+                        "faceid_enabled": True,
+                        "faceid_weight": float(base_ip.get("faceid_weight") or 0.55),
+                        "weight": max(float(base_ip.get("weight") or 0.38), 0.42),
+                        "ref_only_weight": max(float(base_ip.get("ref_only_weight") or 0.38), 0.42),
+                        # Face 槽 + 服装双绑
                         "master_refs": [
                             x
                             for f in locked_masters
@@ -3539,6 +3564,7 @@ class VideoPipeline:
                             for f in locked_masters
                             if f.get("wardrobe_id")
                         ],
+                        "bg_ref": bg_rel or "",  # 仅记录；合成走 _composite_scene_bg
                     }
                 )
                 from app.video.local_image import LocalSDXLImageProvider

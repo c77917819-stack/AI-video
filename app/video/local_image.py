@@ -337,22 +337,32 @@ def generate_sdxl_inline(
 
     pipe = _PIPE  # type: ignore
     ref_img = None
+    ref_path_used = ""
     if want_ip:
+        # Prefer *_face.png master over wardrobe/side/bg so IP locks identity
+        candidates: list[Path] = []
         for fr in face_refs or []:
             for rel in fr.get("ref_images") or []:
                 p = Path(rel)
                 if not p.is_absolute() and video_root is not None:
                     p = Path(video_root) / rel
-                if p.exists() and p.stat().st_size > 800:  # skip tiny placeholders
-                    ref_img = Image.open(p).convert("RGB")
-                    break
-            if ref_img is not None:
-                break
+                if p.exists() and p.stat().st_size > 800:
+                    candidates.append(p)
+        face_first = [
+            p
+            for p in candidates
+            if "_face" in p.stem or p.name.endswith("_face.png")
+        ]
+        ordered = face_first + [p for p in candidates if p not in face_first]
+        if ordered:
+            ref_img = Image.open(ordered[0]).convert("RGB")
+            ref_path_used = str(ordered[0].resolve())
 
     w, h = width - (width % 8), height - (height % 8)
     # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
     gen_w, gen_h = min(w, 1024), min(h, 576)
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
+    storyboard_ip = bool(ip_cfg.get("storyboard") or ip_cfg.get("allow_sdxl_faceid"))
     anime_cast = bool(ip_cfg.get("cast_ref") or ip_cfg.get("anime_cast_sdxl"))
     scene_ref = bool(ip_cfg.get("scene_ref"))
     try:
@@ -407,8 +417,13 @@ def generate_sdxl_inline(
         use_ip = _ensure_ip_adapter()
 
     def _run_pipe(with_ip: bool):
-        # 场景板略加步数，减轻 Turbo 写实漂（仍保持低步加速）
-        steps = 6 if scene_ref else 4
+        # 分镜锁脸：多给几步；场景板次之；纯 Turbo 仍 4
+        if storyboard_ip and with_ip:
+            steps = 8
+        elif scene_ref:
+            steps = 6
+        else:
+            steps = 4
         kwargs: dict[str, Any] = {
             "prompt": full_prompt,
             "negative_prompt": negative,
@@ -420,9 +435,12 @@ def generate_sdxl_inline(
         }
         applied = False
         if with_ip and ref_img is not None and _IP_READY:  # type: ignore
-            pipe.set_ip_adapter_scale(
-                float(ip_cfg.get("ref_only_weight") or ip_cfg.get("weight") or REF_ONLY_WEIGHT_DEFAULT)
-            )
+            # 分镜身份：抬 IP scale（vit-h 非 FaceID-Plus 时 0.38 锁不住五官）
+            scale = float(ip_cfg.get("ref_only_weight") or ip_cfg.get("weight") or REF_ONLY_WEIGHT_DEFAULT)
+            if storyboard_ip:
+                scale = max(scale, float(ip_cfg.get("faceid_weight") or 0.7), 0.7)
+            scale = min(scale, 0.9)
+            pipe.set_ip_adapter_scale(scale)
             kwargs["ip_adapter_image"] = ref_img
             applied = True
         result = pipe(**kwargs)
@@ -499,7 +517,12 @@ def generate_sdxl_inline(
             for f in (face_refs or [])
         ],
         "ip_adapter_applied": ip_adapter_applied,
-        "ip_adapter": {**ip_cfg, "runtime_ready": bool(_IP_READY), "used_ref": bool(ref_img)},  # type: ignore
+        "ip_adapter": {
+            **ip_cfg,
+            "runtime_ready": bool(_IP_READY),  # type: ignore
+            "used_ref": bool(ref_img),
+            "ref_path": ref_path_used,
+        },
         "face_match": face_match,
         "seed": seed_int,
         "steps": 4,
@@ -638,6 +661,18 @@ class LocalSDXLImageProvider:
                     ap = _abs_ref(str(rel))
                     if ap is not None:
                         refs.append(str(ap.resolve()))
+            # 场景 BG：分镜 IP 额外挂场景参考（布光/空间），排在脸+服装之后
+            if storyboard_faceid:
+                scene_cands = list((ip_adapter or {}).get("scene_refs") or [])
+                bg_one = (ip_adapter or {}).get("bg_ref")
+                if bg_one:
+                    scene_cands.append(bg_one)
+                for rel in scene_cands:
+                    if not rel:
+                        continue
+                    ap = _abs_ref(str(rel))
+                    if ap is not None:
+                        refs.append(str(ap.resolve()))
         # 去重保序
         refs = list(dict.fromkeys(refs))
         meta_out = path.with_suffix(".meta.json")
@@ -668,6 +703,21 @@ class LocalSDXLImageProvider:
                     out_w, out_h = 768, 512
             out_w -= out_w % 8
             out_h -= out_h % 8
+        ip_w = float((ip_adapter or {}).get("weight") or 0.75)
+        if storyboard_faceid:
+            # vit-h IP 锁脸：抬到 ≥0.7（0.38 RefOnly 只够轮廓）
+            ip_w = max(
+                ip_w,
+                float((ip_adapter or {}).get("faceid_weight") or 0.0),
+                0.72,
+            )
+        # 分镜 Prompt：强调眼镜/年轻等母版可见特征（英文）
+        sb_prompt = subtitle or title or "cinematic still"
+        if storyboard_faceid and "black-framed glasses" not in sb_prompt.lower():
+            sb_prompt = (
+                f"{sb_prompt}, young East Asian man wearing black-framed glasses, "
+                f"same face as identity reference"
+            )
         cmd = [
             str(py),
             "-m",
@@ -675,7 +725,7 @@ class LocalSDXLImageProvider:
             "--out",
             str(path),
             "--prompt",
-            subtitle or title or "cinematic still",
+            sb_prompt[:1200],
             "--title",
             title,
             "--seed",
@@ -683,7 +733,7 @@ class LocalSDXLImageProvider:
             "--face-ids",
             "|".join(face_ids),
             "--ip-weight",
-            str(float((ip_adapter or {}).get("weight") or 0.75)),
+            str(ip_w),
             "--meta-out",
             str(meta_out),
             "--width",

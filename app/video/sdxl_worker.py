@@ -37,19 +37,25 @@ def main() -> int:
     face_ids = [x for x in args.face_ids.split("|") if x]
     face_refs = []
     # FaceID/IP：多张 --ref 属于同一角色（face + wardrobe），勿拆成 face_1/2/3 假人
-    if face_ids and args.ref:
+    # 脸母版排前，供 generate_sdxl_inline 优先锁脸
+    refs = list(args.ref or [])
+    face_refs_sorted = sorted(
+        refs,
+        key=lambda r: (0 if ("_face" in Path(r).stem or str(r).endswith("_face.png")) else 1),
+    )
+    if face_ids and face_refs_sorted:
         face_refs = [
             {
                 "face_id": face_ids[0],
                 "name": face_ids[0],
-                "ref_images": list(args.ref),
+                "ref_images": face_refs_sorted,
             }
         ]
         for fid in face_ids[1:]:
             face_refs.append({"face_id": fid, "name": fid, "ref_images": []})
-    elif args.ref and not face_ids:
+    elif face_refs_sorted and not face_ids:
         face_refs = [
-            {"face_id": "face_0", "name": "char0", "ref_images": list(args.ref)}
+            {"face_id": "face_0", "name": "char0", "ref_images": face_refs_sorted}
         ]
     elif face_ids:
         face_refs = [{"face_id": fid, "name": fid, "ref_images": []} for fid in face_ids]
@@ -67,8 +73,12 @@ def main() -> int:
         ip_adapter={
             "enabled": True,
             "weight": args.ip_weight,
+            "ref_only_weight": args.ip_weight,
+            "faceid_weight": max(float(args.ip_weight), 0.7),
             "model": "ip-adapter-sdxl",
             "required": bool(args.ip_required),
+            "storyboard": True,
+            "allow_sdxl_faceid": True,
         },
         video_root=None,
         width=args.width,
