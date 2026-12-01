@@ -194,8 +194,71 @@ export function defaultParseEps(proj, epN) {
       ? proj.render.parse_episodes.map(Number).filter((n) => n > 0)
       : [];
   if (saved.length) return saved;
+  // 优先勾有正文的大纲集，避免默认全选 52 空壳卡在 0/52
+  const outlineEps =
+    (proj?.episode_outline || proj?.screenplay || {}).episodes || [];
+  const rich = outlineEps
+    .map((ep) => ({
+      i: Number(ep?.index || 0),
+      text: String(ep?.outline_text || ep?.script_text || ep?.goal || "").trim(),
+    }))
+    .filter((x) => x.i > 0 && x.text && !/^推进主线/.test(x.text))
+    .map((x) => x.i);
+  if (rich.length) return rich;
+  const fromPurify = [
+    ...new Set(
+      ((proj?.purify || {}).scenes || [])
+        .map((sc) => Number(sc?.episode || 0))
+        .filter((n) => n > 0)
+    ),
+  ].sort((a, b) => a - b);
+  if (fromPurify.length) return fromPurify;
   const n = Math.max(1, Math.min(60, Number(epN) || 1));
   return Array.from({ length: n }, (_, i) => i + 1);
+}
+
+/** 可读剧本文本（对齐后端 format_episode_script_text） */
+export function formatEpisodeScriptText(ep) {
+  const row = ep && typeof ep === "object" ? ep : {};
+  const existing = String(row.script_text || "").trim();
+  if (existing) return existing;
+  const lines = [];
+  const title = String(row.title || `第${row.index || "?"}集`).trim();
+  const goal = String(row.goal || "").trim();
+  const hook = String(row.hook || "").trim();
+  lines.push(`【${title}】`);
+  if (goal) lines.push(`目标：${goal}`);
+  if (hook) lines.push(`钩子：${hook}`);
+  for (const sc of row.scenes || []) {
+    if (!sc || typeof sc !== "object") continue;
+    const sid = sc.id || "场";
+    const loc = sc.location || "";
+    const st = sc.title || sid;
+    lines.push("");
+    lines.push(`■ ${sid} · ${st}` + (loc ? `（${loc}）` : ""));
+    const clips = Array.isArray(sc.clips) ? sc.clips : [];
+    if (!clips.length) {
+      const act = String(sc.action || "").trim();
+      if (act) lines.push(`画面：${act}`);
+      for (const d of sc.dialogue_beats || []) {
+        if (String(d || "").trim()) lines.push(`对白：${d}`);
+      }
+      continue;
+    }
+    for (const cl of clips) {
+      if (!cl || typeof cl !== "object") continue;
+      const ord = cl.ord ?? "";
+      const vis = String(cl.visual || cl.action || "").trim();
+      const dlg = String(cl.dialogue || "").trim();
+      const sec = cl.target_sec;
+      let head = ord !== "" ? `镜${ord}` : "镜";
+      if (sec) head += `（${sec}s）`;
+      if (vis) lines.push(`${head} 画面：${vis}`);
+      if (dlg) lines.push(`${head} 对白：${dlg}`);
+      if (!vis && !dlg) lines.push(`${head}：（空）`);
+    }
+  }
+  return lines.join("\n").trim();
 }
 
 export function clipRiskTags(clip) {

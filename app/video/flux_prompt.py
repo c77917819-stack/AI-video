@@ -181,6 +181,260 @@ def build_flux_prompt(
     return out
 
 
+_FRAMING_EN = {
+    "大特写": "extreme close-up",
+    "特写": "close-up",
+    "近景": "close medium shot",
+    "中近景": "medium close-up",
+    "中景": "medium shot",
+    "中全景": "medium wide shot",
+    "全景": "full shot",
+    "远景": "wide shot",
+    "大远景": "extreme wide shot",
+}
+
+_SCENE_ACTION_EN = (
+    ("推开", "pushes open"),
+    ("走进", "walks into"),
+    ("走出", "walks out of"),
+    ("坐下", "sits down"),
+    ("站起", "stands up"),
+    ("回头", "turns head"),
+    ("点头", "nods"),
+    ("摇头", "shakes head"),
+    ("微笑", "smiles lightly"),
+    ("皱眉", "frowns"),
+    ("办公", "office"),
+    ("面试", "interview"),
+    ("玻璃门", "glass door"),
+    ("公司", "company"),
+    ("房间", "room"),
+    ("走廊", "hallway"),
+    ("自然光", "natural lighting"),
+    ("电影感", "cinematic look"),
+    ("闭嘴", "closed mouth"),
+    ("睁眼", "eyes open"),
+    ("中性", "neutral expression"),
+)
+
+
+def _framing_en(framing: str) -> str:
+    fr = str(framing or "").strip()
+    for zh, en in _FRAMING_EN.items():
+        if zh in fr:
+            return en
+    if re.fullmatch(r"[A-Za-z0-9 \-]+", fr):
+        return fr or "medium shot"
+    return "medium shot"
+
+
+def chinese_visual_to_english(text: str) -> str:
+    """中文画面描述 → 英文视觉短语（规则映射；保留已有英文）。"""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if not re.search(r"[\u4e00-\u9fff]", t):
+        return t
+    bits: list[str] = []
+    for zh, en in _SCENE_ACTION_EN:
+        if zh in t and en not in bits:
+            bits.append(en)
+    # 抽中文景别
+    for zh, en in _FRAMING_EN.items():
+        if zh in t and en not in bits:
+            bits.append(en)
+    ascii_bits = re.findall(r"[A-Za-z][A-Za-z0-9 \-']{1,48}", t)
+    for a in ascii_bits:
+        a = a.strip()
+        if a and a.lower() not in {b.lower() for b in bits}:
+            bits.append(a)
+    return ", ".join(bits) if bits else "cinematic still, clear subject, readable action"
+
+
+def build_storyboard_english_prompt(
+    shot: dict | None = None,
+    *,
+    locks: dict | None = None,
+    style_id: str = "live",
+    clip_id: str = "",
+) -> str:
+    """分镜/库卡重绘：英文视觉 Prompt（中文画面→英文）+ 锁定母版外貌。"""
+    from app.video.novel_cast import _zh_traits_to_en
+    from app.video.prompt_expand import framing_bits, move_bits, _framing_label, _move_key
+    from app.video.render_spec import STYLE_PRESETS, normalize_style
+
+    sh = dict(shot or {})
+    framing_zh, framing_en = framing_bits(_framing_label(sh))
+    _, move_en = move_bits(_move_key(sh))
+    visual_raw = str(
+        sh.get("flux_prompt") or sh.get("visual") or sh.get("prompt") or sh.get("action") or ""
+    ).strip()
+    visual_en = chinese_visual_to_english(visual_raw)
+    loc = str(sh.get("location") or sh.get("bg_key") or "").strip()
+    loc_en = chinese_visual_to_english(loc) or loc
+    emotion = str(sh.get("emotion") or "").strip()
+    emotion_en = chinese_visual_to_english(emotion) or emotion
+
+    cast_bits: list[str] = []
+    chars = {
+        str(c.get("name") or "").strip(): c
+        for c in ((locks or {}).get("characters") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    for name in (sh.get("cast") or [])[:4]:
+        ch = chars.get(str(name)) or {}
+        look = _zh_traits_to_en(
+            str(ch.get("appearance") or ch.get("identity") or ch.get("look") or "")
+        )
+        gender = "woman" if ch.get("gender") == "女" else ("man" if ch.get("gender") == "男" else "person")
+        hair = _zh_traits_to_en(str(ch.get("hair") or "")) or ""
+        token = str(ch.get("face_id") or "").strip()
+        ascii_tok = "".join(c for c in token if c.isascii() and (c.isalnum() or c in "_-"))
+        piece = f"{gender}"
+        if hair:
+            piece += f" with {hair}"
+        if look:
+            piece += f", {look}"
+        if ascii_tok:
+            piece += f" [identity {ascii_tok}]"
+        if ch.get("master_locked"):
+            piece += ", match locked master face reference"
+        cast_bits.append(piece)
+
+    sid = normalize_style(style_id)
+    style_en = (STYLE_PRESETS.get(sid) or STYLE_PRESETS["live"]).get("prompt") or ""
+
+    bits = [
+        f"{framing_en} cinematic still frame",
+        f"camera: {move_en}",
+        visual_en,
+        f"location: {loc_en}" if loc_en else "",
+        f"mood: {emotion_en}" if emotion_en else "",
+        ("cast: " + " / ".join(cast_bits)) if cast_bits else "",
+        "closed mouth, eyes open, neutral expression, single decisive moment, no motion blur",
+        f"shot id {clip_id}" if clip_id else "",
+        style_en,
+        "do not render Chinese text or watermarks",
+    ]
+    return ", ".join(b for b in bits if b)
+
+
+
+_PLACEHOLDER_CAST = re.compile(
+    r"^(主角|配角|路人|角色|人物|男主|女主|主唱)[A-Za-z0-9０-９]*$|^(character|person|extra|npc)\s*[A-Za-z0-9]*$",
+    re.I,
+)
+
+
+def _lock_char_names(locks: dict | None) -> list[str]:
+    out: list[str] = []
+    for c in (locks or {}).get("characters") or []:
+        n = str((c or {}).get("name") or "").strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def _lock_loc_names(locks: dict | None) -> list[str]:
+    out: list[str] = []
+    for loc in (locks or {}).get("locations") or []:
+        n = str((loc or {}).get("name") or "").strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def _is_placeholder_cast(name: str) -> bool:
+    n = str(name or "").strip()
+    if not n:
+        return True
+    if n in {"主角", "角色", "人物", "配角", "路人", "男主", "女主"}:
+        return True
+    return bool(_PLACEHOLDER_CAST.match(n))
+
+
+def map_cast_name_to_lock(name: str, lock_names: list[str], *, slot: int = 0) -> str:
+    """把「主角A」等占位名落到定妆清单真名；已是清单名则保留。"""
+    raw = str(name or "").strip()
+    # 占位名永不视为「已入库真名」
+    names = [n for n in (lock_names or []) if n and not _is_placeholder_cast(n)]
+    if not names:
+        return "" if _is_placeholder_cast(raw) else raw
+    if raw in names:
+        return raw
+    for n in names:
+        if raw and (raw in n or n in raw):
+            return n
+    if _is_placeholder_cast(raw):
+        if re.match(r"^(路人|配角|extra|npc)", raw, re.I):
+            return names[-1] if len(names) > 1 else names[0]
+        idx = max(0, int(slot))
+        return names[min(idx, len(names) - 1)]
+    return names[min(max(0, slot), len(names) - 1)]
+
+
+def map_location_to_lock(name: str, loc_names: list[str]) -> str:
+    raw = str(name or "").strip()
+    names = [n for n in (loc_names or []) if n]
+    if not names:
+        return raw or "主场景"
+    if raw in names:
+        return raw
+    for n in names:
+        if raw and (raw in n or n in raw):
+            return n
+    if not raw or raw in {"主场景", "场景", "室内", "室外", "story scene", "scene"}:
+        return names[0]
+    return names[0]
+
+
+def ground_episode_cast_to_locks(episode: dict, locks: dict | None = None) -> dict:
+    """分片后：场/片 cast·location 强制落到 locks 真名，供定妆下拉与对镜。"""
+    ep = dict(episode or {})
+    char_names = _lock_char_names(locks)
+    loc_names = _lock_loc_names(locks)
+    scenes_out = []
+    for sc in ep.get("scenes") or []:
+        sc2 = dict(sc)
+        sc_cast = _norm_list(sc2.get("cast") or [])
+        mapped_sc = []
+        for i, n in enumerate(sc_cast or ([char_names[0]] if char_names else [])):
+            mapped_sc.append(map_cast_name_to_lock(n, char_names, slot=i))
+        seen: set[str] = set()
+        sc_cast2: list[str] = []
+        for n in mapped_sc:
+            if n and n not in seen:
+                seen.add(n)
+                sc_cast2.append(n)
+        if sc_cast2:
+            sc2["cast"] = sc_cast2
+        sc_loc = str(sc2.get("location") or "").strip()
+        sc2["location"] = map_location_to_lock(sc_loc, loc_names)
+        clips_out = []
+        for cl in sc2.get("clips") or []:
+            cl2 = dict(cl)
+            cl_cast = _norm_list(cl2.get("cast") or []) or list(sc_cast2)
+            mapped = [
+                map_cast_name_to_lock(n, char_names, slot=i) for i, n in enumerate(cl_cast or [])
+            ]
+            if not mapped and char_names:
+                mapped = [char_names[0]]
+            seen_c: set[str] = set()
+            cl_cast2: list[str] = []
+            for n in mapped:
+                if n and n not in seen_c:
+                    seen_c.add(n)
+                    cl_cast2.append(n)
+            cl2["cast"] = cl_cast2
+            cl_loc = str(cl2.get("location") or "").strip() or sc2.get("location") or ""
+            cl2["location"] = map_location_to_lock(str(cl_loc), loc_names)
+            clips_out.append(cl2)
+        sc2["clips"] = clips_out
+        scenes_out.append(sc2)
+    ep["scenes"] = scenes_out
+    return ep
+
+
 def fill_episode_flux_prompts(
     episode: dict,
     *,
@@ -190,7 +444,7 @@ def fill_episode_flux_prompts(
     refill_shells: bool = True,
 ) -> dict:
     """为本集各片补全 / 重写空壳 flux_prompt；分片时自动绑角色/场景。"""
-    ep = dict(episode)
+    ep = ground_episode_cast_to_locks(dict(episode), locks)
     scenes_out = []
     for sc in ep.get("scenes") or []:
         sc2 = dict(sc)
@@ -204,6 +458,14 @@ def fill_episode_flux_prompts(
                 cl2["cast"] = list(sc_cast)
             if not str(cl2.get("location") or "").strip() and sc_loc:
                 cl2["location"] = sc_loc
+            # 占位名 → locks 真名（主角A→李明 等）
+            grounded = ground_episode_cast_to_locks(
+                {"scenes": [{"cast": cl2.get("cast"), "location": cl2.get("location"), "clips": [cl2]}]},
+                locks,
+            )
+            cl2 = grounded["scenes"][0]["clips"][0]
+            sc2["cast"] = grounded["scenes"][0].get("cast") or sc2.get("cast")
+            sc2["location"] = grounded["scenes"][0].get("location") or sc2.get("location")
             cur = str(cl2.get("flux_prompt") or "").strip()
             need = (not cur) or (refill_shells and is_shell_flux_prompt(cur))
             if need:

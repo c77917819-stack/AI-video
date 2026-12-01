@@ -84,7 +84,7 @@ export default {
 
     const castOptions = computed(() => {
       const chars = props.project?.locks?.characters || [];
-      return chars
+      const fromLocks = chars
         .map((c) => {
           const name = String(c.name || "").trim();
           if (!name) return null;
@@ -92,10 +92,15 @@ export default {
           return { name, ver, label: `${name} · ${ver}` };
         })
         .filter(Boolean);
+      // 清单为空时，兜底用剧本/分镜里出现的名字，避免下拉全空
+      if (fromLocks.length) return fromLocks;
+      const names = new Set();
+      for (const cl of clipsFallbackNames().cast) names.add(cl);
+      return [...names].filter(Boolean).map((name) => ({ name, ver: "待入库", label: `${name} · 待入库` }));
     });
     const locOptions = computed(() => {
       const locs = props.project?.locks?.locations || [];
-      return locs
+      const fromLocks = locs
         .map((l) => {
           const name = String(l.name || "").trim();
           if (!name) return null;
@@ -103,7 +108,47 @@ export default {
           return { name, ver: ready ? "V1" : "待生成", label: `${name} · ${ready ? "V1" : "待生成"}` };
         })
         .filter(Boolean);
+      if (fromLocks.length) return fromLocks;
+      const names = new Set();
+      for (const loc of clipsFallbackNames().loc) names.add(loc);
+      return [...names].filter(Boolean).map((name) => ({ name, ver: "待入库", label: `${name} · 待入库` }));
     });
+
+    function clipsFallbackNames() {
+      const cast = [];
+      const loc = [];
+      const pushCast = (v) => {
+        for (const n of castListOf(v)) if (n) cast.push(n);
+      };
+      for (const cl of prodEp.value?.clips || []) {
+        pushCast(cl?.shot?.cast || cl?.cast);
+        const l = String(cl?.shot?.location || cl?.location || "").trim();
+        if (l) loc.push(l);
+      }
+      for (const sc of spEp.value?.scenes || []) {
+        pushCast(sc?.cast);
+        if (sc?.location) loc.push(String(sc.location).trim());
+        for (const cl of sc?.clips || []) {
+          pushCast(cl?.cast);
+          if (cl?.location) loc.push(String(cl.location).trim());
+        }
+      }
+      return { cast, loc };
+    }
+
+    function mapBindName(name, options, kind) {
+      const raw = String(name || "").trim();
+      const opts = options || [];
+      if (!opts.length) return raw;
+      if (opts.some((o) => o.name === raw)) return raw;
+      // 占位名（主角A/路人B）→ 清单首位
+      if (!raw || /^(主角|配角|路人|角色|人物|男主|女主)/.test(raw)) {
+        if (/^(路人|配角)/.test(raw) && opts.length > 1) return opts[opts.length - 1].name;
+        return opts[0].name;
+      }
+      const hit = opts.find((o) => o.name.includes(raw) || raw.includes(o.name));
+      return hit?.name || (kind === "loc" ? opts[0].name : opts[0].name);
+    }
 
     const clips = computed(() => {
       const unified = [];
@@ -281,8 +326,8 @@ export default {
           note: cl.note || "",
           target_sec: clampClipSec(cl.target_sec, 5),
           flux_prompt: fp,
-          cast: cast[0] || "",
-          location: location || "",
+          cast: mapBindName(cast[0] || "", castOptions.value, "cast"),
+          location: mapBindName(location || "", locOptions.value, "loc"),
         };
       },
       { immediate: true }

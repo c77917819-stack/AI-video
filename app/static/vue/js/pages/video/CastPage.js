@@ -8,7 +8,7 @@ export default {
     project: { type: Object, default: null },
     busy: { type: Boolean, default: false },
   },
-  emits: ["cast-ref", "goto"],
+  emits: ["cast-ref", "cast-master-lock", "goto"],
   setup(props, { emit }) {
     const chars = computed(() => props.project?.locks?.characters || []);
     const locs = computed(() => props.project?.locks?.locations || []);
@@ -16,15 +16,17 @@ export default {
     const missing = computed(() =>
       chars.value.filter((c) => !(c.ref_images_ready || c.ref_images || []).length && !c.ref_ready)
     );
+    const unlocked = computed(() =>
+      chars.value.filter((c) => hasImg(c) && !c.master_locked)
+    );
     const prompts = reactive({});
 
     function syncPrompts(list) {
       for (const c of list || []) {
         const key = c.name || c.face_id;
         if (!key) continue;
-        if (prompts[key] == null) {
-          prompts[key] = String(c.ref_prompt || c.appearance || c.rework_note || "");
-        }
+        // 始终跟盘上 ref_prompt（英文模板）；重绘后刷新
+        prompts[key] = String(c.ref_prompt || "").trim() || String(prompts[key] || "");
       }
     }
     watch(chars, (list) => syncPrompts(list), { immediate: true, deep: true });
@@ -49,6 +51,11 @@ export default {
       return hasImg(c) ? "V1" : "待生成";
     }
 
+    function lockState(c) {
+      if (!hasImg(c)) return "无图";
+      return c.master_locked ? "母版已锁 · 可对镜" : "未锁 · 不可对镜";
+    }
+
     function redrawOne(c) {
       const key = keyOf(c);
       if (!key) return;
@@ -60,17 +67,29 @@ export default {
       });
     }
 
+    function toggleLock(c) {
+      const key = keyOf(c);
+      if (!key || !hasImg(c)) return;
+      emit("cast-master-lock", {
+        name: c.name || key,
+        locked: !c.master_locked,
+      });
+    }
+
     return {
       chars,
       locs,
       inv,
       missing,
+      unlocked,
       prompts,
       img,
       keyOf,
       hasImg,
       versionLabel,
+      lockState,
       redrawOne,
+      toggleLock,
       refill: () => emit("cast-ref", { missing_only: true }),
       redrawAll: () => emit("cast-ref", { force: true, missing_only: false }),
       goAssets: () => emit("goto", "assets"),
@@ -81,7 +100,7 @@ export default {
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">角色母版 → 素材库。Flux ~4 步生图 · face_id + IP-Adapter 锁脸。缺图 {{ missing.length }} / 共 {{ chars.length }}。每张可改提示词后重绘。</p>
+    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
     <div class="row" style="margin-bottom:1rem">
       <button class="primary" :disabled="busy || !chars.length || !missing.length" @click="refill">补全缺失</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘</button>
@@ -89,30 +108,36 @@ export default {
       <button class="ghost" @click="goEps">对镜·分镜 →</button>
     </div>
     <div v-if="!chars.length" class="empty cast-empty">
-      <p>尚无角色清单。请先在提纯页冻结大纲或确认设定。</p>
-      <button type="button" class="primary" @click="goPurify">去确认设定</button>
+      <p>尚无角色清单。请先在提纯页「确认冻结进 B」或「确认设定」；分片启动时也会自动抽取角色+场景。</p>
+      <button type="button" class="primary" @click="goPurify">回提纯 · 冻结/确认</button>
     </div>
     <template v-else>
       <h3 class="cast-sec-h">角色 · {{ chars.length }}</h3>
       <div class="cast-grid">
-        <article class="cast-card cast-card-edit" v-for="c in chars" :key="keyOf(c)">
+        <article class="cast-card cast-card-edit" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
           <div class="cast-card-media">
             <img :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
-            <span class="cast-ver" :class="{ 'is-pending': !hasImg(c) }">{{ versionLabel(c) }}</span>
+            <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
           </div>
           <div class="body">
             <h4>{{ c.name || "角色" }}</h4>
-            <p class="muted">{{ hasImg(c) ? "有图" : "缺图 · 待生成" }} · Flux~4步</p>
-            <label class="field cast-prompt-field">绘画提示词
+            <p class="muted">{{ lockState(c) }} · Flux~4步</p>
+            <label class="field cast-prompt-field">绘画提示词（英文外貌）
               <textarea
                 rows="3"
                 v-model="prompts[keyOf(c)]"
-                :disabled="busy"
-                placeholder="外貌 / 服装 / 画风约束…"
+                :disabled="busy || !!c.master_locked"
+                placeholder="front facing, closed mouth, neutral, open eyes, grey bg…"
               ></textarea>
             </label>
             <div class="row cast-card-actions">
-              <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">重新绘画</button>
+              <button type="button" class="primary" :disabled="busy || !keyOf(c) || !!c.master_locked" @click="redrawOne(c)">重新绘画</button>
+              <button
+                type="button"
+                class="ghost"
+                :disabled="busy || !hasImg(c)"
+                @click="toggleLock(c)"
+              >{{ c.master_locked ? "解锁母版" : "锁定母版" }}</button>
             </div>
           </div>
         </article>

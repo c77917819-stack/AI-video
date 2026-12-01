@@ -82,6 +82,8 @@ class VideoPipeline:
         self._cast_jobs: dict[str, dict[str, dict[str, Any]]] = {}  # novel_id -> name -> job
         self._cast_queues: dict[str, deque[dict[str, Any]]] = {}
         self._cast_workers: dict[str, list[threading.Thread]] = {}
+        # 顶栏删除 / full-repurify 世代：后台 densify·队列晚到时凭此放弃回写
+        self._wipe_epochs: dict[str, float] = {}
         # 定妆 GPU 并发 = Flux 槽位；OOM 仍硬停不重试
         try:
             from app.video.flux_adapter import flux_concurrency
@@ -91,9 +93,40 @@ class VideoPipeline:
             _n = 4
         self._cast_gpu_lock = threading.Semaphore(max(1, int(_n)))
 
-    def _lock(self, novel_id: str) -> threading.Lock:
+    def wipe_epoch_of(self, novel_id: str) -> float:
+        return float(self._wipe_epochs.get(novel_id) or 0)
+
+    def _stale_after_wipe(self, novel_id: str, started_epoch: float) -> bool:
+        return self.wipe_epoch_of(novel_id) > float(started_epoch or 0)
+
+    def abort_cast_jobs(self, novel_id: str, *, reason: str = "已删除视频态") -> None:
+        """丢弃定妆队列与进行中标记，避免 wipe 后仍出图/回写。"""
+        with self._cast_lock:
+            q = self._cast_queues.get(novel_id)
+            if q is not None:
+                q.clear()
+            bucket = self._cast_jobs.get(novel_id) or {}
+            now = time.time()
+            for name, job in list(bucket.items()):
+                st = str(job.get("status") or "")
+                if st in {"queued", "running", "pending"}:
+                    job = dict(job)
+                    job.update(
+                        {
+                            "status": "error",
+                            "message": reason,
+                            "error": "wiped",
+                            "updated_at": now,
+                        }
+                    )
+                    bucket[name] = job
+            self._cast_jobs[novel_id] = bucket
+
+    def _lock(self, novel_id: str) -> threading.RLock:
+        # RLock：process_queue 持锁跑 _run_step 时会再进 _redraw_scene_bg/_ensure 等，
+        # 非重入 Lock 会让 job_alive 假活、GPU 空闲（cursor 卡 0）。
         if novel_id not in self._locks:
-            self._locks[novel_id] = threading.Lock()
+            self._locks[novel_id] = threading.RLock()
         return self._locks[novel_id]
 
     def _crew(self) -> crew_mod.CrewLLM:
@@ -783,6 +816,8 @@ class VideoPipeline:
         from app.jobctl import CONTROL
 
         CONTROL.request_stop(novel_id)
+        # 定妆异步队列也立刻丢弃，避免删后仍出图/回写
+        self.abort_cast_jobs(novel_id, reason="已删除视频态")
 
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
@@ -791,6 +826,8 @@ class VideoPipeline:
             deleted: list[str] = []
             kept: list[str] = []
             bytes_removed = 0
+            wipe_epoch = time.time()
+            self._wipe_epochs[novel_id] = wipe_epoch
 
             def _rm_path(p: Path, label: str) -> None:
                 nonlocal bytes_removed
@@ -942,7 +979,11 @@ class VideoPipeline:
             proj["bg_library"] = {}
             proj["library_selection"] = {}
             proj["cover"] = ""
+            proj["cast_inventory"] = {}
+            proj.pop("densify_progress", None)
+            proj.pop("outline_confirmed", None)
             proj.pop("cover_gate", None)
+            proj.pop("style_locked", None)
             dur = dict(proj.get("duration") or {})
             dur["confirmed"] = False
             proj["duration"] = dur
@@ -957,6 +998,8 @@ class VideoPipeline:
                 "queue": True,
                 "library": not bool(keep_library),
             }
+            # 后台 densify/队列若晚到，凭 wipe_epoch 放弃回写（防仍 densifying/取消分片）
+            proj["wipe_epoch"] = wipe_epoch
             proj["full_repurify_at"] = __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc
             ).isoformat(timespec="seconds")
@@ -965,11 +1008,14 @@ class VideoPipeline:
             self._set_run(
                 novel_id,
                 status="idle",
-                step="full_repurify",
-                message="已全部重新提纯清空 · 可运行导演提纯",
+                step="idle",
+                message="视频素材已清空 · 回到首次提纯",
                 progress=0,
                 clip_id="",
                 episode_index=0,
+                error="",
+                agent="",
+                skill="",
             )
             runlog.log(
                 f"🧹 全部重新提纯：删 {len(deleted)} 项 · ~{bytes_removed // 1024}KB · "
@@ -1119,14 +1165,40 @@ class VideoPipeline:
                     )
                 changed = True
             elif st == "densifying":
-                proj["status"] = "awaiting_parse"
-                proj["phase"] = "awaiting_parse"
+                dp = dict(proj.get("densify_progress") or {})
+                done_n = int(dp.get("done") or 0)
+                if dp:
+                    dp["status"] = "cancelled"
+                    proj["densify_progress"] = dp
+                # 已有分片进度则回到待确认设定，否则回可再勾选解析
+                if done_n > 0 or str((proj.get("screenplay") or {}).get("phase") or "") in {
+                    "densified",
+                    "densifying",
+                }:
+                    proj["status"] = "awaiting_script_review"
+                    proj["phase"] = "script_review"
+                    msg = f"分片分析已中断 · 已完成 {done_n}/{int(dp.get('total') or 0)} · 可确认设定或重跑分片"
+                    step = "awaiting_script_review"
+                    prog = 28
+                else:
+                    proj["status"] = "awaiting_parse"
+                    proj["phase"] = "awaiting_parse"
+                    msg = "分片分析已中断，可重新勾选集再跑"
+                    step = "awaiting_parse"
+                    prog = 22
+                # 中断时若仍无清单，补抽一次，避免定妆空白
+                try:
+                    locks0 = (proj.get("locks") or {}).get("characters") or []
+                    if not locks0:
+                        self.seed_cast_inventory(novel_id, proj=proj, save=False)
+                except Exception:
+                    pass
                 self._set_run(
                     novel_id,
                     status="idle",
-                    step="awaiting_parse",
-                    message="分片分析已中断，可重新勾选集再跑",
-                    progress=22,
+                    step=step,
+                    message=msg,
+                    progress=prog,
                 )
                 changed = True
             elif st in {"crew"}:
@@ -1390,6 +1462,23 @@ class VideoPipeline:
                 f"📜 阶段A·编剧/导演：规划 {plan['episode_count']} 集 × {plan['episode_sec']}s{tip}",
                 kind="video",
             )
+            # 新开 A：清 wipe 残留标记，允许进度回写
+            proj.pop("wiped", None)
+            proj["status"] = "purifying"
+            proj["phase"] = "outline"
+            proj["purify_progress"] = {
+                "status": "running",
+                "pct": 5,
+                "stage": "plan",
+                "message": f"分集规划 · {plan['episode_count']}集×{plan['episode_sec']}s",
+            }
+            self._sync_episode_count_fields(
+                proj, int(plan["episode_count"]), ep_sec=int(plan["episode_sec"]), lock=True
+            )
+            proj["episode_plan"] = {**(proj.get("episode_plan") or {}), **plan, "user_locked": True}
+            if director_note:
+                proj["director_note"] = director_note
+            save_project(self._root(), proj)
             self._set_run(
                 novel_id,
                 status="running",
@@ -1399,18 +1488,25 @@ class VideoPipeline:
                 agent="video_director",
                 skill="video_director.md",
             )
-            proj["status"] = "purifying"
-            proj["phase"] = "outline"
-            self._sync_episode_count_fields(
-                proj, int(plan["episode_count"]), ep_sec=int(plan["episode_sec"]), lock=True
-            )
-            proj["episode_plan"] = {**(proj.get("episode_plan") or {}), **plan, "user_locked": True}
-            if director_note:
-                proj["director_note"] = director_note
-            save_project(self._root(), proj)
 
             # 导演 Agent：场次线索 / ledger（video_director skill）
             runlog.log("🎬 导演 Agent（video_director）：场次与分集线索", kind="video")
+            proj["purify_progress"] = {
+                "status": "running",
+                "pct": 8,
+                "stage": "director",
+                "message": "导演规划场次线索…",
+            }
+            save_project(self._root(), proj)
+            self._set_run(
+                novel_id,
+                status="running",
+                step="outline",
+                message="分集规划 · 导演场次线索…",
+                progress=8,
+                agent="video_director",
+                skill="video_director.md",
+            )
             purify = crew_mod.director_purify(
                 self._crew(),
                 novel,
@@ -1435,6 +1531,22 @@ class VideoPipeline:
 
             # 编剧 Agent：分集大纲（video_screenwriter skill）— 不含拆片
             runlog.log("✍ 编剧 Agent（video_screenwriter）：分集标题/内容纲要", kind="video")
+            proj["purify_progress"] = {
+                "status": "running",
+                "pct": 12,
+                "stage": "screenwriter",
+                "message": "编剧撰写分集大纲…",
+            }
+            save_project(self._root(), proj)
+            self._set_run(
+                novel_id,
+                status="running",
+                step="outline",
+                message="分集规划 · 编剧大纲…",
+                progress=12,
+                agent="video_screenwriter",
+                skill="video_screenwriter.md",
+            )
             outline = crew_mod.build_episode_outline(
                 novel,
                 plan=plan,
@@ -1477,6 +1589,22 @@ class VideoPipeline:
 
             # 市场/用户向校验
             runlog.log("📊 大纲市场校验（outline_market_review）", kind="video")
+            proj["purify_progress"] = {
+                "status": "running",
+                "pct": 15,
+                "stage": "market",
+                "message": "大纲市场校验…",
+            }
+            save_project(self._root(), proj)
+            self._set_run(
+                novel_id,
+                status="running",
+                step="outline",
+                message="分集规划 · 市场校验…",
+                progress=15,
+                agent="video_review",
+                skill="video_review.md",
+            )
             market = crew_mod.outline_market_review(self._crew(), outline, novel=novel)
             self._push_step_agent(
                 proj, step="outline_market", agent="video_review", skill="video_review.md"
@@ -1496,6 +1624,12 @@ class VideoPipeline:
                 "notes": market.get("notes") or "",
                 "by": "outline_market_review",
                 "raw": market,
+            }
+            proj["purify_progress"] = {
+                "status": "done",
+                "pct": 18,
+                "stage": "done",
+                "message": "分集规划完成 · 请确认大纲",
             }
             save_project(self._root(), proj)
             runlog.log(
@@ -1595,9 +1729,17 @@ class VideoPipeline:
             outline = proj.get("episode_outline") or proj.get("screenplay") or {}
             if not (outline.get("episodes") or []):
                 raise RuntimeError("尚无分集大纲，请先运行分集规划")
-            if not proj.get("outline_confirmed") and proj.get("status") == "awaiting_outline_review":
-                # 允许直接分片时自动确认大纲
+            if not proj.get("outline_confirmed"):
+                # 允许直接分片时自动确认大纲（与 confirm_outline 对齐：立刻抽清单）
                 proj["outline_confirmed"] = True
+            # 漏点「确认冻结」时 densify 也必须落角色+场景，定妆才可与 B 并行
+            try:
+                locks0 = (proj.get("locks") or {}).get("characters") or []
+                inv0 = (proj.get("cast_inventory") or {}).get("characters") or []
+                if not locks0 and not inv0:
+                    self.seed_cast_inventory(novel_id, proj=proj, save=False)
+            except Exception as exc:
+                runlog.log(f"分片启动抽清单失败（可稍后确认设定补）：{exc}", kind="warn")
             plan = dict(proj.get("episode_plan") or {})
             ep_sec = int(proj.get("episode_sec") or plan.get("episode_sec") or 120)
             # 解析弹框 / 重新解析本集：每片秒数（UI ≤5）写入规划，供 Agent 与集详情默认
@@ -1666,6 +1808,7 @@ class VideoPipeline:
                 "current_title": (densify_rows[0]["title"] if densify_rows else ""),
                 "episodes": densify_rows,
             }
+            wipe0 = float(proj.get("wipe_epoch") or self.wipe_epoch_of(novel_id) or 0)
             proj["densify_progress"] = densify_progress
             self._set_run(
                 novel_id,
@@ -1719,7 +1862,18 @@ class VideoPipeline:
                     densified_eps.append(ep)
                     continue
                 CONTROL.wait_while_paused(novel_id)
+                if self._stale_after_wipe(novel_id, wipe0):
+                    raise StopJob("已删除视频态，中止分片")
                 if CONTROL.should_stop(novel_id):
+                    # 顶栏删除会 request_stop：勿回写「取消分片」覆盖已清空的 new
+                    if self._stale_after_wipe(novel_id, wipe0):
+                        raise StopJob("已删除视频态，中止分片")
+                    try:
+                        cur = load_project(self._root(), novel_id)
+                    except FileNotFoundError:
+                        cur = {}
+                    if cur.get("status") == "new" and cur.get("wiped"):
+                        raise StopJob("已删除视频态，中止分片")
                     densify_progress["status"] = "cancelled"
                     densify_progress["current"] = ei
                     proj["densify_progress"] = densify_progress
@@ -2570,6 +2724,21 @@ class VideoPipeline:
         return proj
 
     def _set_run(self, novel_id: str, **fields) -> None:
+        # wipe 后若仍是 new+wiped，丢弃迟到 densify/队列回写；新开的 A 会先清 wiped
+        step = str(fields.get("step") or "")
+        if self.wipe_epoch_of(novel_id) > 0 and step in {
+            "slice",
+            "awaiting_parse",
+            "crew",
+            "queue",
+            "running_queue",
+        }:
+            try:
+                proj = load_project(self._root(), novel_id)
+            except FileNotFoundError:
+                proj = {}
+            if proj.get("status") == "new" and proj.get("wiped"):
+                return
         novel = self.store.load_novel(novel_id)
         run = dict(novel.get("run") or {})
         run.update(fields)
@@ -2782,7 +2951,10 @@ class VideoPipeline:
             return proj
 
     def process_queue(self, novel_id: str, *, max_steps: int = 1) -> dict:
-        """Process up to max_steps queue items (default 1 = 一步步)."""
+        """Process up to max_steps queue items (default 1 = 一步步).
+
+        短锁读/写状态；GPU 步骤在锁外跑，避免与 _redraw_scene_bg 等嵌套锁死锁。
+        """
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             if self._heal_ready_status(proj) and proj.get("status") == "ready" and (proj.get("queue") or []):
@@ -2808,16 +2980,22 @@ class VideoPipeline:
                 # resume from failed step
                 proj["status"] = "running_queue"
             proj["status"] = "running_queue"
+            save_project(self._root(), proj)
             img, tts, vid = get_providers(proj.get("providers"))
             steps = max(1, int(max_steps))
-            for _ in range(steps):
+
+        for _ in range(steps):
+            with self._lock(novel_id):
+                proj = load_project(self._root(), novel_id)
                 cursor = int(proj.get("queue_cursor") or 0)
-                queue = proj.get("queue") or []
+                queue = list(proj.get("queue") or [])
                 if cursor >= len(queue):
                     proj["status"] = "done"
                     proj["phase"] = "done"
+                    save_project(self._root(), proj)
+                    self._sync_novel_pointer(novel_id, proj)
                     break
-                item = queue[cursor]
+                item = dict(queue[cursor])
                 step_name = str(item.get("step") or "")
                 step_label = CLIP_STEP_LABEL.get(step_name, step_name)
                 clip_pct = int(CLIP_STEP_PCT.get(step_name, int(100 * cursor / max(1, len(queue)))))
@@ -2839,11 +3017,17 @@ class VideoPipeline:
                     clip_step=step_name,
                     clip_step_label=step_label,
                 )
-                try:
-                    self._run_step(proj, item, img, tts, vid)
+
+            # GPU / LLM 在锁外
+            try:
+                with self._lock(novel_id):
+                    proj = load_project(self._root(), novel_id)
+                self._run_step(proj, item, img, tts, vid)
+                with self._lock(novel_id):
+                    # 步骤可能已 save；以磁盘为准再推进 cursor
+                    proj = load_project(self._root(), novel_id)
                     proj["queue_cursor"] = cursor + 1
                     proj["error"] = ""
-                    # face reject: skip remaining steps of this clip in the forward queue
                     if item.get("clip") and item.get("clip") != "*":
                         cl_now = self._find_clip(proj, int(item["ep"]), item["clip"])
                         if cl_now and cl_now.get("status") in {
@@ -2862,9 +3046,14 @@ class VideoPipeline:
                             None,
                         )
                         if ep_now and ep_now.get("status") in {"requeued_episode", "episode_paused"}:
-                            # cursor already advanced; rework steps appended at end
                             pass
-                except Exception as exc:
+                    if self._heal_clip_assets_from_disk(proj, novel_id):
+                        pass
+                    save_project(self._root(), proj)
+                    self._sync_novel_pointer(novel_id, proj)
+            except Exception as exc:
+                with self._lock(novel_id):
+                    proj = load_project(self._root(), novel_id)
                     proj["error"] = str(exc)
                     proj["status"] = "error"
                     runlog.log(f"✗ 队列步骤失败：{exc}", kind="error")
@@ -2877,10 +3066,10 @@ class VideoPipeline:
                         message=str(exc),
                         error=str(exc),
                     )
-                    raise
-                if self._heal_clip_assets_from_disk(proj, novel_id):
-                    pass
-                save_project(self._root(), proj)
+                raise
+
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
             if int(proj.get("queue_cursor") or 0) >= len(proj.get("queue") or []):
                 proj["status"] = "done"
                 proj["phase"] = "done"
@@ -3011,8 +3200,18 @@ class VideoPipeline:
             cl["shot"] = shot
             if binding.get("missing") or not (binding.get("bound") or []):
                 cl["status"] = "face_lock_missing"
+                miss = binding.get("missing") or []
+                if any((m or {}).get("reason") == "master_not_locked" for m in miss):
+                    names = "、".join(
+                        str((m or {}).get("name") or "?")
+                        for m in miss
+                        if (m or {}).get("reason") == "master_not_locked"
+                    )
+                    raise RuntimeError(
+                        f"片 {clip_id} 定妆母版未锁定，无法对镜：{names}（请到定妆页锁定母版）"
+                    )
                 raise RuntimeError(
-                    f"片 {clip_id} 分镜强制定妆失败：{binding.get('missing') or '无绑定角色'}"
+                    f"片 {clip_id} 分镜强制定妆失败：{miss or '无绑定角色'}"
                 )
             # 对镜闸：缺 face_id / 缺 BG 文件先拦（_force/_ensure 会尽量补，仍缺则硬失败）
             if asset_chk.get("missing_cast") and not (binding.get("bound") or []):
@@ -3109,7 +3308,38 @@ class VideoPipeline:
                 base_ip = bump_weights_on_retry(base_ip, attempt=fails)
             base_ip["weight"] = clamp_ref_only(base_ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
             base_ip["ref_only_weight"] = base_ip["weight"]
-            if anime_mode:
+            # 锁定母版 → 挂 IP-Adapter/FaceID（SDXL 专路）；否则 Flux 英文 prompt
+            locked_masters = [
+                f
+                for f in face_refs
+                if f.get("master_ref") or f.get("ref_images")
+            ]
+            use_faceid_ip = bool(locked_masters) and not anime_mode
+            try:
+                from app.video.local_image import ip_adapter_ready
+
+                ip_ready = bool(ip_adapter_ready())
+            except Exception:
+                ip_ready = False
+            if use_faceid_ip and ip_ready:
+                base_ip.update(
+                    {
+                        "enabled": True,
+                        "required": True,
+                        "model": "ip-adapter-sdxl",
+                        "allow_sdxl_faceid": True,
+                        "storyboard": True,
+                        "style": style_id,
+                        "master_refs": [
+                            f.get("master_ref") or ((f.get("ref_images") or [None])[0])
+                            for f in locked_masters
+                        ],
+                    }
+                )
+                from app.video.local_image import LocalSDXLImageProvider
+
+                img = LocalSDXLImageProvider()
+            elif anime_mode:
                 base_ip.update(
                     {
                         "enabled": False,
@@ -3123,14 +3353,12 @@ class VideoPipeline:
                         "model": "flux-anime",
                     }
                 )
-                # 二次元分镜强制 Flux prompt-lock；缺 Flux 硬失败（禁 SDXL）
                 from app.video.flux_adapter import LocalFluxImageProvider, flux_ready
 
                 if not flux_ready():
                     raise RuntimeError("Flux 不可用：分镜禁 SDXL-Turbo 回落，请检查 AI_VIDEO_FLUX_MODEL / torch≥2.6")
                 img = LocalFluxImageProvider()
             else:
-                # 写实也走 Flux（禁 SDXL+IP）；定妆图靠 prompt 引用
                 base_ip.update(
                     {
                         "enabled": False,
@@ -3151,14 +3379,20 @@ class VideoPipeline:
             ip = base_ip
             loc = shot.get("location") or shot.get("bg_key") or "scene"
             fr = str(shot.get("framing") or "")
+            from app.video.flux_prompt import build_storyboard_english_prompt
             from app.video.look_bind import shot_intent_first_frame_prompt
 
+            # 中文画面 → 英文视觉 Prompt（挂锁定母版外貌）
+            en_core = build_storyboard_english_prompt(
+                shot, locks=locks, style_id=style_id, clip_id=str(clip_id or "")
+            )
             intent_core = shot_intent_first_frame_prompt(shot, proj=proj)
-            # 首帧按镜头意图（景别/构图/朝向/姿态）写，再喂 LTX；勿空泛堆砌
-            base_vis = intent_core or str(prompt) or fr or clip_id
+            base_vis = en_core or intent_core or str(prompt) or fr or clip_id
+            shot["flux_prompt_en"] = en_core
             bg_hint = (
-                f" | establish ON locked scene BG「{loc}」({bg_rel}); match set lighting; "
-                f"characters from cast face refs only; framing {fr}; distinct staging for {clip_id}"
+                f", establish on locked scene BG ({loc}/{bg_rel}), match set lighting, "
+                f"characters from locked master face refs only, framing {fr}, "
+                f"distinct staging for {clip_id}"
             )
             aspect_use = rend.get("aspect") or (locks.get("style") or {}).get("aspect") or "16:9"
             # 首帧尺寸=LTX 输入（禁二次缩放）；定妆另 1024² 入库素材库
@@ -3171,9 +3405,10 @@ class VideoPipeline:
             ltx_w, ltx_h = ltx_input_size()
             if isinstance(ip, dict):
                 ip["aspect"] = aspect_use
-                ip["forbid_sdxl"] = True
                 ip["storyboard"] = True
                 ip["ltx_size"] = f"{ltx_w}x{ltx_h}"
+                if not use_faceid_ip:
+                    ip["forbid_sdxl"] = True
             neg = str(shot.get("negative") or "") or compose_negative(
                 style_id, ((locks.get("style") or {}).get("negative_suffix") or "")
             )
@@ -3185,13 +3420,14 @@ class VideoPipeline:
                 shot_try = shot if attempt == 0 else simplify_shot_for_retry(shot, attempt=attempt)
                 if attempt > 0:
                     runlog.log(
-                        f"片 {clip_id} 首帧闸失败 → Flux 简化重试 {attempt}/{max_ff}",
+                        f"片 {clip_id} 首帧闸失败 → {'FaceID' if use_faceid_ip else 'Flux'} 简化重试 {attempt}/{max_ff}",
                         kind="video",
                     )
-                    intent_core = shot_intent_first_frame_prompt(shot_try, proj=proj)
-                    base_vis = intent_core or str(shot_try.get("visual") or prompt) or fr or clip_id
+                    base_vis = build_storyboard_english_prompt(
+                        shot_try, locks=locks, style_id=style_id, clip_id=str(clip_id or "")
+                    ) or shot_intent_first_frame_prompt(shot_try, proj=proj) or fr or clip_id
                 prompt_full = compose_image_prompt(
-                    str(base_vis) + shot_cast_prompt_suffix(shot_try, locks) + bg_hint,
+                    str(base_vis) + bg_hint,
                     style=style_id,
                     aspect=aspect_use,
                     video_kind=rend.get("video_kind"),
@@ -5648,6 +5884,8 @@ class VideoPipeline:
         for loc in (proj.get("locks") or {}).get("locations") or []:
             if loc.get("name"):
                 locs.add(str(loc["name"]).strip())
+        from app.video.flux_prompt import _is_placeholder_cast
+
         purify = proj.get("purify") or {}
         for sc in purify.get("scenes") or purify.get("beats") or []:
             for n in sc.get("cast") or sc.get("characters") or []:
@@ -5687,7 +5925,12 @@ class VideoPipeline:
         if bgs.is_dir():
             for p in bgs.glob("*.png"):
                 locs.add(p.stem)
-        names = {n for n in names if n and n not in {"封面", "cover"}}
+        # 丢弃 LLM 占位名，避免定妆清单出现「主角A」
+        names = {
+            n
+            for n in names
+            if n and n not in {"封面", "cover"} and not _is_placeholder_cast(n)
+        }
         locs = {n for n in locs if n}
         return {"characters": sorted(names), "locations": sorted(locs)}
 
@@ -6043,6 +6286,47 @@ class VideoPipeline:
         runlog.log(f"定妆补 lock：{nm}（从素材/人设新建）", kind="video")
         return ch
 
+    def set_cast_master_lock(
+        self, novel_id: str, *, name: str, locked: bool = True
+    ) -> dict:
+        """锁定/解锁角色母版；仅 master_locked 的卡可进对镜。"""
+        nm = (name or "").strip()
+        if not nm:
+            raise RuntimeError("缺少角色名")
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            locks = dict(proj.get("locks") or {})
+            chars = list(locks.get("characters") or [])
+            ch = self._find_cast_lock(chars, nm)
+            if ch is None:
+                raise RuntimeError(f"找不到角色：{nm}")
+            refs = list(ch.get("ref_images") or [])
+            vroot = video_dir(self._root(), novel_id)
+            ok = any((vroot / r).is_file() for r in refs) if refs else False
+            if locked and not ok:
+                raise RuntimeError(f"{ch.get('name') or nm} 尚无定妆图，无法锁定母版")
+            ch["master_locked"] = bool(locked)
+            if locked:
+                ch["master_ref"] = ch.get("master_ref") or (refs[0] if refs else "")
+                ch["ref_ready"] = True
+                if not str(ch.get("card_version") or "").strip():
+                    ch["card_version"] = "V1"
+            locks["characters"] = chars
+            proj["locks"] = harden_locks(locks)
+            save_project(self._root(), proj)
+            self._sync_novel_pointer(novel_id, proj)
+            runlog.log(
+                f"{'🔒' if locked else '🔓'} 母版{'锁定' if locked else '解锁'} · {ch.get('name') or nm}",
+                kind="video",
+            )
+            return {
+                "ok": True,
+                "name": ch.get("name") or nm,
+                "master_locked": bool(ch.get("master_locked")),
+                "master_ref": ch.get("master_ref") or "",
+                "project": proj,
+            }
+
     def enqueue_cast_refs(
         self,
         novel_id: str,
@@ -6316,14 +6600,24 @@ class VideoPipeline:
                 pass
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
-            # 用户编辑的完整提示词优先落盘并用于本轮 Flux（~4 步）
-            if suggestion and len(suggestion) >= 8:
+            # 完整英文硬约束提示可原样用；否则一律走中文名→英文外貌模板（可带 note）
+            sug_l = suggestion.lower()
+            if (
+                suggestion
+                and "front facing" in sug_l
+                and "closed mouth" in sug_l
+                and len(suggestion) >= 40
+            ):
                 ch["ref_prompt"] = suggestion
                 ref_prompt = suggestion
             else:
-                ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
+                ref_prompt = ref_prompt_for_character(
                     ch, style_label=style_label, aspect=aspect, note=suggestion
                 )
+                ch["ref_prompt"] = ref_prompt
+            # 重绘后须重新锁定母版才可对镜
+            if force or suggestion:
+                ch["master_locked"] = False
             vroot = video_dir(self._root(), novel_id)
             refs_dir = vroot / "locks" / "refs"
             refs_dir.mkdir(parents=True, exist_ok=True)
@@ -6378,10 +6672,15 @@ class VideoPipeline:
             and not anime_mode
             and len(suggestion) < 40  # 库卡全文 prompt 重绘不走自 IP
         )
-        # 库卡可编辑 prompt：长文本视为全文替换；二次元仍硬钉 anime_90s
+        # 库卡可编辑 prompt：仅完整英文硬约束全文可替换；否则走英文模板+风格
         from app.video.render_spec import enforce_anime_90s_prompt
 
-        if suggestion and len(suggestion) >= 40:
+        if (
+            suggestion
+            and "front facing" in sug_l
+            and "closed mouth" in sug_l
+            and len(suggestion) >= 40
+        ):
             ref_prompt = suggestion
             ch["ref_prompt"] = suggestion
             cast_prompt = suggestion

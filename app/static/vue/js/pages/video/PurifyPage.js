@@ -1,6 +1,6 @@
 import { computed, ref, watch } from "vue";
 import Modal from "../../components/Modal.js";
-import { defaultParseEps, statusLabelOf } from "../../pipeline.js";
+import { defaultParseEps, formatEpisodeScriptText, statusLabelOf } from "../../pipeline.js";
 
 const CONFIRM_PHRASE = "全部重新提纯";
 
@@ -54,6 +54,7 @@ export default {
     const showParse = ref(false);
     const showConfirm = ref(false);
     const showOutline = ref(false);
+    const showScript = ref(false);
     const showPlanRun = ref(false);
     const showWipe = ref(false);
     const wipePhrase = ref("");
@@ -117,6 +118,42 @@ export default {
         [];
       return raw;
     });
+    /** 提纯后可读剧本：优先 screenplay，其次用 purify.scenes 拼一场本 */
+    const scriptEps = computed(() => {
+      const spEps = (proj.value.screenplay || {}).episodes || [];
+      const withBody = spEps.filter(
+        (ep) =>
+          String(ep?.script_text || "").trim() ||
+          (ep?.scenes || []).length ||
+          String(ep?.outline_text || "").trim()
+      );
+      if (withBody.length) {
+        return withBody.map((ep) => ({
+          ...ep,
+          _script: formatEpisodeScriptText(ep),
+        }));
+      }
+      const scenes = (proj.value.purify || {}).scenes || [];
+      if (!scenes.length) return [];
+      const byEp = new Map();
+      for (const sc of scenes) {
+        const ei = Number(sc?.episode || 1) || 1;
+        if (!byEp.has(ei)) {
+          byEp.set(ei, {
+            index: ei,
+            title: sc.title || `第${ei}集`,
+            scenes: [],
+          });
+        }
+        const row = byEp.get(ei);
+        if (sc.title && (!row.title || row.title.startsWith("第"))) row.title = sc.title;
+        row.scenes.push(sc);
+      }
+      return [...byEp.values()]
+        .sort((a, b) => a.index - b.index)
+        .map((ep) => ({ ...ep, _script: formatEpisodeScriptText(ep) }));
+    });
+    const hasScript = computed(() => scriptEps.value.length > 0);
     const frozenEpCount = computed(
       () =>
         outlineEps.value.length ||
@@ -311,12 +348,15 @@ export default {
       confirmed,
       episodes,
       outlineEps,
+      scriptEps,
+      hasScript,
       outlineReview,
       totalMin,
       parseLabel,
       showParse,
       showConfirm,
       showOutline,
+      showScript,
       showPlanRun,
       showWipe,
       wipePhrase,
@@ -383,6 +423,7 @@ export default {
         <p class="muted-line">{{ epN }} 集 × {{ epMin }} 分钟 · {{ aspect }} · {{ style }} · 大纲已锁定，B 分片进行中不可改规划。</p>
         <div class="row">
           <button class="ghost" type="button" @click="showOutline = true" :disabled="!outlineEps.length">查看大纲</button>
+          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
           <button class="ghost" type="button" @click="cancelJob">取消分片</button>
         </div>
       </section>
@@ -430,6 +471,7 @@ export default {
         <div class="row">
           <button class="primary" type="button" :disabled="purifyRunning" @click="openPlanRun">分集规划…</button>
           <button class="ghost" type="button" @click="showOutline = true" :disabled="purifyRunning || !episodes.length">查看大纲</button>
+          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
           <button v-if="st === 'awaiting_outline_review'" class="ghost" type="button" :disabled="purifyRunning" @click="rejectOutline">退回重写</button>
           <button v-if="st === 'awaiting_outline_review'" class="primary" type="button" :disabled="purifyRunning" @click="freezeOutline">确认冻结进 B</button>
           <button v-if="purifyRunning" class="ghost" type="button" @click="cancelJob">取消提纯</button>
@@ -448,6 +490,7 @@ export default {
         <p>勾选解析集、确认画幅风格均在弹框内完成，避免本页堆满。</p>
         <div class="row">
           <button class="ghost" type="button" :disabled="purifyRunning" @click="showParse = true">选择解析集…</button>
+          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
           <button class="primary" :disabled="purifyRunning" @click="runDensify">分片分析</button>
           <button class="primary" :disabled="purifyRunning" @click="openConfirm">{{ confirmed ? "再次确认…" : "确定进入下一步…" }}</button>
           <button v-if="confirmed && !purifyRunning" class="ghost" @click="goCast">去定妆 →</button>
@@ -636,6 +679,20 @@ export default {
       </div>
       <template #footer>
         <button class="ghost" type="button" @click="showOutline = false">关闭</button>
+      </template>
+    </Modal>
+
+    <Modal :open="showScript" title="提纯剧本" wide @close="showScript = false">
+      <p class="muted-line">按集阅读提纯后的场次 / 画面 / 对白。共 {{ scriptEps.length }} 集有剧本。</p>
+      <div class="scroll-box outline-scroll script-scroll">
+        <details v-for="ep in scriptEps" :key="'sp-' + ep.index" class="script-ep" :open="Number(ep.index) <= 2">
+          <summary>第 {{ ep.index }} 集 · {{ ep.title || "—" }} · {{ (ep.scenes || []).length || 0 }} 场 · {{ ep.clip_count || 0 }} 片</summary>
+          <pre class="outline-pre script-pre">{{ ep._script || "（空）" }}</pre>
+        </details>
+        <p v-if="!scriptEps.length" class="empty">尚无剧本。请先完成分集规划或分片分析。</p>
+      </div>
+      <template #footer>
+        <button class="ghost" type="button" @click="showScript = false">关闭</button>
       </template>
     </Modal>
   </div>
