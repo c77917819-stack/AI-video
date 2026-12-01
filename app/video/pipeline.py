@@ -1999,6 +1999,7 @@ class VideoPipeline:
                     episode_sec=ep_sec,
                     crew=self._crew(),
                     note=note or proj.get("director_note") or "",
+                    locks=dict(proj.get("locks") or {}),
                 )
                 dense["phase"] = "densified"
                 dense["agent"] = "video_slice"
@@ -2603,12 +2604,16 @@ class VideoPipeline:
             path = bg_dir / f"{key}.png"
             rel = str(path.relative_to(vroot))
             if not path.is_file():
-                loc_prompt = (
+                from app.video.flux_prompt import location_prompt_to_english
+
+                existing = by_loc_name.get(loc_name) or {}
+                raw_prompt = (existing.get("ref_prompt") or "").strip() or (
                     f"empty establishing background plate, {loc_name}, no people"
                 )
-                existing = by_loc_name.get(loc_name) or {}
-                if existing.get("ref_prompt"):
-                    loc_prompt = existing["ref_prompt"]
+                # English-first so Flux follows modern office / night, not ZH bleed
+                loc_prompt = location_prompt_to_english(
+                    raw_prompt, location_name=loc_name
+                )
                 # 场景空镜跟项目风格（提纯确认），禁硬编码 anime
                 from app.video.render_spec import enforce_scene_bg_prompt, compose_negative
 
@@ -2619,10 +2624,13 @@ class VideoPipeline:
                     negative=compose_negative(style_id, ""),
                     aspect=aspect,
                 )
+                en_title = location_prompt_to_english(
+                    loc_name, location_name=loc_name
+                ).split(",")[0].strip() or "location plate"
                 bg_kw = dict(
-                    title=loc_name,
+                    title=en_title,
                     subtitle=bg_base,
-                    seed=f"bg::{key}",
+                    seed=f"bg::{key}::{abs(hash(bg_base)) % (10**8)}",
                     video_root=vroot,
                     style=style_id,
                     negative=bg_neg or "people, person, character, face, crowd",
@@ -2644,9 +2652,9 @@ class VideoPipeline:
                     except TypeError:
                         bg_img.generate(
                             path,
-                            title=loc_name,
+                            title=en_title,
                             subtitle=bg_base,
-                            seed=f"bg::{key}",
+                            seed=f"bg::{key}::{abs(hash(bg_base)) % (10**8)}",
                             video_root=vroot,
                         )
                 try:
@@ -4842,6 +4850,7 @@ class VideoPipeline:
                 clip_sec=clip_sec,
                 episode_sec=ep_sec,
                 densify=True,
+                locks=dict(proj.get("locks") or {}),
             )
             episodes[idx] = rewritten
             sp["episodes"] = episodes
@@ -5924,17 +5933,21 @@ class VideoPipeline:
             aspect = render.get("aspect") or proj.get("aspect") or "16:9"
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             note_s = (note or "").strip()
-            # 场景永远空镜，风格跟提纯确认（勿硬编码 anime）
-            loc_prompt = (
+            from app.video.flux_prompt import location_prompt_to_english
+            from app.video.render_spec import enforce_scene_bg_prompt, compose_negative
+
+            # 场景永远空镜，风格跟提纯确认；中文 ref → English-first 再交给 Flux
+            raw_loc = (
                 note_s
                 or hit.get("ref_prompt")
                 or f"empty establishing background plate, {loc_name}, no people"
             )
-            from app.video.render_spec import enforce_scene_bg_prompt, compose_negative
-
+            loc_prompt = location_prompt_to_english(raw_loc, location_name=loc_name)
             base = loc_prompt
-            if not hit.get("ref_prompt") or note_s:
-                hit["ref_prompt"] = loc_prompt if note_s else (hit.get("ref_prompt") or loc_prompt)
+            if note_s:
+                hit["ref_prompt"] = loc_prompt
+            elif not (hit.get("ref_prompt") or "").strip():
+                hit["ref_prompt"] = loc_prompt
             neg = compose_negative(
                 style_id, ((locks.get("style") or {}).get("negative_suffix") or "")
             )
@@ -5951,10 +5964,13 @@ class VideoPipeline:
             from app.video.providers import image_provider_for_scene
 
             img = image_provider_for_scene(style_id, providers)
+            # EN title for Flux (ZH lock name biases heritage aesthetics); bump seed on redraw
+            en_title = location_prompt_to_english(loc_name, location_name=loc_name).split(",")[0].strip() or "location plate"
+            seed_key = f"bg::{key}::{abs(hash(prompt)) % (10**8)}::{int(__import__('time').time()) % 100000}"
             gen_kw = dict(
-                title=loc_name,
+                title=en_title,
                 subtitle=prompt,
-                seed=f"bg::{key}",
+                seed=seed_key,
                 video_root=root,
                 ip_adapter={
                     "enabled": False,
@@ -5974,7 +5990,9 @@ class VideoPipeline:
                 try:
                     img.generate(out, **gen_kw)
                 except TypeError:
-                    img.generate(out, title=loc_name, subtitle=prompt, seed=f"bg::{key}", video_root=root)
+                    img.generate(
+                        out, title=en_title, subtitle=prompt, seed=seed_key, video_root=root
+                    )
             try:
                 out.with_suffix(".txt").write_text(prompt[:2000], encoding="utf-8")
             except OSError:

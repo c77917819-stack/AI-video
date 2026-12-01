@@ -204,18 +204,103 @@ _SCENE_ACTION_EN = (
     ("摇头", "shakes head"),
     ("微笑", "smiles lightly"),
     ("皱眉", "frowns"),
+    # Longer phrases first so prefix hits (办公 ⊂ 办公室) do not swallow specificity
+    ("办公空间", "modern office interior"),
+    ("办公室", "modern office interior"),
+    ("写字楼", "office tower interior"),
+    ("会议室", "conference meeting room"),
+    ("笔记本电脑", "laptop computer on desk"),
+    ("城市夜景", "city night skyline outside window"),
+    ("灯光柔和", "soft warm interior lighting"),
+    ("工位", "office cubicle desk area"),
+    ("夜景", "night city view"),
+    ("窗外", "outside the window"),
+    ("桌上", "on the desk"),
+    ("电脑", "computer"),
+    ("文件", "documents and papers on desk"),
     ("办公", "office"),
     ("面试", "interview"),
     ("玻璃门", "glass door"),
-    ("公司", "company"),
+    ("公司", "company office"),
     ("房间", "room"),
     ("走廊", "hallway"),
+    ("柔和", "soft lighting"),
+    ("紧张", "tense atmosphere"),
+    ("希望", "hopeful mood"),
+    ("庭院", "courtyard"),
+    ("天井", "courtyard"),
+    ("古建", "traditional architecture"),
     ("自然光", "natural lighting"),
     ("电影感", "cinematic look"),
     ("闭嘴", "closed mouth"),
     ("睁眼", "eyes open"),
     ("中性", "neutral expression"),
 )
+
+_PLACEHOLDER_LOCS = {
+    "主场景",
+    "场景",
+    "室内",
+    "室外",
+    "故事场景",
+    "story scene",
+    "scene",
+    "location",
+    "set",
+    "main set",
+    "main scene",
+}
+
+
+def is_placeholder_location(name: str | None) -> bool:
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return True
+    if raw in {x.lower() for x in _PLACEHOLDER_LOCS}:
+        return True
+    return raw in {"主场景", "场景"}
+
+
+def location_prompt_to_english(text: str, *, location_name: str = "") -> str:
+    """BG/ densify location description → English-first Flux prompt (never leave ZH-only)."""
+    name = str(location_name or "").strip()
+    raw = str(text or "").strip()
+    name_en = chinese_visual_to_english(name) if name else ""
+    body_en = chinese_visual_to_english(raw) if raw else ""
+    # Name itself often carries the place type (办公室主场景)
+    bits: list[str] = []
+    for piece in (name_en, body_en):
+        for part in [p.strip() for p in (piece or "").split(",") if p.strip()]:
+            if part.lower() not in {b.lower() for b in bits}:
+                bits.append(part)
+    # Heuristic boosts when Chinese name/desc implies modern office
+    blob = f"{name} {raw}"
+    office_like = any(k in blob for k in ("办公", "写字楼", "工位", "会议室", "office"))
+    if office_like:
+        # Front-load modern office tokens (Flux weighs early prompt heavily)
+        front = [
+            "photoreal modern glass office tower interior at night",
+            "contemporary western corporate conference room",
+            "recessed LED ceiling lights only, no hanging lanterns",
+            "open-plan office with floor-to-ceiling glass curtain wall",
+            "desk with laptop and documents",
+            "city night skyline of modern skyscrapers through large windows",
+            "soft interior lighting",
+        ]
+        bits = [x for x in front if x.lower() not in {b.lower() for b in bits}] + bits
+    if any(k in blob for k in ("夜", "夜景", "night")):
+        if "night" not in " ".join(bits).lower():
+            bits.append("nighttime interior")
+    # Ban courtyard / heritage bleed when office is intended (incl. window view)
+    if office_like:
+        bits.append(
+            "outside windows only modern glass skyscrapers and night city skyline, "
+            "NOT traditional Chinese courtyard, NOT siheyuan, NOT tiled eaves, "
+            "NOT red lanterns, NOT heritage roof, NOT ancient architecture, NOT temple garden"
+        )
+    if not bits:
+        bits = [name_en or name or "cinematic empty location establishing plate"]
+    return ", ".join(bits)
 
 
 def _framing_en(framing: str) -> str:
@@ -416,18 +501,43 @@ def map_cast_name_to_lock(name: str, lock_names: list[str], *, slot: int = 0) ->
 
 
 def map_location_to_lock(name: str, loc_names: list[str]) -> str:
+    """Map densify/slice location → lock name. Prefer specific locks; never keep vague 主场景 when better exists."""
     raw = str(name or "").strip()
     names = [n for n in (loc_names or []) if n]
     if not names:
         return raw or "主场景"
-    if raw in names:
+    specific = [n for n in names if not is_placeholder_location(n)]
+    pool = specific or names
+
+    def _score(cand: str, query: str) -> int:
+        if not query:
+            return 0
+        if cand == query:
+            return 1000 + len(cand)
+        if query in cand:
+            return 500 + len(query)
+        if cand in query:
+            return 400 + len(cand)
+        # token overlap (办公 ⊂ 办公室主场景)
+        score = 0
+        for i in range(len(query), 1, -1):
+            if query[:i] in cand or query[-i:] in cand:
+                score = max(score, i * 10)
+                break
+        return score
+
+    # Exact non-placeholder hit
+    if raw in names and not is_placeholder_location(raw):
         return raw
-    for n in names:
-        if raw and (raw in n or n in raw):
-            return n
-    if not raw or raw in {"主场景", "场景", "室内", "室外", "story scene", "scene"}:
-        return names[0]
-    return names[0]
+    # Best fuzzy among specific locks
+    if raw and not is_placeholder_location(raw):
+        ranked = sorted(pool, key=lambda n: _score(n, raw), reverse=True)
+        if ranked and _score(ranked[0], raw) > 0:
+            return ranked[0]
+        # keep densify's concrete name even if not yet in locks
+        return raw
+    # Placeholder / empty → first specific lock, else first name
+    return pool[0]
 
 
 def ground_episode_cast_to_locks(episode: dict, locks: dict | None = None) -> dict:

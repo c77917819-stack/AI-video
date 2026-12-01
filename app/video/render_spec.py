@@ -252,7 +252,9 @@ _LIVE_BG_STYLE = (
 )
 _LIVE_BG_NEG = (
     "anime, cartoon, cel shading, illustration, comic, people, person, character, face, "
-    "human, crowd, portrait, cast, figure, chibi, moe"
+    "human, crowd, portrait, cast, figure, chibi, moe, "
+    "traditional chinese courtyard, siheyuan, ancient temple garden, palace courtyard, "
+    "tiled chinese roof, curved eaves, red lanterns, heritage pavilion, wooden lattice"
 )
 _CGI_BG_PLATE = (
     "empty establishing 3D environment plate, no people, no characters, "
@@ -279,14 +281,20 @@ def enforce_scene_bg_prompt(
     negative: str = "",
     aspect: str | None = None,
 ) -> tuple[str, str]:
-    """场景空镜：跟 purify 确认风格；剥角色词；始终无人。"""
+    """场景空镜：跟 purify 确认风格；剥角色词；始终无人。Location/desc → English-first for Flux."""
+    from app.video.flux_prompt import location_prompt_to_english
+
     sid = normalize_style(style)
-    core = strip_style_conflicts(prompt, sid)
+    loc = str(location or "").strip()
+    # Prefer English location compose so ZH-only ref_prompt cannot drift (e.g. courtyard)
+    en_core = location_prompt_to_english(str(prompt or ""), location_name=loc)
+    core = strip_style_conflicts(en_core, sid)
     core = _ci_strip_phrases(core, _BG_CHAR_STRIP)
     low = core.lower()
     bits: list[str] = []
-    if location and location not in core:
-        bits.append(str(location).strip())
+    loc_en = location_prompt_to_english(loc, location_name=loc) if loc else ""
+    if loc_en and loc_en.lower() not in low:
+        bits.append(loc_en)
     if sid == "live":
         if "no people" not in low and "no characters" not in low:
             bits.append(_LIVE_BG_PLATE)

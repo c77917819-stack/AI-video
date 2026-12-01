@@ -1392,6 +1392,7 @@ def densify_screenplay_episode(
     episode_sec: float | int | None = None,
     crew: CrewLLM | None = None,
     note: str = "",
+    locks: dict | None = None,
 ) -> dict:
     """按本集时长请导演 Agent 重规划场次/片数/秒数/提示词（不写死片数）。"""
     from app.video.face_lock import normalize_clip_sec
@@ -1406,11 +1407,24 @@ def densify_screenplay_episode(
         f"按本集时长 {ep_sec} 秒，由你决定场次数、片数、每片秒数与画面/台词提示词；"
         "单片宜 8～12 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
     )
+    loc_names = [
+        str(l.get("name") or "").strip()
+        for l in ((locks or {}).get("locations") or [])
+        if isinstance(l, dict) and str(l.get("name") or "").strip()
+    ]
 
     flat: list[tuple[dict, dict]] = []
     for sc in ep.get("scenes") or []:
         for cl in sc.get("clips") or []:
             flat.append((sc, cl))
+
+    def _ground(out: dict) -> dict:
+        try:
+            from app.video.flux_prompt import ground_episode_cast_to_locks
+
+            return ground_episode_cast_to_locks(out, locks)
+        except Exception:
+            return out
 
     if crew is not None:
         try:
@@ -1421,6 +1435,7 @@ def densify_screenplay_episode(
                 clip_sec=c_sec,
                 episode_sec=ep_sec,
                 note=suggestion,
+                location_names=loc_names,
             )
             got = sum(len(s.get("clips") or []) for s in (densified or {}).get("scenes") or [])
             scene_n = len((densified or {}).get("scenes") or [])
@@ -1433,7 +1448,7 @@ def densify_screenplay_episode(
                 densified["rewrite_clips"] = densified.get("clip_count") or got
                 densified["densified"] = True
                 densified["planned_by"] = "director_agent"
-                return densified
+                return _ground(densified)
             if densified and scene_n:
                 # LLM 场次可用但片不够 → 按场展开，勿丢场
                 densified = expand_episode_scene_clips(
@@ -1443,7 +1458,7 @@ def densify_screenplay_episode(
                 densified["rewrite_clips"] = densified.get("clip_count")
                 densified["densified"] = True
                 densified["planned_by"] = "director_agent+expand"
-                return densified
+                return _ground(densified)
         except Exception:
             pass
 
@@ -1458,7 +1473,7 @@ def densify_screenplay_episode(
         out["planned_by"] = "rule_expand_scenes"
         if not str(out.get("script_text") or "").strip():
             out["script_text"] = format_episode_script_text(out)
-        return out
+        return _ground(out)
 
     n_fallback = max(2, min(12, round(ep_sec / max(8, c_sec))))
     out = expand_episode_scene_clips(
@@ -1473,7 +1488,7 @@ def densify_screenplay_episode(
     out["planned_by"] = "rule_fallback"
     if not str(out.get("script_text") or "").strip():
         out["script_text"] = format_episode_script_text(out)
-    return out
+    return _ground(out)
 
 
 def _llm_densify_episode(
@@ -1484,6 +1499,7 @@ def _llm_densify_episode(
     clip_sec: float,
     episode_sec: int,
     note: str = "",
+    location_names: list[str] | None = None,
 ) -> dict | None:
     """导演 Agent：按集时长自定场次/片数/秒数/提示词（参考 hint，不写死）。"""
     from app.video.face_lock import normalize_clip_sec
@@ -1518,11 +1534,19 @@ def _llm_densify_episode(
         if clips_hint
         else f"- 参考单片约 {int(clip_sec)} 秒（8～12），片数由你定\n"
     )
+    loc_pool = [n for n in (location_names or []) if n and n not in {"主场景", "场景"}]
+    if not loc_pool:
+        loc_pool = [n for n in (location_names or []) if n]
+    loc_rule = (
+        f"- location 必须从锁定场景里选（优先具体名，禁止空泛「主场景」）：{json.dumps(loc_pool, ensure_ascii=False)}\n"
+        if loc_pool
+        else "- location 写具体地点名（如「办公室主场景」），禁止空泛「主场景」/「场景」\n"
+    )
     prompt = f"""你是本集导演。按「集时长」规划本集场次、片数、每片秒数与画面/台词提示词。
 硬性：
 - 本集总时长 ≈ {episode_sec} 秒（所有场 target_sec 之和、所有片 target_sec 之和都应接近此值）
 - 片数、场次数、每片秒数由你决定；禁止整集只有 1 场 1 片
-{hint_line}- 每片 visual ≥60 字，含构图/景别、光影、人物姿态或动作、环境
+{hint_line}{loc_rule}- 每片 visual ≥60 字，含构图/景别、光影、人物姿态或动作、环境；环境必须与 location 一致（办公室≠庭院）
 - 每片必须给英文 flux_prompt：结合本镜画面、角色、场景，写清主体/动作/环境/光影；特写加 closed mouth / first-frame still；禁止空壳词缀（如仅 high detail / Flux still frame / cinematic shot）
 - 台词加厚：对话/反应/潜台词；不要整集一句敷衍
 人工意见：{note or "无"}
@@ -1634,6 +1658,7 @@ def rewrite_screenplay_episode(
     clip_sec: float | int | None = None,
     episode_sec: float | int | None = None,
     densify: bool = True,
+    locks: dict | None = None,
 ) -> dict:
     """重写本集：导演按集时长重规划片数/秒数/提示词，再必要时润色偏短片。"""
     suggestion = (note or "").strip() or (
@@ -1648,6 +1673,7 @@ def rewrite_screenplay_episode(
             episode_sec=episode_sec or ep.get("target_sec"),
             crew=crew,
             note=suggestion,
+            locks=locks,
         )
     scenes_out = []
     rewritten = 0
