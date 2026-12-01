@@ -287,10 +287,10 @@ const FLUX_SHELL_TOKENS = new Set([
 const FRAMING_EN = {
   大特写: "extreme close-up",
   特写: "close-up",
-  近景: "close shot",
+  近景: "close medium shot",
   中近景: "medium close-up",
   中景: "medium shot",
-  中全景: "medium full shot",
+  中全景: "medium wide shot",
   全景: "full shot",
   远景: "wide shot",
   大远景: "extreme wide shot",
@@ -350,13 +350,20 @@ function framingZh(framing) {
 }
 
 /**
- * 默认中文生图 Prompt：主体 / 动作 / 环境（+景别·情绪·闭嘴首帧）。
- * 禁止空壳；已有非空壳则保留。opts: { styleLabel, styleSuffix, force, cast, location }
+ * 分镜英文视觉 Prompt（中文画面→英文；+景别·情绪·闭嘴首帧）。
+ * 禁止空壳；已有非空壳英文则保留。opts: { styleLabel, styleSuffix, force, cast, location }
  */
 export function suggestFluxPrompt(clip, opts = {}) {
   const sh = clip?.shot || clip || {};
-  const existing = String(sh.flux_prompt || clip?.flux_prompt || "").trim();
-  if (existing && !opts.force && !isShellFluxPrompt(existing)) return existing;
+  const existing = String(sh.flux_prompt_en || sh.flux_prompt || clip?.flux_prompt || "").trim();
+  if (
+    existing &&
+    !opts.force &&
+    !isShellFluxPrompt(existing) &&
+    !/[\u4e00-\u9fff]/.test(existing)
+  ) {
+    return existing;
+  }
 
   const visual = String(sh.visual || clip?.visual || clip?.action || "").trim();
   const framing = String(sh.framing || clip?.framing || "").trim();
@@ -371,18 +378,19 @@ export function suggestFluxPrompt(clip, opts = {}) {
   const styleSuffix = String(opts.styleSuffix || "").trim();
 
   const bits = [];
-  bits.push(framingZh(framing));
-  if (cast.length) bits.push(`主体：${cast.slice(0, 4).join("、")}`);
-  if (visual) bits.push(`动作：${visual}`);
-  else if (dialogue) bits.push(`动作：角色反应，潜台词「${dialogue.slice(0, 60)}」`);
-  else bits.push("动作：主体清晰可读，空间关系明确");
-  if (location) bits.push(`环境：${location}`);
-  if (emotion) bits.push(`情绪：${emotion}`);
+  bits.push(`${framingEn(framing)} cinematic still`);
+  if (cast.length) bits.push(`cast: ${cast.slice(0, 4).join(", ")}`);
+  if (visual) bits.push(`action: ${visual}`);
+  else if (dialogue) bits.push(`action: character reacts, subtext "${dialogue.slice(0, 60)}"`);
+  else bits.push("action: clear subject, readable spatial relation");
+  if (location) bits.push(`location: ${location}`);
+  if (emotion) bits.push(`mood: ${emotion}`);
   const blob = `${framing} ${visual} ${emotion}`;
-  if (!/光|影|灯|夜|雨|晨|昏|neon|light|shadow/i.test(blob)) bits.push("自然光影");
-  if (closeup) bits.push("中性表情，闭嘴睁眼，首帧静帧");
-  else bits.push("闭嘴首帧，姿势稳定");
+  if (!/光|影|灯|夜|雨|晨|昏|neon|light|shadow/i.test(blob)) bits.push("natural lighting");
+  if (closeup) bits.push("neutral expression, closed mouth, eyes open, still first frame");
+  else bits.push("closed mouth first frame, stable pose");
   if (styleLabel) bits.push(styleLabel);
-  if (styleSuffix && !bits.join("，").includes(styleSuffix)) bits.push(styleSuffix);
-  return bits.filter(Boolean).join("，");
+  if (styleSuffix && !bits.join(", ").includes(styleSuffix)) bits.push(styleSuffix);
+  bits.push("no Chinese text, no watermark, no ghosting");
+  return bits.filter(Boolean).join(", ");
 }
