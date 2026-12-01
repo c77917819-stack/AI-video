@@ -4,6 +4,7 @@ import { assetUrl } from "../../api.js";
 import {
   clipEngineOf,
   clipFluxPromptEn,
+  clipProgressOf,
   clipRiskTags,
   epStatusZh,
   isHighRiskCloseup,
@@ -46,6 +47,7 @@ export default {
   props: {
     novelId: { type: String, required: true },
     project: { type: Object, default: null },
+    progress: { type: Object, default: null },
     busy: { type: Boolean, default: false },
     jobAlive: { type: Boolean, default: false },
   },
@@ -103,17 +105,27 @@ export default {
       if (clipQueueJobs(cl.id).length) return true;
       return false;
     }
+    function clipProgressInfo(cl) {
+      if (!cl) {
+        return {
+          pct: 4,
+          step: "",
+          stepLabel: "生成中",
+          status: "running",
+          isCurrent: false,
+          queueJobs: 0,
+          steps: [],
+          text: "生成中…",
+        };
+      }
+      return clipProgressOf(cl, {
+        ep: epn.value,
+        progress: props.progress || {},
+        queueJobs: clipQueueJobs(cl.id),
+      });
+    }
     function clipProgressText(cl) {
-      if (!cl) return "生成中…";
-      const st = String(cl.status || "").trim() || "running";
-      const jobs = clipQueueJobs(cl.id);
-      const step = jobs[0]?.step || "";
-      const pct = Number(props.project?.progress?.pipeline_pct);
-      const bits = [`本片 ${cl.id}`, st];
-      if (step) bits.push(`步骤 ${step}`);
-      if (Number.isFinite(pct) && pct > 0) bits.push(`${Math.round(pct)}%`);
-      if (props.busy || props.jobAlive) bits.push("任务运行中");
-      return bits.join(" · ");
+      return clipProgressInfo(cl).text;
     }
 
     const epn = computed(() => Math.max(1, Number(route.params.ep) || 1));
@@ -545,17 +557,25 @@ export default {
     });
 
     const selectedGenerating = computed(() => clipIsGenerating(selected.value));
-    const selectedProgressText = computed(() => clipProgressText(selected.value));
+    const selectedProgress = computed(() => clipProgressInfo(selected.value));
+    const selectedProgressText = computed(() => selectedProgress.value.text);
 
     const preview = computed(() => {
       const cl = selected.value;
       if (!cl) return { kind: "empty", text: "选择左侧切片" };
       // 生成/排队中优先 loading，勿被旧成片/旧分镜盖住
       if (clipIsGenerating(cl)) {
+        const info = clipProgressInfo(cl);
         return {
           kind: "loading",
-          text: clipProgressText(cl),
+          text: info.text,
           id: cl.id,
+          pct: info.pct,
+          step: info.step,
+          stepLabel: info.stepLabel,
+          status: info.status,
+          isCurrent: info.isCurrent,
+          steps: info.steps,
         };
       }
       if (isVideoAsset(cl.clip)) {
@@ -756,6 +776,7 @@ export default {
       isFrameLocked,
       fluxBusy,
       selectedGenerating,
+      selectedProgress,
       selectedProgressText,
       selectClip,
       back,
@@ -874,7 +895,25 @@ export default {
             <div v-else-if="preview.kind==='loading'" class="detail-preview-empty detail-preview-loading" aria-busy="true">
               <strong v-if="preview.id">{{ preview.id }}</strong>
               <span class="flux-spin" aria-hidden="true"></span>
-              <span>{{ preview.text }}</span>
+              <span class="clip-prog-step">{{ preview.stepLabel || '生成中' }} · {{ preview.status }}<template v-if="preview.isCurrent"> · 进行中</template></span>
+              <div
+                class="clip-prog-bar"
+                role="progressbar"
+                :aria-valuenow="preview.pct || 0"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <i :style="{ width: Math.max(4, Math.min(100, preview.pct || 4)) + '%' }"></i>
+              </div>
+              <span class="clip-prog-pct">{{ Math.round(preview.pct || 0) }}%</span>
+              <ol v-if="preview.steps && preview.steps.length" class="clip-prog-steps">
+                <li
+                  v-for="s in preview.steps"
+                  :key="s.id"
+                  :class="'is-' + (s.state || 'todo')"
+                >{{ s.label }}</li>
+              </ol>
+              <span class="muted clip-prog-meta">{{ preview.text }}</span>
             </div>
             <div v-else-if="preview.kind==='error'" class="detail-preview-empty">
               <strong>{{ preview.id }}</strong>

@@ -582,8 +582,11 @@ export default {
         tip(e.message, "err");
       }
       pollTimer.value = setInterval(() => {
-        if (taskShow.value || busy.value) refresh().catch(() => {});
-      }, 4000);
+        // 集详情 / 任务在跑：勤刷新，预览进度条才能更新
+        if (taskShow.value || busy.value || jobAlive.value || stayOnEpisode.value) {
+          refresh().catch(() => {});
+        }
+      }, 2000);
     });
     onUnmounted(() => {
       if (pollTimer.value) clearInterval(pollTimer.value);

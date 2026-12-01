@@ -223,14 +223,63 @@ class VideoPipeline:
             proj["purify"] = purify
         except Exception:
             closeup_density = {}
+        prog = progress_snapshot(proj)
+        # 本片级进度（集详情预览条）：当前队列头 + 步骤%
+        prog["clip_progress"] = self._clip_progress_for(proj, prog.get("current"))
         return {
             "exists": True,
             "eligible": True,
             "project": proj,
-            "progress": progress_snapshot(proj),
+            "progress": prog,
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
             "novel_basis": novel_basis,
             "closeup_density": closeup_density,
+        }
+
+    def _clip_progress_for(self, proj: dict, current: dict | None) -> dict | None:
+        """Build per-clip progress for UI bar (pct + step labels)."""
+        cur = current if isinstance(current, dict) else None
+        queue = list(proj.get("queue") or [])
+        cursor = int(proj.get("queue_cursor") or 0)
+        if not cur and 0 <= cursor < len(queue):
+            cur = queue[cursor]
+        if not cur:
+            return None
+        clip_id = str(cur.get("clip") or "").strip()
+        try:
+            ep = int(cur.get("ep") or cur.get("episode") or 0)
+        except (TypeError, ValueError):
+            ep = 0
+        step = str(cur.get("step") or "").strip()
+        if not clip_id or not step:
+            return None
+        idx = CLIP_STEPS.index(step) if step in CLIP_STEPS else -1
+        pct = int(CLIP_STEP_PCT.get(step, 8))
+        # 同片后续步骤数 → 微调（仍停在本步时略低于下一步门槛）
+        same = [
+            j
+            for j in queue[cursor:]
+            if str(j.get("clip") or "") == clip_id and int(j.get("ep") or j.get("episode") or 0) == ep
+        ]
+        steps = []
+        for i, s in enumerate(CLIP_STEPS):
+            if idx < 0:
+                state = "todo"
+            elif i < idx:
+                state = "done"
+            elif i == idx:
+                state = "current"
+            else:
+                state = "todo"
+            steps.append({"id": s, "label": CLIP_STEP_LABEL.get(s, s), "state": state})
+        return {
+            "ep": ep,
+            "clip": clip_id,
+            "step": step,
+            "step_label": CLIP_STEP_LABEL.get(step, step),
+            "pct": max(1, min(99, pct)),
+            "queue_jobs_left": len(same),
+            "steps": steps,
         }
 
     def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:

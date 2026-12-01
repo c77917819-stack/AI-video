@@ -327,6 +327,93 @@ export function clipFluxPromptEn(clip, opts = {}) {
   return suggestFluxPrompt(clip, { ...opts, force: true }) || storedRaw || fpRaw;
 }
 
+/** 片内步骤（与后端 CLIP_STEPS / CLIP_STEP_PCT 对齐） */
+export const CLIP_STEPS = [
+  "storyboard",
+  "image_review",
+  "tts",
+  "tts_review",
+  "render",
+  "clip_review",
+];
+export const CLIP_STEP_PCT = {
+  storyboard: 12,
+  image_review: 22,
+  tts: 35,
+  tts_review: 42,
+  render: 55,
+  clip_review: 92,
+  assemble: 96,
+  episode_review: 100,
+};
+export const CLIP_STEP_LABEL = {
+  storyboard: "分镜图",
+  image_review: "分镜审",
+  tts: "配音",
+  tts_review: "配音审",
+  render: "成片视频",
+  clip_review: "片审",
+  assemble: "合集",
+  episode_review: "集审",
+};
+
+/**
+ * 本片进度：优先 API progress.clip_progress，否则用 queue 头步骤推算。
+ * opts: { ep, progress, queueJobs }
+ */
+export function clipProgressOf(clip, opts = {}) {
+  const cl = clip || {};
+  const id = String(cl.id || "");
+  const ep = Number(opts.ep || 0);
+  const prog = opts.progress || {};
+  const cp = prog.clip_progress || null;
+  const cur = prog.current || {};
+  const jobs = Array.isArray(opts.queueJobs) ? opts.queueJobs : [];
+  const isCurrent =
+    !!id &&
+    ((cp && String(cp.clip) === id && Number(cp.ep) === ep) ||
+      (String(cur.clip || "") === id && Number(cur.ep || cur.episode || 0) === ep));
+
+  let step = "";
+  if (isCurrent && cp?.step) step = String(cp.step);
+  else if (isCurrent && cur.step) step = String(cur.step);
+  else if (jobs[0]?.step) step = String(jobs[0].step);
+
+  const stepLabel = CLIP_STEP_LABEL[step] || step || (jobs.length ? "排队" : "生成中");
+  let pct = Number(isCurrent && cp?.pct != null ? cp.pct : CLIP_STEP_PCT[step]);
+  if (!Number.isFinite(pct) || pct <= 0) pct = jobs.length ? 6 : 4;
+  if (!isCurrent && jobs.length) {
+    // 未轮到本片：按步骤基线打七折，避免假满格
+    pct = Math.max(4, Math.min(Math.round(pct * 0.7), 40));
+  }
+  pct = Math.max(1, Math.min(99, Math.round(pct)));
+
+  const idx = CLIP_STEPS.indexOf(step);
+  const steps = (cp?.steps && isCurrent ? cp.steps : null) ||
+    CLIP_STEPS.map((s, i) => ({
+      id: s,
+      label: CLIP_STEP_LABEL[s] || s,
+      state: idx < 0 ? "todo" : i < idx ? "done" : i === idx ? "current" : "todo",
+    }));
+
+  const st = String(cl.status || "").trim() || (isCurrent ? "running" : "queued");
+  const bits = [`本片 ${id || "—"}`, st, stepLabel];
+  if (isCurrent) bits.push("进行中");
+  else if (jobs.length) bits.push(`队列 ${jobs.length} 步`);
+  bits.push(`${pct}%`);
+
+  return {
+    pct,
+    step,
+    stepLabel,
+    status: st,
+    isCurrent,
+    queueJobs: jobs.length,
+    steps,
+    text: bits.join(" · "),
+  };
+}
+
 export function clipRiskTags(clip) {
   const sh = clip?.shot || clip || {};
   const b = clip?.asset_bind || {};

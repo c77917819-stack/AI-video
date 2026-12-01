@@ -2009,6 +2009,51 @@ pre {
 @keyframes flux-spin {
   to { transform: rotate(360deg); }
 }
+.clip-prog-step {
+  font-weight: 650;
+  font-size: 0.92rem;
+}
+.clip-prog-bar {
+  width: min(280px, 72%);
+  height: 8px;
+  margin: 0.15rem auto 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.clip-prog-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #0891b2, #67e8f9);
+  transition: width 0.35s ease;
+}
+.clip-prog-pct {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: #a5f3fc;
+}
+.clip-prog-steps {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.28rem 0.45rem;
+  margin: 0.15rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.72rem;
+  color: rgba(197, 213, 219, 0.55);
+}
+.clip-prog-steps li.is-done { color: #6ee7b7; }
+.clip-prog-steps li.is-current {
+  color: #67e8f9;
+  font-weight: 650;
+}
+.clip-prog-meta {
+  font-size: 0.78rem;
+  max-width: 90%;
+}
 .clip-bind-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
