@@ -222,7 +222,7 @@ def resolve_unsloth_model() -> str:
 def resolve_unsloth_companions() -> str:
     return (
         os.environ.get("AI_VIDEO_LTX_COMPANIONS")
-        or "/mnt/models-extra/ltx/companions"
+        or "/mnt/models-ltx/companions"
     ).strip()
 
 

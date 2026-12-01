@@ -35,7 +35,7 @@
 
 - [x] EdgeTTS 出 `voice.wav` / `voice.mp3`
 - [ ] 质检：`quality≈100*face_match`，&lt;70 重生（本轮未单测）
-- [ ] LatentSync：**断点** — `ltx-venv` 缺完整依赖（曾缺 `omegaconf`/`einops`；仍缺 `matplotlib`/`decord`/`face_alignment`/`lpips` 等）。本轮 `lip_plan=skip` + `AI_VIDEO_LATENTSYNC_SOFT=1` mux 成片
+- [x] LatentSync：**deps OK**（torchao==0.15.0 + insightface/onnxruntime 等）；SC01_01 真唇完成：空会议室分镜→人脸近景 framing；`clip.latentsync.mp4` → mux `clip.mp4`；panel `AI_VIDEO_LATENTSYNC_SOFT=0`
 - [ ] assemble / episode_review（一镜冒烟未跑合集）
 
 ## 冒烟命令

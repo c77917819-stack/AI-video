@@ -1,0 +1,147 @@
+{
+  "nid": "dc33e2ba6ab0",
+  "ep": 1,
+  "clip": "SC01_01",
+  "steps": [
+    {
+      "gate": "cast_master_lock",
+      "master_locked": true,
+      "master_ref": "locks/refs/李明_face.png",
+      "pack_ready": {
+        "face": true,
+        "fullbody": true,
+        "side": true,
+        "w0": true
+      },
+      "style_locked": "3d"
+    },
+    {
+      "gate": "bind_assets",
+      "ok": true,
+      "bind": {
+        "face_ids": [
+          "face_李明"
+        ],
+        "missing_cast": [],
+        "missing_bg": [],
+        "bg_image": "locks/bgs/办公室主场景.png",
+        "ltx_input": "768x512"
+      }
+    },
+    {
+      "gate": "retry_render_soft",
+      "run": {
+        "status": null,
+        "error": null,
+        "job_alive": null,
+        "step": null,
+        "message": null
+      }
+    }
+  ],
+  "breakpoints": [],
+  "ok": true,
+  "note": "latentsync real lip done (face-forward framing)",
+  "final": {
+    "status": "requeued",
+    "lip_plan": "skip",
+    "assets": {
+      "bg": true,
+      "storyboard": true,
+      "tts": true,
+      "clip": true,
+      "lip": false,
+      "final": false
+    },
+    "run": {
+      "status": "running_queue",
+      "error": null,
+      "job_alive": true
+    },
+    "asset_bind": {
+      "ok": true,
+      "mentions": {
+        "cast": [],
+        "bg_keys": [],
+        "raw": "medium two-shot, camera push in, unique beat for SC01_01. 李明坐在会议室里，内心充满了焦虑。他知道，这次会议将决定他职业生涯的未来。会议室的灯光昏暗，空气中弥漫着紧张的气氛。赵刚走上讲台，清了清嗓子，开始他的讲话：“各位同事，由于公司业务模式的转变，我们将不得不进行裁员。你们的工作表现将会被评估， 李明坐在会议室里，内心充满了焦虑。他知道，这次会议将决定他职业生涯的未来。会议室的灯光昏暗，空气中弥漫着紧张的气氛。赵刚走上讲台，清了清嗓子，开始他的讲话：“各位同事，由于公司业务模式的转变，我们将不得不进行裁员。你们的工作表现将会被评估，. Dialogue: 推进对白, 电影感，自然光调色 grade, medium contrast, palette 深蓝/灰/暖黄, avoid 荧光绿/高饱和红, composition 三分法, cinematic, coherent grade, 真人, natural lighting, 三分法构图, shot size 中景, camera 缓推, 逼近眼神, 中景，推镜，昏暗灯光，会"
+      },
+      "cast": [
+        "李明"
+      ],
+      "bound": [
+        {
+          "name": "李明",
+          "face_id": "face_李明",
+          "master_ref": "locks/refs/李明_side.png",
+          "faceid_ref": "locks/refs/李明_face.png",
+          "wardrobe_id": "ward_李明_0_36be62d4",
+          "wardrobe_ref": "locks/refs/李明_ward0.png",
+          "shot_slot": "side",
+          "ref_images": [
+            "locks/refs/李明_face.png",
+            "locks/refs/李明_fullbody.png",
+            "locks/refs/李明_side.png",
+            "locks/refs/李明_ward0.png"
+          ],
+          "asset_version": "v0",
+          "face_id_mechanism": "ip_adapter"
+        }
+      ],
+      "face_ids": [
+        "face_李明"
+      ],
+      "wardrobe_ids": [
+        "ward_李明_0_36be62d4"
+      ],
+      "asset_versions": {
+        "cast": {
+          "face_李明": "v0"
+        },
+        "wardrobe": {
+          "ward_李明_0_36be62d4": "locks/refs/李明_ward0.png"
+        },
+        "bg": "v10c0de1aea",
+        "aspect": "16:9",
+        "ltx_input": "768x512"
+      },
+      "bg_image": "locks/bgs/办公室主场景.png",
+      "bg_asset_version": "v10c0de1aea",
+      "location": "办公室主场景",
+      "aspect": "16:9",
+      "ltx_input": "768x512",
+      "blink_shot": false,
+      "mouth_closeup": false,
+      "lip_plan": "latentsync",
+      "is_closeup": false,
+      "missing_cast": [],
+      "missing_bg": [],
+      "policy": "asset_bind_strict",
+      "note": "分镜/成片须引用素材库 face_id+wardrobe_id(双绑)+场景 BG；缺则先补锁入库"
+    }
+  },
+  "disk": {
+    "storyboard.png": true,
+    "voice.wav": true,
+    "clip.ltx_raw.mp4": true,
+    "clip.latentsync.mp4": true,
+    "clip.mp4": true
+  },
+  "storyboard_size": [
+    768,
+    512
+  ],
+  "album": {
+    "李明_face.png": true,
+    "李明_fullbody.png": true,
+    "李明_side.png": true,
+    "李明_ward0.png": true
+  },
+  "lip": {
+    "ok": true,
+    "provider": "latentsync-1.6",
+    "out": "data/novels/dc33e2ba6ab0/video/episodes/E01/clips/SC01_01/clip.latentsync.mp4",
+    "mux": "data/novels/dc33e2ba6ab0/video/episodes/E01/clips/SC01_01/clip.mp4",
+    "bytes_lip": 1554902,
+    "bytes_mux": 1276397
+  }
+}
