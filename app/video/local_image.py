@@ -594,6 +594,26 @@ class LocalSDXLImageProvider:
         except Exception:
             cast_w, cast_h = 768, 432
         use_cast_size = bool((ip_adapter or {}).get("cast_ref") or path.name.endswith("_face.png"))
+        # 分镜首帧必须=LTX 输入尺寸（禁 1280×720 默认把首帧闸卡死）
+        out_w, out_h = (cast_w, cast_h) if use_cast_size else (1280, 720)
+        if (ip_adapter or {}).get("storyboard") or "storyboard" in path.name.lower():
+            raw = str((ip_adapter or {}).get("ltx_size") or "").strip().lower()
+            m = None
+            if raw:
+                import re as _re
+
+                m = _re.match(r"^(\d+)\s*[x×]\s*(\d+)$", raw)
+            if m:
+                out_w, out_h = int(m.group(1)), int(m.group(2))
+            else:
+                try:
+                    from app.video.gates import ltx_input_size
+
+                    out_w, out_h = ltx_input_size()
+                except Exception:
+                    out_w, out_h = 768, 512
+            out_w -= out_w % 8
+            out_h -= out_h % 8
         cmd = [
             str(py),
             "-m",
@@ -613,9 +633,9 @@ class LocalSDXLImageProvider:
             "--meta-out",
             str(meta_out),
             "--width",
-            str(cast_w if use_cast_size else 1280),
+            str(out_w),
             "--height",
-            str(cast_h if use_cast_size else 720),
+            str(out_h),
         ]
         if negative:
             cmd += ["--negative", str(negative)[:800]]
