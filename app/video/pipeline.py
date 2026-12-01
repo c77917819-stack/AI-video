@@ -3434,28 +3434,68 @@ class VideoPipeline:
             style_id = project_style_id(proj)
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             anime_mode = style_id in {"anime", "anime_90s", "comic", "ink"}
-            # FaceID / SDXL-IP 仅写实；二次元跳过写实锁脸，走 Flux anime prompt-lock
+            # 对白/口型镜：强制近景带脸 framing，避免空场景板 → LatentSync Face not detected
+            from app.video.gates import is_closeup_shot, normalize_closeup_fields
+
+            dialogue = str(
+                shot.get("dialogue")
+                or shot.get("line")
+                or shot.get("tts_text")
+                or shot.get("speech")
+                or ""
+            ).strip()
+            speaking = bool(dialogue) or bool(shot.get("needs_lip")) or str(
+                shot.get("lip_plan") or shot.get("lip_scheme") or ""
+            ).strip().lower() in {"latentsync", "warp", "replace", "external"}
+            if speaking and not anime_mode:
+                normalize_closeup_fields(shot, style=style_id)
+                if str(shot.get("lip_plan") or "").strip().lower() in {"", "skip"}:
+                    shot["lip_plan"] = "latentsync"
+                if not is_closeup_shot(shot):
+                    shot["framing"] = "近景特写，肩以上，面部清晰占画面主体"
+                    shot["is_closeup"] = True
+                    shot["mouth_closeup"] = True
+                    shot["lip_post"] = "latentsync"
+                cl["shot"] = shot
+            # FaceID / SDXL-IP：仅在显式放行时用；默认/风格 forbid_sdxl → Flux 母版锁脸
+            import os as _os
+
+            forbid_sdxl_env = (_os.environ.get("AI_VIDEO_FORBID_SDXL") or "1").strip().lower() not in {
+                "0",
+                "false",
+                "no",
+            }
+            style_lock = locks.get("style") or {}
+            forbid_sdxl_style = bool(style_lock.get("forbid_sdxl")) or str(
+                style_lock.get("image_engine") or style_lock.get("cast_engine") or ""
+            ).strip().lower() in {"flux", "flux.1", "flux-schnell"}
+            allow_sdxl_faceid = (_os.environ.get("AI_VIDEO_ALLOW_SDXL") or "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+            } or bool(style_lock.get("allow_sdxl_faceid"))
+            forbid_sdxl = (forbid_sdxl_env or forbid_sdxl_style) and not allow_sdxl_faceid
             faceid_ready = False
-            if not anime_mode:
+            if not anime_mode and not forbid_sdxl:
                 try:
                     from app.video.face_lock import faceid_weights_ready
 
                     faceid_ready = bool(faceid_weights_ready())
                 except Exception:
                     faceid_ready = False
-            base_ip = default_ip_adapter(faceid_ready=faceid_ready and not anime_mode)
+            base_ip = default_ip_adapter(faceid_ready=faceid_ready and not anime_mode and not forbid_sdxl)
             fails = int(cl.get("face_fail_count") or 0)
-            if fails > 0 and not anime_mode:
+            if fails > 0 and not anime_mode and not forbid_sdxl:
                 base_ip = bump_weights_on_retry(base_ip, attempt=fails)
             base_ip["weight"] = clamp_ref_only(base_ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
             base_ip["ref_only_weight"] = base_ip["weight"]
-            # 锁定母版 → 挂 IP-Adapter/FaceID（SDXL 专路）；否则 Flux 英文 prompt
+            # 锁定母版：默认 Flux；仅 allow_sdxl_faceid 时走 SDXL IP
             locked_masters = [
                 f
                 for f in face_refs
                 if f.get("master_ref") or f.get("ref_images")
             ]
-            use_faceid_ip = bool(locked_masters) and not anime_mode
+            use_faceid_ip = bool(locked_masters) and not anime_mode and not forbid_sdxl
             try:
                 from app.video.local_image import ip_adapter_ready
 
@@ -3553,7 +3593,16 @@ class VideoPipeline:
             )
             intent_core = shot_intent_first_frame_prompt(shot, proj=proj)
             base_vis = en_core or intent_core or str(prompt) or fr or clip_id
+            if speaking and not anime_mode:
+                # LatentSync 需要每帧可检脸：禁止空会议室/远景板
+                face_framing = (
+                    "close-up head-and-shoulders portrait, face large and clearly visible in frame, "
+                    "eyes and mouth readable, single subject filling frame, no empty room plate"
+                )
+                if face_framing not in str(base_vis):
+                    base_vis = f"{face_framing}, {base_vis}"
             shot["flux_prompt_en"] = en_core
+            fr = str(shot.get("framing") or fr or "")
             bg_hint = (
                 f", establish on locked scene BG ({loc}/{bg_rel}), match set lighting, "
                 f"characters from locked master face refs only, framing {fr}, "
