@@ -311,6 +311,10 @@ def i2v_prompt_for_shot(
             if sid == "anime_90s"
             else "anime 2D motion, cel-shaded, no photoreal"
             if sid in {"anime", "comic", "ink"}
+            else "photoreal live-action motion, natural physics, real human skin, no anime, no cartoon"
+            if sid == "live"
+            else "high-end 3D CGI motion, coherent materials, no flat 2d anime"
+            if sid == "3d"
             else ""
         ),
     ]

@@ -311,25 +311,39 @@ def generate_sdxl_inline(
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
     anime_cast = bool(ip_cfg.get("cast_ref") or ip_cfg.get("anime_cast_sdxl"))
     scene_ref = bool(ip_cfg.get("scene_ref"))
-    anime_look = (
-        anime_cast
-        or scene_ref
-        or "1990s" in (prompt or "").lower()
-        or "anime" in (prompt or "").lower()
-    )
+    try:
+        from app.video.render_spec import is_flux_anime_style, normalize_style
+
+        sid = normalize_style(ip_cfg.get("style") or "")
+    except Exception:
+        sid = str(ip_cfg.get("style") or "").strip().lower()
+        def is_flux_anime_style(s):  # type: ignore
+            return s in {"anime", "anime_90s", "comic", "ink"}
+    anime_look = bool(anime_cast or is_flux_anime_style(sid))
     if scene_ref:
-        # 场景板：Turbo 几乎不吃 negative，正提示必须钉死空镜/无人/禁写实
-        full_prompt = (
-            f"{prompt or title or 'anime background'}, empty establishing anime background plate, "
-            f"no people, no characters, no faces, hand-painted 1990s anime background art only, "
-            f"16:9 widescreen, pure 2D anime illustration, not photoreal, not live-action photo"
-        )
+        # 场景空镜跟项目风格；勿在 live 项目硬编码 anime BG
+        if is_flux_anime_style(sid):
+            full_prompt = (
+                f"{prompt or title or 'anime background'}, empty establishing anime background plate, "
+                f"no people, no characters, no faces, hand-painted anime background art only, "
+                f"16:9 widescreen, pure 2D anime illustration, not photoreal"
+            )
+            extra_neg = "photoreal, live-action, DSLR photo, people, person, character, face"
+        elif sid == "3d":
+            full_prompt = (
+                f"{prompt or title or '3d environment'}, empty establishing CGI set plate, "
+                f"no people, no characters, no faces, 16:9 widescreen"
+            )
+            extra_neg = "anime, people, person, character, face"
+        else:
+            full_prompt = (
+                f"{prompt or title or 'live-action set'}, empty establishing live-action set plate, "
+                f"no people, no characters, no faces, photoreal location only, 16:9 widescreen"
+            )
+            extra_neg = "anime, cartoon, cel shading, people, person, character, face"
         want_ip = False
         if "people" not in (negative or "").lower():
-            negative = (
-                f"{negative}, people, person, character, face, human, crowd, portrait, "
-                f"photoreal, live-action, DSLR photo"
-            ).strip(", ")
+            negative = f"{negative}, {extra_neg}".strip(", ")
     elif anime_look:
         full_prompt = (
             f"{prompt or title or 'anime character'}, 16:9 widescreen, "
@@ -481,13 +495,15 @@ class LocalSDXLImageProvider:
         negative: str = "",
         style: str | None = None,
     ) -> dict:
-        # 硬闸：默认禁止 SDXL-Turbo（全站 Flux）；仅 AI_VIDEO_ALLOW_SDXL=1 才放行
+        # 硬闸：默认禁止 SDXL-Turbo（全站 Flux）；
+        # 例外：AI_VIDEO_ALLOW_SDXL=1，或分镜挂锁定母版 FaceID/IP（allow_sdxl_faceid）
         allow = (os.environ.get("AI_VIDEO_ALLOW_SDXL") or "").strip().lower() in {"1", "true", "yes"}
+        allow_faceid = bool((ip_adapter or {}).get("allow_sdxl_faceid")) and bool(face_refs)
         forbid = (os.environ.get("AI_VIDEO_FORBID_SDXL") or "1").strip().lower() not in {"0", "false", "no"}
-        if forbid and not allow:
+        if forbid and not allow and not allow_faceid:
             raise RuntimeError(
                 "SDXL-Turbo 已禁用（AI_VIDEO_FORBID_SDXL=1）；定妆/场景/分镜请用 Flux。"
-                "紧急放行设 AI_VIDEO_ALLOW_SDXL=1"
+                "紧急放行设 AI_VIDEO_ALLOW_SDXL=1；分镜 FaceID 请传 allow_sdxl_faceid"
             )
         try:
             from app.video.render_spec import is_flux_anime_style, normalize_style
@@ -498,7 +514,7 @@ class LocalSDXLImageProvider:
                 or os.environ.get("AI_VIDEO_STYLE")
                 or os.environ.get("AI_VIDEO_FORCE_STYLE")
             )
-            if is_flux_anime_style(sid) and not allow:
+            if is_flux_anime_style(sid) and not allow and not allow_faceid:
                 raise RuntimeError(f"anime 禁 SDXL（style={sid}）；请用 Flux")
         except RuntimeError:
             raise

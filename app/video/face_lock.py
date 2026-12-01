@@ -74,9 +74,18 @@ def harden_locks(locks: dict) -> dict:
     style.setdefault("aspect", "16:9")
     style.setdefault("face_lock_policy", "strict")
     style.setdefault("ip_adapter_required", True)
-    chars = [ensure_character_face_lock(dict(c)) for c in (locks.get("characters") or [])]
+    from app.video.novel_cast import apply_body_lock_fields
+
+    chars = [
+        apply_body_lock_fields(ensure_character_face_lock(dict(c)))
+        for c in (locks.get("characters") or [])
+    ]
     if not chars:
-        chars = [ensure_character_face_lock({"name": "主角", "ref_prompt": "protagonist face sheet"})]
+        chars = [
+            apply_body_lock_fields(
+                ensure_character_face_lock({"name": "主角", "ref_prompt": "protagonist face sheet"})
+            )
+        ]
     locks["style"] = style
     locks["characters"] = chars
     locks.setdefault("locations", locks.get("locations") or [])
@@ -118,20 +127,44 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
         if not refs:
             missing.append({"name": name, "reason": "no_ref_image", "face_id": ch.get("face_id")})
             continue
+        # 母版未锁定 → 不可进对镜（须在定妆卡点「锁定母版」）
+        if not bool(ch.get("master_locked")):
+            missing.append(
+                {
+                    "name": name,
+                    "reason": "master_not_locked",
+                    "face_id": ch.get("face_id"),
+                }
+            )
+            continue
         ip = ch.get("ip_adapter") or {}
         # 二次元走 Flux prompt-lock：定妆 PNG + face_id 即可，不要求 SDXL IP enabled
         if not ip.get("enabled", True) and not anime_prompt_lock:
             missing.append({"name": name, "reason": "ip_adapter_disabled", "face_id": ch.get("face_id")})
             continue
+        from app.video.novel_cast import (
+            apply_body_lock_fields,
+            height_cm_of,
+            normalize_wardrobe_mode,
+            wardrobe_for_episode,
+            wardrobe_sets_of,
+        )
+
+        ch_body = apply_body_lock_fields(dict(ch))
         bound.append(
             {
                 "name": ch.get("name") or name,
                 "face_id": ch.get("face_id"),
                 "master_ref": ch.get("master_ref") or (refs[0] if refs else ""),
+                "master_locked": True,
                 "ref_images": refs,
                 "asset_version": ch.get("face_id_version") or "",
                 "face_id_mechanism": ch.get("face_id_mechanism") or "ip_adapter",
                 "ip_adapter": ip,
+                "height_cm": height_cm_of(ch_body),
+                "wardrobe_mode": normalize_wardrobe_mode(ch_body.get("wardrobe_mode")),
+                "wardrobe_sets": wardrobe_sets_of(ch_body),
+                "wardrobe": wardrobe_for_episode(ch_body, episode_index=1),
             }
         )
     return {

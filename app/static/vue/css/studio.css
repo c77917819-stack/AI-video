@@ -447,6 +447,22 @@ button.danger:disabled {
   flex-direction: column;
   gap: 0.4rem;
 }
+.cast-body-row {
+  gap: 0.55rem;
+  align-items: flex-end;
+  margin: 0.2rem 0;
+}
+.cast-body-row .field {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: var(--mute, #5a6a75);
+}
+.cast-body-row input,
+.cast-body-row select {
+  width: 100%;
+  margin-top: 0.2rem;
+}
 .cast-prompt-field {
   margin: 0.15rem 0 0;
   font-size: 0.82rem;

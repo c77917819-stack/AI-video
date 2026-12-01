@@ -69,10 +69,13 @@ def bump_weights_on_retry(ip: dict | None, *, attempt: int = 1) -> dict:
     return cfg
 
 
+# 定妆硬约束：正面 / 闭嘴 / 中性 / 睁眼 / 灰底（中文名不入画面，只走英文外貌）
 CAST_REF_PROMPT_SUFFIX = (
-    "front-facing head-and-shoulders portrait, flat even studio lighting, "
-    "neutral expression, plain seamless backdrop, identity reference sheet, "
-    "no dramatic shadows, no three-quarter glamour angle"
+    "front facing head-and-shoulders portrait, closed mouth, lips sealed, "
+    "neutral expression, eyes open looking at camera, "
+    "simple solid grey background, seamless studio backdrop, "
+    "flat even studio lighting, identity reference sheet, "
+    "no smile, no teeth, no talking, no dramatic shadows, no three-quarter glamour angle"
 )
 
 # 定妆统一画质：1024×1024 · Flux.1-schnell 硬锁 4 步；脸差异只靠 prompt+独立 seed

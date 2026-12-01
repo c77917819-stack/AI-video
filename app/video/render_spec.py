@@ -18,8 +18,9 @@ PORTRAIT_MODES: dict[str, dict[str, str]] = {
         "label": "基础角色版",
         "hint": "头肩定妆，正面平光（默认）",
         "prompt": (
-            "front-facing head-and-shoulders portrait, flat even studio lighting, "
-            "neutral expression, plain seamless backdrop, identity reference sheet"
+            "front facing head-and-shoulders portrait, closed mouth, lips sealed, "
+            "neutral expression, eyes open looking at camera, "
+            "simple solid grey background, flat even studio lighting, identity reference sheet"
         ),
     },
     "face_body_split": {
@@ -121,13 +122,99 @@ _PHOTOREAL_BAN = (
 )
 
 
+_PHOTOREAL_TOKENS = (
+    "photorealistic",
+    "photoreal",
+    "live-action cinema",
+    "live-action",
+    "real human",
+    "natural skin",
+    "DSLR",
+    "film still",
+    "cinema still photo",
+)
+_ANIME_TOKENS = (
+    "1990s mature Japanese anime",
+    "pure 2D anime",
+    "pure 2d anime",
+    "anime illustration",
+    "cel shading",
+    "cel animation",
+    "anime keyframe",
+    "anime background",
+    "hand-painted anime",
+    "not photoreal",
+    "2D anime style",
+    "2d anime style",
+    "moe",
+    "chibi",
+)
+
+
+def _ci_strip_phrases(text: str, phrases: tuple[str, ...] | list[str]) -> str:
+    core = text or ""
+    low = core.lower()
+    for bad in phrases:
+        b = (bad or "").strip()
+        if not b:
+            continue
+        idx = low.find(b.lower())
+        while idx >= 0:
+            core = core[:idx] + core[idx + len(b) :]
+            low = core.lower()
+            idx = low.find(b.lower())
+    return ", ".join(p.strip() for p in core.split(",") if p.strip())
+
+
+def strip_style_conflicts(prompt: str, style: str | None) -> str:
+    """Drop tokens that fight the purify-confirmed style."""
+    sid = normalize_style(style)
+    core = (prompt or "").strip()
+    if is_flux_anime_style(sid):
+        return _ci_strip_phrases(core, _PHOTOREAL_TOKENS)
+    if sid == "live":
+        return _ci_strip_phrases(core, _ANIME_TOKENS)
+    if sid == "3d":
+        return _ci_strip_phrases(core, _ANIME_TOKENS + ("photorealistic live-action", "DSLR"))
+    return core
+
+
+def enforce_project_style_prompt(
+    prompt: str,
+    style: str | None,
+    *,
+    aspect: str | None = None,
+    negative: str = "",
+    style_suffix: str = "",
+    video_kind: str | None = None,
+) -> tuple[str, str]:
+    """Wrap any cast/frame prompt with purify-confirmed style + aspect."""
+    sid = normalize_style(style)
+    core = strip_style_conflicts(prompt, sid)
+    out = compose_image_prompt(
+        core,
+        style=sid,
+        aspect=aspect,
+        video_kind=video_kind,
+        style_suffix=style_suffix,
+    )
+    if sid == "anime_90s":
+        out, neg_out = enforce_anime_90s_prompt(out, negative=negative)
+        return out, neg_out
+    if is_flux_anime_style(sid):
+        pos, _ = style_prompt_bits(sid)
+        if "anime" not in out.lower():
+            out = f"{out}, {pos}"
+        if "not photoreal" not in out.lower():
+            out = f"{out}, {_PHOTOREAL_BAN}"
+    neg_out = compose_negative(sid, negative)
+    return out, neg_out
+
+
 def enforce_anime_90s_prompt(prompt: str, *, negative: str = "") -> tuple[str, str]:
     """定妆/重绘硬钉 anime_90s 后缀，并禁 photoreal（Flux 无 negative 时靠正提示）。"""
     pos, neg = style_prompt_bits("anime_90s")
-    core = (prompt or "").strip()
-    # 去掉易诱导写实的词
-    for bad in ("photorealistic", "photoreal", "live-action cinema", "real human", "DSLR"):
-        core = core.replace(bad, "").replace(bad.title(), "")
+    core = strip_style_conflicts(prompt, "anime_90s")
     bits = [core]
     if _ANIME_90S_MUST.lower() not in core.lower():
         bits.append(pos)
@@ -155,55 +242,142 @@ _ANIME_BG_NEG = (
     "8k photo, cinema still photo, people, person, character, face, human, "
     "crowd, portrait, cast, figure, modern 2020s anime, moe pastel, chibi, 3d render"
 )
-_ANIME_BG_STRIP = (
+_LIVE_BG_PLATE = (
+    "empty establishing live-action set plate, no people, no characters, "
+    "no faces, no crowd, unoccupied location, cinematic empty set photography"
+)
+_LIVE_BG_STYLE = (
+    "photorealistic empty location plate, natural light, real architecture and props only, "
+    "no cast, no extras, shallow depth of field optional, film grain"
+)
+_LIVE_BG_NEG = (
+    "anime, cartoon, cel shading, illustration, comic, people, person, character, face, "
+    "human, crowd, portrait, cast, figure, chibi, moe"
+)
+_CGI_BG_PLATE = (
+    "empty establishing 3D environment plate, no people, no characters, "
+    "no faces, unoccupied set, CGI background only"
+)
+_BG_CHAR_STRIP = (
     "detailed adult character design",
     "adult character design",
     "character design",
     "key visual",
     "portrait",
     "close-up face",
-    "photorealistic",
-    "photoreal",
-    "live-action cinema",
-    "real human",
-    "DSLR",
-    "film still",
-    "cinematic set",  # 易漂写实片场
+    "front facing",
+    "closed mouth",
+    "identity reference",
 )
+
+
+def enforce_scene_bg_prompt(
+    prompt: str,
+    style: str | None,
+    *,
+    location: str = "",
+    negative: str = "",
+    aspect: str | None = None,
+) -> tuple[str, str]:
+    """场景空镜：跟 purify 确认风格；剥角色词；始终无人。"""
+    sid = normalize_style(style)
+    core = strip_style_conflicts(prompt, sid)
+    core = _ci_strip_phrases(core, _BG_CHAR_STRIP)
+    low = core.lower()
+    bits: list[str] = []
+    if location and location not in core:
+        bits.append(str(location).strip())
+    if sid == "live":
+        if "no people" not in low and "no characters" not in low:
+            bits.append(_LIVE_BG_PLATE)
+        if core:
+            bits.append(core)
+        if "empty establishing" not in low:
+            bits.append(_LIVE_BG_STYLE)
+        out = ", ".join(b for b in bits if b)
+        if aspect:
+            out = f"{out}, {aspect_prompt_bit(aspect)}"
+        neg_out = compose_negative(sid, ",".join(x for x in (negative, _LIVE_BG_NEG) if x))
+        return out, neg_out
+    if sid == "3d":
+        if "no people" not in low and "no characters" not in low:
+            bits.append(_CGI_BG_PLATE)
+        if core:
+            bits.append(core)
+        pos, _ = style_prompt_bits("3d")
+        bits.append(pos)
+        out = ", ".join(b for b in bits if b)
+        if aspect:
+            out = f"{out}, {aspect_prompt_bit(aspect)}"
+        neg_out = compose_negative(
+            sid,
+            ",".join(x for x in (negative, "people, person, character, face, anime, 2d") if x),
+        )
+        return out, neg_out
+    # anime / anime_90s / comic / ink
+    plate = _ANIME_BG_PLATE
+    style_bit = _ANIME_BG_STYLE if sid == "anime_90s" else style_prompt_bits(sid)[0]
+    if "no people" not in low and "no characters" not in low:
+        bits.append(plate)
+    if core:
+        bits.append(core)
+    must = _ANIME_90S_MUST if sid == "anime_90s" else "anime"
+    if must.lower() not in low and "hand-painted anime background" not in low:
+        bits.append(style_bit)
+    elif "pure 2d anime" not in low and "not photoreal" not in low:
+        bits.append(_PHOTOREAL_BAN)
+    out = ", ".join(b for b in bits if b)
+    if aspect:
+        out = f"{out}, {aspect_prompt_bit(aspect)}"
+    neg_out = compose_negative(
+        sid, ",".join(x for x in (negative, _ANIME_BG_NEG) if x)
+    )
+    return out, neg_out
 
 
 def enforce_anime_bg_prompt(
     prompt: str, *, location: str = "", negative: str = ""
 ) -> tuple[str, str]:
-    """场景 BG：硬钉空镜/无人/手绘背景，剥角色设计词，禁写实。"""
-    core = (prompt or "").strip()
-    low = core.lower()
-    for bad in _ANIME_BG_STRIP:
-        if bad.lower() in low:
-            # case-insensitive strip
-            idx = low.find(bad.lower())
-            while idx >= 0:
-                core = core[:idx] + core[idx + len(bad) :]
-                low = core.lower()
-                idx = low.find(bad.lower())
-    # 压缩多余逗号空格
-    core = ", ".join(p.strip() for p in core.split(",") if p.strip())
-    bits: list[str] = []
-    if location and location not in core:
-        bits.append(str(location).strip())
-    if "no people" not in low and "no characters" not in low:
-        bits.append(_ANIME_BG_PLATE)
-    if core:
-        bits.append(core)
-    if _ANIME_90S_MUST.lower() not in low and "hand-painted anime background" not in low:
-        bits.append(_ANIME_BG_STYLE)
-    elif "pure 2d anime" not in low and "not photoreal" not in low:
-        bits.append(_PHOTOREAL_BAN)
-    out = ", ".join(b for b in bits if b)
-    neg_out = compose_negative(
-        "anime_90s", ",".join(x for x in (negative, _ANIME_BG_NEG) if x)
+    """兼容旧调用：默认按 anime_90s 空镜（新代码请用 enforce_scene_bg_prompt）。"""
+    return enforce_scene_bg_prompt(
+        prompt, "anime_90s", location=location, negative=negative
     )
-    return out, neg_out
+
+
+def project_aspect(proj: dict | None = None) -> str:
+    """Single source: render.aspect → locks.style.aspect → project.aspect → 16:9。"""
+    proj = proj or {}
+    rend = proj.get("render") or {}
+    locks = (proj.get("locks") or {}).get("style") or {}
+    return normalize_aspect(
+        rend.get("aspect") or locks.get("aspect") or proj.get("aspect") or "16:9"
+    )
+
+
+def sync_render_style_labels(proj: dict) -> dict:
+    """Keep render/locks labels aligned with style_locked; do not rewrite the id."""
+    sid = project_style_id(proj)
+    label = STYLE_PRESETS[sid]["label"]
+    pos, neg = style_prompt_bits(sid)
+    render = dict(proj.get("render") or {})
+    render["style"] = sid
+    render["style_label"] = label
+    proj["render"] = render
+    if proj.get("style_locked"):
+        proj["style_locked"] = sid
+    locks = dict(proj.get("locks") or {})
+    st = dict(locks.get("style") or {})
+    st["visual_style"] = sid
+    st["medium"] = label
+    st["visual_style_label"] = label
+    st.setdefault("style_suffix", pos)
+    st.setdefault("negative_suffix", neg)
+    st["forbid_sdxl"] = True
+    st["cast_engine"] = "flux-anime" if is_flux_anime_style(sid) else "flux"
+    st["image_engine"] = "flux"
+    locks["style"] = st
+    proj["locks"] = locks
+    return proj
 
 # --- what kind of video ---
 VIDEO_KINDS: dict[str, dict[str, str]] = {
@@ -330,7 +504,13 @@ def compose_image_prompt(
 
 def compose_negative(style: str | None = None, extra: str = "") -> str:
     _, neg = style_prompt_bits(style)
-    bits = [neg, "blurry, lowres, deformed, watermark, text overlay"]
+    bits = [
+        neg,
+        # 分镜/库卡重绘通用负向：模糊/叠影/重影/鬼影等
+        "blurry, lowres, deformed, watermark, text overlay, "
+        "ghosting, double exposure, motion blur, jpeg artifacts, "
+        "extra limbs, bad anatomy, duplicate face, fused faces",
+    ]
     if extra:
         bits.append(extra)
     return ", ".join(b for b in bits if b)

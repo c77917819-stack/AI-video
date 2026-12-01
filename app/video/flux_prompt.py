@@ -283,21 +283,44 @@ def build_storyboard_english_prompt(
     }
     for name in (sh.get("cast") or [])[:4]:
         ch = chars.get(str(name)) or {}
-        look = _zh_traits_to_en(
-            str(ch.get("appearance") or ch.get("identity") or ch.get("look") or "")
+        from app.video.novel_cast import (
+            apply_body_lock_fields,
+            height_cm_of,
+            wardrobe_for_episode,
         )
-        gender = "woman" if ch.get("gender") == "女" else ("man" if ch.get("gender") == "男" else "person")
-        hair = _zh_traits_to_en(str(ch.get("hair") or "")) or ""
-        token = str(ch.get("face_id") or "").strip()
+
+        ch_body = apply_body_lock_fields(dict(ch))
+        look = _zh_traits_to_en(
+            str(ch_body.get("appearance") or ch_body.get("identity") or ch_body.get("look") or "")
+        )
+        gender = (
+            "woman"
+            if ch_body.get("gender") == "女"
+            else ("man" if ch_body.get("gender") == "男" else "person")
+        )
+        hair = _zh_traits_to_en(str(ch_body.get("hair") or "")) or ""
+        token = str(ch_body.get("face_id") or "").strip()
         ascii_tok = "".join(c for c in token if c.isascii() and (c.isalnum() or c in "_-"))
+        height_cm = height_cm_of(ch_body)
+        # episode index from shot when present (for 多套 wardrobe rotation)
+        try:
+            ep_i = int(sh.get("episode") or sh.get("ep") or 1)
+        except (TypeError, ValueError):
+            ep_i = 1
+        ward = wardrobe_for_episode(ch_body, episode_index=ep_i)
+        ward_en = _zh_traits_to_en(ward) if ward else ""
         piece = f"{gender}"
         if hair:
             piece += f" with {hair}"
+        if height_cm:
+            piece += f", height {height_cm}cm, same body scale as locked cast"
+        if ward_en:
+            piece += f", wearing {ward_en}"
         if look:
             piece += f", {look}"
         if ascii_tok:
             piece += f" [identity {ascii_tok}]"
-        if ch.get("master_locked"):
+        if ch_body.get("master_locked"):
             piece += ", match locked master face reference"
         cast_bits.append(piece)
 

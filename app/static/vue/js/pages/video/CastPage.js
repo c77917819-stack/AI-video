@@ -8,7 +8,7 @@ export default {
     project: { type: Object, default: null },
     busy: { type: Boolean, default: false },
   },
-  emits: ["cast-ref", "cast-master-lock", "scene-bg", "goto"],
+  emits: ["cast-ref", "cast-master-lock", "cast-body-lock", "scene-bg", "goto"],
   setup(props, { emit }) {
     const chars = computed(() => props.project?.locks?.characters || []);
     const locs = computed(() => props.project?.locks?.locations || []);
@@ -20,6 +20,9 @@ export default {
     );
     const prompts = reactive({});
     const locPrompts = reactive({});
+    const heights = reactive({});
+    const wardrobeModes = reactive({});
+    const wardrobeTexts = reactive({});
 
     function syncPrompts(list) {
       for (const c of list || []) {
@@ -27,6 +30,17 @@ export default {
         if (!key) continue;
         // 始终跟盘上 ref_prompt（英文模板）；重绘后刷新
         prompts[key] = String(c.ref_prompt || "").trim() || String(prompts[key] || "");
+        const h = Number(c.height_cm || c.height || 0);
+        if (h >= 120 && h <= 220) heights[key] = h;
+        else if (heights[key] == null) heights[key] = c.gender === "女" ? 165 : 175;
+        wardrobeModes[key] = c.wardrobe_mode === "多套" ? "多套" : "统一";
+        const sets = Array.isArray(c.wardrobe_sets)
+          ? c.wardrobe_sets
+          : Array.isArray(c.wardrobe)
+            ? c.wardrobe
+            : [];
+        const joined = sets.map((x) => String(x || "").trim()).filter(Boolean).join("\n");
+        wardrobeTexts[key] = joined || String(wardrobeTexts[key] || "");
       }
     }
     function syncLocPrompts(list) {
@@ -97,12 +111,38 @@ export default {
 
     function lockState(c) {
       if (!hasImg(c)) return "无图";
-      return c.master_locked ? "母版已锁 · 可对镜" : "未锁 · 不可对镜";
+      return c.master_locked ? "母版已锁 · 可对镜 · 重绘会先解锁" : "未锁 · 不可对镜";
+    }
+
+    function bodyHint(c) {
+      const key = keyOf(c);
+      const h = heights[key] || c.height_cm || "—";
+      const mode = wardrobeModes[key] || c.wardrobe_mode || "统一";
+      return `${h}cm · 服装${mode}（全片共用）`;
+    }
+
+    function saveBody(c, { unlock = false, redraw = false } = {}) {
+      const key = keyOf(c);
+      if (!key) return;
+      emit("cast-body-lock", {
+        name: c.name || key,
+        height_cm: Number(heights[key]) || undefined,
+        wardrobe_mode: wardrobeModes[key] || "统一",
+        wardrobe: String(wardrobeTexts[key] || "").trim(),
+        unlock: !!(unlock || redraw || c.master_locked),
+        redraw: !!redraw,
+        note: String(prompts[key] || "").trim(),
+      });
     }
 
     function redrawOne(c) {
       const key = keyOf(c);
       if (!key) return;
+      // 母版已锁：先存体型/服装并解锁，再 force 重绘（后端也会 unlock）
+      if (c.master_locked) {
+        saveBody(c, { unlock: true, redraw: true });
+        return;
+      }
       emit("cast-ref", {
         name: c.name || key,
         force: true,
@@ -140,6 +180,9 @@ export default {
       unlocked,
       prompts,
       locPrompts,
+      heights,
+      wardrobeModes,
+      wardrobeTexts,
       img,
       locImg,
       locKey,
@@ -149,6 +192,8 @@ export default {
       locState,
       versionLabel,
       lockState,
+      bodyHint,
+      saveBody,
       redrawOne,
       redrawLoc,
       toggleLock,
@@ -167,7 +212,7 @@ export default {
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜；已锁也可重绘（会先解锁）。身高/服装写入全片锁，各集共用。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
     <div class="row" style="margin-bottom:1rem">
       <button class="primary" :disabled="busy || (!missing.length && !missingLocs.length)" @click="refill">补全缺失</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘</button>
@@ -189,17 +234,39 @@ export default {
           </div>
           <div class="body">
             <h4>{{ c.name || "角色" }}</h4>
-            <p class="muted">{{ lockState(c) }} · Flux~4步</p>
+            <p class="muted">{{ lockState(c) }} · {{ bodyHint(c) }} · Flux~4步</p>
+            <div class="row cast-body-row">
+              <label class="field">身高 cm
+                <input type="number" min="120" max="220" v-model.number="heights[keyOf(c)]" :disabled="busy" />
+              </label>
+              <label class="field">服装
+                <select v-model="wardrobeModes[keyOf(c)]" :disabled="busy">
+                  <option value="统一">统一（全片一套）</option>
+                  <option value="多套">多套（按集轮换）</option>
+                </select>
+              </label>
+            </div>
+            <label class="field cast-prompt-field">服装描述（统一一行；多套每行一套）
+              <textarea
+                rows="2"
+                v-model="wardrobeTexts[keyOf(c)]"
+                :disabled="busy"
+                placeholder="白衬衫黑西装 / 或多行多套"
+              ></textarea>
+            </label>
             <label class="field cast-prompt-field">绘画提示词（英文外貌）
               <textarea
                 rows="3"
                 v-model="prompts[keyOf(c)]"
-                :disabled="busy || !!c.master_locked"
+                :disabled="busy"
                 placeholder="front facing, closed mouth, neutral, open eyes, grey bg…"
               ></textarea>
             </label>
             <div class="row cast-card-actions">
-              <button type="button" class="primary" :disabled="busy || !keyOf(c) || !!c.master_locked" @click="redrawOne(c)">重新绘画</button>
+              <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
+                {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
+              </button>
+              <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型/服装</button>
               <button
                 type="button"
                 class="ghost"
@@ -220,7 +287,7 @@ export default {
           </div>
           <div class="body">
             <h4>{{ loc.name || "场景" }}</h4>
-            <p class="muted">{{ locState(loc) }} · Flux 场景空镜</p>
+            <p class="muted">{{ locState(loc) }} · 跟项目风格空镜</p>
             <label class="field cast-prompt-field">场景提示词
               <textarea
                 rows="2"

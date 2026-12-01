@@ -253,12 +253,13 @@ def assess_closeup_density(
 
 
 def closeup_master_prompt(name: str = "角色") -> str:
-    """定妆额外母版：中性闭嘴睁眼特写，供特写首帧。"""
+    """定妆额外母版：中性闭嘴睁眼特写，供特写首帧（英文外貌；name 仅作 identity token）。"""
+    token = "".join(c for c in (name or "char") if c.isascii() and (c.isalnum() or c in "_-")) or "char"
     return (
-        f"solo close-up face reference of {name}, neutral expression, "
-        "mouth gently closed, lips sealed, eyes open looking at camera, "
-        "front-facing head-and-shoulders, flat even studio lighting, "
-        "plain seamless backdrop, identity reference sheet, no smile teeth, no talking"
+        f"solo close-up face reference, identity token {token}, "
+        "front facing, closed mouth, lips sealed, neutral expression, "
+        "eyes open looking at camera, simple solid grey background, "
+        "flat even studio lighting, identity reference sheet, no smile, no teeth, no talking"
     )
 
 

@@ -521,6 +521,15 @@ class VideoCastMasterLockIn(BaseModel):
     locked: bool = True  # True=锁定母版进对镜；False=解锁可重绘
 
 
+class VideoCastBodyLockIn(BaseModel):
+    name: str
+    height_cm: int | None = None
+    wardrobe_mode: str | None = None  # 统一 | 多套
+    wardrobe: str | None = None  # 统一：一句话；多套：多行
+    wardrobe_sets: list[str] | None = None
+    unlock: bool = False  # True=保存后解锁母版，便于立刻重绘
+
+
 def _fail(exc: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
@@ -1971,6 +1980,27 @@ def video_cast_master_lock(novel_id: str, body: VideoCastMasterLockIn) -> dict:
     try:
         return video_pipe.set_cast_master_lock(
             novel_id, name=body.name, locked=bool(body.locked)
+        )
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/cast-body-lock")
+def video_cast_body_lock(novel_id: str, body: VideoCastBodyLockIn) -> dict:
+    """全片共用身高/服装锁（统一或一集一套）；可顺带解锁母版。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    try:
+        return video_pipe.update_cast_body_lock(
+            novel_id,
+            name=body.name,
+            height_cm=body.height_cm,
+            wardrobe_mode=body.wardrobe_mode,
+            wardrobe=body.wardrobe,
+            wardrobe_sets=body.wardrobe_sets,
+            unlock=bool(body.unlock),
         )
     except (RuntimeError, FileNotFoundError, ValueError) as exc:
         raise _fail(exc) from exc

@@ -310,6 +310,75 @@ def _wardrobe_text(ch: dict) -> str:
     return str(w or "").strip()
 
 
+def normalize_wardrobe_mode(mode: str | None) -> str:
+    m = (mode or "").strip()
+    if m in {"多套", "multi", "multiple", "sets"}:
+        return "多套"
+    return "统一"
+
+
+def wardrobe_sets_of(ch: dict) -> list[str]:
+    """Normalize wardrobe_sets / wardrobe into a clean list of outfit strings."""
+    sets = ch.get("wardrobe_sets")
+    out: list[str] = []
+    if isinstance(sets, list):
+        out = [str(x).strip() for x in sets if str(x).strip()]
+    elif isinstance(sets, str) and sets.strip():
+        out = [ln.strip() for ln in sets.replace("；", "\n").splitlines() if ln.strip()]
+        if len(out) == 1 and "、" in out[0]:
+            out = [p.strip() for p in out[0].split("、") if p.strip()]
+    if not out:
+        t = _wardrobe_text(ch)
+        if t:
+            out = [t]
+    return out
+
+
+def wardrobe_for_episode(ch: dict, *, episode_index: int = 1) -> str:
+    """Per-episode wardrobe: 统一=always first set; 多套=rotate by episode."""
+    mode = normalize_wardrobe_mode(ch.get("wardrobe_mode"))
+    sets = wardrobe_sets_of(ch)
+    if not sets:
+        return ""
+    if mode != "多套" or len(sets) == 1:
+        return sets[0]
+    ei = max(1, int(episode_index or 1))
+    return sets[(ei - 1) % len(sets)]
+
+
+def height_cm_of(ch: dict) -> int | None:
+    """Canonical height in cm for cross-episode proportion lock."""
+    raw = ch.get("height_cm")
+    if raw in (None, ""):
+        raw = ch.get("height")
+    try:
+        n = int(round(float(raw)))
+    except (TypeError, ValueError):
+        n = 0
+    if 120 <= n <= 220:
+        return n
+    # gender defaults so locks always carry a stable height
+    gender = str(ch.get("gender") or "")
+    return 165 if gender == "女" else 175
+
+
+def apply_body_lock_fields(ch: dict) -> dict:
+    """Ensure height_cm + wardrobe_mode/sets exist on the cast lock (all episodes share)."""
+    out = dict(ch or {})
+    h = height_cm_of(out)
+    if h:
+        out["height_cm"] = h
+        out["height"] = h
+    mode = normalize_wardrobe_mode(out.get("wardrobe_mode"))
+    out["wardrobe_mode"] = mode
+    sets = wardrobe_sets_of(out)
+    if sets:
+        out["wardrobe_sets"] = sets
+        # keep legacy wardrobe as primary set for older readers
+        out["wardrobe"] = [sets[0]] if mode == "统一" else sets
+    return out
+
+
 def _role_bias_traits(name: str, role: str) -> dict[str, Any]:
     blob = f"{name}|{role}"
     out: dict[str, Any] = {}
@@ -563,6 +632,92 @@ def novel_bible_text(novel: dict | None) -> str:
     )
 
 
+_HAIR_EN = {
+    "短发": "short hair",
+    "长发": "long hair",
+    "中长发": "medium-length hair",
+    "齐肩发": "shoulder-length hair",
+    "卷发": "curly hair",
+    "直发": "straight hair",
+    "马尾": "ponytail",
+    "丸子头": "hair bun",
+    "披肩发": "shoulder-length straight hair",
+    "寸头": "crew cut",
+    "光头": "bald head",
+    "微卷发": "slightly wavy hair",
+}
+_APPEAR_EN = (
+    ("黑发", "black hair"),
+    ("白发", "white hair"),
+    ("金发", "blonde hair"),
+    ("棕发", "brown hair"),
+    ("眼镜", "wearing glasses"),
+    ("络腮胡", "full beard"),
+    ("胡茬", "stubble beard"),
+    ("清秀", "delicate facial features"),
+    ("英俊", "handsome facial features"),
+    ("成熟", "mature look"),
+    ("年轻", "youthful look"),
+    ("瘦削", "slim face"),
+    ("圆脸", "round face"),
+    ("高鼻", "high nose bridge"),
+    ("单眼皮", "monolid eyes"),
+    ("双眼皮", "double eyelids"),
+    ("西装", "business suit"),
+    ("衬衫", "dress shirt"),
+    ("休闲", "casual clothes"),
+    ("工装", "workwear"),
+)
+
+
+def _hair_to_en(hair: str) -> str:
+    h = (hair or "").strip()
+    if not h:
+        return "short hair"
+    if re.fullmatch(r"[A-Za-z0-9 ,.\-']+", h):
+        return h
+    for zh, en in _HAIR_EN.items():
+        if zh in h:
+            return en
+    # keep unknown chinese hair as generic short/long hint
+    if "长" in h:
+        return "long hair"
+    if "卷" in h:
+        return "curly hair"
+    return "short hair"
+
+
+def _zh_traits_to_en(text: str) -> str:
+    """Map common Chinese appearance phrases → English; drop leftover CJK noise."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9 ,.\-'/;:()]+", t):
+        return t
+    bits: list[str] = []
+    for zh, en in _APPEAR_EN:
+        if zh in t and en not in bits:
+            bits.append(en)
+    # strip CJK / punctuation leftovers; keep ascii fragments
+    ascii_bits = re.findall(r"[A-Za-z][A-Za-z0-9 \-']{1,40}", t)
+    for a in ascii_bits:
+        a = a.strip()
+        if a and a.lower() not in {b.lower() for b in bits}:
+            bits.append(a)
+    return ", ".join(bits)
+
+
+def _style_prompt_en(style_label: str = "真人") -> str:
+    from app.video.render_spec import STYLE_PRESETS, normalize_style
+
+    sid = normalize_style(style_label)
+    for k, meta in STYLE_PRESETS.items():
+        if (meta.get("label") or "") == style_label:
+            sid = k
+            break
+    return (STYLE_PRESETS.get(sid) or STYLE_PRESETS["live"]).get("prompt") or "photorealistic"
+
+
 def ref_prompt_for_character(
     ch: dict,
     *,
@@ -571,16 +726,32 @@ def ref_prompt_for_character(
     note: str = "",
     portrait_mode: str | None = None,
 ) -> str:
+    """定妆英文提示：中文名→英文外貌；强制正面闭嘴中性睁眼灰底；风格跟项目。"""
     enriched = enrich_character_traits(ch, note=note)
     name = enriched.get("name") or "角色"
     gender = enriched.get("gender") or "男"
     age = enriched.get("age") or 30
-    hair = enriched.get("hair") or "短发"
-    appearance = enriched.get("appearance") or enriched.get("identity") or ""
-    role = enriched.get("role") or ""
-    face_mark = enriched.get("face_mark") or ""
-    wardrobe = _wardrobe_text(enriched)
-    gender_en = "female woman" if gender == "女" else "male man"
+    try:
+        age_i = int(age)
+    except (TypeError, ValueError):
+        age_i = 30
+    hair_en = _hair_to_en(str(enriched.get("hair") or "短发"))
+    appearance_en = _zh_traits_to_en(
+        str(enriched.get("appearance") or enriched.get("identity") or "")
+    )
+    face_mark_en = _zh_traits_to_en(str(enriched.get("face_mark") or ""))
+    enriched = apply_body_lock_fields(enriched)
+    wardrobe_src = wardrobe_for_episode(enriched, episode_index=1)
+    wardrobe_en = _zh_traits_to_en(wardrobe_src or "")
+    height_cm = height_cm_of(enriched)
+    gender_en = "adult woman" if gender == "女" else "adult man"
+    raw_id = str(enriched.get("face_id") or "").strip()
+    ascii_id = "".join(c for c in raw_id if c.isascii() and (c.isalnum() or c in "_-"))
+    ascii_name = "".join(c for c in name if c.isascii() and c.isalnum())[:16]
+    # 提示里只用 ASCII token；中文名不进画面/不进 prompt 正文
+    token = ascii_id if ascii_id.startswith("face_") and len(ascii_id) > 5 else (
+        f"face_{ascii_name}" if ascii_name else f"face_{abs(hash(name)) % 10_000_000}"
+    )
     from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
     from app.video.render_spec import normalize_portrait_mode, portrait_prompt_bit
 
@@ -588,27 +759,45 @@ def ref_prompt_for_character(
         portrait_mode or enriched.get("portrait_mode") or "basic"
     )
     framing = portrait_prompt_bit(mode) if mode != "basic" else CAST_REF_PROMPT_SUFFIX
+    style_en = _style_prompt_en(style_label)
 
     bits = [
-        f"solo character face reference sheet of {name}",
-        f"MUST be {gender_en}, {gender}性",
-        f"{age} years old",
-        f"hairstyle: {hair}",
-        f"facial features: {face_mark}" if face_mark else "",
-        f"wearing: {wardrobe}" if wardrobe else "",
-        appearance,
-        f"role: {role}" if role else "",
-        f"{style_label} style",
-        f"{aspect} frame",
+        "solo character face identity reference sheet",
+        f"identity token {token}",
+        f"MUST depict one {gender_en}",
+        f"about {age_i} years old",
+        f"hairstyle: {hair_en}",
+        f"facial features: {face_mark_en}" if face_mark_en else "",
+        f"height {height_cm}cm, consistent body proportions across all episodes"
+        if height_cm
+        else "consistent body proportions across all episodes",
+        f"wearing: {wardrobe_en}" if wardrobe_en else "",
+        (
+            "wardrobe policy: single signature outfit locked for whole series"
+            if normalize_wardrobe_mode(enriched.get("wardrobe_mode")) == "统一"
+            else "wardrobe policy: multiple approved outfits, keep same body proportions and face"
+        ),
+        f"appearance: {appearance_en}" if appearance_en else "",
+        style_en,
+        f"{aspect} composition",
         "one person only, distinct unique face identity",
-        f"unique identity token: {enriched.get('face_id') or name}",
         "do not reuse another character's face, hairstyle, wardrobe, or reference image",
         "no shared face across cast, no identical twin look",
+        "do not render Chinese characters or name text in the image",
         framing,
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
+    # 用户短中文意见 → 译成英文特征；完整英文硬约束提示则原样追加
     if suggestion:
-        bits.append(f"user redraw note: {suggestion}")
+        low = suggestion.lower()
+        if "front facing" in low and "closed mouth" in low and len(suggestion) >= 40:
+            bits.append(suggestion)
+        else:
+            note_en = _zh_traits_to_en(suggestion) or suggestion
+            # 去掉纯中文名残留
+            note_en = re.sub(r"[\u4e00-\u9fff]+", " ", note_en).strip(" ,;")
+            if note_en:
+                bits.append(f"user redraw note: {note_en}")
     return ", ".join(str(b) for b in bits if b)
 
 

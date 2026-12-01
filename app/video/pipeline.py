@@ -1988,13 +1988,14 @@ class VideoPipeline:
                 try:
                     from app.video.flux_prompt import fill_episode_flux_prompts
 
-                    rend = dict(proj.get("render") or {})
+                    from app.video.render_spec import project_style_label as _ps_label
+
                     locks = dict(proj.get("locks") or {})
                     style_suf = str(((locks.get("style") or {}).get("style_suffix") or "")).strip()
                     dense = fill_episode_flux_prompts(
                         dense,
                         locks=locks,
-                        style_label=str(rend.get("style_label") or rend.get("style") or ""),
+                        style_label=_ps_label(proj),
                         style_suffix=style_suf,
                         refill_shells=True,
                     )
@@ -2415,21 +2416,16 @@ class VideoPipeline:
             ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
                 ch, style_label=style_label, aspect=aspect, portrait_mode=portrait_mode
             )
-            cast_prompt = compose_image_prompt(
-                ref_prompt,
-                style="anime_90s" if anime_cast else style_id,
-                aspect=aspect,
-                video_kind=render.get("video_kind"),
-                style_suffix=style_suffix,
-            )
-            cast_neg = compose_negative(
-                "anime_90s" if anime_cast else style_id,
-                ((locks.get("style") or {}).get("negative_suffix") or ""),
-            )
-            if anime_cast:
-                from app.video.render_spec import enforce_anime_90s_prompt
+            from app.video.render_spec import enforce_project_style_prompt
 
-                cast_prompt, cast_neg = enforce_anime_90s_prompt(cast_prompt, negative=cast_neg)
+            cast_prompt, cast_neg = enforce_project_style_prompt(
+                ref_prompt,
+                style_id,
+                aspect=aspect,
+                negative=((locks.get("style") or {}).get("negative_suffix") or ""),
+                style_suffix=style_suffix,
+                video_kind=render.get("video_kind"),
+            )
             for attempt in range(2):
                 seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
                 gen_kw = dict(
@@ -2444,10 +2440,10 @@ class VideoPipeline:
                         "anime_cast_sdxl": False,
                         "forbid_sdxl": True,
                         "cast_ref": True,
-                        "style": "anime_90s" if anime_cast else style_id,
+                        "style": style_id,
                     },
                     video_root=vroot,
-                    style="anime_90s" if anime_cast else style_id,
+                    style=style_id,
                 )
                 try:
                     img.generate(path, **gen_kw, negative=cast_neg)
@@ -2474,12 +2470,13 @@ class VideoPipeline:
                 # 额外「中性闭嘴睁眼」特写母版，供特写首帧
                 cu_path = refs_dir / f"{safe}_closeup_neutral.png"
                 if not cu_path.is_file() or cu_path.stat().st_size < 2000:
-                    cu_prompt = compose_image_prompt(
+                    cu_prompt, _cu_neg = enforce_project_style_prompt(
                         closeup_master_prompt(name),
-                        style="anime_90s" if anime_cast else style_id,
+                        style_id,
                         aspect=aspect,
-                        video_kind=render.get("video_kind"),
+                        negative=((locks.get("style") or {}).get("negative_suffix") or ""),
                         style_suffix=style_suffix,
+                        video_kind=render.get("video_kind"),
                     )
                     try:
                         img.generate(
@@ -2492,10 +2489,10 @@ class VideoPipeline:
                                 "enabled": False,
                                 "cast_ref": True,
                                 "forbid_sdxl": True,
-                                "style": "anime_90s" if anime_cast else style_id,
+                                "style": style_id,
                             },
                             video_root=vroot,
-                            style="anime_90s" if anime_cast else style_id,
+                            style=style_id,
                             negative=cast_neg,
                         )
                     except TypeError:
@@ -2541,24 +2538,28 @@ class VideoPipeline:
             path = bg_dir / f"{key}.png"
             rel = str(path.relative_to(vroot))
             if not path.is_file():
-                loc_prompt = f"empty establishing background plate, {loc_name}, no people, anime background art"
+                loc_prompt = (
+                    f"empty establishing background plate, {loc_name}, no people"
+                )
                 existing = by_loc_name.get(loc_name) or {}
                 if existing.get("ref_prompt"):
                     loc_prompt = existing["ref_prompt"]
-                # 场景空镜硬钉：禁 compose 写实/人物（prefs scenes=empty set）
-                from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
+                # 场景空镜跟项目风格（提纯确认），禁硬编码 anime
+                from app.video.render_spec import enforce_scene_bg_prompt, compose_negative
 
-                bg_base, bg_neg = enforce_anime_bg_prompt(
+                bg_base, bg_neg = enforce_scene_bg_prompt(
                     loc_prompt,
+                    style_id,
                     location=loc_name,
-                    negative=compose_negative("anime_90s", ""),
+                    negative=compose_negative(style_id, ""),
+                    aspect=aspect,
                 )
                 bg_kw = dict(
                     title=loc_name,
                     subtitle=bg_base,
                     seed=f"bg::{key}",
                     video_root=vroot,
-                    style="anime_90s",
+                    style=style_id,
                     negative=bg_neg or "people, person, character, face, crowd",
                     ip_adapter={
                         "enabled": False,
@@ -2566,7 +2567,7 @@ class VideoPipeline:
                         "anime_sdxl_ok": False,
                         "forbid_sdxl": True,
                         "scene_ref": True,
-                        "style": "anime_90s",
+                        "style": style_id,
                     },
                 )
                 try:
@@ -3340,12 +3341,16 @@ class VideoPipeline:
 
             from app.video.novel_cast import shot_cast_prompt_suffix
             from app.video.render_spec import (
-                compose_image_prompt,
                 compose_negative,
+                enforce_project_style_prompt,
+                project_aspect,
                 project_style_id,
+                sync_render_style_labels,
             )
             from app.video.providers import image_provider_for_cast, image_provider_for_scene
 
+            proj = sync_render_style_labels(proj)
+            locks = proj.get("locks") or locks
             rend = proj.get("render") or {}
             style_id = project_style_id(proj)
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
@@ -3451,7 +3456,7 @@ class VideoPipeline:
                 f"characters from locked master face refs only, framing {fr}, "
                 f"distinct staging for {clip_id}"
             )
-            aspect_use = rend.get("aspect") or (locks.get("style") or {}).get("aspect") or "16:9"
+            aspect_use = project_aspect(proj)
             # 首帧尺寸=LTX 输入（禁二次缩放）；定妆另 1024² 入库素材库
             from app.video.gates import (
                 confirm_first_frame,
@@ -3463,6 +3468,7 @@ class VideoPipeline:
             if isinstance(ip, dict):
                 ip["aspect"] = aspect_use
                 ip["storyboard"] = True
+                ip["style"] = style_id
                 ip["ltx_size"] = f"{ltx_w}x{ltx_h}"
                 if not use_faceid_ip:
                     ip["forbid_sdxl"] = True
@@ -3483,12 +3489,13 @@ class VideoPipeline:
                     base_vis = build_storyboard_english_prompt(
                         shot_try, locks=locks, style_id=style_id, clip_id=str(clip_id or "")
                     ) or shot_intent_first_frame_prompt(shot_try, proj=proj) or fr or clip_id
-                prompt_full = compose_image_prompt(
+                prompt_full, neg = enforce_project_style_prompt(
                     str(base_vis) + bg_hint,
-                    style=style_id,
+                    style_id,
                     aspect=aspect_use,
-                    video_kind=rend.get("video_kind"),
+                    negative=neg,
                     style_suffix=style_suffix,
+                    video_kind=rend.get("video_kind"),
                 )
                 if attempt > 0:
                     prompt_full = (
@@ -5653,30 +5660,14 @@ class VideoPipeline:
             render = dict(proj.get("render") or {})
             from app.video.render_spec import STYLE_PRESETS, is_flux_anime_style, style_prompt_bits
 
+            from app.video.render_spec import project_aspect, sync_render_style_labels
+
+            proj = sync_render_style_labels(proj)
+            locks = dict(proj.get("locks") or {})
+            render = dict(proj.get("render") or {})
             style_id = project_style_id(proj)
-            if is_flux_anime_style(proj.get("style_locked") or style_id):
-                style_id = project_style_id(proj)  # 保留 anime_90s，勿塌成 anime
-                render["style"] = style_id
-                render["style_label"] = STYLE_PRESETS[style_id]["label"]
-                proj["render"] = render
-                proj["style_locked"] = style_id
-                st = dict(locks.get("style") or {})
-                pos, neg = style_prompt_bits(style_id)
-                st.update(
-                    {
-                        "visual_style": style_id,
-                        "medium": STYLE_PRESETS[style_id]["label"],
-                        "visual_style_label": STYLE_PRESETS[style_id]["label"],
-                        "style_suffix": st.get("style_suffix") or pos,
-                        "negative_suffix": st.get("negative_suffix") or neg,
-                        "forbid_sdxl": True,
-                        "cast_engine": "flux-anime",
-                    }
-                )
-                locks["style"] = st
-                proj["locks"] = locks
-            style_label = render.get("style_label") or project_style_label(proj)
-            aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+            style_label = project_style_label(proj)
+            aspect = project_aspect(proj)
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             if is_flux_anime_style(style_id):
                 pos, _ = style_prompt_bits(style_id)
@@ -5696,12 +5687,14 @@ class VideoPipeline:
             )
             if aesthetic.get("style_suffix") and not (note or "").strip():
                 cover_base = f"{cover_base}, {aesthetic['style_suffix']}"
-            prompt = compose_image_prompt(
+            from app.video.render_spec import enforce_project_style_prompt
+
+            prompt, _cover_neg = enforce_project_style_prompt(
                 cover_base,
-                style=style_id,
+                style_id,
                 aspect=aspect,
-                video_kind=render.get("video_kind"),
                 style_suffix=style_suffix,
+                video_kind=render.get("video_kind"),
             )
             primary = (locks.get("characters") or [None])[0]
             cover_refs = None
@@ -5832,24 +5825,24 @@ class VideoPipeline:
             aspect = render.get("aspect") or proj.get("aspect") or "16:9"
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             note_s = (note or "").strip()
-            # 场景永远空镜：不要用成片/定妆 compose（会注入 real human / cinema still）
+            # 场景永远空镜，风格跟提纯确认（勿硬编码 anime）
             loc_prompt = (
                 note_s
                 or hit.get("ref_prompt")
-                or f"empty establishing background plate, {loc_name}, no people, anime background art"
+                or f"empty establishing background plate, {loc_name}, no people"
             )
-            # 剥角色/写实词后再强制空镜钉（prefs：scenes=empty set；BG≠cast）
-            from app.video.render_spec import enforce_anime_bg_prompt, compose_negative
+            from app.video.render_spec import enforce_scene_bg_prompt, compose_negative
 
             base = loc_prompt
             if not hit.get("ref_prompt") or note_s:
                 hit["ref_prompt"] = loc_prompt if note_s else (hit.get("ref_prompt") or loc_prompt)
             neg = compose_negative(
-                "anime_90s", ((locks.get("style") or {}).get("negative_suffix") or "")
+                style_id, ((locks.get("style") or {}).get("negative_suffix") or "")
             )
-            prompt, neg = enforce_anime_bg_prompt(base, location=loc_name, negative=neg)
+            prompt, neg = enforce_scene_bg_prompt(
+                base, style_id, location=loc_name, negative=neg, aspect=aspect
+            )
             providers = proj.get("providers")
-            # BG：场景板强制 scene_ref + anime_90s 空镜，禁写实/禁人物
             try:
                 from app.video.ltx_worker import serial_unload
 
@@ -5858,7 +5851,7 @@ class VideoPipeline:
                 pass
             from app.video.providers import image_provider_for_scene
 
-            img = image_provider_for_scene("anime_90s", providers)
+            img = image_provider_for_scene(style_id, providers)
             gen_kw = dict(
                 title=loc_name,
                 subtitle=prompt,
@@ -5870,9 +5863,9 @@ class VideoPipeline:
                     "anime_sdxl_ok": False,
                     "forbid_sdxl": True,
                     "scene_ref": True,
-                    "style": "anime_90s",
+                    "style": style_id,
                 },
-                style="anime_90s",
+                style=style_id,
                 negative=neg,
             )
             try:
@@ -6416,6 +6409,86 @@ class VideoPipeline:
                 "project": proj,
             }
 
+    def update_cast_body_lock(
+        self,
+        novel_id: str,
+        *,
+        name: str,
+        height_cm: int | None = None,
+        wardrobe_mode: str | None = None,
+        wardrobe: str | list | None = None,
+        wardrobe_sets: list[str] | str | None = None,
+        unlock: bool = False,
+    ) -> dict:
+        """更新全片共用的身高/服装锁；可选顺带解锁母版以便重绘。"""
+        from app.video.novel_cast import (
+            apply_body_lock_fields,
+            normalize_wardrobe_mode,
+            wardrobe_sets_of,
+        )
+
+        nm = (name or "").strip()
+        if not nm:
+            raise RuntimeError("缺少角色名")
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            locks = dict(proj.get("locks") or {})
+            chars = list(locks.get("characters") or [])
+            ch = self._find_cast_lock(chars, nm)
+            if ch is None:
+                raise RuntimeError(f"找不到角色：{nm}")
+            if height_cm is not None:
+                try:
+                    h = int(height_cm)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError("身高须为厘米数字") from exc
+                if not (120 <= h <= 220):
+                    raise RuntimeError("身高须在 120–220cm")
+                ch["height_cm"] = h
+                ch["height"] = h
+            if wardrobe_mode is not None:
+                ch["wardrobe_mode"] = normalize_wardrobe_mode(wardrobe_mode)
+            if wardrobe_sets is not None:
+                ch["wardrobe_sets"] = wardrobe_sets
+            elif wardrobe is not None:
+                if isinstance(wardrobe, list):
+                    ch["wardrobe"] = [str(x).strip() for x in wardrobe if str(x).strip()]
+                    ch["wardrobe_sets"] = list(ch["wardrobe"])
+                else:
+                    text = str(wardrobe or "").strip()
+                    lines = [ln.strip() for ln in text.replace("；", "\n").splitlines() if ln.strip()]
+                    if len(lines) <= 1 and "、" in text:
+                        lines = [p.strip() for p in text.split("、") if p.strip()]
+                    ch["wardrobe"] = lines or ([text] if text else [])
+                    ch["wardrobe_sets"] = list(ch["wardrobe"])
+            if unlock:
+                ch["master_locked"] = False
+            ch = apply_body_lock_fields(ch)
+            for i, c in enumerate(chars):
+                if c is ch or (c.get("name") or "") == (ch.get("name") or nm):
+                    chars[i] = ch
+                    break
+            locks["characters"] = chars
+            proj["locks"] = harden_locks(locks)
+            save_project(self._root(), proj)
+            self._sync_novel_pointer(novel_id, proj)
+            runlog.log(
+                f"🎚 定妆体型/服装锁 · {ch.get('name') or nm} · "
+                f"{ch.get('height_cm')}cm · {ch.get('wardrobe_mode')} · "
+                f"{len(wardrobe_sets_of(ch))}套"
+                + (" · 已解锁母版" if unlock else ""),
+                kind="video",
+            )
+            return {
+                "ok": True,
+                "name": ch.get("name") or nm,
+                "height_cm": ch.get("height_cm"),
+                "wardrobe_mode": ch.get("wardrobe_mode"),
+                "wardrobe_sets": wardrobe_sets_of(ch),
+                "master_locked": bool(ch.get("master_locked")),
+                "project": proj,
+            }
+
     def enqueue_cast_refs(
         self,
         novel_id: str,
@@ -6639,37 +6712,21 @@ class VideoPipeline:
             render = dict(proj.get("render") or {})
             from app.video.render_spec import STYLE_PRESETS, is_flux_anime_style, style_prompt_bits
 
+            from app.video.render_spec import project_aspect, sync_render_style_labels
+
+            # 定妆跟提纯确认风格，禁止偷偷改成 anime_90s / live
+            proj = sync_render_style_labels(proj)
+            locks = proj.get("locks") or locks
+            render = dict(proj.get("render") or {})
             style_id = project_style_id(proj)
-            # 定妆重绘：二次元族硬升 anime_90s，防写实串味
-            if is_flux_anime_style(proj.get("style_locked") or style_id):
-                style_id = "anime_90s"
-                render["style"] = style_id
-                render["style_label"] = STYLE_PRESETS[style_id]["label"]
-                proj["render"] = render
-                proj["style_locked"] = style_id
-                st = dict((proj.get("locks") or {}).get("style") or {})
-                pos, neg = style_prompt_bits(style_id)
-                st.update(
-                    {
-                        "visual_style": style_id,
-                        "medium": STYLE_PRESETS[style_id]["label"],
-                        "visual_style_label": STYLE_PRESETS[style_id]["label"],
-                        "style_suffix": pos,
-                        "negative_suffix": neg,
-                        "forbid_sdxl": True,
-                        "cast_engine": "flux-anime",
-                    }
-                )
-                locks = dict(proj.get("locks") or {})
-                locks["style"] = st
-                proj["locks"] = locks
-            style_label = render.get("style_label") or project_style_label(proj)
+            style_label = project_style_label(proj)
             style_suffix = ((locks.get("style") or {}).get("style_suffix") or "").strip()
             if is_flux_anime_style(style_id):
-                pos, _ = style_prompt_bits("anime_90s")
-                if "1990s" not in style_suffix.lower():
+                pos, _ = style_prompt_bits(style_id)
+                need = "1990s" if style_id == "anime_90s" else "anime"
+                if need not in style_suffix.lower():
                     style_suffix = pos
-            aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+            aspect = project_aspect(proj)
             providers = proj.get("providers")
             ch = prepare_character_lock(
                 ch, novel, style_label=style_label, aspect=aspect, note=suggestion
@@ -6761,8 +6818,8 @@ class VideoPipeline:
             and not anime_mode
             and len(suggestion) < 40  # 库卡全文 prompt 重绘不走自 IP
         )
-        # 库卡可编辑 prompt：仅完整英文硬约束全文可替换；否则走英文模板+风格
-        from app.video.render_spec import enforce_anime_90s_prompt
+        # 即使用户贴全文英文提示，也必须套上提纯确认风格/画幅
+        from app.video.render_spec import enforce_project_style_prompt
 
         if (
             suggestion
@@ -6772,47 +6829,25 @@ class VideoPipeline:
         ):
             ref_prompt = suggestion
             ch["ref_prompt"] = suggestion
-            cast_prompt = suggestion
-        else:
-            cast_prompt = compose_image_prompt(
-                ref_prompt,
-                style="anime_90s" if anime_mode else style_id,
-                aspect=aspect,
-                video_kind=render.get("video_kind"),
-                style_suffix=style_suffix if anime_mode else style_suffix,
-            )
-        cast_negative = compose_negative(
-            "anime_90s" if anime_mode else style_id,
-            ((locks.get("style") or {}).get("negative_suffix") or ""),
+        cast_prompt, cast_negative = enforce_project_style_prompt(
+            ref_prompt,
+            style_id,
+            aspect=aspect,
+            negative=((locks.get("style") or {}).get("negative_suffix") or ""),
+            style_suffix=style_suffix,
+            video_kind=render.get("video_kind"),
         )
-        if anime_mode:
-            cast_prompt, cast_negative = enforce_anime_90s_prompt(
-                cast_prompt, negative=cast_negative
-            )
-            style_id = "anime_90s"
-            style_label = STYLE_PRESETS["anime_90s"]["label"]
         for attempt in range(2):
             seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
-            ip = (
-                {
-                    "enabled": False,
-                    "required": False,
-                    "anime_skip_sdxl_ip": True,
-                    "anime_cast_sdxl": False,
-                    "forbid_sdxl": True,
-                    "cast_ref": True,
-                    "style": "anime_90s",
-                }
-                if anime_mode
-                else {
-                    "enabled": False,
-                    "required": False,
-                    "forbid_sdxl": True,
-                    "anime_skip_sdxl_ip": True,
-                    "cast_ref": True,
-                    "style": style_id,
-                }
-            )
+            ip = {
+                "enabled": False,
+                "required": False,
+                "anime_skip_sdxl_ip": True,
+                "anime_cast_sdxl": False,
+                "forbid_sdxl": True,
+                "cast_ref": True,
+                "style": style_id,
+            }
             # 永不引用其他角色的 ref_images
             gen_kw = dict(
                 title=name,

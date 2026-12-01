@@ -215,6 +215,35 @@ export default {
         note: opts?.note || "",
       });
     }
+    async function onCastMasterLock(opts) {
+      const nm = opts?.name || "";
+      const locked = !!opts?.locked;
+      const label = locked ? `锁定母版 · ${nm}` : `解锁母版 · ${nm}`;
+      await runJob(label, `/api/novels/${novelId.value}/video/cast-master-lock`, {
+        name: nm,
+        locked,
+      });
+    }
+    async function onCastBodyLock(opts) {
+      const nm = opts?.name || "";
+      const label = opts?.redraw ? `解锁重绘 · ${nm}` : `体型/服装锁 · ${nm}`;
+      await runJob(label, `/api/novels/${novelId.value}/video/cast-body-lock`, {
+        name: nm,
+        height_cm: opts?.height_cm || undefined,
+        wardrobe_mode: opts?.wardrobe_mode || undefined,
+        wardrobe: opts?.wardrobe || undefined,
+        unlock: !!(opts?.unlock || opts?.redraw),
+      });
+      if (opts?.redraw) {
+        await runJob(`定妆重绘 · ${nm}`, `/api/novels/${novelId.value}/video/cast-ref`, {
+          name: nm,
+          missing_only: false,
+          force: true,
+          wait: false,
+          note: opts?.note || "",
+        });
+      }
+    }
     async function onGenerate(ep) {
       await runJob(`生成第${ep}集`, `/api/novels/${novelId.value}/video/generate-episode`, {
         episode: ep,
@@ -398,6 +427,8 @@ export default {
       onConfirmOutline,
       onConfirm,
       onCastRef,
+      onCastMasterLock,
+      onCastBodyLock,
       onGenerate,
       onDrain,
       onExport,
@@ -500,6 +531,8 @@ export default {
           @confirm="onConfirm"
           @goto="go"
           @cast-ref="onCastRef"
+          @cast-master-lock="onCastMasterLock"
+          @cast-body-lock="onCastBodyLock"
           @generate="onGenerate"
           @drain="onDrain"
           @export="onExport"
