@@ -230,13 +230,13 @@ export default {
       <h3 class="cast-sec-h">角色 · {{ chars.length }}</h3>
       <div class="cast-grid cast-grid-compact">
         <article class="cast-card cast-card-edit cast-card-compact" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
-          <div class="cast-card-top">
-            <div class="cast-card-media">
-              <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
-              <div v-else class="cast-media-ph">待生成</div>
-              <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
-            </div>
-            <div class="body">
+          <div class="cast-card-media">
+            <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
+            <div v-else class="cast-media-ph">待生成</div>
+            <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
+          </div>
+          <div class="cast-card-below">
+            <div class="cast-card-meta">
               <div class="cast-card-head">
                 <h4>{{ c.name || "角色" }}</h4>
                 <p class="muted">{{ lockState(c) }}</p>
@@ -260,18 +260,18 @@ export default {
                   />
                 </label>
               </div>
-              <div class="row cast-card-actions">
-                <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
-                  {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
-                </button>
-                <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型</button>
-                <button
-                  type="button"
-                  class="ghost"
-                  :disabled="busy || !hasImg(c)"
-                  @click="toggleLock(c)"
-                >{{ c.master_locked ? "解锁" : "锁定" }}</button>
-              </div>
+            </div>
+            <div class="cast-card-actions">
+              <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
+                {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
+              </button>
+              <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型</button>
+              <button
+                type="button"
+                class="ghost"
+                :disabled="busy || !hasImg(c)"
+                @click="toggleLock(c)"
+              >{{ c.master_locked ? "解锁" : "锁定" }}</button>
             </div>
           </div>
           <details class="cast-prompt-fold">
@@ -290,22 +290,22 @@ export default {
       <h3 class="cast-sec-h" style="margin-top:1.25rem">场景 · {{ locs.length }}</h3>
       <div v-if="locs.length" class="cast-grid cast-grid-compact">
         <article class="cast-card cast-card-edit cast-card-compact" v-for="loc in locs" :key="locKey(loc)">
-          <div class="cast-card-top">
-            <div class="cast-card-media">
-              <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
-              <div v-else class="cast-media-ph">待生成</div>
-              <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
-            </div>
-            <div class="body">
+          <div class="cast-card-media">
+            <img v-if="hasLocImg(loc)" :src="locImg(loc)" :alt="loc.name || '场景'" @error="$event.target.style.opacity=0.25" />
+            <div v-else class="cast-media-ph">待生成</div>
+            <span class="cast-ver" :class="{ 'is-pending': !hasLocImg(loc) }">{{ locState(loc) }}</span>
+          </div>
+          <div class="cast-card-below">
+            <div class="cast-card-meta">
               <div class="cast-card-head">
                 <h4>{{ loc.name || "场景" }}</h4>
                 <p class="muted">{{ locState(loc) }} · 项目风格空镜</p>
               </div>
-              <div class="row cast-card-actions">
-                <button type="button" class="primary" :disabled="busy || !locKey(loc)" @click="redrawLoc(loc)">
-                  {{ hasLocImg(loc) ? "重新绘画" : "生成底图" }}
-                </button>
-              </div>
+            </div>
+            <div class="cast-card-actions">
+              <button type="button" class="primary" :disabled="busy || !locKey(loc)" @click="redrawLoc(loc)">
+                {{ hasLocImg(loc) ? "重新绘画" : "生成底图" }}
+              </button>
             </div>
           </div>
           <details class="cast-prompt-fold">
