@@ -28,6 +28,11 @@ export default {
 
     async function refreshChat() {
       chat.value = (await api("/api/chat")) || { messages: [] };
+      for (const m of chat.value.messages || []) {
+        if (m?.role === "assistant" && typeof m.content === "string") {
+          m.content = cleanChatText(m.content);
+        }
+      }
       await scrollLog();
     }
 
@@ -165,8 +170,11 @@ export default {
             gotToken = true;
             const m = chat.value.messages[idx];
             if (!m) return;
-            m.typing = false;
-            m.content = (m.content || "") + t;
+            m._raw = (m._raw || m.content || "") + t;
+            const visible = cleanChatText(m._raw);
+            m.content = visible;
+            // Keep typing dots while model dumps hidden CoT
+            m.typing = !visible;
             scheduleScroll();
           },
           onDone: (c) => {

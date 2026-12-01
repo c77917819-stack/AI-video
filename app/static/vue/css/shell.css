@@ -121,15 +121,32 @@ body:has(.vue-root.is-video) #app {
   flex: 1;
   overflow: auto;
   min-height: 0;
-  background: transparent;
+  background: #161616 !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+.vue-home .chat-msg {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+.vue-home .chat-msg--user {
+  background: #155e75 !important; /* cyan-800 */
+  border-color: #0e7490 !important;
+}
+.vue-home .chat-msg--assistant {
+  background: #2d2d2d !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
 }
 .vue-home .chat-msg__role {
-  color: var(--muted, #9aa3ad);
+  color: #a8b3bd !important;
+}
+.vue-home .chat-msg--user .chat-msg__role {
+  color: #cffafe !important;
 }
 .vue-home .chat-msg__text,
-.vue-home .chat-msg--user .chat-msg__text,
 .vue-home .chat-msg--assistant .chat-msg__text {
-  color: #e8eaed;
+  color: #f3f4f6 !important;
+}
+.vue-home .chat-msg--user .chat-msg__text {
+  color: #ecfeff !important;
 }
 .vue-home .chat-input {
   margin-top: 0.65rem;

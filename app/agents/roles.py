@@ -273,6 +273,7 @@ class IdeationAgent(Agent):
         bits: list[str] = [
             "【对话风格】像即时聊天直接回；短促自然；不要工序条、不要「本轮：…→…」。",
             "禁止进度话；禁止强制 ### 分节。需要建议时口语说即可。",
+            "禁止「好的，用户…/我需要…/首先…」思维链；第一句就对作者说。",
         ]
         if research.get("used") or research.get("hits") or research.get("explicit_web"):
             web_n = int(research.get("web_hits") or 0)
@@ -408,6 +409,12 @@ class IdeationAgent(Agent):
                 "可以继续说人物、冲突或调性；想开写就点「根据对话创建书」。"
             )
         reply_ms = int((time.perf_counter() - t_reply) * 1000)
+        try:
+            from app.chat_clean import strip_assistant_cot
+
+            reply = strip_assistant_cot(reply) or "……"
+        except Exception:
+            reply = (reply or "").strip() or "……"
         _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
         timings = list(research.get("timings") or [])
         timings.append({"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True})
@@ -620,15 +627,10 @@ class IdeationAgent(Agent):
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
         reply = "".join(chunks).strip() or "……"
-        # Never persist chain-of-thought into chat history
         try:
-            import re as _re
+            from app.chat_clean import strip_assistant_cot
 
-            reply = _re.sub(r"<think>[\s\S]*?</think>", "", reply, flags=_re.I)
-            open_t = _re.search(r"<think>", reply, flags=_re.I)
-            if open_t:
-                reply = reply[: open_t.start()]
-            reply = reply.strip() or "……"
+            reply = strip_assistant_cot(reply) or "……"
         except Exception:
             pass
         reply_ms = int((time.perf_counter() - t_reply) * 1000)
