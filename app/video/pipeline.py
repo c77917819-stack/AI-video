@@ -4285,6 +4285,31 @@ class VideoPipeline:
                 )
                 meta["lip_soft_fail"] = True
                 meta["lip_soft_fail_note"] = note
+            # 用户口型选择写在 shot/clip；soft-fail 不得改成 skip
+            user_lip = str(
+                shot.get("lip_plan")
+                or cl.get("lip_plan")
+                or meta.get("requested_lip_plan")
+                or meta.get("lip_plan")
+                or "latentsync"
+            ).strip().lower()
+            if user_lip in {"", "skipped"}:
+                user_lip = "latentsync"
+            if meta.get("lip_soft_fail") and user_lip == "skip":
+                # soft-fail 产物里的 skip 是结果不是选择
+                user_lip = str(meta.get("requested_lip_plan") or shot.get("lip_post") or "latentsync")
+                if user_lip in {"", "skip", "skipped"}:
+                    user_lip = "latentsync"
+            meta["requested_lip_plan"] = user_lip
+            meta["lip_plan"] = user_lip
+            shot["lip_plan"] = user_lip
+            shot["lip_scheme"] = user_lip
+            cam_keep = dict(shot.get("camera") or {})
+            cam_keep["lip_plan"] = user_lip
+            shot["camera"] = cam_keep
+            cl["lip_plan"] = user_lip
+            cl["lip_scheme"] = user_lip
+            cl["shot"] = shot
             # 成片审要读到二次元锁脸标记；从分镜 meta 继承，避免 render_meta 空导致误闸回修
             meta["face_ids"] = list(sb_meta.get("face_ids") or meta.get("face_ids") or [])
             meta["ip_adapter_applied"] = bool(
@@ -4952,11 +4977,16 @@ class VideoPipeline:
                     plan = "h3"
                 if plan in {"tts", "tts+latentsync", "tts_latentsync"}:
                     plan = "latentsync"
+                if plan == "skipped":
+                    plan = "latentsync"
+                dlg_now = str(clip.get("dialogue") or "").strip()
+                # 有台词默认 latentsync；仅当 UI 显式选 skip 才保留
+                if not plan or plan not in LIP_PLANS:
+                    plan = "latentsync" if dlg_now else "latentsync"
                 if plan in LIP_PLANS:
                     clip["lip_plan"] = plan
-                    # 有台词时默认不要 skip
-                    if plan == "skip" and str(clip.get("dialogue") or "").strip():
-                        pass  # 允许显式跳过
+                    clip["lip_scheme"] = plan
+                    clip["lip_plan_explicit_skip"] = plan == "skip"
             # Sync into queued episode clip shot if already built
             live = self._find_clip(proj, ep, clip_id)
             if live is not None:
@@ -4979,9 +5009,34 @@ class VideoPipeline:
                     if shot["location"]:
                         shot["bg_key"] = shot["location"]
                 if clip.get("lip_plan"):
-                    shot["lip_plan"] = clip["lip_plan"]
-                    shot["lip_scheme"] = clip["lip_plan"]
+                    from app.video.gates import normalize_closeup_fields
+
+                    plan = str(clip.get("lip_plan") or "").strip().lower()
+                    explicit_skip = bool(clip.get("lip_plan_explicit_skip")) or plan == "skip"
+                    shot["lip_plan"] = plan
+                    shot["lip_scheme"] = plan
+                    shot["lip_post"] = plan if plan != "skip" else "skip"
+                    shot["lip_plan_explicit_skip"] = explicit_skip
+                    cam = dict(shot.get("camera") or {})
+                    cam["lip_plan"] = plan
+                    shot["camera"] = cam
+                    live["lip_plan"] = plan
+                    live["lip_scheme"] = plan
+                    live["lip_plan_explicit_skip"] = explicit_skip
                     normalize_closeup_fields(shot, style=(proj.get("style_locked") or ""))
+                    # 保留用户选择：normalize 后若被改掉则写回
+                    if plan in {"latentsync", "h3", "warp", "replace", "external", "skip"}:
+                        shot["lip_plan"] = plan
+                        shot["lip_scheme"] = plan
+                        cam["lip_plan"] = plan
+                        shot["camera"] = cam
+                        live["lip_plan"] = plan
+                    elif dialogue_t:
+                        shot["lip_plan"] = "latentsync"
+                        shot["lip_scheme"] = "latentsync"
+                        cam["lip_plan"] = "latentsync"
+                        shot["camera"] = cam
+                        live["lip_plan"] = "latentsync"
                 # 成片队列仍走 normalize；剧本侧保留 UI 1–5s
                 shot["target_sec"] = normalize_clip_sec(clip.get("target_sec") or 10)
                 if clip.get("emotion"):

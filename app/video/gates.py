@@ -201,13 +201,20 @@ def normalize_closeup_fields(shot: dict, *, style: str | None = None) -> dict:
     sh["mouth_closeup"] = info["mouth_closeup"]
     sid = normalize_style(style or sh.get("style") or "")
     plan = info["lip_plan"]
+    has_dlg = bool(
+        str(sh.get("dialogue") or sh.get("line") or sh.get("tts_text") or sh.get("speech") or "").strip()
+    )
     if not plan:
         if info["is_closeup"] and is_flux_anime_style(sid):
             plan = "warp"
-        elif info["is_closeup"]:
+        elif has_dlg or info["is_closeup"]:
+            # 有台词 / 特写：默认 LatentSync，禁止默成 skip
             plan = "latentsync"
         else:
             plan = "latentsync" if not is_flux_anime_style(sid) else "skip"
+    elif plan == "skip" and has_dlg and not sh.get("lip_plan_explicit_skip"):
+        # 无显式 skip 标记时，对白镜不因缺省/旧数据落成 skip
+        plan = "latentsync"
     sh["lip_plan"] = plan if plan in LIP_PLANS else "latentsync"
     if info["is_closeup"]:
         sh.setdefault("closeup_sec", sh.get("target_sec") or 2)

@@ -229,7 +229,10 @@ export default {
           cast: Array.isArray(p.cast) ? p.cast : undefined,
           location: p.location != null ? p.location : undefined,
         };
-        if (p.lip_plan) body.lip_plan = p.lip_plan;
+        // 始终下发用户口型选择（含 skip）；勿因假值漏传导致后端保留旧 skip
+        if (p.lip_plan != null && String(p.lip_plan).trim() !== "") {
+          body.lip_plan = String(p.lip_plan).trim();
+        }
         if (p.locked === false || p.unlock) body.locked = false;
         if (p.locked === true) body.locked = true;
         await api(`/api/novels/${novelId.value}/video/screenplay/clip`, {

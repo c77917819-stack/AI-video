@@ -6,6 +6,7 @@ import {
   clipFluxPromptEn,
   clipProgressOf,
   clipRiskTags,
+  clipUserLipPlan,
   epStatusZh,
   isHighRiskCloseup,
   isShellFluxPrompt,
@@ -101,8 +102,19 @@ export default {
     function clipIsGenerating(cl) {
       if (!cl) return false;
       if (fluxBusy.value && fluxBusyClip.value === cl.id) return true;
+      const jobs = clipQueueJobs(cl.id);
+      if (jobs.length) return true;
+      const st = String(cl.status || "").trim().toLowerCase();
+      // 陈旧 requeued：已有成片/分镜且不在队列 → 不当生成中（避免 SC01 假 spinner）
+      if (st === "requeued" || st === "queued" || st === "pending") {
+        const cur = props.progress?.current || {};
+        const isCur =
+          String(cur.clip || "") === String(cl.id) &&
+          Number(cur.ep || cur.episode || 0) === Number(epn.value);
+        if (!isCur) return false;
+        return !!(props.busy || props.jobAlive);
+      }
       if (clipStatusActive(cl)) return true;
-      if (clipQueueJobs(cl.id).length) return true;
       return false;
     }
     function clipProgressInfo(cl) {
@@ -236,7 +248,8 @@ export default {
             flux_prompt_en: String(
               shot.flux_prompt_en || (cl.assets?.storyboard_meta || {}).prompt || ""
             ).trim(),
-            lip_plan: String(shot.lip_plan || cl.lip_plan || "latentsync").trim() || "latentsync",
+            lip_plan: clipUserLipPlan(cl),
+            lipSoftFail: !!(cl.assets?.render_meta || {}).lip_soft_fail,
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
             locked: !!(cl.locked || cl.first_frame_locked),
@@ -422,12 +435,13 @@ export default {
               location,
             }) || stripCjkPrompt(fp);
         }
-        const eng = cl.engine || clipEngineOf(raw);
-        const lipRaw = String(
-          eng.lip || cl.lip_plan || raw?.lip_plan || raw?.shot?.lip_plan || "latentsync"
-        )
-          .trim()
-          .toLowerCase();
+        const lipRaw = clipUserLipPlan({
+          ...(raw || {}),
+          lip_plan: cl.lip_plan,
+          shot: raw?.shot || { lip_plan: cl.lip_plan, dialogue: cl.dialogue },
+          assets: raw?.assets,
+          dialogue: cl.dialogue,
+        });
         const lip =
           lipRaw === "h3" || lipRaw === "native_audio" || lipRaw === "hunyuan"
             ? "h3"
@@ -988,6 +1002,13 @@ export default {
                   </select>
                   <span class="muted" style="display:block;margin-top:0.25rem;font-size:0.78rem">
                     H3=原生音画；TTS+LatentSync=先配音再贴口型。写入 shot.lip_plan。
+                  </span>
+                  <span
+                    v-if="selected && selected.lipSoftFail"
+                    class="muted"
+                    style="display:block;margin-top:0.2rem;font-size:0.75rem;color:#fbbf24"
+                  >
+                    上次成片口型 soft-fail（已用 LTX 原片），上方仍是你的方案，不是「跳过」。
                   </span>
                 </label>
               </div>

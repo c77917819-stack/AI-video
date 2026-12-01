@@ -395,6 +395,11 @@ def render_still_motion_clip(
                 p.unlink(missing_ok=True)
             except Exception:
                 pass
+        # lip_plan = 用户/镜头请求方案；lip_sync = 实际结果（skipped≠用户选了跳过）
+        requested_plan = str(lip_plan or "latentsync").strip().lower() or "latentsync"
+        if requested_plan in {"", "skipped"}:
+            requested_plan = "latentsync"
+        soft_fail = bool(isinstance(lip, dict) and lip.get("soft") and not lip.get("ok"))
         meta.update(
             {
                 "ok": True,
@@ -404,7 +409,9 @@ def render_still_motion_clip(
                 "motion_scale": motion,
                 "has_audio": True,
                 "lip_sync": lip_mode,
-                "lip_plan": lip_plan,
+                "lip_plan": requested_plan,
+                "requested_lip_plan": requested_plan,
+                "lip_soft_fail": soft_fail,
                 "lip_sync_meta": lip if isinstance(lip, dict) else {"ok": True},
                 "ltx": {
                     k: ltx_meta[k]

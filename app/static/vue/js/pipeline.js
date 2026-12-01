@@ -286,24 +286,41 @@ export function framingShotClass(framing) {
   return "";
 }
 
+/** 用户口型选择（勿把 soft-fail 的 skipped 当成「跳过口型」）。 */
+export function clipUserLipPlan(clip) {
+  const sh = clip?.shot || clip || {};
+  const rm = (clip?.assets || {}).render_meta || {};
+  const hasDlg = !!(
+    String(sh.dialogue || clip?.dialogue || sh.line || "").trim()
+  );
+  const softFail = !!(rm.lip_soft_fail || (rm.lip_sync_meta || {}).soft);
+  let plan = String(sh.lip_plan || "").trim().toLowerCase();
+  if (!plan || plan === "skipped" || (softFail && plan === "skip" && !sh.lip_plan_explicit_skip)) {
+    plan = String(clip?.lip_plan || "").trim().toLowerCase();
+  }
+  if (!plan || plan === "skipped" || (softFail && plan === "skip" && !clip?.lip_plan_explicit_skip)) {
+    plan = String(rm.requested_lip_plan || rm.lip_plan || "").trim().toLowerCase();
+  }
+  if (plan === "skipped" || (softFail && plan === "skip" && !sh.lip_plan_explicit_skip && !clip?.lip_plan_explicit_skip)) {
+    plan = "latentsync";
+  }
+  if (plan === "native_audio" || plan === "hunyuan" || plan === "h3_native") plan = "h3";
+  if (plan === "tts" || plan === "tts+latentsync" || plan === "tts_latentsync") plan = "latentsync";
+  if (!plan || plan === "skipped") plan = hasDlg ? "latentsync" : "latentsync";
+  return plan;
+}
+
 export function clipEngineOf(clip) {
   const sh = clip?.shot || clip || {};
   const a = clip?.assets || {};
   const rm = a.render_meta || {};
   const eng = String(rm.video_engine || rm.provider || rm.i2v || clip?.provider || "").toLowerCase();
-  const lip = String(
-    clip?.lip_plan || sh.lip_plan || sh.lip_scheme || rm.lip_plan || rm.lip_sync || ""
-  )
-    .trim()
-    .toLowerCase();
-  if (lip === "h3" || lip === "native_audio" || lip === "hunyuan" || /hunyuan|h3/.test(eng)) {
+  const lip = clipUserLipPlan(clip);
+  if (lip === "h3" || /hunyuan|h3/.test(eng)) {
     return { id: "h3", label: "H3 / Hunyuan", lip: "h3" };
   }
   if (/ltx/.test(eng) || eng) {
     return { id: "ltx", label: eng ? `LTX · ${eng}` : "LTX", lip: lip || "latentsync" };
-  }
-  if (lip === "latentsync" || lip === "skip" || !lip) {
-    return { id: "ltx", label: "LTX", lip: lip || "latentsync" };
   }
   return { id: "ltx", label: "LTX", lip: lip || "latentsync" };
 }
