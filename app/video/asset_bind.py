@@ -144,19 +144,41 @@ def bind_shot_assets(
             missing_cast.append({"name": name, "reason": "no_character_lock"})
             continue
         face_id = mint_face_id(ch.get("name") or name, ch.get("face_id"))
+        from app.video.cast_pack import pick_refs_for_shot, sync_asset_pack
+
+        ch = sync_asset_pack(dict(ch), root)
+        ep_i = int(shot.get("episode") or shot.get("episode_index") or 1)
+        picked = pick_refs_for_shot(ch, shot, vroot=root, episode_index=ep_i)
         refs = list(ch.get("ref_images") or [])
-        master = str(ch.get("master_ref") or (refs[0] if refs else "") or "")
+        master = str(
+            picked.get("shot_ref")
+            or ch.get("master_ref")
+            or (refs[0] if refs else "")
+            or ""
+        )
+        faceid_ref = str(picked.get("faceid_ref") or master)
+        wardrobe_id = str(picked.get("wardrobe_id") or shot.get("wardrobe_id") or "")
+        wardrobe_ref = str(picked.get("wardrobe_ref") or shot.get("wardrobe_ref") or "")
         good = [r for r in refs if _ref_exists(root, str(r))]
         if master and master not in good and _ref_exists(root, master):
             good.insert(0, master)
+        if faceid_ref and faceid_ref not in good and _ref_exists(root, faceid_ref):
+            good.insert(0, faceid_ref)
         if not good:
             missing_cast.append(
                 {"name": ch.get("name") or name, "reason": "no_ref_image", "face_id": face_id}
             )
             continue
+        # densify dual-ids on shot for downstream
+        if face_id:
+            shot.setdefault("face_id", face_id)
+        if wardrobe_id:
+            shot["wardrobe_id"] = wardrobe_id
+        if wardrobe_ref:
+            shot["wardrobe_ref"] = wardrobe_ref
         ver = (
             ch.get("face_id_version")
-            or asset_version(master or good[0], video_root=root)
+            or asset_version(faceid_ref or master or good[0], video_root=root)
             or "v0"
         )
         bound.append(
@@ -164,6 +186,10 @@ def bind_shot_assets(
                 "name": ch.get("name") or name,
                 "face_id": face_id,
                 "master_ref": master or good[0],
+                "faceid_ref": faceid_ref or master or good[0],
+                "wardrobe_id": wardrobe_id,
+                "wardrobe_ref": wardrobe_ref,
+                "shot_slot": picked.get("slot") or "face",
                 "ref_images": good,
                 "asset_version": ver,
                 "face_id_mechanism": ch.get("face_id_mechanism") or "ip_adapter",
@@ -190,6 +216,7 @@ def bind_shot_assets(
     # 写回 shot 便于分镜/成片读版本
     shot["asset_versions"] = {
         "cast": {b["face_id"]: b.get("asset_version") for b in bound},
+        "wardrobe": {b.get("wardrobe_id"): b.get("wardrobe_ref") for b in bound if b.get("wardrobe_id")},
         "bg": bg_ver,
         "aspect": aspect,
         "ltx_input": f"{ltx_w}x{ltx_h}",
@@ -200,6 +227,7 @@ def bind_shot_assets(
         "cast": cast,
         "bound": bound,
         "face_ids": [b["face_id"] for b in bound],
+        "wardrobe_ids": [b.get("wardrobe_id") for b in bound if b.get("wardrobe_id")],
         "asset_versions": shot["asset_versions"],
         "bg_image": bg_rel,
         "bg_asset_version": bg_ver,
@@ -213,7 +241,7 @@ def bind_shot_assets(
         "missing_cast": missing_cast,
         "missing_bg": missing_bg,
         "policy": "asset_bind_strict",
-        "note": "分镜/成片须引用素材库定妆 face_id(含版本)+场景 BG 版本；缺则先补锁入库",
+        "note": "分镜/成片须引用素材库 face_id+wardrobe_id(双绑)+场景 BG；缺则先补锁入库",
     }
 
 

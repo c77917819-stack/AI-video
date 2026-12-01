@@ -94,8 +94,16 @@ def harden_locks(locks: dict) -> dict:
     return locks
 
 
-def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
-    """Map shot.cast names → character lock + ref paths. Missing ref = hard fail later."""
+def resolve_cast_refs(shot: dict, locks: dict, *, video_root: Any = None) -> dict[str, Any]:
+    """Map shot.cast names → character lock + ref paths. Missing ref = hard fail later.
+
+    Picks album slot by shot framing (closeup→face, mid→side, wide→fullbody).
+    FaceID always stays on the face master; shot_ref may be another pack slot.
+    """
+    from pathlib import Path
+
+    from app.video.cast_pack import pick_refs_for_shot, sync_asset_pack
+
     chars = {c.get("name"): c for c in (locks.get("characters") or []) if c.get("name")}
     # also index aliases
     for c in locks.get("characters") or []:
@@ -113,6 +121,7 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
     if not cast and chars:
         # unnamed shot still binds primary face to avoid drift
         cast = [next(iter({c.get("name") for c in (locks.get("characters") or []) if c.get("name")}))]
+    vroot = Path(video_root) if video_root else None
     bound = []
     missing = []
     for name in cast:
@@ -123,8 +132,10 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
         if not ch:
             missing.append({"name": name, "reason": "no_character_lock"})
             continue
+        ch = sync_asset_pack(dict(ch), vroot)
+        picked = pick_refs_for_shot(ch, shot, vroot=vroot)
         refs = list(ch.get("ref_images") or [])
-        if not refs:
+        if not refs and not picked.get("shot_ref"):
             missing.append({"name": name, "reason": "no_ref_image", "face_id": ch.get("face_id")})
             continue
         # 母版未锁定 → 不可进对镜（须在定妆卡点「锁定母版」）
@@ -151,13 +162,28 @@ def resolve_cast_refs(shot: dict, locks: dict) -> dict[str, Any]:
         )
 
         ch_body = apply_body_lock_fields(dict(ch))
+        shot_ref = picked.get("shot_ref") or ch.get("master_ref") or (refs[0] if refs else "")
+        faceid_ref = picked.get("faceid_ref") or ch.get("master_ref") or shot_ref
+        wardrobe_id = str(
+            picked.get("wardrobe_id") or shot.get("wardrobe_id") or ch.get("wardrobe_id") or ""
+        )
+        wardrobe_ref = str(picked.get("wardrobe_ref") or shot.get("wardrobe_ref") or "")
         bound.append(
             {
                 "name": ch.get("name") or name,
                 "face_id": ch.get("face_id"),
-                "master_ref": ch.get("master_ref") or (refs[0] if refs else ""),
+                # Visual / IP first-frame: shot-type slot; FaceID crop: face master
+                "master_ref": shot_ref,
+                "faceid_ref": faceid_ref,
+                "shot_slot": picked.get("slot") or "face",
+                "wanted_slot": picked.get("wanted_slot") or "face",
+                "asset_pack": picked.get("asset_pack") or ch.get("asset_pack") or {},
+                "wardrobe_id": wardrobe_id,
+                "wardrobe_ref": wardrobe_ref,
+                "wardrobe_label": picked.get("wardrobe_label") or "",
+                "wardrobe_assets": picked.get("wardrobe_assets") or ch.get("wardrobe_assets") or [],
                 "master_locked": True,
-                "ref_images": refs,
+                "ref_images": refs or ([shot_ref] if shot_ref else []),
                 "asset_version": ch.get("face_id_version") or "",
                 "face_id_mechanism": ch.get("face_id_mechanism") or "ip_adapter",
                 "ip_adapter": ip,

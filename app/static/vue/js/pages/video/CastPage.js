@@ -1,6 +1,12 @@
 import { computed, reactive, watch } from "vue";
 import { assetUrl } from "../../api.js";
 
+const BODY_SLOTS = [
+  { id: "face", label: "正面" },
+  { id: "side", label: "侧面" },
+  { id: "fullbody", label: "全身" },
+];
+
 export default {
   name: "CastPage",
   props: {
@@ -28,7 +34,6 @@ export default {
       for (const c of list || []) {
         const key = c.name || c.face_id;
         if (!key) continue;
-        // 始终跟盘上 ref_prompt（英文模板）；重绘后刷新
         prompts[key] = String(c.ref_prompt || "").trim() || String(prompts[key] || "");
         const h = Number(c.height_cm || c.height || 0);
         if (h >= 120 && h <= 220) heights[key] = h;
@@ -58,15 +63,56 @@ export default {
     watch(locs, (list) => syncLocPrompts(list), { immediate: true, deep: true });
 
     function readyRefs(c) {
-      // Prefer disk-verified ready list when present (incl. empty array)
       if (Array.isArray(c.ref_images_ready)) return c.ref_images_ready;
       if (c.ref_ready === false) return [];
       return c.ref_images || [];
     }
 
+    function packOf(c) {
+      return c.asset_pack || {};
+    }
+
+    function albumSlots(c) {
+      const pack = packOf(c);
+      const ready = c.asset_pack_ready || {};
+      const body = BODY_SLOTS.map((s) => ({
+        id: s.id,
+        label: s.label,
+        path: pack[s.id] || "",
+        ready: !!(ready[s.id] || (pack[s.id] && readyRefs(c).includes(pack[s.id]))),
+        kind: "body",
+      }));
+      const wards = Array.isArray(c.wardrobe_assets) ? c.wardrobe_assets : [];
+      const wardSlots = wards.map((w, i) => ({
+        id: w.slot || `w${i}`,
+        label: w.label || `衣${i + 1}`,
+        path: w.ref || "",
+        ready: !!(ready[w.slot || `w${i}`] || (w.ref && readyRefs(c).includes(w.ref))),
+        kind: "wardrobe",
+        wardrobe_id: w.id || "",
+      }));
+      // ensure at least one wardrobe slot shown from text
+      if (!wardSlots.length) {
+        wardSlots.push({
+          id: "w0",
+          label: "服装",
+          path: "",
+          ready: false,
+          kind: "wardrobe",
+          wardrobe_id: "",
+        });
+      }
+      return [...body, ...wardSlots];
+    }
+
+    function slotImg(c, slot) {
+      const path = slot.path || (slot.id === "face" ? c.master_ref : "") || "";
+      return path ? assetUrl(props.novelId, path) : "";
+    }
+
     function img(c) {
-      const refs = readyRefs(c);
-      const path = refs[0] || c.ref_image || c.master_ref || "";
+      const pack = packOf(c);
+      const path = pack.face || readyRefs(c)[0] || c.ref_image || c.master_ref || "";
       return assetUrl(props.novelId, path);
     }
 
@@ -91,6 +137,10 @@ export default {
     }
 
     function hasImg(c) {
+      const pack = packOf(c);
+      const ready = c.asset_pack_ready || {};
+      if (ready.face) return true;
+      if (pack.face && readyRefs(c).includes(pack.face)) return true;
       if (typeof c.ref_ready === "boolean") return !!c.ref_ready && readyRefs(c).length > 0;
       return readyRefs(c).length > 0;
     }
@@ -114,17 +164,10 @@ export default {
 
     function lockState(c) {
       if (!hasImg(c)) return "无图";
-      return c.master_locked ? "母版已锁 · 可对镜 · 重绘会先解锁" : "未锁 · 不可对镜";
+      return c.master_locked ? "母版已锁 · 可对镜" : "未锁 · 不可对镜";
     }
 
-    function bodyHint(c) {
-      const key = keyOf(c);
-      const h = heights[key] || c.height_cm || "—";
-      const mode = wardrobeModes[key] || c.wardrobe_mode || "统一";
-      return `${h}cm · 服装${mode}（全片共用）`;
-    }
-
-    function saveBody(c, { unlock = false, redraw = false } = {}) {
+    function persistBody(c, { unlock = false, redraw = false, slot = "face" } = {}) {
       const key = keyOf(c);
       if (!key) return;
       emit("cast-body-lock", {
@@ -132,26 +175,34 @@ export default {
         height_cm: Number(heights[key]) || undefined,
         wardrobe_mode: wardrobeModes[key] || "统一",
         wardrobe: String(wardrobeTexts[key] || "").trim(),
-        unlock: !!(unlock || redraw || c.master_locked),
+        unlock: !!(unlock || (redraw && slot === "face" && c.master_locked)),
         redraw: !!redraw,
+        slot,
+        note: String(prompts[key] || "").trim(),
+      });
+    }
+
+    function redrawSlot(c, slot) {
+      const key = keyOf(c);
+      if (!key || !slot?.id) return;
+      const needUnlock = slot.id === "face" && c.master_locked;
+      if (needUnlock) {
+        persistBody(c, { unlock: true, redraw: true, slot: slot.id });
+        return;
+      }
+      // persist height/wardrobe text silently before drawing clothing/body slots
+      persistBody(c, { unlock: false, redraw: false, slot: slot.id });
+      emit("cast-ref", {
+        name: c.name || key,
+        force: true,
+        missing_only: false,
+        slot: slot.id,
         note: String(prompts[key] || "").trim(),
       });
     }
 
     function redrawOne(c) {
-      const key = keyOf(c);
-      if (!key) return;
-      // 母版已锁：先存体型/服装并解锁，再 force 重绘（后端也会 unlock）
-      if (c.master_locked) {
-        saveBody(c, { unlock: true, redraw: true });
-        return;
-      }
-      emit("cast-ref", {
-        name: c.name || key,
-        force: true,
-        missing_only: false,
-        note: String(prompts[key] || "").trim(),
-      });
+      redrawSlot(c, { id: "face", label: "正面" });
     }
 
     function redrawLoc(loc) {
@@ -168,6 +219,8 @@ export default {
     function toggleLock(c) {
       const key = keyOf(c);
       if (!key || !hasImg(c)) return;
+      // lock path: persist body fields then toggle
+      persistBody(c, { unlock: false, redraw: false });
       emit("cast-master-lock", {
         name: c.name || key,
         locked: !c.master_locked,
@@ -186,6 +239,8 @@ export default {
       heights,
       wardrobeModes,
       wardrobeTexts,
+      albumSlots,
+      slotImg,
       img,
       locImg,
       locKey,
@@ -195,8 +250,7 @@ export default {
       locState,
       versionLabel,
       lockState,
-      bodyHint,
-      saveBody,
+      redrawSlot,
       redrawOne,
       redrawLoc,
       toggleLock,
@@ -206,7 +260,7 @@ export default {
           for (const loc of missingLocs.value) redrawLoc(loc);
         }
       },
-      redrawAll: () => emit("cast-ref", { force: true, missing_only: false }),
+      redrawAll: () => emit("cast-ref", { force: true, missing_only: false, slot: "face" }),
       goAssets: () => emit("goto", "assets"),
       goEps: () => emit("goto", "episodes"),
       goPurify: () => emit("goto", "purify"),
@@ -215,10 +269,10 @@ export default {
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">中文名→英文外貌 · 强制正面/闭嘴/中性/睁眼/灰底 · 风格跟项目。提纯/分片完成后会自动开画缺图（不必先点补全）。有图后须「锁定母版」才可对镜；已锁也可重绘（会先解锁）。身高/服装写入全片锁，各集共用。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <p class="page-lead">资产包：正面/侧面/全身 + 服装参考图。分镜按景别选槽；FaceID 用正面，服装用 wardrobe_id 双绑。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
     <div class="row" style="margin-bottom:1rem">
       <button class="primary" :disabled="busy || (!missing.length && !missingLocs.length)" @click="refill">补全缺失</button>
-      <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘</button>
+      <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘正面</button>
       <button class="ghost" @click="goAssets">素材库</button>
       <button class="ghost" @click="goEps">对镜·分镜 →</button>
     </div>
@@ -230,16 +284,28 @@ export default {
       <h3 class="cast-sec-h">角色 · {{ chars.length }}</h3>
       <div class="cast-grid cast-grid-compact">
         <article class="cast-card cast-card-edit cast-card-compact" v-for="c in chars" :key="keyOf(c)" :class="{ 'is-master-locked': !!c.master_locked }">
-          <div class="cast-card-media">
-            <img v-if="hasImg(c)" :src="img(c)" :alt="c.name || '角色'" @error="$event.target.style.opacity=0.25" />
-            <div v-else class="cast-media-ph">待生成</div>
+          <div class="cast-album" role="group" :aria-label="(c.name || '角色') + ' 资产包'">
+            <button
+              v-for="slot in albumSlots(c)"
+              :key="slot.id"
+              type="button"
+              class="cast-album-slot"
+              :class="{ 'is-ready': slot.ready, 'is-wardrobe': slot.kind === 'wardrobe' }"
+              :disabled="busy || !keyOf(c)"
+              :title="(slot.ready ? '重绘' : '生成') + ' · ' + slot.label"
+              @click="redrawSlot(c, slot)"
+            >
+              <img v-if="slot.ready && slotImg(c, slot)" :src="slotImg(c, slot)" :alt="slot.label" @error="$event.target.style.opacity=0.25" />
+              <div v-else class="cast-album-ph">{{ slot.ready ? slot.label : '待生成' }}</div>
+              <span class="cast-album-tag">{{ slot.label }}</span>
+            </button>
             <span class="cast-ver" :class="{ 'is-pending': !hasImg(c), 'is-locked': !!c.master_locked }">{{ versionLabel(c) }}</span>
           </div>
           <div class="cast-card-below">
             <div class="cast-card-meta">
               <div class="cast-card-head">
                 <h4>{{ c.name || "角色" }}</h4>
-                <p class="muted">{{ lockState(c) }}</p>
+                <p class="muted">{{ lockState(c) }} · FaceID+服装双绑</p>
               </div>
               <div class="row cast-body-row">
                 <label class="field cast-h-field">身高
@@ -256,16 +322,15 @@ export default {
                     type="text"
                     v-model="wardrobeTexts[keyOf(c)]"
                     :disabled="busy"
-                    placeholder="深色夹克 / 多套用换行"
+                    placeholder="深色夹克 / 多套用；分隔"
                   />
                 </label>
               </div>
             </div>
             <div class="cast-card-actions">
               <button type="button" class="primary" :disabled="busy || !keyOf(c)" @click="redrawOne(c)">
-                {{ c.master_locked ? "解锁并重绘" : "重新绘画" }}
+                {{ c.master_locked ? "解锁重绘正面" : "重绘正面" }}
               </button>
-              <button type="button" class="ghost" :disabled="busy || !keyOf(c)" @click="saveBody(c)">保存体型</button>
               <button
                 type="button"
                 class="ghost"

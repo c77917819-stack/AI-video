@@ -514,6 +514,7 @@ class VideoCastRefIn(BaseModel):
     missing_only: bool = True  # when not force, only fill gaps
     wait: bool = False  # True = block until done (scripts/selftest); UI uses async default
     note: str = ""  # optional redraw suggestion fed into image prompt
+    slot: str | None = None  # face|side|fullbody|w0.. — album / wardrobe slot
 
 
 class VideoCastMasterLockIn(BaseModel):
@@ -1965,6 +1966,7 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
             missing_only=body.missing_only if not body.force else False,
             wait=body.wait,
             note=body.note or "",
+            slot=body.slot,
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc

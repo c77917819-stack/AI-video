@@ -363,7 +363,7 @@ def height_cm_of(ch: dict) -> int | None:
 
 
 def apply_body_lock_fields(ch: dict) -> dict:
-    """Ensure height_cm + wardrobe_mode/sets exist on the cast lock (all episodes share)."""
+    """Ensure height_cm + wardrobe_mode/sets + wardrobe image assets exist (all episodes share)."""
     out = dict(ch or {})
     h = height_cm_of(out)
     if h:
@@ -376,6 +376,12 @@ def apply_body_lock_fields(ch: dict) -> dict:
         out["wardrobe_sets"] = sets
         # keep legacy wardrobe as primary set for older readers
         out["wardrobe"] = [sets[0]] if mode == "统一" else sets
+    try:
+        from app.video.cast_pack import sync_wardrobe_pack
+
+        sync_wardrobe_pack(out, None)
+    except Exception:
+        pass
     return out
 
 

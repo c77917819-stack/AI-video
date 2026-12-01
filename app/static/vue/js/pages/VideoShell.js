@@ -336,13 +336,16 @@ export default {
       go("cast");
     }
     async function onCastRef(opts) {
-      const label = opts?.name ? `定妆重绘 · ${opts.name}` : "定妆生图";
+      const slot = opts?.slot || undefined;
+      const slotTip = slot ? `·${slot}` : "";
+      const label = opts?.name ? `定妆重绘 · ${opts.name}${slotTip}` : "定妆生图";
       await runJob(label, `/api/novels/${novelId.value}/video/cast-ref`, {
         name: opts?.name || undefined,
         missing_only: opts?.force ? false : !!opts?.missing_only,
         force: !!opts?.force,
         wait: false,
         note: opts?.note || "",
+        slot: slot || undefined,
       });
     }
     async function onSceneBg(opts) {
@@ -375,12 +378,14 @@ export default {
         unlock: !!(opts?.unlock || opts?.redraw),
       });
       if (opts?.redraw) {
-        await runJob(`定妆重绘 · ${nm}`, `/api/novels/${novelId.value}/video/cast-ref`, {
+        const slot = opts?.slot || "face";
+        await runJob(`定妆重绘 · ${nm}·${slot}`, `/api/novels/${novelId.value}/video/cast-ref`, {
           name: nm,
           missing_only: false,
           force: true,
           wait: false,
           note: opts?.note || "",
+          slot,
         });
       }
     }

@@ -546,7 +546,7 @@ class VideoPipeline:
             ch["ip_adapter"]["ref_only_weight"] = ch["ip_adapter"]["weight"]
         locks = harden_locks(locks)
         proj["locks"] = locks
-        binding = resolve_cast_refs(shot, locks)
+        binding = resolve_cast_refs(shot, locks, video_root=vroot)
         # 再验磁盘
         missing_disk = []
         for b in list(binding.get("bound") or []):
@@ -700,11 +700,20 @@ class VideoPipeline:
 
     def _annotate_cast_refs(self, novel_id: str, proj: dict) -> None:
         """Mark which character/location lock refs exist on disk (for UI)."""
+        from app.video.cast_pack import ASSET_SLOTS, pack_ready_map, sync_asset_pack
+
         vroot = video_dir(self._root(), novel_id)
         locks = proj.get("locks") or {}
         refs_dir = vroot / "locks" / "refs"
         for ch in locks.get("characters") or []:
-            ready = [r for r in (ch.get("ref_images") or []) if r and (vroot / r).is_file()]
+            sync_asset_pack(ch, vroot)
+            ready_map = pack_ready_map(ch, vroot)
+            pack = dict(ch.get("asset_pack") or {})
+            ready = [
+                str(pack[s])
+                for s in ASSET_SLOTS
+                if ready_map.get(s) and pack.get(s)
+            ]
             # 盘上有 {safe}_face.png 但 lock 未挂路径时补挂（避免 UI 仍「待生成」）
             if not ready:
                 nm = str(ch.get("name") or "").strip()
@@ -714,9 +723,17 @@ class VideoPipeline:
                     rel = f"locks/refs/{safe}_face.png"
                     ch["ref_images"] = [rel]
                     ch.setdefault("master_ref", rel)
+                    pack["face"] = rel
+                    ch["asset_pack"] = pack
                     ready = [rel]
-            ch["ref_ready"] = bool(ready)
-            ch["ref_images_ready"] = ready
+                    ready_map["face"] = True
+            ch["asset_pack_ready"] = ready_map
+            ch["ref_ready"] = bool(ready_map.get("face") or ready)
+            ch["ref_images_ready"] = ready or list(ch.get("ref_images") or [])
+            if ready:
+                ch["ref_images"] = list(
+                    dict.fromkeys(ready + [r for r in (ch.get("ref_images") or []) if r])
+                )
             # 有图默认角色卡 V1（已有 card_version 则保留）
             if ready and not str(ch.get("card_version") or "").strip():
                 ch["card_version"] = "V1"
@@ -2014,6 +2031,41 @@ class VideoPipeline:
                     )
                 except Exception:
                     pass
+                # densify: stamp face_id + wardrobe_id on every clip (Face+wardrobe dual bind)
+                try:
+                    from app.video.cast_pack import stamp_shot_dual_ids
+
+                    vroot_stamp = video_dir(self._root(), novel_id)
+                    locks_stamp = dict(proj.get("locks") or {})
+                    for sc in dense.get("scenes") or []:
+                        for cl in sc.get("clips") or []:
+                            sh = dict(cl.get("shot") or cl)
+                            sh.setdefault("cast", cl.get("cast") or sc.get("cast") or [])
+                            sh["episode"] = ei
+                            stamped = stamp_shot_dual_ids(
+                                sh, locks_stamp, episode_index=ei, vroot=vroot_stamp
+                            )
+                            cl["face_id"] = stamped.get("face_id") or cl.get("face_id")
+                            cl["wardrobe_id"] = stamped.get("wardrobe_id") or ""
+                            if stamped.get("wardrobe_ref"):
+                                cl["wardrobe_ref"] = stamped["wardrobe_ref"]
+                            if isinstance(cl.get("shot"), dict):
+                                cl["shot"].update(
+                                    {
+                                        k: stamped[k]
+                                        for k in (
+                                            "face_id",
+                                            "wardrobe_id",
+                                            "wardrobe_ref",
+                                            "wardrobe_label",
+                                        )
+                                        if stamped.get(k)
+                                    }
+                                )
+                            else:
+                                cl["shot"] = stamped
+                except Exception as exc:
+                    runlog.log(f"densify wardrobe_id 标记失败：{exc}", kind="warn")
                 if not str(dense.get("script_text") or "").strip():
                     dense["script_text"] = crew_mod.format_episode_script_text(dense)
                 clip_n = _ep_clip_n(dense)
@@ -3405,9 +3457,33 @@ class VideoPipeline:
                         "allow_sdxl_faceid": True,
                         "storyboard": True,
                         "style": style_id,
+                        # FaceID 永远吃 face 槽；服装图双绑；构图槽另记 shot_refs
                         "master_refs": [
-                            f.get("master_ref") or ((f.get("ref_images") or [None])[0])
+                            x
                             for f in locked_masters
+                            for x in (
+                                f.get("faceid_ref")
+                                or f.get("master_ref")
+                                or ((f.get("ref_images") or [None])[0]),
+                                f.get("wardrobe_ref") or None,
+                            )
+                            if x
+                        ],
+                        "shot_refs": [
+                            f.get("master_ref")
+                            or f.get("faceid_ref")
+                            or ((f.get("ref_images") or [None])[0])
+                            for f in locked_masters
+                        ],
+                        "wardrobe_refs": [
+                            f.get("wardrobe_ref")
+                            for f in locked_masters
+                            if f.get("wardrobe_ref")
+                        ],
+                        "wardrobe_ids": [
+                            f.get("wardrobe_id")
+                            for f in locked_masters
+                            if f.get("wardrobe_id")
                         ],
                     }
                 )
@@ -3609,7 +3685,9 @@ class VideoPipeline:
             if not proj.get("cover"):
                 proj["cover"] = "cover.png"
         elif step == "image_review":
-            binding = cl.get("face_binding") or resolve_cast_refs(shot, locks)
+            binding = cl.get("face_binding") or resolve_cast_refs(
+                shot, locks, video_root=video_dir(self._root(), novel_id)
+            )
             asset_meta = dict((cl.get("assets") or {}).get("storyboard_meta") or {})
             sb_rel = (cl.get("assets") or {}).get("storyboard") or ""
             sb_path = video_dir(self._root(), novel_id) / sb_rel if sb_rel else None
@@ -3992,7 +4070,9 @@ class VideoPipeline:
             cl.pop("needs_rerender_reason", None)
             cl["status"] = "rendered"
         elif step == "clip_review":
-            binding = cl.get("face_binding") or resolve_cast_refs(shot, locks)
+            binding = cl.get("face_binding") or resolve_cast_refs(
+                shot, locks, video_root=video_dir(self._root(), novel_id)
+            )
             render_meta = dict((cl.get("assets") or {}).get("render_meta") or {})
             sb_meta = dict((cl.get("assets") or {}).get("storyboard_meta") or {})
             style_lock = (locks.get("style") or {}) if isinstance(locks.get("style"), dict) else {}
@@ -6516,9 +6596,14 @@ class VideoPipeline:
         force: bool = False,
         missing_only: bool = True,
         note: str = "",
+        slot: str | None = None,
     ) -> dict:
-        """Queue定妆 generation asynchronously; does not block the desk UI."""
+        """Queue定妆 album/wardrobe slots asynchronously; does not block the desk UI."""
+        from app.video.cast_pack import missing_slots, normalize_slot, sync_asset_pack
+
         suggestion = (note or "").strip()
+        slot_req = normalize_slot(slot) if slot else None
+        work: list[tuple[str, str]] = []  # (name, slot)
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
@@ -6532,25 +6617,35 @@ class VideoPipeline:
                     runlog.log(f"定妆前抽清单失败：{exc}", kind="warn")
                 locks = proj.get("locks") or {}
                 chars = list(locks.get("characters") or [])
+            vroot = video_dir(self._root(), novel_id)
             target = (name or "").strip()
             if target:
                 hit = self._ensure_cast_lock_entry(proj, target, novel=novel)
+                sync_asset_pack(hit, vroot)
+                nm = hit.get("name") or target
+                if slot_req:
+                    work.append((nm, slot_req))
+                elif force:
+                    work.append((nm, "face"))
+                else:
+                    miss = missing_slots(hit, vroot, include_wardrobe=True)
+                    work.extend((nm, s) for s in (miss or ["face"]))
                 save_project(self._root(), proj)
-                names = [hit.get("name") or target]
             else:
                 if not chars:
                     raise RuntimeError("尚无角色清单——请先冻结大纲或确认设定")
-                vroot = video_dir(self._root(), novel_id)
-                names = []
                 for c in chars:
                     nm = c.get("name") or "char"
+                    sync_asset_pack(c, vroot)
+                    if force and not missing_only:
+                        work.append((nm, slot_req or "face"))
+                        continue
+                    miss = missing_slots(c, vroot, include_wardrobe=True)
                     if missing_only and not force:
-                        refs = c.get("ref_images") or []
-                        ok = any((vroot / r).is_file() for r in refs) if refs else False
-                        if ok:
-                            continue
-                    names.append(nm)
-                if not names and missing_only and not force:
+                        work.extend((nm, s) for s in miss)
+                    elif miss:
+                        work.extend((nm, s) for s in miss)
+                if not work and missing_only and not force:
                     save_project(self._root(), proj)
                     return {
                         "accepted": True,
@@ -6558,7 +6653,7 @@ class VideoPipeline:
                         "queued": [],
                         "already_running": [],
                         "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
-                        "message": "无缺失定妆",
+                        "message": "无缺失定妆/服装槽",
                     }
                 save_project(self._root(), proj)
         queued: list[str] = []
@@ -6566,29 +6661,32 @@ class VideoPipeline:
         with self._cast_lock:
             q = self._cast_queues.setdefault(novel_id, deque())
             jobs = self._cast_jobs.setdefault(novel_id, {})
-            for n in names:
-                cur = jobs.get(n) or {}
+            for n, sl in work:
+                job_key = f"{n}::{sl}"
+                cur = jobs.get(job_key) or jobs.get(n) or {}
                 if cur.get("status") in {"queued", "running"}:
-                    already.append(n)
+                    already.append(job_key)
                     continue
                 item = {
                     "name": n,
+                    "slot": sl,
                     "force": bool(force),
                     "missing_only": bool(missing_only) and not force,
                     "note": suggestion,
                 }
-                jobs[n] = {
+                jobs[job_key] = {
                     "name": n,
+                    "slot": sl,
                     "status": "queued",
                     "pct": 4,
-                    "message": "排队中…" + (f" · 建议：{suggestion[:40]}" if suggestion else ""),
+                    "message": f"排队中·{sl}" + (f" · 建议：{suggestion[:40]}" if suggestion else ""),
                     "force": item["force"],
                     "note": suggestion,
                     "error": "",
                     "updated_at": time.time(),
                 }
                 q.append(item)
-                queued.append(n)
+                queued.append(job_key)
             try:
                 from app.video.flux_adapter import flux_concurrency
 
@@ -6636,13 +6734,15 @@ class VideoPipeline:
                         break
                     item = q.popleft()
                 name = item["name"]
+                slot = str(item.get("slot") or "face")
+                job_key = f"{name}::{slot}"
                 try:
                     self._set_cast_job(
                         novel_id,
-                        name,
+                        job_key,
                         status="running",
                         pct=12,
-                        message="定妆绘制中…",
+                        message=f"定妆绘制中·{slot}…",
                         error="",
                     )
                     result = self._generate_one_cast_ref(
@@ -6651,32 +6751,33 @@ class VideoPipeline:
                         force=bool(item.get("force")),
                         missing_only=bool(item.get("missing_only", True)),
                         note=str(item.get("note") or ""),
+                        slot=slot,
                     )
                     if result.get("skipped"):
                         self._set_cast_job(
                             novel_id,
-                            name,
+                            job_key,
                             status="skipped",
                             pct=100,
-                            message="已有定妆，已跳过",
+                            message=f"已有{slot}，已跳过",
                         )
                     else:
                         self._set_cast_job(
                             novel_id,
-                            name,
+                            job_key,
                             status="done",
                             pct=100,
-                            message="定妆完成",
+                            message=f"定妆完成·{slot}",
                             rel=result.get("rel") or "",
                         )
                 except Exception as exc:
-                    runlog.log(f"定妆失败：{name} · {exc}", kind="error")
+                    runlog.log(f"定妆失败：{name}/{slot} · {exc}", kind="error")
                     self._set_cast_job(
                         novel_id,
-                        name,
+                        job_key,
                         status="error",
                         pct=100,
-                        message="定妆失败",
+                        message=f"定妆失败·{slot}",
                         error=str(exc),
                     )
                     # OOM：清空剩余排队，避免继续打满显存
@@ -6707,8 +6808,17 @@ class VideoPipeline:
         force: bool = False,
         missing_only: bool = True,
         note: str = "",
+        slot: str | None = None,
     ) -> dict:
-        """Generate one character ref; lock only around project IO, not GPU."""
+        """Generate one character asset-pack slot (face/side/fullbody); FaceID stays on face."""
+        from app.video.cast_pack import (
+            is_wardrobe_slot,
+            normalize_slot,
+            slot_prompt_bit,
+            slot_rel_path,
+            sync_asset_pack,
+            wardrobe_slot_index,
+        )
         from app.video.novel_cast import (
             face_file_is_duplicate,
             face_seed_key,
@@ -6720,6 +6830,7 @@ class VideoPipeline:
         from app.video.render_spec import compose_image_prompt, compose_negative, project_style_id, project_style_label
 
         suggestion = (note or "").strip()
+        slot_id = normalize_slot(slot or "face")
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
@@ -6767,23 +6878,60 @@ class VideoPipeline:
             seed_key = ch.get("seed") or face_seed_key(ch)
             # 永远从角色锁重建身份块（年龄/种族/发型/五官/身高/服装）；
             # 库卡英文全文只作 supplement，禁止用纯风格词覆盖外貌
-            ref_prompt = ref_prompt_for_character(
+            base_prompt = ref_prompt_for_character(
                 ch, style_label=style_label, aspect=aspect, note=suggestion
             )
-            ch["ref_prompt"] = ref_prompt
-            # 重绘后须重新锁定母版才可对镜
-            if force or suggestion:
+            framing = slot_prompt_bit(slot_id)
+            ward_idx = wardrobe_slot_index(slot_id) if is_wardrobe_slot(slot_id) else 0
+            if slot_id == "face":
+                ref_prompt = base_prompt
+            elif is_wardrobe_slot(slot_id):
+                from app.video.novel_cast import wardrobe_sets_of, _wardrobe_to_en
+
+                sets = wardrobe_sets_of(ch) or ["signature outfit"]
+                label = sets[ward_idx] if ward_idx < len(sets) else sets[0]
+                ward_en = _wardrobe_to_en(label) or "signature everyday outfit"
+                ref_prompt = (
+                    f"clothing-only outfit reference sheet of {ward_en}, "
+                    f"{framing}, no face, no head, garment identity locked"
+                )
+            else:
+                # keep identity block; append slot framing
+                ref_prompt = f"{base_prompt}, {framing}"
+            ch["ref_prompt"] = base_prompt if slot_id == "face" else ch.get("ref_prompt") or base_prompt
+            # 重绘正面后须重新锁定母版；侧面/全身/服装不解锁 face 母版
+            if (force or suggestion) and slot_id == "face":
                 ch["master_locked"] = False
             vroot = video_dir(self._root(), novel_id)
             refs_dir = vroot / "locks" / "refs"
             refs_dir.mkdir(parents=True, exist_ok=True)
-            safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
-            path = refs_dir / f"{safe}_face.png"
-            rel = str(path.relative_to(vroot))
-            exists = path.is_file()
+            sync_asset_pack(ch, vroot)
+            pack = dict(ch.get("asset_pack") or {})
+            if is_wardrobe_slot(slot_id):
+                assets = list(ch.get("wardrobe_assets") or [])
+                while len(assets) <= ward_idx:
+                    assets.append({})
+                rel = str(assets[ward_idx].get("ref") or slot_rel_path(name, slot_id))
+                assets[ward_idx] = {
+                    **dict(assets[ward_idx]),
+                    "ref": rel,
+                    "slot": slot_id,
+                    "index": ward_idx,
+                }
+                ch["wardrobe_assets"] = assets
+            else:
+                rel = str(pack.get(slot_id) or slot_rel_path(name, slot_id))
+                pack[slot_id] = rel
+                ch["asset_pack"] = pack
+            path = vroot / rel
+            face_rel = str(pack.get("face") or slot_rel_path(name, "face"))
+            face_path = vroot / face_rel
+            exists = path.is_file() and path.stat().st_size > 2000
             if exists and not force and missing_only:
-                ch["ref_images"] = [rel]
+                sync_asset_pack(ch, vroot)
                 ch["face_id"] = face_id
+                if slot_id == "face":
+                    ch["master_ref"] = rel
                 for i, c in enumerate(chars):
                     if (c.get("name") or "") == name or self._find_cast_lock([c], name) is c:
                         chars[i] = ch
@@ -6794,15 +6942,16 @@ class VideoPipeline:
                 locks["characters"] = chars
                 proj["locks"] = harden_locks(locks)
                 save_project(self._root(), proj)
-                return {"skipped": True, "rel": rel, "name": name}
+                return {"skipped": True, "rel": rel, "name": name, "slot": slot_id}
             save_project(self._root(), proj)
 
+        job_key = f"{name}::{slot_id}"
         self._set_cast_job(
             novel_id,
-            name,
+            job_key,
             status="running",
             pct=35,
-            message="生图中…" + (f" · 建议：{suggestion[:36]}" if suggestion else ""),
+            message=f"生图中·{slot_id}" + (f" · 建议：{suggestion[:36]}" if suggestion else ""),
             note=suggestion,
         )
         # anime：生图前腾 GPU，且永不进 SDXL
@@ -6815,18 +6964,25 @@ class VideoPipeline:
         img = image_provider_for_cast(style_id, providers)
         tip = f" · 建议：{suggestion[:60]}" if suggestion else ""
         runlog.log(
-            f"🎨 定妆参考：{name} · {style_label}/{style_id} · {ch.get('gender')}/{ch.get('age')}岁/{ch.get('hair')}"
+            f"🎨 定妆参考：{name}/{slot_id} · {style_label}/{style_id} · {ch.get('gender')}/{ch.get('age')}岁/{ch.get('hair')}"
             f"{'（重绘）' if exists and force else ''}{tip}",
             kind="video",
         )
         anime_mode = style_id in {"anime", "anime_90s", "comic", "ink"}
-        # 二次元：全程 Flux，禁 SDXL+IP / 禁共用参考；写实重绘才允许自 IP
-        use_self_ip = bool(
-            exists
-            and force
-            and not note_changes_identity(suggestion)
-            and not anime_mode
-            and len(suggestion) < 40  # 库卡全文 prompt 重绘不走自 IP
+        # FaceID 锚定：非 face 槽用已有正面做身份参考；face 槽重绘可自 IP
+        face_ready = face_path.is_file() and face_path.stat().st_size > 2000
+        use_face_lock_ip = bool(
+            not anime_mode
+            and (
+                (slot_id != "face" and face_ready)
+                or (
+                    slot_id == "face"
+                    and exists
+                    and force
+                    and not note_changes_identity(suggestion)
+                    and len(suggestion) < 40
+                )
+            )
         )
         # 身份块已在 ref_prompt；这里只钉项目风格/画幅，不丢外貌
         from app.video.render_spec import enforce_project_style_prompt
@@ -6840,7 +6996,11 @@ class VideoPipeline:
             video_kind=render.get("video_kind"),
         )
         for attempt in range(2):
-            seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
+            seed_try = (
+                seed_key
+                if (attempt == 0 and slot_id == "face")
+                else face_seed_key(ch, nonce=f"{slot_id}{attempt}")
+            )
             ip = {
                 "enabled": False,
                 "required": False,
@@ -6850,16 +7010,19 @@ class VideoPipeline:
                 "cast_ref": True,
                 "style": style_id,
             }
+            id_refs = []
+            if use_face_lock_ip and attempt == 0:
+                id_refs = [face_rel if slot_id != "face" else rel]
             # 永不引用其他角色的 ref_images
             gen_kw = dict(
-                title=name,
+                title=f"{name}-{slot_id}",
                 subtitle=cast_prompt,
                 seed=seed_try,
                 face_refs=[
                     {
                         "face_id": face_id,
                         "name": name,
-                        "ref_images": [rel] if (use_self_ip and attempt == 0 and not anime_mode) else [],
+                        "ref_images": id_refs,
                     }
                 ],
                 ip_adapter=ip,
@@ -6884,19 +7047,19 @@ class VideoPipeline:
                 if "oom" in err_l or "out of memory" in err_l or "serial_busy" in err_l:
                     raise RuntimeError(f"定妆 OOM 硬停（不重试）：{err}")
                 raise RuntimeError(f"定妆生成失败（未写黑图）：{err}")
-            dup, other = face_file_is_duplicate(path, refs_dir)
+            dup, other = face_file_is_duplicate(path, refs_dir) if slot_id == "face" else (False, "")
             if not dup:
                 break
             # 撞图最多再试一次，OOM 路径上面已硬停
             if attempt >= 1:
                 break
             runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
-            use_self_ip = False
+            use_face_lock_ip = False
         try:
             path.with_suffix(".txt").write_text(cast_prompt[:2000], encoding="utf-8")
         except OSError:
             pass
-        self._set_cast_job(novel_id, name, status="running", pct=88, message="写入项目…")
+        self._set_cast_job(novel_id, job_key, status="running", pct=88, message="写入项目…")
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             locks = proj.get("locks") or {}
@@ -6904,23 +7067,56 @@ class VideoPipeline:
             for i, c in enumerate(chars):
                 if (c.get("name") or "") == name:
                     merged = dict(c)
-                    merged.update(ch)
-                    merged["ref_images"] = [rel]
+                    merged.update(
+                        {
+                            k: v
+                            for k, v in ch.items()
+                            if k
+                            not in {
+                                "ref_images",
+                                "asset_pack",
+                                "master_ref",
+                                "wardrobe_assets",
+                                "wardrobe_pack",
+                            }
+                        }
+                    )
+                    pack = dict(merged.get("asset_pack") or {})
+                    if is_wardrobe_slot(slot_id):
+                        assets = list(merged.get("wardrobe_assets") or ch.get("wardrobe_assets") or [])
+                        while len(assets) <= ward_idx:
+                            assets.append({})
+                        assets[ward_idx] = {
+                            **dict(assets[ward_idx]),
+                            "ref": rel,
+                            "slot": slot_id,
+                            "index": ward_idx,
+                        }
+                        merged["wardrobe_assets"] = assets
+                    else:
+                        pack[slot_id] = rel
+                    if face_ready or slot_id == "face":
+                        pack.setdefault("face", face_rel if face_ready else rel)
+                    if slot_id == "face":
+                        pack["face"] = rel
+                        merged["master_ref"] = rel
+                        merged["ref_prompt"] = base_prompt
+                    merged["asset_pack"] = pack
                     merged["face_id"] = face_id
                     merged["seed"] = seed_key
-                    merged["ref_prompt"] = ref_prompt
-                    if suggestion:
+                    if suggestion and slot_id == "face":
                         merged["rework_note"] = suggestion if len(suggestion) < 40 else ""
-                    # 角色卡版本：首次 V1，重绘递增
+                    # 角色卡版本：首次 V1，重绘正面递增
                     prev = str(merged.get("card_version") or "").strip().upper()
-                    if force and prev.startswith("V") and prev[1:].isdigit():
+                    if force and slot_id == "face" and prev.startswith("V") and prev[1:].isdigit():
                         merged["card_version"] = f"V{int(prev[1:]) + 1}"
                     else:
                         merged["card_version"] = prev if prev.startswith("V") else "V1"
                     try:
                         from app.video.gates import apply_face_id_mechanism, asset_version
 
-                        merged["face_id_version"] = asset_version(path) or "v0"
+                        face_for_ver = vroot / str(pack.get("face") or rel)
+                        merged["face_id_version"] = asset_version(face_for_ver if face_for_ver.is_file() else path) or "v0"
                         # 写实：母版 + FaceID/IP-Adapter 机制保持开启（分镜对镜用）
                         apply_face_id_mechanism(merged, style=style_id)
                     except Exception:
@@ -6930,6 +7126,7 @@ class VideoPipeline:
                             ip.setdefault("enabled", True)
                             ip.setdefault("required", True)
                         merged["ip_adapter"] = ip
+                    sync_asset_pack(merged, vroot)
                     chars[i] = merged
                     break
             locks["characters"] = chars
@@ -6940,6 +7137,7 @@ class VideoPipeline:
             "skipped": False,
             "rel": rel,
             "name": name,
+            "slot": slot_id,
             "generated": True,
             "note": suggestion,
             "prompt": cast_prompt[:500],
@@ -6958,14 +7156,25 @@ class VideoPipeline:
         missing_only: bool = True,
         wait: bool = False,
         note: str = "",
+        slot: str | None = None,
     ) -> dict:
         """Queue定妆 refs (default async). wait=True runs until the requested names finish."""
         if not wait:
             return self.enqueue_cast_refs(
-                novel_id, name=name, force=force, missing_only=missing_only, note=note
+                novel_id,
+                name=name,
+                force=force,
+                missing_only=missing_only,
+                note=note,
+                slot=slot,
             )
         started = self.enqueue_cast_refs(
-            novel_id, name=name, force=force, missing_only=missing_only, note=note
+            novel_id,
+            name=name,
+            force=force,
+            missing_only=missing_only,
+            note=note,
+            slot=slot,
         )
         watch = list(dict.fromkeys(
             list(started.get("queued") or []) + list(started.get("already_running") or [])
