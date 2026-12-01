@@ -76,6 +76,8 @@ export default {
       });
     }
     const agentLine = computed(() => {
+      // 清空视频时不并排展示「成片中 / agent」
+      if (wiping.value) return "";
       // 仅任务真正在跑时展示；agent/skill 一律中文，不露英文 id
       if (!run.value.job_alive && !busy.value) return "";
       const r = run.value;
@@ -86,6 +88,8 @@ export default {
       return formatAgentLine({ agent, skill, message: r.message || "" });
     });
     const taskShow = computed(() => {
+      // 删除/清空进行中：只留 toast，不并排 LTX 任务条
+      if (wiping.value) return false;
       if (busy.value || !!run.value.job_alive) return true;
       const st = project.value?.status || "";
       // 假进度：状态还在跑但进程已死 → 不显示任务条
@@ -336,9 +340,21 @@ export default {
         note: opts?.note || "",
       });
     }
-    async function onGenerate(ep) {
-      await runJob(`生成第${ep}集`, `/api/novels/${novelId.value}/video/generate-episode`, {
-        episode: ep,
+    async function onCastMasterLock(opts) {
+      const nm = opts?.name || "";
+      const locked = !!opts?.locked;
+      const label = locked ? `锁定母版 · ${nm}` : `解锁母版 · ${nm}`;
+      await runJob(label, `/api/novels/${novelId.value}/video/cast-master-lock`, {
+        name: nm,
+        locked,
+      });
+    }
+    async function onGenerate(ep, opts = {}) {
+      const n = Number(ep) || 0;
+      await runJob(`生成第${n}集`, `/api/novels/${novelId.value}/video/generate-episode`, {
+        ep: n,
+        episode: n,
+        force: !!opts?.force,
         drain: true,
       });
     }
@@ -387,9 +403,22 @@ export default {
       if (!wipeOk.value || wiping.value) return;
       wiping.value = true;
       showWipeVideo.value = false;
+      // 立刻清本地假进度，避免 toast「正在清空」与 LTX 任务条并存
+      if (run.value) {
+        run.value = {
+          ...run.value,
+          job_alive: false,
+          status: "idle",
+          step: "idle",
+          message: "",
+          agent: "",
+          skill: "",
+          progress: 0,
+        };
+      }
       tip("正在清空视频素材…");
       try {
-        // 停任务后 full-repurify：清视频产物，回首次提纯页（不删书）
+        // stop 已 force-detach；full-repurify 再清盘并回到首次提纯
         await api(`/api/novels/${novelId.value}/job-control`, {
           method: "POST",
           body: JSON.stringify({ action: "stop" }),
@@ -416,7 +445,20 @@ export default {
     async function onFullRepurify(p) {
       // 阶段 A 不依赖解析集；勾选「立刻跑」即开导演
       const runDir = !!p?.run_director;
+      wiping.value = true;
       setBusy(true);
+      if (run.value) {
+        run.value = {
+          ...run.value,
+          job_alive: false,
+          status: "idle",
+          step: "idle",
+          message: "",
+          agent: "",
+          skill: "",
+          progress: 0,
+        };
+      }
       tip("全部重新提纯：清空中…");
       try {
         const data = await api(`/api/novels/${novelId.value}/video/full-repurify`, {
@@ -465,6 +507,7 @@ export default {
         tip(e.message || "全部重新提纯失败", "err");
         await refresh().catch(() => {});
       } finally {
+        wiping.value = false;
         setBusy(false);
         await refresh().catch(() => {});
       }
@@ -526,6 +569,7 @@ export default {
       onConfirmOutline,
       onConfirm,
       onCastRef,
+      onCastMasterLock,
       onGenerate,
       onDrain,
       onExport,
@@ -638,6 +682,7 @@ export default {
           @confirm="onConfirm"
           @goto="go"
           @cast-ref="onCastRef"
+          @cast-master-lock="onCastMasterLock"
           @generate="onGenerate"
           @drain="onDrain"
           @export="onExport"

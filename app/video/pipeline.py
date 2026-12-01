@@ -96,6 +96,12 @@ class VideoPipeline:
     def wipe_epoch_of(self, novel_id: str) -> float:
         return float(self._wipe_epochs.get(novel_id) or 0)
 
+    def bump_wipe_epoch(self, novel_id: str) -> float:
+        """Mark a new wipe generation so late densify/LTX/cast writers abandon."""
+        epoch = time.time()
+        self._wipe_epochs[novel_id] = epoch
+        return epoch
+
     def _stale_after_wipe(self, novel_id: str, started_epoch: float) -> bool:
         return self.wipe_epoch_of(novel_id) > float(started_epoch or 0)
 
@@ -818,16 +824,18 @@ class VideoPipeline:
         CONTROL.request_stop(novel_id)
         # 定妆异步队列也立刻丢弃，避免删后仍出图/回写
         self.abort_cast_jobs(novel_id, reason="已删除视频态")
+        # 先抬 wipe 世代：即使旧线程仍持锁/LLM 中，迟到回写也会被丢弃
+        wipe_epoch = self.bump_wipe_epoch(novel_id)
 
-        with self._lock(novel_id):
+        lock = self._lock(novel_id)
+        got_lock = lock.acquire(timeout=4.0)
+        try:
             novel = self.store.load_novel(novel_id)
             title = (novel.get("meta") or {}).get("title") or "未命名"
             vroot = video_dir(self._root(), novel_id)
             deleted: list[str] = []
             kept: list[str] = []
             bytes_removed = 0
-            wipe_epoch = time.time()
-            self._wipe_epochs[novel_id] = wipe_epoch
 
             def _rm_path(p: Path, label: str) -> None:
                 nonlocal bytes_removed
@@ -1019,7 +1027,8 @@ class VideoPipeline:
             )
             runlog.log(
                 f"🧹 全部重新提纯：删 {len(deleted)} 项 · ~{bytes_removed // 1024}KB · "
-                f"规划/分镜成片/任务已清 · 库={'保留' if keep_library else '已清'}",
+                f"规划/分镜成片/任务已清 · 库={'保留' if keep_library else '已清'}"
+                + ("" if got_lock else " · 锁超时仍已落盘"),
                 kind="video",
             )
             return {
@@ -1031,9 +1040,13 @@ class VideoPipeline:
                 "bytes_removed": bytes_removed,
                 "keep_library": bool(keep_library),
                 "wiped": proj["wiped"],
+                "lock_acquired": bool(got_lock),
                 "project": proj,
                 "next": "运行导演提纯 → 通过剧本 → 一键生成本集",
             }
+        finally:
+            if got_lock:
+                lock.release()
 
     @staticmethod
     def _sync_episode_count_fields(proj: dict, ep_n: int, *, ep_sec: int | None = None, lock: bool = True) -> None:
@@ -1140,6 +1153,33 @@ class VideoPipeline:
             proj = load_project(self._root(), novel_id)
             st = str(proj.get("status") or "")
             changed = False
+            # 已 wipe 却被迟到 densify 写回 densifying/purifying → 钉回 new
+            if proj.get("wiped") and st in {
+                "purifying",
+                "densifying",
+                "crew",
+                "queued",
+                "running_queue",
+                "generating",
+            }:
+                proj["status"] = "new"
+                proj["phase"] = ""
+                proj.pop("densify_progress", None)
+                proj["queue"] = []
+                proj["queue_cursor"] = 0
+                proj["error"] = ""
+                save_project(self._root(), proj)
+                self._set_run(
+                    novel_id,
+                    status="idle",
+                    step="idle",
+                    message="视频素材已清空 · 回到首次提纯",
+                    progress=0,
+                    agent="",
+                    skill="",
+                    error="",
+                )
+                return True
             if st == "purifying":
                 outline = proj.get("episode_outline") or proj.get("screenplay") or {}
                 eps = outline.get("episodes") or []
@@ -2724,15 +2764,30 @@ class VideoPipeline:
         return proj
 
     def _set_run(self, novel_id: str, **fields) -> None:
-        # wipe 后若仍是 new+wiped，丢弃迟到 densify/队列回写；新开的 A 会先清 wiped
+        # wipe 后若仍是 new+wiped，丢弃迟到 densify/LTX/提纯回写；新开的 A 会先清 wiped
+        # 允许 idle/空 step（full_repurify 自身回写）通过
         step = str(fields.get("step") or "")
-        if self.wipe_epoch_of(novel_id) > 0 and step in {
+        status = str(fields.get("status") or "")
+        active_step = step in {
             "slice",
             "awaiting_parse",
+            "awaiting_outline_review",
+            "outline",
             "crew",
             "queue",
             "running_queue",
-        }:
+            "storyboard",
+            "render",
+        }
+        active_status = status in {
+            "running",
+            "purifying",
+            "densifying",
+            "queued",
+            "running_queue",
+            "generating",
+        }
+        if self.wipe_epoch_of(novel_id) > 0 and (active_step or active_status):
             try:
                 proj = load_project(self._root(), novel_id)
             except FileNotFoundError:

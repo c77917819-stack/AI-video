@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from app import runlog
 from app.engine import NovelEngine
@@ -46,6 +46,8 @@ _FIELD_LABELS_CN = {
     "count": "章数",
     "from_chapter": "起始章",
     "to_chapter": "结束章",
+    "ep": "集号",
+    "episode": "集号",
 }
 
 
@@ -79,6 +81,76 @@ def _job_alive(novel_id: str) -> bool:
     with _jobs_lock:
         th = _jobs.get(novel_id)
         return bool(th and th.is_alive())
+
+
+def _force_stop_video_jobs(
+    novel_id: str,
+    *,
+    wait_s: float = 1.5,
+    bump_wipe: bool = False,
+    clear_run: bool = False,
+) -> dict:
+    """Stop purifying/LTX/cast for this novel without hanging on a stuck worker lock.
+
+    Soft-stop first (CONTROL), briefly wait for a cooperative exit, then detach the
+    job registry entry so job_alive flips false even if the daemon thread is wedged
+    inside an LLM call. Aborts cast-ref work. Optional wipe-epoch bump / run clear
+    for delete · full-repurify paths so late LTX writers discard themselves.
+    """
+    CONTROL.request_stop(novel_id)
+    try:
+        video_pipe.abort_cast_jobs(novel_id, reason="任务已强制停止")
+    except Exception:
+        pass
+    if bump_wipe:
+        try:
+            video_pipe.bump_wipe_epoch(novel_id)
+        except Exception:
+            pass
+    deadline = time.time() + max(0.0, float(wait_s))
+    while time.time() < deadline and _job_alive(novel_id):
+        time.sleep(0.15)
+    detached = False
+    with _jobs_lock:
+        th = _jobs.get(novel_id)
+        if th and th.is_alive():
+            # Detach so API/UI no longer report job_alive; daemon may still finish later
+            # but should_stop / wipe_epoch gates drop its writes.
+            _jobs.pop(novel_id, None)
+            detached = True
+        elif th and not th.is_alive():
+            _jobs.pop(novel_id, None)
+    try:
+        video_pipe.heal_stale_active_status(novel_id)
+    except Exception:
+        pass
+    if clear_run:
+        # Delete / full-repurify: drop sticky LTX「成片中」agent line immediately
+        try:
+            novel = store.load_novel(novel_id)
+            run = dict(novel.get("run") or {})
+            run.update(
+                {
+                    "status": "idle",
+                    "step": "idle",
+                    "message": "已停止",
+                    "progress": 0,
+                    "error": "",
+                    "agent": "",
+                    "skill": "",
+                    "interrupted": True,
+                    "can_resume": False,
+                }
+            )
+            novel["run"] = run
+            store.save_novel(novel)
+        except Exception:
+            pass
+    return {
+        "job_alive": _job_alive(novel_id),
+        "detached": detached,
+        "control": CONTROL.snapshot(novel_id),
+    }
 
 
 def _start_background(novel_id: str, worker) -> None:
@@ -371,7 +443,11 @@ class VideoQueueIn(BaseModel):
 
 
 class VideoGenerateEpisodeIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    """兼容前端 `episode` 与后端 `ep`。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    ep: int = Field(ge=1, le=60, validation_alias=AliasChoices("ep", "episode"))
     force: bool = False  # re-run clips even if already rendered
     drain: bool = True  # start queue after enqueue
 
@@ -383,7 +459,9 @@ class VideoCoverGateIn(BaseModel):
 
 
 class VideoRetryIn(BaseModel):
-    ep: int = Field(ge=1, le=32)
+    model_config = ConfigDict(populate_by_name=True)
+
+    ep: int = Field(ge=1, le=32, validation_alias=AliasChoices("ep", "episode"))
     clip_id: str
     from_step: str = "storyboard"
     note: str = ""  # 人工建议，写入 rework_feedback 再重绘/重录
@@ -394,13 +472,15 @@ class VideoScreenplayIn(BaseModel):
 
 
 class VideoScreenplayClipIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    model_config = ConfigDict(populate_by_name=True)
+
+    ep: int = Field(ge=1, le=60, validation_alias=AliasChoices("ep", "episode"))
     clip_id: str
     visual: str | None = None
     dialogue: str | None = None
     # 集详情片长上限 5s（UI 夹紧）；仍兼容旧客户端略宽到 12
     target_sec: float | None = Field(default=None, ge=1, le=12)
-    flux_prompt: str | None = None  # 生图 Prompt（Flux用，默认中文）
+    flux_prompt: str | None = None  # 生图 Prompt（Flux用；服务端会译英文）
     note: str = ""
     cast: list[str] | None = None  # 绑定素材库角色名
     location: str | None = None  # 绑定素材库场景名
@@ -412,12 +492,18 @@ class VideoScreenplayClipIn(BaseModel):
 
 
 class VideoEpisodeRewriteIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    model_config = ConfigDict(populate_by_name=True)
+
+    ep: int = Field(ge=1, le=60, validation_alias=AliasChoices("ep", "episode"))
     note: str = ""  # optional director/user suggestion
 
 
 class VideoEpisodeReviewIn(BaseModel):
-    ep: int | None = Field(default=None, ge=1, le=60)  # omit = 全集审查
+    model_config = ConfigDict(populate_by_name=True)
+
+    ep: int | None = Field(
+        default=None, ge=1, le=60, validation_alias=AliasChoices("ep", "episode")
+    )  # omit = 全集审查
     note: str = ""
     all: bool = False  # True = review every episode
 
@@ -428,6 +514,11 @@ class VideoCastRefIn(BaseModel):
     missing_only: bool = True  # when not force, only fill gaps
     wait: bool = False  # True = block until done (scripts/selftest); UI uses async default
     note: str = ""  # optional redraw suggestion fed into image prompt
+
+
+class VideoCastMasterLockIn(BaseModel):
+    name: str
+    locked: bool = True  # True=锁定母版进对镜；False=解锁可重绘
 
 
 def _fail(exc: Exception) -> HTTPException:
@@ -604,11 +695,8 @@ def delete_novel(novel_id: str, body: NovelDeleteIn) -> dict:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
-    # 先停后台任务再删盘
-    CONTROL.request_stop(novel_id)
-    deadline = time.time() + 12.0
-    while time.time() < deadline and _job_alive(novel_id):
-        time.sleep(0.2)
+    # 先强制停视频/写作任务再删盘（不挂死在 LLM 锁上）
+    _force_stop_video_jobs(novel_id, wait_s=1.5, bump_wipe=True, clear_run=True)
     try:
         out = store.delete_novel(novel_id)
     except FileNotFoundError as exc:
@@ -1204,17 +1292,20 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
         state = CONTROL.set_pause(novel_id, False)
         runlog.log("收到继续指令", kind="system")
     elif action == "stop":
-        state = CONTROL.request_stop(novel_id)
-        runlog.log("收到停止指令", kind="system")
-        # 等视频任务退出后回写假 purifying / densifying
-        deadline = time.time() + 8.0
-        while time.time() < deadline and _job_alive(novel_id):
-            time.sleep(0.2)
-        if not _job_alive(novel_id):
-            try:
-                video_pipe.heal_stale_active_status(novel_id)
-            except Exception:
-                pass
+        forced = _force_stop_video_jobs(novel_id, wait_s=1.5)
+        state = forced.get("control") or CONTROL.snapshot(novel_id)
+        runlog.log(
+            "收到停止指令"
+            + (" · 已强制脱离卡住任务" if forced.get("detached") else ""),
+            kind="system",
+        )
+        return {
+            "id": novel_id,
+            "control": state,
+            "job_alive": bool(forced.get("job_alive")),
+            "detached": bool(forced.get("detached")),
+            "relaunched": False,
+        }
     elif action == "skip":
         state = CONTROL.request_skip(novel_id)
         runlog.log("收到跳过当前章指令", kind="system")
@@ -1474,11 +1565,8 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
 
-    # 先停后台再删盘，避免边渲边删
-    CONTROL.request_stop(novel_id)
-    deadline = time.time() + 20.0
-    while time.time() < deadline and _job_alive(novel_id):
-        time.sleep(0.25)
+    # 强制停后台再删盘：不挂死等 LLM/锁；job_alive 立刻翻 false
+    forced = _force_stop_video_jobs(novel_id, wait_s=1.2, bump_wipe=True, clear_run=True)
 
     try:
         out = video_pipe.full_repurify(
@@ -1498,13 +1586,20 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
         raise _fail(exc) from exc
 
     if not body.run_director:
-        return {**out, "job_alive": _job_alive(novel_id)}
+        return {
+            **out,
+            "job_alive": _job_alive(novel_id),
+            "detached": bool(forced.get("detached")),
+        }
 
     if _job_alive(novel_id):
-        raise HTTPException(
-            status_code=409,
-            detail="清空已完成，但旧任务尚未退出；请稍后手动点「分集规划」。",
-        )
+        # 再强拆一次后仍活着才 409（理论上 detach 后不应发生）
+        _force_stop_video_jobs(novel_id, wait_s=0.4)
+        if _job_alive(novel_id):
+            raise HTTPException(
+                status_code=409,
+                detail="清空已完成，但旧任务尚未退出；请稍后手动点「分集规划」。",
+            )
 
     ep_n = body.episode_count
     ep_sec = None
@@ -1863,6 +1958,21 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
             note=body.note or "",
         )
     except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/cast-master-lock")
+def video_cast_master_lock(novel_id: str, body: VideoCastMasterLockIn) -> dict:
+    """锁定/解锁定妆母版；仅锁定后可进对镜。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    try:
+        return video_pipe.set_cast_master_lock(
+            novel_id, name=body.name, locked=bool(body.locked)
+        )
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
         raise _fail(exc) from exc
 
 
