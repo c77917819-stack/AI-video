@@ -705,11 +705,11 @@ class LocalSDXLImageProvider:
             out_h -= out_h % 8
         ip_w = float((ip_adapter or {}).get("weight") or 0.75)
         if storyboard_faceid:
-            # vit-h IP 锁脸：抬到 ≥0.7（0.38 RefOnly 只够轮廓）
+            # vit-h IP 锁脸：抬到 ≥0.88（SC02 实测 0.82→0.55、0.90→0.61）
             ip_w = max(
                 ip_w,
                 float((ip_adapter or {}).get("faceid_weight") or 0.0),
-                0.72,
+                0.88,
             )
         # 分镜 Prompt：强调眼镜/年轻等母版可见特征（英文）
         sb_prompt = subtitle or title or "cinematic still"
