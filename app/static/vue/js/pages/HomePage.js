@@ -246,16 +246,15 @@ export default {
   template: `
   <div id="home" class="vue-home">
     <section class="chat-panel">
-      <div class="chat-header">
-        <div>
-          <p class="eyebrow">妙笔生影 · 从想法到书与影像</p>
-          <h2 class="hero-line">先对话，再开书生影</h2>
-          <p class="lede">把题材、人物、冲突聊清楚，再「根据对话创建书」或短篇；需要时进视频工作室。</p>
+      <div class="chat-header chat-header--compact">
+        <div class="chat-header-brand" aria-label="妙笔生影">
+          <strong class="chat-brand">妙笔生影</strong>
+          <span class="chat-brand-sub">顾问</span>
         </div>
         <div class="chat-header-actions">
           <button type="button" class="ghost" @click="newChat">新开对话</button>
-          <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">根据对话创建书</button>
-          <button type="button" class="ghost" :disabled="sending" @click="createNovel('short_story')">根据对话创建短篇</button>
+          <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">创建书</button>
+          <button type="button" class="ghost" :disabled="sending" @click="createNovel('short_story')">短篇</button>
         </div>
       </div>
       <div ref="logEl" class="chat-log" role="log" aria-live="polite">

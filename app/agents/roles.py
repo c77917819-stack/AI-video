@@ -620,6 +620,17 @@ class IdeationAgent(Agent):
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
         reply = "".join(chunks).strip() or "……"
+        # Never persist chain-of-thought into chat history
+        try:
+            import re as _re
+
+            reply = _re.sub(r"<think>[\s\S]*?</think>", "", reply, flags=_re.I)
+            open_t = _re.search(r"<think>", reply, flags=_re.I)
+            if open_t:
+                reply = reply[: open_t.start()]
+            reply = reply.strip() or "……"
+        except Exception:
+            pass
         reply_ms = int((time.perf_counter() - t_reply) * 1000)
         _chat_consult_log(
             f"reply_stream model={model_name or 'write'} ms={reply_ms} chars={len(reply)}"

@@ -83,22 +83,100 @@ body:has(.vue-root.is-video) #app {
   flex: 1;
   min-height: calc(100vh - 72px);
   max-height: calc(100vh - 72px);
+  background: var(--bg, #121212);
+  color: var(--ink, #e8eaed);
 }
 .vue-home .chat-panel {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  padding: 0.75rem 1rem 1rem;
+  background: var(--bg, #121212);
+  border-right: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+}
+.vue-home .chat-header--compact {
+  align-items: center;
+  margin-bottom: 0.55rem;
+  padding-bottom: 0.55rem;
+  border-bottom-color: var(--line, rgba(255, 255, 255, 0.08));
+}
+.vue-home .chat-header-brand {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.vue-home .chat-brand {
+  font-family: var(--font-display, Georgia, "Noto Serif SC", serif);
+  font-size: 1.15rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: #f3f4f6;
+}
+.vue-home .chat-brand-sub {
+  font-size: 0.75rem;
+  color: var(--muted, #9aa3ad);
 }
 .vue-home .chat-log {
   flex: 1;
   overflow: auto;
   min-height: 0;
+  background: transparent;
+}
+.vue-home .chat-msg__role {
+  color: var(--muted, #9aa3ad);
+}
+.vue-home .chat-msg__text,
+.vue-home .chat-msg--user .chat-msg__text,
+.vue-home .chat-msg--assistant .chat-msg__text {
+  color: #e8eaed;
+}
+.vue-home .chat-input {
+  margin-top: 0.65rem;
+}
+.vue-home .chat-input textarea {
+  min-height: 64px;
+  background: var(--panel, #2d2d2d);
+  color: #e8eaed;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+}
+.vue-home .chat-input textarea::placeholder {
+  color: #8b949e;
+}
+.vue-home .chat-compose {
+  background: transparent;
+  border: 0;
+}
+.vue-home .chat-attach-btn {
+  color: #c5d0d8;
+}
+.vue-home .chat-typing i {
+  background: #8b949e;
+}
+.vue-home .chat-caret {
+  background: #06b6d4;
 }
 .vue-home .rail {
   min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  background: var(--sidebar, #1e1e1e);
+  padding: 0.75rem 0.85rem 1rem;
+}
+.vue-home .rail .panel-title {
+  color: #c5d0d8;
+}
+.vue-home .book-card {
+  background: var(--panel, #2d2d2d);
+  border-color: var(--line, rgba(255, 255, 255, 0.08));
+  color: #e8eaed;
+}
+.vue-home .book-card .muted,
+.vue-home .pill {
+  color: #9aa3ad;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 .vue-home .book-grid-scroll {
   overflow: auto;

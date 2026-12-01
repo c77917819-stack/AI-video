@@ -52,14 +52,23 @@ export function assetUrl(novelId, rel) {
   return `/api/novels/${novelId}/video/asset/${enc}?t=${Date.now()}`;
 }
 
+/** Strip chain-of-thought / think blocks for consult UI (never show reasoning). */
 export function cleanChatText(s) {
-  return String(s ?? "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<\/?think>/gi, "")
-    .replace(/^\s*本轮：\s*联网摘要\s*→\s*创意分析\s*→\s*答复\s*/u, "")
-    .replace(/^\s*本轮：\s*创意分析\s*→\s*答复\s*/u, "")
-    .replace(/\uFFFD+/g, "")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  let t = String(s ?? "");
+  // Complete think / reasoning fences
+  t = t.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  t = t.replace(/<\/?redacted_reasoning>/gi, "");
+  t = t.replace(/```(?:thinking|reasoning|thought)[\s\S]*?```/gi, "");
+  // Unclosed think while streaming — hide from opener onward
+  const openThink = t.search(/<think>/i);
+  if (openThink >= 0) t = t.slice(0, openThink);
+  // Chinese / English CoT labels (line or prefix)
+  t = t.replace(/^\s*本轮：\s*联网摘要\s*→\s*创意分析\s*→\s*答复\s*/u, "");
+  t = t.replace(/^\s*本轮：\s*创意分析\s*→\s*答复\s*/u, "");
+  t = t.replace(/(^|\n)\s*(?:思考过程|思维链|推理过程|内部思考|Chain of Thought|Reasoning)\s*[:：][\s\S]*?(?=\n\s*\n|$)/gi, "$1");
+  t = t.replace(/\uFFFD+/g, "");
+  t = t.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  return t.trimStart();
 }
 
 /** SSE chat stream; onToken / onDone / onError / onTyping / onMeta（豆包式逐字） */

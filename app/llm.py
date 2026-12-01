@@ -202,9 +202,8 @@ class LocalLLM:
                     if not choices:
                         continue
                     delta_obj = choices[0].get("delta") or {}
-                    delta = delta_obj.get("content") or delta_obj.get("reasoning") or delta_obj.get(
-                        "reasoning_content"
-                    )
+                    # Consult UI: never stream chain-of-thought / reasoning_content
+                    delta = delta_obj.get("content")
                     if delta:
                         yield str(delta)
             # Flush any trailing complete SSE line left without final \n
@@ -215,11 +214,7 @@ class LocalLLM:
                     try:
                         obj = json.loads(data)
                         delta_obj = ((obj.get("choices") or [{}])[0].get("delta") or {})
-                        delta = (
-                            delta_obj.get("content")
-                            or delta_obj.get("reasoning")
-                            or delta_obj.get("reasoning_content")
-                        )
+                        delta = delta_obj.get("content")
                         if delta:
                             yield str(delta)
                     except json.JSONDecodeError:
