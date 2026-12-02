@@ -103,8 +103,63 @@ export default {
         (proj.value.densify_progress || props.progress?.densify_progress || {}).status === "running"
     );
     const isARunning = computed(() => st.value === "purifying" || (props.jobAlive && !isBPhase.value && st.value !== "densifying"));
+    /** A 大纲已出（可审/可看）；完成前只允许点「分集规划」 */
+    const aOutlineDone = computed(() => {
+      if (isARunning.value || st.value === "purifying") return false;
+      if (
+        [
+          "awaiting_outline_review",
+          "awaiting_parse",
+          "densifying",
+          "awaiting_script_review",
+          "crew",
+          "ready",
+          "queued",
+          "running_queue",
+          "generating",
+          "done",
+        ].includes(st.value)
+      ) {
+        return true;
+      }
+      const eps =
+        (proj.value.episode_outline || {}).episodes ||
+        (proj.value.screenplay || {}).episodes ||
+        [];
+      return Array.isArray(eps) && eps.length > 0 && !!proj.value.outline_confirmed;
+    });
+    /** B 区：须 A 大纲完成且已冻结进可分片（或更后） */
+    const bUnlocked = computed(() => {
+      if (!aOutlineDone.value || isARunning.value) return false;
+      if (proj.value.outline_confirmed) return true;
+      return [
+        "awaiting_parse",
+        "densifying",
+        "awaiting_script_review",
+        "crew",
+        "ready",
+        "queued",
+        "running_queue",
+        "generating",
+        "done",
+      ].includes(st.value);
+    });
     /** 跑着时隐藏「全部重新提纯」 */
     const hideWipe = computed(() => isBPhase.value || isARunning.value || purifyRunning.value);
+    // A 未完成 / B 未解锁时强制关掉越权弹层
+    watch(
+      [aOutlineDone, bUnlocked, isARunning],
+      ([outlineOk, bOk, aRun]) => {
+        if (!outlineOk || aRun) {
+          showOutline.value = false;
+          showScript.value = false;
+        }
+        if (!bOk) {
+          showParse.value = false;
+          showConfirm.value = false;
+        }
+      }
+    );
     const confirmed = computed(() =>
       !!(
         proj.value.duration?.confirmed ||
@@ -207,14 +262,54 @@ export default {
     const statusHint = computed(() => {
       if (isBPhase.value) return "分片分析进行中 · 可取消；完成后确认设定进定妆";
       if (isARunning.value || (purifyRunning.value && st.value === "purifying")) {
-        return "分集规划进行中 · 请等待或取消";
+        return "分集规划进行中 · 仅可取消；大纲未完成前不可查看大纲/剧本或进 B";
       }
-      if (st.value === "awaiting_outline_review") return "等待审核分集大纲 · 核对标题/摘要后冻结进 B，或退回重写";
-      if (st.value === "awaiting_parse" || st.value === "new") return "可确认参数后点「分集规划」或选择解析集";
+      if (st.value === "awaiting_outline_review") return "等待审核分集大纲 · 可查看大纲并冻结进 B；B 区仍锁定";
+      if (!aOutlineDone.value) return "请先点「分集规划」；大纲完成前查看大纲/剧本与 B 区不可用";
+      if (st.value === "awaiting_parse") return "大纲已冻结 · 可选择解析集做分片";
       if (st.value === "awaiting_script_review") return "分片已完成 · 可确认设定进定妆";
       return "";
     });
     const statusZh = computed(() => statusLabelOf(st.value));
+
+    function guardOutlineView() {
+      if (!aOutlineDone.value) {
+        tip("请先完成分集规划，再查看大纲", "err");
+        return false;
+      }
+      return true;
+    }
+    function guardScriptView() {
+      if (!aOutlineDone.value) {
+        tip("请先完成分集规划，再查看剧本", "err");
+        return false;
+      }
+      if (!hasScript.value) {
+        tip("尚无剧本", "err");
+        return false;
+      }
+      return true;
+    }
+    function guardB(action) {
+      if (!bUnlocked.value) {
+        tip(
+          aOutlineDone.value
+            ? "请先确认冻结大纲进 B，再" + (action || "操作 B 区")
+            : "请先完成分集规划，再" + (action || "操作 B 区"),
+          "err"
+        );
+        return false;
+      }
+      return true;
+    }
+    function openOutline() {
+      if (!guardOutlineView()) return;
+      showOutline.value = true;
+    }
+    function openScript() {
+      if (!guardScriptView()) return;
+      showScript.value = true;
+    }
 
     function listParse(p) {
       const raw = p?.parse_episodes || p?.render?.parse_episodes || [];
@@ -371,13 +466,30 @@ export default {
       confirmPlanRun,
       cancelJob,
       runWipe,
-      freezeOutline: () => emit("confirm-outline", { accepted: true }),
-      rejectOutline: () => emit("confirm-outline", { accepted: false, notes: note.value || "退回重写" }),
+      aOutlineDone,
+      bUnlocked,
+      openOutline,
+      openScript,
+      freezeOutline: () => {
+        if (!aOutlineDone.value || purifyRunning.value) {
+          tip("大纲未就绪，无法冻结", "err");
+          return;
+        }
+        emit("confirm-outline", { accepted: true });
+      },
+      rejectOutline: () => {
+        if (!aOutlineDone.value || purifyRunning.value) {
+          tip("大纲未就绪", "err");
+          return;
+        }
+        emit("confirm-outline", { accepted: false, notes: note.value || "退回重写" });
+      },
       runDensify: () => {
         if (purifyRunning.value) {
           tip("提纯进行中，请先取消或全部重新提纯", "err");
           return;
         }
+        if (!guardB("分片分析")) return;
         if (!parseEps.value.length) {
           showParse.value = true;
           return;
@@ -385,18 +497,30 @@ export default {
         showParse.value = false;
         emit("densify", payloadBase());
       },
+      openParse: () => {
+        if (!guardB("选择解析集")) return;
+        showParse.value = true;
+      },
       openConfirm: () => {
         if (purifyRunning.value) {
           tip("提纯进行中，请先取消或全部重新提纯", "err");
           return;
         }
+        if (!guardB("确认设定")) return;
         showConfirm.value = true;
       },
       runConfirm: () => {
+        if (!guardB("确认设定")) return;
         showConfirm.value = false;
         emit("confirm", payloadBase());
       },
-      goCast: () => emit("goto", "cast"),
+      goCast: () => {
+        if (!bUnlocked.value) {
+          tip("请先完成 A 大纲与确认设定", "err");
+          return;
+        }
+        emit("goto", "cast");
+      },
     };
   },
   template: `
@@ -424,8 +548,8 @@ export default {
         <p class="frozen-line"><strong>分集规划已冻结 · {{ frozenEpCount }}集</strong></p>
         <p class="muted-line">{{ epN }} 集 × {{ epMin }} 分钟 · {{ aspect }} · {{ style }} · 大纲已锁定，B 分片进行中不可改规划。</p>
         <div class="row">
-          <button class="ghost" type="button" @click="showOutline = true" :disabled="!outlineEps.length">查看大纲</button>
-          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
+          <button class="ghost" type="button" @click="openOutline" :disabled="!aOutlineDone || !outlineEps.length">查看大纲</button>
+          <button class="ghost" type="button" @click="openScript" :disabled="!aOutlineDone || !hasScript">查看剧本</button>
           <button class="ghost" type="button" @click="cancelJob">取消分片</button>
         </div>
       </section>
@@ -472,10 +596,10 @@ export default {
         </label>
         <div class="row">
           <button class="primary" type="button" :disabled="purifyRunning" @click="openPlanRun">分集规划…</button>
-          <button class="ghost" type="button" @click="showOutline = true" :disabled="purifyRunning || !episodes.length">查看大纲</button>
-          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
-          <button v-if="st === 'awaiting_outline_review'" class="ghost" type="button" :disabled="purifyRunning" @click="rejectOutline">退回重写</button>
-          <button v-if="st === 'awaiting_outline_review'" class="primary" type="button" :disabled="purifyRunning" @click="freezeOutline">确认冻结进 B</button>
+          <button class="ghost" type="button" @click="openOutline" :disabled="!aOutlineDone || purifyRunning || !episodes.length" :title="!aOutlineDone ? '大纲未完成' : ''">查看大纲</button>
+          <button class="ghost" type="button" @click="openScript" :disabled="!aOutlineDone || !hasScript" :title="!aOutlineDone ? '大纲未完成' : ''">查看剧本</button>
+          <button v-if="st === 'awaiting_outline_review'" class="ghost" type="button" :disabled="purifyRunning || !aOutlineDone" @click="rejectOutline">退回重写</button>
+          <button v-if="st === 'awaiting_outline_review'" class="primary" type="button" :disabled="purifyRunning || !aOutlineDone" @click="freezeOutline">确认冻结进 B</button>
           <button v-if="purifyRunning" class="ghost" type="button" @click="cancelJob">取消提纯</button>
         </div>
         <div v-if="st === 'awaiting_outline_review' && outlineEps.length" class="outline-review-list">
@@ -487,15 +611,16 @@ export default {
         <p v-if="outlineReview.notes" class="muted-line">审注：{{ outlineReview.notes }}</p>
       </section>
 
-      <section class="block" :class="{ 'is-locked': purifyRunning }">
+      <section class="block" :class="{ 'is-locked': purifyRunning || !bUnlocked }" :aria-disabled="!bUnlocked ? 'true' : 'false'">
         <h3>B · 分片 · 确认</h3>
-        <p>勾选解析集、确认画幅风格均在弹框内完成，避免本页堆满。</p>
+        <p v-if="!bUnlocked" class="muted-line purify-lock-hint">A 大纲完成并冻结前，B 区不可用。</p>
+        <p v-else>勾选解析集、确认画幅风格均在弹框内完成，避免本页堆满。</p>
         <div class="row">
-          <button class="ghost" type="button" :disabled="purifyRunning" @click="showParse = true">选择解析集…</button>
-          <button class="ghost" type="button" @click="showScript = true" :disabled="!hasScript">查看剧本</button>
-          <button class="primary" :disabled="purifyRunning" @click="runDensify">分片分析</button>
-          <button class="primary" :disabled="purifyRunning" @click="openConfirm">{{ confirmed ? "再次确认…" : "确定进入下一步…" }}</button>
-          <button v-if="confirmed && !purifyRunning" class="ghost" @click="goCast">去定妆 →</button>
+          <button class="ghost" type="button" :disabled="purifyRunning || !bUnlocked" @click="openParse" :title="!bUnlocked ? '请先完成并冻结 A 大纲' : ''">选择解析集…</button>
+          <button class="ghost" type="button" @click="openScript" :disabled="!aOutlineDone || !hasScript">查看剧本</button>
+          <button class="primary" :disabled="purifyRunning || !bUnlocked" @click="runDensify" :title="!bUnlocked ? '请先完成并冻结 A 大纲' : ''">分片分析</button>
+          <button class="primary" :disabled="purifyRunning || !bUnlocked" @click="openConfirm" :title="!bUnlocked ? '请先完成并冻结 A 大纲' : ''">{{ confirmed ? "再次确认…" : "确定进入下一步…" }}</button>
+          <button v-if="confirmed && !purifyRunning && bUnlocked" class="ghost" @click="goCast">去定妆 →</button>
         </div>
       </section>
     </template>
