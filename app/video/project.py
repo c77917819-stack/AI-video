@@ -615,8 +615,41 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         current_pipe = "done"
 
     done_n = sum(1 for pid in pipe_ids if done_flags.get(pid) and pid != current_pipe)
-    # 当前步算半格；完成步全计
-    pipe_pct = int(round(100 * (done_n + (0.45 if current_pipe != "done" and not done_ok else 0)) / max(1, len(pipe_ids))))
+    # 当前步算半格；完成步全计——但 new/wiped/空闲不算半格（否则全清后假卡在 ~8%）
+    pp = project.get("purify_progress") or {}
+    idle_fresh = st in {"", "new"} or bool(project.get("wiped"))
+    a_running = st == "purifying" or (
+        isinstance(pp, dict) and str(pp.get("status") or "") == "running" and st not in {
+            "awaiting_outline_review",
+            "awaiting_parse",
+            "awaiting_script_review",
+            "densifying",
+            "crew",
+            "ready",
+            "queued",
+            "running_queue",
+            "generating",
+            "done",
+        }
+    )
+    if a_running:
+        # A·分集规划进行中：强制当前步 = outline；% 用 purify_progress 直播，不用半格假 8%
+        current_pipe = "outline"
+        done_flags["outline"] = False
+        done_n = 0
+        try:
+            live = int((pp or {}).get("pct") or 0)
+        except (TypeError, ValueError):
+            live = 0
+        pipe_pct = min(18, live) if live > 0 else 2
+    elif idle_fresh:
+        pipe_pct = 0
+        current_pipe = "outline"
+        for pid in pipe_ids:
+            done_flags[pid] = False
+    else:
+        half = 0.45 if current_pipe != "done" and not done_ok else 0.0
+        pipe_pct = int(round(100 * (done_n + half) / max(1, len(pipe_ids))))
     if done_ok:
         pipe_pct = 100
     elif st == "awaiting_outline_review":
@@ -628,16 +661,6 @@ def progress_snapshot(project: dict[str, Any]) -> dict[str, Any]:
         # 队列阶段掺片进度
         clip_pct = int(100 * min(done_clips, total_clips) / total_clips)
         pipe_pct = min(99, 70 + int(clip_pct * 0.28))
-
-    # A 进行中：用 purify_progress.pct 覆盖里程碑半格，给任务条真实%
-    pp = project.get("purify_progress") or {}
-    if st == "purifying" and isinstance(pp, dict):
-        try:
-            live = int(pp.get("pct") or 0)
-        except (TypeError, ValueError):
-            live = 0
-        if live > 0:
-            pipe_pct = max(pipe_pct, min(18, live))
 
     step_agents = list(project.get("step_agents") or [])[-8:]
     last_agent = step_agents[-1] if step_agents else None

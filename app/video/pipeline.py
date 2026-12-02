@@ -1139,6 +1139,8 @@ class VideoPipeline:
             proj["full_repurify_at"] = __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc
             ).isoformat(timespec="seconds")
+            proj.pop("purify_progress", None)
+            proj["step_agents"] = []
             save_project(self._root(), proj)
             self._sync_novel_pointer(novel_id, proj)
             self._set_run(
@@ -1175,6 +1177,42 @@ class VideoPipeline:
         finally:
             if got_lock:
                 lock.release()
+
+    def arm_outline_purify(self, novel_id: str, *, message: str = "") -> dict:
+        """全部重新提纯后立刻点亮 A·分集规划：清 wipe 挡板、status=purifying、进度归位。
+
+        避免 UI 卡在 status=new + 假 ~8%；随后 run_director 会继续抬升 purify_progress.pct。
+        """
+        msg = (message or "").strip() or "A·分集规划启动…"
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            # 允许本轮 A 回写：去掉 wipe 挡板（wipe_epoch 仍挡迟到 densify/LTX）
+            proj.pop("wiped", None)
+            proj["status"] = "purifying"
+            proj["phase"] = "outline"
+            proj["error"] = ""
+            proj["purify_progress"] = {
+                "status": "running",
+                "pct": 2,
+                "stage": "start",
+                "message": msg,
+            }
+            self._push_step_agent(
+                proj, step="outline", agent="video_director", skill="video_director.md"
+            )
+            save_project(self._root(), proj)
+            self._sync_novel_pointer(novel_id, proj)
+            self._set_run(
+                novel_id,
+                status="running",
+                step="outline",
+                message=msg,
+                progress=2,
+                error="",
+                agent="video_director",
+                skill="video_director.md",
+            )
+            return proj
 
     @staticmethod
     def _sync_episode_count_fields(proj: dict, ep_n: int, *, ep_sec: int | None = None, lock: bool = True) -> None:
@@ -1281,7 +1319,10 @@ class VideoPipeline:
             proj = load_project(self._root(), novel_id)
             st = str(proj.get("status") or "")
             changed = False
-            # 已 wipe 却被迟到 densify 写回 densifying/purifying → 钉回 new
+            # 已 wipe 却被迟到 densify/队列写回 → 钉回 new
+            # 注意：purifying + purify_progress.running 是「全部重新提纯」刚武装的 A，勿打回 new
+            pp = proj.get("purify_progress") or {}
+            armed_a = st == "purifying" and isinstance(pp, dict) and str(pp.get("status") or "") == "running"
             if proj.get("wiped") and st in {
                 "purifying",
                 "densifying",
@@ -1289,10 +1330,11 @@ class VideoPipeline:
                 "queued",
                 "running_queue",
                 "generating",
-            }:
+            } and not armed_a:
                 proj["status"] = "new"
                 proj["phase"] = ""
                 proj.pop("densify_progress", None)
+                proj.pop("purify_progress", None)
                 proj["queue"] = []
                 proj["queue_cursor"] = 0
                 proj["error"] = ""
@@ -1314,6 +1356,12 @@ class VideoPipeline:
                 if eps:
                     proj["status"] = "awaiting_outline_review"
                     proj["phase"] = "outline_review"
+                    proj["purify_progress"] = {
+                        "status": "done",
+                        "pct": 18,
+                        "stage": "done",
+                        "message": "分集规划完成 · 请确认大纲",
+                    }
                     self._set_run(
                         novel_id,
                         status="idle",
@@ -1322,8 +1370,10 @@ class VideoPipeline:
                         progress=18,
                     )
                 else:
+                    # 任务已死且无大纲：回到可重跑，进度归 0（勿留假 8%）
                     proj["status"] = "new"
                     proj["phase"] = "plan"
+                    proj.pop("purify_progress", None)
                     self._set_run(
                         novel_id,
                         status="idle",

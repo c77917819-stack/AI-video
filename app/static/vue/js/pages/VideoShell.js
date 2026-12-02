@@ -65,12 +65,39 @@ export default {
     // 单集详情页不因 densifying 被踢回提纯
     const stayOnEpisode = computed(() => page.value === "episode");
     const flow = computed(() => flowState(page.value, project.value));
-    const pipePct = computed(() => Number(progress.value.pipeline_pct) || 0);
     const run = computed(() => novel.value?.run || {});
     // novel.run.job_alive 与 /video 顶层 job_alive 任一为真都算在跑
     const jobAlive = computed(
       () => !!(run.value.job_alive || video.value?.job_alive)
     );
+    // 直播进度：A 提纯优先 purify_progress / run.progress，避免 new 假卡 ~8%
+    const pipePct = computed(() => {
+      const st = String(project.value?.status || "");
+      const pp =
+        progress.value?.purify_progress ||
+        project.value?.purify_progress ||
+        null;
+      const livePp = Number(pp?.pct);
+      if (
+        (st === "purifying" || String(pp?.status || "") === "running") &&
+        Number.isFinite(livePp) &&
+        livePp > 0
+      ) {
+        return Math.min(18, livePp);
+      }
+      const runP = Number(run.value?.progress);
+      if (
+        (st === "purifying" || jobAlive.value) &&
+        Number.isFinite(runP) &&
+        runP > 0 &&
+        runP <= 30
+      ) {
+        return Math.max(Number(progress.value.pipeline_pct) || 0, runP);
+      }
+      const raw = Number(progress.value.pipeline_pct);
+      if (st === "new" || project.value?.wiped) return Number.isFinite(raw) ? raw : 0;
+      return Number.isFinite(raw) ? raw : 0;
+    });
     const statusLabel = computed(() => statusLabelOf(project.value?.status));
     const statusFlash = computed(() => project.value?.status === "awaiting_outline_review");
     function canGo(pageId) {
@@ -554,8 +581,23 @@ export default {
         go("purify");
         const nDel = (data?.deleted || []).length;
         const alive = !!(data?.job_alive || run.value.job_alive);
-        if (runDir && alive) {
-          tip(`已清空 ${nDel} 项 · 分集规划进行中…`, "ok");
+        // 清空结束：放开 taskbar/轮询，让 A·分集规划直播 %
+        wiping.value = false;
+        // 立刻点亮 A·分集规划（服务端 arm_outline_purify 后 refresh 应已是 purifying）
+        if (runDir && (alive || project.value?.status === "purifying")) {
+          if (run.value) {
+            run.value = {
+              ...run.value,
+              job_alive: true,
+              status: "running",
+              step: "outline",
+              message: run.value.message || "A·分集规划启动…",
+              progress: Number(run.value.progress) || 2,
+              agent: run.value.agent || "video_director",
+              skill: run.value.skill || "video_director.md",
+            };
+          }
+          tip(`已清空 ${nDel} 项 · A·分集规划进行中…`, "ok");
           await waitJob(novelId.value);
           await refresh();
           const st = project.value?.status || "";
@@ -747,7 +789,7 @@ export default {
           <span>{{ run.message || agentLine || '视频任务' }}</span>
           <span>{{ Math.round(pipePct) || 0 }}%</span>
         </div>
-        <div class="bar"><i :style="{ width: Math.max(4, Math.min(100, pipePct || 12)) + '%' }"></i></div>
+        <div class="bar"><i :style="{ width: Math.max(0, Math.min(100, pipePct)) + '%' }"></i></div>
         <p class="taskbar-meta">{{ statusLabel }} · {{ progress.clips_done || 0 }}/{{ progress.clips_total || 0 }} 片</p>
       </div>
       <div class="panel">

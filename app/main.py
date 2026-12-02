@@ -1643,6 +1643,15 @@ def video_full_repurify(novel_id: str, body: VideoFullRepurifyIn) -> dict:
     note = body.note or ""
     parse_eps = [int(x) for x in (body.parse_episodes or []) if int(x) > 0] or None
 
+    # 立刻点亮 A·分集规划（status=purifying · 进度归位），再开导演线程
+    try:
+        armed = video_pipe.arm_outline_purify(
+            novel_id, message="全部重新提纯 · A·分集规划启动…"
+        )
+        out = {**out, "project": armed, "status": "purifying"}
+    except Exception as exc:
+        runlog.log(f"武装分集规划进度失败：{exc}", kind="warn")
+
     def worker() -> None:
         try:
             video_pipe.run_director(
