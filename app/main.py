@@ -516,6 +516,7 @@ class VideoCastRefIn(BaseModel):
     wait: bool = False  # True = block until done (scripts/selftest); UI uses async default
     note: str = ""  # optional redraw suggestion fed into image prompt
     slot: str | None = None  # face|side|fullbody|w0.. — album / wardrobe slot
+    rescan: bool = False  # True = re-scan full screenplay before queueing gaps
 
 
 class VideoCastMasterLockIn(BaseModel):
@@ -1992,6 +1993,7 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
             wait=body.wait,
             note=body.note or "",
             slot=body.slot,
+            rescan=bool(body.rescan),
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -2193,7 +2195,7 @@ def video_library_bgm(novel_id: str) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/library/ensure-visuals")
 def video_library_ensure_visuals(novel_id: str) -> dict:
-    """扫 outline：缺角色定妆/缺场景 BG 自动补 lock 并生成（anime→Flux）。"""
+    """扫全书剧本：缺角色定妆/缺场景 BG 自动补 lock 并生成（anime→Flux）。"""
     try:
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
@@ -2201,18 +2203,56 @@ def video_library_ensure_visuals(novel_id: str) -> dict:
 
     def worker() -> None:
         try:
-            video_pipe.ensure_outline_visuals(novel_id, generate=True)
+            video_pipe.refill_screenplay_visuals(novel_id, wait=False, auto_lock_ready=True)
         except Exception as exc:
-            runlog.log(f"outline 补图失败：{exc}", kind="error")
+            runlog.log(f"全书补图失败：{exc}", kind="error")
 
     if _job_alive(novel_id):
         # 已有任务：仍同步跑补图（定妆入队不抢成片锁太久）
         try:
-            return video_pipe.ensure_outline_visuals(novel_id, generate=True)
+            return video_pipe.refill_screenplay_visuals(
+                novel_id, wait=False, auto_lock_ready=True
+            )
         except (RuntimeError, ValueError) as exc:
             raise _fail(exc) from exc
     _start_background(novel_id, worker)
-    return {"ok": True, "started": True, "message": "已开始补齐定妆/场景图"}
+    return {"ok": True, "started": True, "message": "已开始按全书清单补齐定妆/场景图"}
+
+
+@app.get("/api/novels/{novel_id}/video/visual-checklist")
+def video_visual_checklist(novel_id: str, refresh: bool = False) -> dict:
+    """Durable checklist of cast packs + scene BGs for the full screenplay."""
+    try:
+        store.load_novel(novel_id)
+        if refresh:
+            doc = video_pipe.write_visual_checklist(novel_id)
+        else:
+            from app.video.project import visual_checklist_path
+
+            path = visual_checklist_path(video_pipe._root(), novel_id)  # noqa: SLF001
+            if path.is_file():
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                doc = video_pipe.write_visual_checklist(novel_id)
+        return {"ok": True, "checklist": doc, "path": "docs/visual-checklist.json"}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/visual-checklist/refill")
+def video_visual_checklist_refill(novel_id: str) -> dict:
+    """「补全缺失」：按全书 visual-checklist 扫缺项并生成/锁定。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.refill_screenplay_visuals(
+            novel_id, wait=False, auto_lock_ready=True
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.post("/api/novels/{novel_id}/video/export")

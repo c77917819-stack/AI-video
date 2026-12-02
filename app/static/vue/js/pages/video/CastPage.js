@@ -16,7 +16,7 @@ export default {
     jobAlive: { type: Boolean, default: false },
     toast: { type: Function, default: null },
   },
-  emits: ["cast-ref", "cast-master-lock", "cast-body-lock", "scene-bg", "goto"],
+  emits: ["cast-ref", "cast-master-lock", "cast-body-lock", "scene-bg", "refill-visuals", "goto"],
   setup(props, { emit }) {
     const chars = computed(() => props.project?.locks?.characters || []);
     const locs = computed(() => props.project?.locks?.locations || []);
@@ -26,6 +26,52 @@ export default {
     const unlocked = computed(() =>
       chars.value.filter((c) => hasImg(c) && !c.master_locked)
     );
+    /** 正面有了但 album 槽（全身/侧面/服装）未齐 */
+    const incompletePacks = computed(() =>
+      chars.value.filter((c) => hasImg(c) && albumSlots(c).some((s) => !s.ready))
+    );
+    /** 图齐但未锁 → 可一键锁定进对镜 */
+    const readyUnlocked = computed(() =>
+      unlocked.value.filter((c) => albumSlots(c).every((s) => s.ready))
+    );
+    const checklistSummary = computed(() => props.project?.visual_checklist?.summary || null);
+    const canRefill = computed(
+      () =>
+        chars.value.length > 0 ||
+        locs.value.length > 0 ||
+        missing.value.length > 0 ||
+        missingLocs.value.length > 0 ||
+        incompletePacks.value.length > 0 ||
+        readyUnlocked.value.length > 0
+    );
+    const refillLabel = computed(() => {
+      const sum = checklistSummary.value;
+      const need =
+        Number(sum?.cast_needed || 0) +
+        Number(sum?.scene_needed || 0) +
+        missing.value.length +
+        incompletePacks.value.length +
+        missingLocs.value.length;
+      const lockN = readyUnlocked.value.length || Number(sum?.cast_done || 0);
+      if (need > 0 && readyUnlocked.value.length > 0) return "补全缺失并锁定";
+      if (need > 0) return "补全缺失 · 全书";
+      if (readyUnlocked.value.length > 0) return `锁定已齐 · ${readyUnlocked.value.length}`;
+      return "重扫全书清单";
+    });
+    const refillTitle = computed(() => {
+      const sum = checklistSummary.value;
+      const bits = ["按全书剧本 visual-checklist（非仅当前集）"];
+      if (sum) {
+        bits.push(
+          `清单 角色 needed ${sum.cast_needed || 0}/locked ${sum.cast_locked || 0} · 场景 needed ${sum.scene_needed || 0}`
+        );
+      }
+      if (missing.value.length) bits.push(`缺正面 ${missing.value.length}`);
+      if (incompletePacks.value.length) bits.push(`资产包未齐 ${incompletePacks.value.length}`);
+      if (missingLocs.value.length) bits.push(`场景缺图 ${missingLocs.value.length}`);
+      if (readyUnlocked.value.length) bits.push(`已齐未锁 ${readyUnlocked.value.length}`);
+      return bits.join(" · ");
+    });
     const STYLE_LABELS = {
       live: "真人",
       "3d": "3D",
@@ -623,27 +669,30 @@ export default {
       previewLoc,
       toggleLock,
       refill: () => {
-        emit("cast-ref", { missing_only: true });
-        if (missingLocs.value.length) {
-          for (const loc of missingLocs.value) redrawLoc(loc);
-        }
+        // 全书剧本清单：扫全部分集角色/场景 → 补 needed → 锁定已齐未锁
+        emit("refill-visuals", { scope: "full_screenplay" });
       },
       redrawAll: () => emit("cast-ref", { force: true, missing_only: false, slot: "face" }),
       goAssets: () => emit("goto", "assets"),
       goEps: () => emit("goto", "episodes"),
       goPurify: () => emit("goto", "purify"),
+      incompletePacks,
+      readyUnlocked,
+      canRefill,
+      refillLabel,
+      refillTitle,
     };
   },
   template: `
   <div>
     <h2 class="page-h">定妆入库</h2>
-    <p class="page-lead">资产包：正面/侧面/全身 + 服装参考图。分镜按景别选槽；FaceID 用正面，服装用 wardrobe_id 双绑。缺图 {{ missing.length }} · 场景缺图 {{ missingLocs.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。</p>
+    <p class="page-lead">资产包：正面/侧面/全身 + 服装参考图（全书剧本清单，非仅 E01）。缺图 {{ missing.length }} · 包未齐 {{ incompletePacks.length }} · 场景缺图 {{ missingLocs.length }} · 已齐未锁 {{ readyUnlocked.length }} · 未锁 {{ unlocked.length }} / 共 {{ chars.length }}。清单：docs/visual-checklist.md。「补全缺失」= 按清单扫全书 needed 并锁定已齐。</p>
     <div class="cast-style-lock-row" aria-label="项目风格锁定（只读）">
       <span class="cast-style-lock-chip" :title="'style_locked=' + (styleLockedId || '—')">{{ styleLockedChip }}</span>
       <span class="muted cast-style-lock-hint">只读 · 跟提纯确认，定妆/场景重绘跟此锁定</span>
     </div>
     <div class="row" style="margin-bottom:1rem">
-      <button class="primary" :disabled="busy || (!missing.length && !missingLocs.length)" @click="refill">补全缺失</button>
+      <button class="primary" :disabled="busy || !canRefill" :title="refillTitle" @click="refill">{{ refillLabel }}</button>
       <button class="ghost" :disabled="busy || !chars.length" @click="redrawAll">全部重绘正面</button>
       <button class="ghost" @click="goAssets">素材库</button>
       <button class="ghost" @click="goEps">对镜·分镜 →</button>

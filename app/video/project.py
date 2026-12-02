@@ -19,6 +19,20 @@ def video_dir(store_root: Path, novel_id: str) -> Path:
     return path
 
 
+def video_docs_dir(store_root: Path, novel_id: str) -> Path:
+    path = video_dir(store_root, novel_id) / "docs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def visual_checklist_path(store_root: Path, novel_id: str) -> Path:
+    return video_docs_dir(store_root, novel_id) / "visual-checklist.json"
+
+
+def visual_checklist_md_path(store_root: Path, novel_id: str) -> Path:
+    return video_docs_dir(store_root, novel_id) / "visual-checklist.md"
+
+
 def project_path(store_root: Path, novel_id: str) -> Path:
     return video_dir(store_root, novel_id) / "project.json"
 

@@ -368,7 +368,17 @@ export default {
         wait: false,
         note: opts?.note || "",
         slot: slot || undefined,
+        rescan: !opts?.name && !!opts?.missing_only,
       });
+    }
+    async function onRefillVisuals() {
+      tip("按全书剧本清单补齐定妆/场景…");
+      await runJob(
+        "全书补全缺失",
+        `/api/novels/${novelId.value}/video/visual-checklist/refill`,
+        {}
+      );
+      await refresh().catch(() => {});
     }
     async function onSceneBg(opts) {
       const nm = opts?.name || "";
@@ -634,6 +644,7 @@ export default {
       onConfirmOutline,
       onConfirm,
       onCastRef,
+      onRefillVisuals,
       onSceneBg,
       onCastMasterLock,
       onCastBodyLock,
@@ -754,6 +765,7 @@ export default {
           @confirm="onConfirm"
           @goto="go"
           @cast-ref="onCastRef"
+          @refill-visuals="onRefillVisuals"
           @scene-bg="onSceneBg"
           @cast-master-lock="onCastMasterLock"
           @cast-body-lock="onCastBodyLock"
