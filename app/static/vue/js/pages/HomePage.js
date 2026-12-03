@@ -4,6 +4,7 @@ import { api, cleanChatText, streamChat, assetUrl } from "../api.js";
 
 const CHAT_ATTACH_MAX = 8;
 const CHAT_ATTACH_MAX_BYTES = 6 * 1024 * 1024;
+const DESK_AGENT_IDS = new Set(["novel", "short_drama"]);
 
 export default {
   name: "HomePage",
@@ -19,24 +20,25 @@ export default {
     const pending = ref([]);
     const sending = ref(false);
     const logEl = ref(null);
-    const agents = ref([]);
+    const agents = ref([
+      { id: "novel", name: "小说 Agent", kind: "novel", builtin: true },
+      { id: "short_drama", name: "短剧 Agent", kind: "short_drama", builtin: true },
+    ]);
     const activeAgentId = ref("novel");
     const agentMenuOpen = ref(false);
-    const creatingAgent = ref(false);
-    const newAgentName = ref("");
-    const agentTemplates = ref([]);
-    const newAgentTemplate = ref("custom");
     const pickingCard = ref("");
     const confirmingStep = ref("");
 
     const messages = computed(() => chat.value?.messages || []);
     const activeAgent = computed(
-      () => agents.value.find((a) => a.id === activeAgentId.value) || agents.value[0] || {
-        id: "novel",
-        name: "小说 Agent",
-        kind: "novel",
-        builtin: true,
-      }
+      () =>
+        agents.value.find((a) => a.id === activeAgentId.value) ||
+        agents.value[0] || {
+          id: "novel",
+          name: "小说 Agent",
+          kind: "novel",
+          builtin: true,
+        }
     );
     const chatDraft = computed(() => chat.value?.draft || {});
     const consultFlow = computed(() => chatDraft.value?.flow || { step: "pick", confirmed: {} });
@@ -55,29 +57,36 @@ export default {
       props.toast?.(text, kind);
     }
 
+    function onlyDeskAgents(list) {
+      const rows = (Array.isArray(list) ? list : []).filter((a) => DESK_AGENT_IDS.has(a?.id));
+      const byId = Object.fromEntries(rows.map((a) => [a.id, a]));
+      return [
+        byId.novel || { id: "novel", name: "小说 Agent", kind: "novel", builtin: true },
+        byId.short_drama || {
+          id: "short_drama",
+          name: "短剧 Agent",
+          kind: "short_drama",
+          builtin: true,
+        },
+      ];
+    }
+
     async function refreshAgents() {
       const pack = (await api("/api/chat/agents")) || {};
-      agents.value = Array.isArray(pack.agents) ? pack.agents : [];
-      activeAgentId.value = pack.active_id || pack.active?.id || "novel";
-      agentTemplates.value = Array.isArray(pack.templates) ? pack.templates : agentTemplates.value;
-      if (!agents.value.length) {
-        agents.value = [
-          { id: "novel", name: "小说 Agent", kind: "novel", builtin: true },
-          { id: "short_drama", name: "短剧 Agent", kind: "short_drama", builtin: true },
-        ];
-        activeAgentId.value = "novel";
-      }
-      if (!agentTemplates.value.length) {
+      agents.value = onlyDeskAgents(pack.agents);
+      let nextId = pack.active_id || pack.active?.id || "novel";
+      if (!DESK_AGENT_IDS.has(nextId)) nextId = "novel";
+      activeAgentId.value = nextId;
+      if (pack.active_id && !DESK_AGENT_IDS.has(pack.active_id)) {
         try {
-          const t = await api("/api/chat/agents/templates");
-          agentTemplates.value = Array.isArray(t?.templates) ? t.templates : [];
+          const fixed = await api("/api/chat/agents/select", {
+            method: "POST",
+            body: JSON.stringify({ id: "novel" }),
+          });
+          agents.value = onlyDeskAgents(fixed.agents);
+          activeAgentId.value = fixed.active_id || "novel";
         } catch {
-          agentTemplates.value = [
-            { id: "writer", label: "编剧", default_name: "编剧 Agent", blurb: "人物动机与冲突" },
-            { id: "topic", label: "选题", default_name: "选题 Agent", blurb: "题材切口与卖点" },
-            { id: "benchmark", label: "对标", default_name: "对标 Agent", blurb: "对标拆解" },
-            { id: "custom", label: "自定义", default_name: "新 Agent", blurb: "自定侧重点" },
-          ];
+          /* keep local novel */
         }
       }
     }
@@ -93,6 +102,7 @@ export default {
     }
 
     async function selectAgent(id) {
+      if (!DESK_AGENT_IDS.has(id)) return;
       if (!id || id === activeAgentId.value) {
         agentMenuOpen.value = false;
         return;
@@ -102,50 +112,11 @@ export default {
           method: "POST",
           body: JSON.stringify({ id }),
         });
-        agents.value = pack.agents || agents.value;
-        activeAgentId.value = pack.active_id || id;
+        agents.value = onlyDeskAgents(pack.agents);
+        activeAgentId.value = DESK_AGENT_IDS.has(pack.active_id) ? pack.active_id : id;
         agentMenuOpen.value = false;
-        creatingAgent.value = false;
         await refreshChat();
         tip(`已切换到 ${activeAgent.value?.name || "Agent"}`, "ok");
-      } catch (e) {
-        tip(e.message, "err");
-      }
-    }
-
-    function startCreateAgent() {
-      creatingAgent.value = true;
-      newAgentTemplate.value = "custom";
-      const tpl = agentTemplates.value.find((t) => t.id === "custom");
-      newAgentName.value = tpl?.default_name || "";
-      agentMenuOpen.value = true;
-    }
-
-    function onTemplatePick(id) {
-      newAgentTemplate.value = id;
-      const tpl = agentTemplates.value.find((t) => t.id === id);
-      if (tpl?.default_name) newAgentName.value = tpl.default_name;
-    }
-
-    async function confirmCreateAgent() {
-      const name = newAgentName.value.trim();
-      const template = newAgentTemplate.value || "custom";
-      if (!name && template === "custom") return tip("先给 Agent 起个名字", "err");
-      try {
-        const pack = await api("/api/chat/agents", {
-          method: "POST",
-          body: JSON.stringify({ name, template }),
-        });
-        agents.value = pack.agents || [];
-        if (Array.isArray(pack.templates)) agentTemplates.value = pack.templates;
-        activeAgentId.value =
-          pack.active_id || (agents.value.length ? agents.value[agents.value.length - 1].id : "novel");
-        creatingAgent.value = false;
-        newAgentName.value = "";
-        newAgentTemplate.value = "custom";
-        agentMenuOpen.value = false;
-        await refreshChat();
-        tip(`已创建并切换到 ${activeAgent.value?.name || name}`, "ok");
       } catch (e) {
         tip(e.message, "err");
       }
@@ -204,15 +175,75 @@ export default {
       }
     }
 
+    function cardsOf(m) {
+      if (Array.isArray(m?.choice_cards) && m.choice_cards.length) return m.choice_cards;
+      // fallback: map research_hits
+      if (Array.isArray(m?.research_hits) && m.research_hits.length) {
+        return m.research_hits.map((hit, i) => ({
+          id: `legacy_${i}`,
+          kind: "research",
+          title: hit.title || "检索条目",
+          subtitle: "检索 · 点进选材/设定",
+          text: hit.title || "",
+          action: "pick",
+          payload: hit,
+        }));
+      }
+      return [];
+    }
+
+    async function pickChoiceCard(card) {
+      if (!card || pickingCard.value || sending.value) return;
+      const action = card.action || "send";
+      const key = card.id || `${card.kind}|${card.title}`;
+      pickingCard.value = key;
+      try {
+        if (action === "pick") {
+          const p = card.payload || {};
+          await pickResearchCard({
+            title: p.title || card.title || "",
+            snippet: p.snippet || "",
+            url: p.url || "",
+            source: p.source || card.kind || "",
+          });
+          return;
+        }
+        if (action === "flow") {
+          const step = card.payload?.step || "pick";
+          await confirmFlowStep(step);
+          return;
+        }
+        // send / optimize / topic / hook / next → 写入对话并继续
+        const text = String(card.text || card.title || "").trim();
+        if (!text) return tip("这张卡片没有可发送的内容", "err");
+        draft.value = text;
+        pickingCard.value = "";
+        await send();
+        tip(card.kind === "optimize" ? "已选优化方向，继续改…" : "已写入对话", "ok");
+      } catch (e) {
+        tip(e.message, "err");
+      } finally {
+        pickingCard.value = "";
+      }
+    }
+
     function kindTag(a) {
       if (!a) return "";
       if (a.id === "novel") return "默认";
       if (a.kind === "short_drama") return "短剧";
-      if (a.kind === "writer") return "编剧";
-      if (a.kind === "topic") return "选题";
-      if (a.kind === "benchmark") return "对标";
-      if (a.builtin) return "内置";
-      return a.template || "";
+      return "";
+    }
+
+    function cardKindLabel(kind) {
+      const map = {
+        research: "检索",
+        topic: "题材",
+        hook: "钩子",
+        optimize: "优化",
+        flow: "确认流",
+        next: "下一步",
+      };
+      return map[kind] || "选项";
     }
 
     async function scrollLog() {
@@ -352,13 +383,11 @@ export default {
             m._raw = (m._raw || m.content || "") + t;
             const visible = cleanChatText(m._raw);
             m.content = visible;
-            // Keep typing dots while model dumps hidden CoT
             m.typing = !visible;
             scheduleScroll();
           },
           onDone: (c) => {
             if (!c) return;
-            // Keep live streamed bubble if server chat lags; otherwise swap cleaned history
             const streamed = String(chat.value.messages[idx]?.content || "");
             chat.value = c;
             for (const m of chat.value.messages || []) {
@@ -376,7 +405,6 @@ export default {
         gotToken = gotToken || !!result?.gotToken;
         tip("已回复", "ok");
       } catch (err) {
-        // 已有逐字内容时不要整段回退非流式（会像卡住重来）
         if (gotToken) {
           const m = chat.value.messages[idx];
           if (m) m.typing = false;
@@ -409,7 +437,6 @@ export default {
 
     onMounted(() => {
       Promise.all([refreshAgents(), refreshChat()]).catch((e) => tip(e.message, "err"));
-      // headless/UI smoke: allow opening the agent menu without a real pointer
       if (typeof window !== "undefined") {
         window.__miaobiOpenAgentMenu = () => {
           agentMenuOpen.value = true;
@@ -430,10 +457,6 @@ export default {
       activeAgentId,
       activeAgent,
       agentMenuOpen,
-      creatingAgent,
-      newAgentName,
-      agentTemplates,
-      newAgentTemplate,
       pickingCard,
       confirmingStep,
       consultFlow,
@@ -448,10 +471,10 @@ export default {
       onPaste,
       onDrop,
       selectAgent,
-      startCreateAgent,
-      onTemplatePick,
-      confirmCreateAgent,
       pickResearchCard,
+      pickChoiceCard,
+      cardsOf,
+      cardKindLabel,
       confirmFlowStep,
       flowStepDone,
       flowStepActive,
@@ -473,10 +496,10 @@ export default {
           <button type="button" class="ghost" @click="newChat">新开对话</button>
           <template v-if="activeAgent.kind === 'short_drama'">
             <button type="button" class="primary" :disabled="sending" @click="createNovel('short_story')">短篇</button>
-            <button type="button" class="ghost" :disabled="sending" @click="createNovel('serial')">创建书</button>
+            <button type="button" class="ghost" :disabled="sending" @click="createNovel('serial')">创书</button>
           </template>
           <template v-else>
-            <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">创建书</button>
+            <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">创书</button>
             <button type="button" class="ghost" :disabled="sending" @click="createNovel('short_story')">短篇</button>
           </template>
         </div>
@@ -486,7 +509,7 @@ export default {
         <div class="consult-flow__steps">
           <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('pick'), 'is-done': flowStepDone('pick') }">
             <header>① 选材</header>
-            <p>{{ consultFlow.pick || (draftPicks[0] && (draftPicks[0].title + (draftPicks[0].snippet ? '：' + draftPicks[0].snippet : ''))) || '点选下方检索卡片，或聊出题材钩子后确认' }}</p>
+            <p>{{ consultFlow.pick || (draftPicks[0] && (draftPicks[0].title + (draftPicks[0].snippet ? '：' + draftPicks[0].snippet : ''))) || '点选下方卡片进选材，或聊出题材钩子后确认' }}</p>
             <button type="button" class="primary" :disabled="confirmingStep === 'pick' || flowStepDone('pick')" @click="confirmFlowStep('pick')">
               {{ flowStepDone('pick') ? '已确认' : '确认选材' }}
             </button>
@@ -529,18 +552,19 @@ export default {
               <img :src="img.url || img.data" :alt="img.name || '附图'" />
             </a>
           </div>
-          <div v-if="m.research_hits?.length" class="research-cards" aria-label="检索结果，可点进设定">
+          <div v-if="cardsOf(m).length" class="choice-cards" aria-label="可点选卡片">
             <button
-              v-for="(hit, hi) in m.research_hits"
-              :key="hi"
+              v-for="card in cardsOf(m)"
+              :key="card.id || card.title"
               type="button"
-              class="research-card"
-              :disabled="pickingCard === ((hit.title || '') + '|' + (hit.url || ''))"
-              @click="pickResearchCard(hit)"
+              class="choice-card"
+              :class="'choice-card--' + (card.kind || 'next')"
+              :disabled="sending || pickingCard === (card.id || (card.kind + '|' + card.title))"
+              @click="pickChoiceCard(card)"
             >
-              <strong>{{ hit.title || '检索条目' }}</strong>
-              <span v-if="hit.snippet" class="research-card__snip">{{ hit.snippet }}</span>
-              <span class="research-card__meta">{{ hit.source || '检索' }} · 点选进设定</span>
+              <span class="choice-card__kind">{{ cardKindLabel(card.kind) }}</span>
+              <strong>{{ card.title }}</strong>
+              <span v-if="card.subtitle" class="choice-card__sub">{{ card.subtitle }}</span>
             </button>
           </div>
         </article>
@@ -559,8 +583,18 @@ export default {
             <span class="chat-agent-pill__name">{{ activeAgent.name }}</span>
             <span class="chat-agent-pill__caret" aria-hidden="true">▾</span>
           </button>
-          <button type="button" class="chat-agent-new ghost" @click="startCreateAgent">＋ 新建 Agent</button>
+          <div class="chat-agent-quick" aria-label="内置 Agent 快捷切换">
+            <button
+              v-for="a in agents"
+              :key="a.id"
+              type="button"
+              class="chat-agent-quick__btn"
+              :class="{ 'is-on': a.id === activeAgentId }"
+              @click="selectAgent(a.id)"
+            >{{ a.id === 'novel' ? '小说' : '短剧' }}</button>
+          </div>
           <div v-if="agentMenuOpen" class="chat-agent-menu" role="listbox">
+            <div class="chat-agent-menu__hint">对话开书 · 仅小说 / 短剧</div>
             <button
               v-for="a in agents"
               :key="a.id"
@@ -573,31 +607,6 @@ export default {
             >
               <span>{{ a.name }}</span>
               <span v-if="kindTag(a)" class="chat-agent-option__tag">{{ kindTag(a) }}</span>
-            </button>
-            <div v-if="creatingAgent" class="chat-agent-create">
-              <div class="chat-agent-tpls" role="group" aria-label="Agent 类型模板">
-                <button
-                  v-for="t in agentTemplates"
-                  :key="t.id"
-                  type="button"
-                  class="chat-agent-tpl"
-                  :class="{ 'is-on': newAgentTemplate === t.id }"
-                  :title="t.blurb || t.label"
-                  @click="onTemplatePick(t.id)"
-                >{{ t.label }}</button>
-              </div>
-              <input
-                v-model="newAgentName"
-                type="text"
-                maxlength="40"
-                placeholder="新 Agent 名称"
-                @keydown.enter.prevent="confirmCreateAgent"
-              />
-              <button type="button" class="primary" @click="confirmCreateAgent">创建</button>
-              <button type="button" class="ghost" @click="creatingAgent = false">取消</button>
-            </div>
-            <button v-else type="button" class="chat-agent-option chat-agent-option--create" @click="startCreateAgent">
-              ＋ 创建其他 Agent
             </button>
           </div>
         </div>
@@ -612,7 +621,7 @@ export default {
             <input type="file" accept="image/*" multiple hidden @change="addFiles($event.target.files); $event.target.value=''" />
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M5 3h14a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Z"/></svg>
           </label>
-          <textarea v-model="draft" placeholder="先说你的想法……也可 Ctrl+V 粘贴或拖入图片"
+          <textarea v-model="draft" placeholder="先说你的想法……也可点上方卡片少打字；Ctrl+V 粘贴或拖入图片"
             @keydown.enter.exact.prevent="send"></textarea>
           <button type="button" :disabled="sending" @click="send">发送</button>
         </div>

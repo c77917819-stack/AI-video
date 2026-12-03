@@ -505,6 +505,18 @@ class IdeationAgent(Agent):
         }
         if hits:
             asst["research_hits"] = hits
+        try:
+            from app.choice_cards import build_choice_cards
+
+            asst["choice_cards"] = build_choice_cards(
+                reply=reply.strip(),
+                hits=hits,
+                chat=chat,
+                agent_kind=self._chat_agent_kind(chat),
+                market=bool(research.get("market")),
+            )
+        except Exception:
+            pass
         chat["messages"].append(asst)
         return self.use("save_chat", chat=chat)
 
@@ -747,6 +759,18 @@ class IdeationAgent(Agent):
         }
         if hits:
             asst["research_hits"] = hits
+        try:
+            from app.choice_cards import build_choice_cards
+
+            asst["choice_cards"] = build_choice_cards(
+                reply=reply,
+                hits=hits,
+                chat=chat,
+                agent_kind=self._chat_agent_kind(chat),
+                market=bool(research.get("market")),
+            )
+        except Exception:
+            pass
         chat["messages"].append(asst)
         saved = self.use("save_chat", chat=chat)
         yield {"event": "done", "chat": saved}

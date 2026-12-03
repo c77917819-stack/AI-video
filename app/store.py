@@ -337,29 +337,60 @@ class Store:
 
         fixed.sort(key=_sort_key)
 
+        # 对话开书输入区只认小说/短剧；其它岗位 Agent 不进 desk 活跃态
+        desk_ids = {self.NOVEL_AGENT_ID, self.SHORT_DRAMA_AGENT_ID}
         active_id = str(data.get("active_id") or self.NOVEL_AGENT_ID)
+        if active_id not in desk_ids:
+            active_id = self.NOVEL_AGENT_ID
         if active_id not in {str(a.get("id")) for a in fixed}:
             active_id = self.NOVEL_AGENT_ID
 
         out = {"active_id": active_id, "agents": fixed}
-        return self._write_consult_agents(out)
+        written = self._write_consult_agents(out)
+        # keep active chat file aligned when clamped to 小说
+        novel = next((a for a in fixed if str(a.get("id")) == self.NOVEL_AGENT_ID), None)
+        if active_id == self.NOVEL_AGENT_ID and novel and novel.get("chat_id"):
+            cid = str(novel.get("chat_id"))
+            cur = ""
+            if self.active_chat_path.exists():
+                try:
+                    cur = str(json.loads(self.active_chat_path.read_text(encoding="utf-8")).get("id") or "")
+                except Exception:
+                    cur = ""
+            # only force when previous active was a non-desk agent chat
+            if not cur:
+                self.active_chat_path.write_text(
+                    json.dumps({"id": cid}, ensure_ascii=False), encoding="utf-8"
+                )
+        return written
 
     def list_consult_agents(self) -> dict:
+        """Desk picker agents: only 小说 + 短剧 builtins (default 小说)."""
         data = self.ensure_consult_agents()
+        desk_ids = {self.NOVEL_AGENT_ID, self.SHORT_DRAMA_AGENT_ID}
         agents = []
         for a in data.get("agents") or []:
+            aid = str(a.get("id") or "")
+            if aid not in desk_ids:
+                continue
             agents.append(
                 {
                     "id": a.get("id"),
                     "name": a.get("name") or "Agent",
                     "kind": self._agent_kind_of(a),
                     "template": str(a.get("template") or self._agent_kind_of(a)),
-                    "builtin": bool(a.get("builtin")),
+                    "builtin": True,
                     "chat_id": a.get("chat_id") or "",
                     "created_at": a.get("created_at") or "",
                 }
             )
-        active_id = data.get("active_id") or self.NOVEL_AGENT_ID
+        # stable order
+        agents.sort(
+            key=lambda x: 0 if x["id"] == self.NOVEL_AGENT_ID else 1 if x["id"] == self.SHORT_DRAMA_AGENT_ID else 2
+        )
+        active_id = str(data.get("active_id") or self.NOVEL_AGENT_ID)
+        if active_id not in desk_ids:
+            active_id = self.NOVEL_AGENT_ID
         active = next((x for x in agents if x["id"] == active_id), agents[0] if agents else None)
         return {
             "active_id": active_id,
@@ -397,6 +428,9 @@ class Store:
     def select_consult_agent(self, agent_id: str) -> dict:
         data = self.ensure_consult_agents()
         agent_id = str(agent_id or "").strip() or self.NOVEL_AGENT_ID
+        # 输入区只允许切换小说/短剧
+        if agent_id not in {self.NOVEL_AGENT_ID, self.SHORT_DRAMA_AGENT_ID}:
+            raise FileNotFoundError(agent_id)
         agent = next((a for a in data["agents"] if str(a.get("id")) == agent_id), None)
         if not agent:
             raise FileNotFoundError(agent_id)
@@ -561,21 +595,26 @@ class Store:
         chat["draft"]["flow"] = flow
         # assistant system note in messages for visibility
         label = {"pick": "选材", "setting": "设定", "outline": "大纲"}[step]
-        chat.setdefault("messages", []).append(
-            {
-                "role": "assistant",
-                "content": f"已确认「{label}」。"
-                + (
-                    "下一步：完善设定。"
-                    if flow["step"] == "setting"
-                    else "下一步：确认大纲。"
-                    if flow["step"] == "outline"
-                    else "选材→设定→大纲已齐，可点「短篇」开写或继续细化。"
-                ),
-                "agent": "短剧 Agent",
-                "flow_event": {"step": step, "next": flow["step"]},
-            }
+        content = f"已确认「{label}」。" + (
+            "下一步：完善设定。"
+            if flow["step"] == "setting"
+            else "下一步：确认大纲。"
+            if flow["step"] == "outline"
+            else "选材→设定→大纲已齐，可点「短篇」开写或继续细化。"
         )
+        from app.choice_cards import build_choice_cards
+
+        kind = str(chat.get("agent_kind") or "short_drama")
+        flow_msg = {
+            "role": "assistant",
+            "content": content,
+            "agent": "短剧 Agent" if kind == "short_drama" else "顾问",
+            "flow_event": {"step": step, "next": flow["step"]},
+            "choice_cards": build_choice_cards(
+                reply=content, hits=[], chat=chat, agent_kind=kind, market=False
+            ),
+        }
+        chat.setdefault("messages", []).append(flow_msg)
         self.save_chat(chat)
         return chat
 
@@ -761,6 +800,13 @@ class Store:
             )
         else:
             greeting = f"我是「{label}」。先说你想聊什么；需要开书时仍可点「创建书 / 短篇」。"
+        from app.choice_cards import starter_choice_cards
+
+        greet_msg: dict = {
+            "role": "assistant",
+            "content": greeting,
+            "choice_cards": starter_choice_cards(agent_kind=kind),
+        }
         chat = {
             "id": chat_id,
             "created_at": _now(),
@@ -768,7 +814,7 @@ class Store:
             "agent_id": agent_id or "",
             "agent_kind": kind,
             "agent_name": label,
-            "messages": [{"role": "assistant", "content": greeting}],
+            "messages": [greet_msg],
             "draft": {},
         }
         self.normalize_chat_draft(chat)

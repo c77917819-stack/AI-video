@@ -1,7 +1,7 @@
 import { createApp, computed, onMounted, ref } from "vue";
 import { createRouter, createWebHashHistory } from "vue-router";
 import { api } from "./api.js";
-import HomePage from "./pages/HomePage.js?v=20261203-consult-pack";
+import HomePage from "./pages/HomePage.js?v=20261203-desk-two-agents";
 import ShelfPage from "./pages/ShelfPage.js";
 import DeskPage from "./pages/DeskPage.js";
 import VideoShell from "./pages/VideoShell.js";

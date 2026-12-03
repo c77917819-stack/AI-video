@@ -181,7 +181,7 @@ body:has(.vue-root) #home.vue-home,
   margin-top: 0.65rem;
   background: transparent !important;
 }
-/* 对话开书 · Agent 选择器（默认小说 Agent，可切换/新建） */
+/* 对话开书 · Agent 选择器（仅小说 / 短剧） */
 .vue-home .chat-agent-bar {
   position: relative;
   display: flex;
@@ -190,6 +190,82 @@ body:has(.vue-root) #home.vue-home,
   flex-wrap: wrap;
   min-height: 36px;
   margin-bottom: 0.15rem;
+}
+.vue-home .chat-agent-quick {
+  display: inline-flex;
+  gap: 0.3rem;
+  align-items: center;
+}
+.vue-home .chat-agent-quick__btn {
+  padding: 0.28rem 0.6rem !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  background: #1e1e1e !important;
+  color: #c5d0d8 !important;
+  font-size: 0.8rem !important;
+  cursor: pointer;
+}
+.vue-home .chat-agent-quick__btn.is-on,
+.vue-home .chat-agent-quick__btn:hover {
+  border-color: rgba(6, 182, 212, 0.55) !important;
+  color: #e8eaed !important;
+  background: rgba(6, 182, 212, 0.12) !important;
+}
+.vue-home .chat-agent-menu__hint {
+  padding: 0.35rem 0.65rem 0.25rem;
+  font-size: 0.72rem;
+  color: #9aa0a6;
+}
+.vue-home .choice-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0.4rem;
+  margin-top: 0.55rem;
+}
+.vue-home .choice-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.22rem;
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: #2d2d2d !important;
+  color: #e8eaed !important;
+  cursor: pointer;
+}
+.vue-home .choice-card:hover:not(:disabled) {
+  border-color: rgba(6, 182, 212, 0.55) !important;
+  background: rgba(6, 182, 212, 0.1) !important;
+}
+.vue-home .choice-card:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.vue-home .choice-card__kind {
+  font-size: 0.68rem;
+  color: #06b6d4;
+  letter-spacing: 0.02em;
+}
+.vue-home .choice-card strong {
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.vue-home .choice-card__sub {
+  font-size: 0.7rem;
+  color: #9aa0a6;
+  line-height: 1.35;
+}
+.vue-home .choice-card--optimize {
+  border-color: rgba(139, 92, 246, 0.35) !important;
+}
+.vue-home .choice-card--optimize .choice-card__kind {
+  color: #a78bfa;
+}
+.vue-home .choice-card--flow .choice-card__kind {
+  color: #67e8f9;
 }
 .vue-home .chat-agent-pill {
   display: inline-flex;
