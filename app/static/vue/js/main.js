@@ -1,7 +1,7 @@
 import { createApp, computed, onMounted, ref } from "vue";
 import { createRouter, createWebHashHistory } from "vue-router";
 import { api } from "./api.js";
-import HomePage from "./pages/HomePage.js?v=20261203-cards-on-demand";
+import HomePage from "./pages/HomePage.js?v=20261203-flow-collapse";
 import ShelfPage from "./pages/ShelfPage.js";
 import DeskPage from "./pages/DeskPage.js";
 import VideoShell from "./pages/VideoShell.js";

@@ -441,7 +441,24 @@ body:has(.vue-root) #home.vue-home,
   font-size: 0.7rem;
   color: #06b6d4;
 }
-/* 短剧确认流：选材 → 设定 → 大纲 */
+/* 短剧确认流：选材 → 设定 → 大纲（未完成常驻；完成后收起） */
+.vue-home .consult-flow-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0.35rem 0 0.45rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #1e1e1e;
+  font-size: 0.78rem;
+  color: #9aa0a6;
+}
+.vue-home .consult-flow-collapsed .ghost {
+  padding: 0.2rem 0.55rem !important;
+  font-size: 0.75rem !important;
+}
 .vue-home .consult-flow {
   margin: 0.35rem 0 0.55rem;
   padding: 0.55rem 0.65rem 0.7rem;
@@ -449,11 +466,26 @@ body:has(.vue-root) #home.vue-home,
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: #1e1e1e;
 }
+.vue-home .consult-flow__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
 .vue-home .consult-flow__title {
   font-size: 0.78rem;
   color: #9aa0a6;
-  margin-bottom: 0.45rem;
   letter-spacing: 0.02em;
+}
+.vue-home .consult-flow__actions {
+  display: flex;
+  gap: 0.25rem;
+}
+.vue-home .consult-flow__close {
+  padding: 0.15rem 0.5rem !important;
+  font-size: 0.72rem !important;
+  color: #9aa0a6 !important;
 }
 .vue-home .consult-flow__steps {
   display: grid;

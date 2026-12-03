@@ -28,6 +28,8 @@ export default {
     const agentMenuOpen = ref(false);
     const pickingCard = ref("");
     const confirmingStep = ref("");
+    const flowDismissed = ref(false);
+    const flowPeekOpen = ref(false);
 
     const messages = computed(() => chat.value?.messages || []);
     const activeAgent = computed(
@@ -45,13 +47,59 @@ export default {
     const draftPicks = computed(() =>
       Array.isArray(chatDraft.value?.picks) ? chatDraft.value.picks : []
     );
-    const showDramaFlow = computed(
+    const flowComplete = computed(() => {
+      const c = consultFlow.value?.confirmed || {};
+      return (
+        Boolean(c.pick && c.setting && c.outline) || String(consultFlow.value?.step || "") === "done"
+      );
+    });
+    const flowHasWork = computed(
       () =>
         activeAgent.value?.kind === "short_drama" ||
-        Boolean(consultFlow.value?.confirmed?.pick) ||
         Boolean(consultFlow.value?.pick) ||
+        Boolean(consultFlow.value?.confirmed?.pick) ||
         draftPicks.value.length > 0
     );
+    // 未完成才常驻；全部确认后默认收起；可手动关闭
+    const showDramaFlow = computed(() => {
+      if (flowDismissed.value && !flowPeekOpen.value) return false;
+      if (flowComplete.value && !flowPeekOpen.value) return false;
+      return flowHasWork.value;
+    });
+    const showFlowCollapsed = computed(
+      () =>
+        flowHasWork.value &&
+        (flowComplete.value || flowDismissed.value) &&
+        !flowPeekOpen.value &&
+        !showDramaFlow.value
+    );
+
+    function dismissFlow() {
+      flowDismissed.value = true;
+      flowPeekOpen.value = false;
+    }
+
+    function reopenFlow() {
+      flowDismissed.value = false;
+      flowPeekOpen.value = true;
+    }
+
+    function collapseFlow() {
+      flowPeekOpen.value = false;
+      if (flowComplete.value) flowDismissed.value = false;
+    }
+
+    watch(flowComplete, (done, was) => {
+      if (done && !was) {
+        // 刚全部确认：自动收起
+        flowPeekOpen.value = false;
+      }
+    });
+
+    watch(activeAgentId, () => {
+      flowDismissed.value = false;
+      flowPeekOpen.value = false;
+    });
 
     function tip(text, kind = "") {
       props.toast?.(text, kind);
@@ -250,6 +298,8 @@ export default {
 
     async function newChat() {
       chat.value = await api("/api/chat/new", { method: "POST" });
+      flowDismissed.value = false;
+      flowPeekOpen.value = false;
       tip("已开新对话", "ok");
     }
 
@@ -450,7 +500,12 @@ export default {
       confirmingStep,
       consultFlow,
       draftPicks,
+      flowComplete,
       showDramaFlow,
+      showFlowCollapsed,
+      dismissFlow,
+      reopenFlow,
+      collapseFlow,
       coverOf,
       openBook,
       newChat,
@@ -493,8 +548,18 @@ export default {
           </template>
         </div>
       </div>
-      <div v-if="showDramaFlow" class="consult-flow" aria-label="短剧确认流">
-        <div class="consult-flow__title">确认流 · 选材 → 设定 → 大纲</div>
+      <div v-if="showFlowCollapsed" class="consult-flow-collapsed">
+        <span>{{ flowComplete ? '确认流已完成 · 选材→设定→大纲' : '确认流已收起' }}</span>
+        <button type="button" class="ghost" @click="reopenFlow">{{ flowComplete ? '查看' : '展开' }}</button>
+      </div>
+      <div v-else-if="showDramaFlow" class="consult-flow" aria-label="短剧确认流">
+        <div class="consult-flow__head">
+          <div class="consult-flow__title">确认流 · 选材 → 设定 → 大纲{{ flowComplete ? '（已完成）' : '' }}</div>
+          <div class="consult-flow__actions">
+            <button v-if="flowComplete" type="button" class="ghost consult-flow__close" @click="collapseFlow" aria-label="收起">收起</button>
+            <button v-else type="button" class="ghost consult-flow__close" @click="dismissFlow" aria-label="关闭确认流">关闭</button>
+          </div>
+        </div>
         <div class="consult-flow__steps">
           <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('pick'), 'is-done': flowStepDone('pick') }">
             <header>① 选材</header>
