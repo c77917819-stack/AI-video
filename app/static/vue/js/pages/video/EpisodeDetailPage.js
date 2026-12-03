@@ -1,6 +1,6 @@
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { assetUrl } from "../../api.js?v=20261203-force2";
+import { assetUrl } from "../../api.js?v=20261203-genvideo";
 import {
   clipEngineOf,
   clipFluxPromptEn,
@@ -13,8 +13,8 @@ import {
   stripCjkPrompt,
   suggestFluxPrompt,
   statusLabelOf,
-} from "../../pipeline.js?v=20261203-force2";
-import Modal from "../../components/Modal.js?v=20261203-force2";
+} from "../../pipeline.js?v=20261203-genvideo";
+import Modal from "../../components/Modal.js?v=20261203-genvideo";
 
 const EP_STEPS = ["规划", "剧本", "分镜图", "成片视频", "通过"];
 const REPARSE_SECS = [3, 4, 5];
@@ -854,6 +854,47 @@ export default {
       if (!cl?.hasProd) return;
       emit("retry-clip", { ep: epn.value, clip_id: cl.id, step });
     }
+    /** 本镜成片：TTS→render（尊重已存 lip_plan / 定妆绑定）；不跑整集一键。 */
+    function genVideo(clipOrId) {
+      const id = typeof clipOrId === "string" ? clipOrId : clipOrId?.id;
+      const cl =
+        (id && clips.value.find((c) => c.id === id)) || selected.value;
+      if (!cl?.hasProd) return;
+      if (!(cl.storyboard || (cl.id === selected.value?.id && hasStoryboard.value))) {
+        return;
+      }
+      if (clipIsGenerating(cl)) return;
+      const isSelected = selected.value && cl.id === selected.value.id;
+      const p = isSelected ? payloadBase() : null;
+      const hasDlg = !!(
+        String((p && p.dialogue) || cl.dialogue || "").trim()
+      );
+      // 有台词从 tts 起；无台词直接 render（仍走本镜队列，非整集）
+      const step = hasDlg ? "tts" : "render";
+      fluxBusy.value = true;
+      fluxBusyClip.value = cl.id;
+      fluxBusyBaselineSb.value = String(cl.storyboard || "");
+      fluxBusySawActive.value = false;
+      emit("retry-clip", {
+        ep: epn.value,
+        clip_id: cl.id,
+        step,
+        persist: !!p,
+        visual: p?.visual ?? cl.visual,
+        dialogue: p?.dialogue ?? cl.dialogue,
+        note: p?.note || "本镜生成视频",
+        target_sec: p?.target_sec ?? cl.target_sec,
+        flux_prompt: p?.flux_prompt ?? cl.flux_prompt,
+        cast: p?.cast,
+        location: p?.location ?? cl.location,
+        lip_plan: p?.lip_plan ?? cl.lip_plan,
+      });
+    }
+    function onRailGenVideo(cl, ev) {
+      ev?.stopPropagation?.();
+      ev?.preventDefault?.();
+      genVideo(cl);
+    }
     function openReparse() {
       reparseSec.value = clipSec.value <= 5 ? clipSec.value : 5;
       if (!REPARSE_SECS.includes(reparseSec.value)) reparseSec.value = 5;
@@ -922,6 +963,8 @@ export default {
       polishFlux,
       genStoryboard,
       regenStoryboard,
+      genVideo,
+      onRailGenVideo,
       lockFrame,
       onBindChange,
       onLipPlanChange,
@@ -1003,13 +1046,16 @@ export default {
         <nav v-if="railMeta.length" class="clip-rail">
           <div class="clip-rail-head muted">全部 {{ railMeta.length }} 片 · 点选编辑</div>
           <div class="clip-rail-list">
-            <button
+            <div
               v-for="cl in railMeta"
               :key="cl.id"
-              type="button"
               class="clip-rail-item"
               :class="{ 'is-on': selected && selected.id === cl.id, 'has-art': cl.hasArt, 'is-high-risk': cl.highRisk, 'is-locked': cl.locked, 'is-generating': cl.generating }"
+              role="button"
+              tabindex="0"
               @click="selectClip(cl.id)"
+              @keydown.enter.prevent="selectClip(cl.id)"
+              @keydown.space.prevent="selectClip(cl.id)"
             >
               <span class="cr-ord">{{ cl.ord }}</span>
               <span class="cr-body">
@@ -1019,7 +1065,15 @@ export default {
                   <span v-for="t in cl.risks" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
                 </span>
               </span>
-            </button>
+              <button
+                v-if="cl.hasProd && cl.storyboard"
+                type="button"
+                class="btn-sec cr-gen-video"
+                :disabled="busy || cl.generating || isFrameLocked"
+                title="只生成本镜成片（TTS→视频），非整集一键"
+                @click="onRailGenVideo(cl, $event)"
+              >生成视频</button>
+            </div>
           </div>
         </nav>
         <p v-else class="muted detail-empty">本集尚无切片</p>
@@ -1194,7 +1248,7 @@ export default {
                       class="ghost"
                       :disabled="busy || selectedGenerating"
                       @click="regenStoryboard"
-                    >{{ selectedGenerating ? '生成中…' : '重新生成' }}</button>
+                    >{{ selectedGenerating ? '生成中…' : '重新生成分镜' }}</button>
                     <p v-if="selectedGenerating" class="muted clip-gen-progress" style="margin:0.35rem 0 0;font-size:0.78rem">{{ selectedProgressText }}</p>
                     <button
                       type="button"
@@ -1203,10 +1257,20 @@ export default {
                       @click="lockFrame"
                     >{{ isFrameLocked ? '已锁定首帧' : '确认并锁定首帧' }}</button>
                   </template>
+                  <button
+                    v-if="selected.hasProd && hasStoryboard"
+                    type="button"
+                    class="btn-sec clip-gen-video-btn"
+                    data-ui="gen-video"
+                    :disabled="busy || selectedGenerating || isFrameLocked"
+                    title="只生成本镜成片：保存编辑后入队 TTS→视频（尊重 lip_plan）。非整集一键。"
+                    @click="genVideo()"
+                  >{{ selectedGenerating ? '生成中…' : '生成视频' }}</button>
+                  <p v-else-if="selected.hasProd && !hasStoryboard" class="muted" style="margin:0.25rem 0 0;font-size:0.75rem">先生成分镜图，再点「生成视频」</p>
                 </div>
                 <div v-if="selected.hasProd" class="clip-actions detail-edit-actions clip-lr-actions row" style="margin-top:0.4rem">
-                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="retry('tts')">TTS</button>
-                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="retry('render')">成片</button>
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked || selectedGenerating" @click="retry('tts')">仅 TTS</button>
+                  <button type="button" class="ghost" :disabled="busy || isFrameLocked || selectedGenerating" @click="retry('render')">仅成片步</button>
                 </div>
               </aside>
             </div>

@@ -1,6 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, waitJob } from "../api.js?v=20261203-force2";
+import { api, waitJob } from "../api.js?v=20261203-genvideo";
 import {
   PAGES,
   FLOW,
@@ -9,8 +9,8 @@ import {
   statusLabelOf,
   pageUnlocked,
   formatAgentLine,
-} from "../pipeline.js?v=20261203-force2";
-import Modal from "../components/Modal.js?v=20261203-force2";
+} from "../pipeline.js?v=20261203-genvideo";
+import Modal from "../components/Modal.js?v=20261203-genvideo";
 
 const WIPE_PHRASE = "全部重新提纯";
 
@@ -339,11 +339,45 @@ export default {
       }
     }
     async function onRetryClip(p) {
-      await runJob(`重试 · ${p.step || "storyboard"}`, `/api/novels/${novelId.value}/video/retry`, {
+      const step = String(p.step || "storyboard").trim() || "storyboard";
+      const clipId = String(p.clip_id || "").trim();
+      const isShotVideo = step === "tts" || step === "render";
+      const label = isShotVideo
+        ? `生成视频 · ${clipId || "本镜"}`
+        : `重试 · ${step}`;
+      // 本镜生成视频：先落盘编辑（含 lip_plan / 台词），再入队 TTS→成片
+      if (p.persist) {
+        tip(`保存并${isShotVideo ? "生成视频" : "重试"}…`);
+        try {
+          const body = {
+            ep: p.ep,
+            clip_id: p.clip_id,
+            visual: p.visual,
+            dialogue: p.dialogue,
+            note: p.note || "",
+            target_sec: p.target_sec,
+            flux_prompt: p.flux_prompt,
+            cast: Array.isArray(p.cast) ? p.cast : undefined,
+            location: p.location != null ? p.location : undefined,
+          };
+          if (p.lip_plan != null && String(p.lip_plan).trim() !== "") {
+            body.lip_plan = String(p.lip_plan).trim();
+          }
+          await api(`/api/novels/${novelId.value}/video/screenplay/clip`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          await refresh();
+        } catch (e) {
+          tip(e.message || "保存失败，已取消生成", "err");
+          return;
+        }
+      }
+      await runJob(label, `/api/novels/${novelId.value}/video/retry`, {
         ep: p.ep,
         clip_id: p.clip_id,
-        from_step: p.step || "storyboard",
-        note: p.note || "",
+        from_step: step,
+        note: p.note || (isShotVideo ? "本镜生成视频" : ""),
       });
     }
     async function onConfirmOutline(p) {

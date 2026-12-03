@@ -1749,3 +1749,30 @@ button.confirm,
   border-color: #06b6d4 !important;
   color: #041016 !important;
 }
+
+.studio .clip-gen-video-btn,
+.studio .cr-gen-video {
+  white-space: nowrap !important;
+  writing-mode: horizontal-tb !important;
+  min-height: 2rem;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+.studio .clip-gen-video-btn {
+  width: 100%;
+  margin-top: 0.15rem;
+}
+.studio .clip-rail-item {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.studio .clip-rail-item .cr-body { flex: 1 1 auto; min-width: 0; }
+.studio .cr-gen-video {
+  flex: 0 0 auto;
+  padding: 0.2rem 0.45rem;
+  font-size: 0.72rem;
+  min-height: 1.6rem;
+}
+

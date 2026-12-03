@@ -1,5 +1,5 @@
 import { computed } from "vue";
-import { epStatusZh } from "../../pipeline.js?v=20261203-force2";
+import { epStatusZh } from "../../pipeline.js?v=20261203-genvideo";
 
 export default {
   name: "EpisodesPage",
