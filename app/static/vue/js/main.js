@@ -60,6 +60,7 @@ const App = {
     const toast = ref({ text: "", kind: "" });
     const viewTag = ref("对话开书");
     const modelChip = ref("模型未连接");
+    const modelChipState = ref("offline"); // online | offline | idle
     const settingsOpen = ref(false);
     const settings = ref({
       base_url: "http://127.0.0.1:11434/v1",
@@ -95,10 +96,18 @@ const App = {
     function syncChip(extra = {}) {
       if (extra.connected === false) {
         modelChip.value = extra.error ? `未连 · ${String(extra.error).slice(0, 40)}` : "模型未连接";
+        modelChipState.value = "offline";
+        return;
+      }
+      if (extra.connected === true) {
+        const m = settings.value.model || "";
+        modelChip.value = m ? `模型 ${m}` : "模型未选";
+        modelChipState.value = m ? "online" : "idle";
         return;
       }
       const m = settings.value.model || "";
       modelChip.value = m ? `模型 ${m}` : "模型未选";
+      modelChipState.value = m ? "idle" : "offline";
     }
 
     async function refreshModels() {
@@ -182,6 +191,7 @@ const App = {
       toast,
       viewTag,
       modelChip,
+      modelChipState,
       settingsOpen,
       settings,
       modelList,
@@ -220,7 +230,11 @@ const App = {
       <div class="top-actions">
         <button type="button" class="ghost top-nav-btn" :class="{ 'is-on': isHome }" @click="goHome">对话</button>
         <button type="button" class="ghost top-nav-btn" :class="{ 'is-on': isShelf }" @click="goShelf">书架</button>
-        <span class="model-chip">{{ modelChip }}</span>
+        <span
+          class="model-chip"
+          :class="{ 'is-online': modelChipState === 'online', 'is-offline': modelChipState === 'offline' }"
+          :title="modelChip"
+        >{{ modelChip }}</span>
         <button type="button" class="ghost" @click="settingsOpen = true">模型设置</button>
         <div id="status" :class="toast.kind">{{ toast.text || (busy ? '进行中…' : '就绪') }}</div>
       </div>

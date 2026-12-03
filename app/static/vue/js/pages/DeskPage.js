@@ -720,7 +720,7 @@ export default {
             <button type="button" class="ghost" @click="saveTitle(true)">AI改名</button>
           </div>
         </div>
-        <p class="muted">{{ statusText }}</p>
+        <p class="muted book-run-status" :class="{ 'is-error': run.status === 'error' }">{{ statusText }}</p>
         <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
           <button type="button" class="primary" :disabled="busy" @click="openVideo">视频工作室</button>
         </div>
@@ -762,7 +762,11 @@ export default {
             </div>
           </div>
         </div>
-        <div v-if="taskShow" class="task-progress task-progress-compact">
+        <div
+          v-if="taskShow"
+          class="task-progress task-progress-compact"
+          :class="{ 'is-error': run.status === 'error', 'is-running': run.status === 'running' || run.job_alive }"
+        >
           <div class="task-progress-toggle-main" style="display:flex;justify-content:space-between;gap:8px">
             <strong>{{ run.message || run.step || '任务进度' }}</strong>
             <span>{{ jobPct }}% · {{ run.done || 0 }}/{{ run.goal_chapters || '—' }}</span>
