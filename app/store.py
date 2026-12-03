@@ -151,6 +151,41 @@ class Store:
     SHORT_DRAMA_AGENT_ID = "short_drama"
     SHORT_DRAMA_AGENT_NAME = "短剧 Agent"
 
+    # 新建 Agent 类型模板（编剧 / 选题 / 对标 / 自定义）
+    CONSULT_AGENT_TEMPLATES: dict[str, dict] = {
+        "writer": {
+            "id": "writer",
+            "label": "编剧",
+            "kind": "writer",
+            "default_name": "编剧 Agent",
+            "blurb": "人物动机、冲突推进、对白与场次建议",
+        },
+        "topic": {
+            "id": "topic",
+            "label": "选题",
+            "kind": "topic",
+            "default_name": "选题 Agent",
+            "blurb": "题材切口、卖点、差异化与可拍性",
+        },
+        "benchmark": {
+            "id": "benchmark",
+            "label": "对标",
+            "kind": "benchmark",
+            "default_name": "对标 Agent",
+            "blurb": "对标作品拆解、钩子节奏、可借鉴点",
+        },
+        "custom": {
+            "id": "custom",
+            "label": "自定义",
+            "kind": "custom",
+            "default_name": "新 Agent",
+            "blurb": "自定名称与侧重点",
+        },
+    }
+
+    def list_consult_agent_templates(self) -> list[dict]:
+        return [dict(v) for v in self.CONSULT_AGENT_TEMPLATES.values()]
+
     def _builtin_agent_stub(self, *, agent_id: str, name: str, kind: str, chat_id: str = "") -> dict:
         return {
             "id": agent_id,
@@ -199,7 +234,7 @@ class Store:
         if not isinstance(agent, dict):
             return "custom"
         kind = str(agent.get("kind") or "").strip()
-        if kind in {"novel", "short_drama", "custom"}:
+        if kind in {"novel", "short_drama", "writer", "topic", "benchmark", "custom"}:
             return kind
         aid = str(agent.get("id") or "")
         if aid == self.NOVEL_AGENT_ID:
@@ -318,6 +353,7 @@ class Store:
                     "id": a.get("id"),
                     "name": a.get("name") or "Agent",
                     "kind": self._agent_kind_of(a),
+                    "template": str(a.get("template") or self._agent_kind_of(a)),
                     "builtin": bool(a.get("builtin")),
                     "chat_id": a.get("chat_id") or "",
                     "created_at": a.get("created_at") or "",
@@ -325,21 +361,30 @@ class Store:
             )
         active_id = data.get("active_id") or self.NOVEL_AGENT_ID
         active = next((x for x in agents if x["id"] == active_id), agents[0] if agents else None)
-        return {"active_id": active_id, "active": active, "agents": agents}
+        return {
+            "active_id": active_id,
+            "active": active,
+            "agents": agents,
+            "templates": self.list_consult_agent_templates(),
+        }
 
-    def create_consult_agent(self, name: str) -> dict:
-        name = (name or "").strip() or "新 Agent"
+    def create_consult_agent(self, name: str, *, template: str = "custom") -> dict:
+        tpl_id = (template or "custom").strip().lower() or "custom"
+        tpl = self.CONSULT_AGENT_TEMPLATES.get(tpl_id) or self.CONSULT_AGENT_TEMPLATES["custom"]
+        name = (name or "").strip() or str(tpl.get("default_name") or "新 Agent")
         if len(name) > 40:
             name = name[:40]
+        kind = str(tpl.get("kind") or "custom")
         data = self.ensure_consult_agents()
         agent_id = uuid.uuid4().hex[:10]
         chat = self._create_chat_file(
-            agent_name=name, agent_id=agent_id, agent_kind="custom", set_active=True
+            agent_name=name, agent_id=agent_id, agent_kind=kind, set_active=True
         )
         agent = {
             "id": agent_id,
             "name": name,
-            "kind": "custom",
+            "kind": kind,
+            "template": tpl_id,
             "builtin": False,
             "chat_id": chat["id"],
             "created_at": _now(),
@@ -380,6 +425,159 @@ class Store:
             "kind": "novel",
             "builtin": True,
         }
+
+    def _empty_consult_flow(self) -> dict:
+        return {
+            "step": "pick",  # pick | setting | outline | done
+            "pick": "",
+            "setting": "",
+            "outline": "",
+            "confirmed": {"pick": False, "setting": False, "outline": False},
+        }
+
+    def normalize_chat_draft(self, chat: dict) -> dict:
+        draft = chat.setdefault("draft", {})
+        if not isinstance(draft, dict):
+            draft = {}
+            chat["draft"] = draft
+        picks = draft.get("picks")
+        if not isinstance(picks, list):
+            picks = []
+            draft["picks"] = picks
+        flow = draft.get("flow")
+        if not isinstance(flow, dict):
+            flow = self._empty_consult_flow()
+            draft["flow"] = flow
+        else:
+            flow.setdefault("step", "pick")
+            flow.setdefault("pick", "")
+            flow.setdefault("setting", "")
+            flow.setdefault("outline", "")
+            conf = flow.get("confirmed")
+            if not isinstance(conf, dict):
+                conf = {"pick": False, "setting": False, "outline": False}
+                flow["confirmed"] = conf
+            else:
+                conf.setdefault("pick", False)
+                conf.setdefault("setting", False)
+                conf.setdefault("outline", False)
+        return chat
+
+    def pick_research_into_draft(
+        self,
+        *,
+        title: str = "",
+        snippet: str = "",
+        url: str = "",
+        source: str = "",
+    ) -> dict:
+        """Click a search card → append into chat.draft.picks / 选材设定."""
+        chat = self.normalize_chat_draft(self.get_or_create_active_chat())
+        title = (title or "").strip()[:160]
+        snippet = (snippet or "").strip()[:400]
+        url = (url or "").strip()[:400]
+        source = (source or "").strip()[:40]
+        if not title and not snippet:
+            raise ValueError("卡片没有可写入设定的内容")
+        pick = {
+            "id": uuid.uuid4().hex[:10],
+            "title": title,
+            "snippet": snippet,
+            "url": url,
+            "source": source,
+            "picked_at": _now(),
+        }
+        picks = chat["draft"]["picks"]
+        # de-dupe by title+url
+        key = (title, url)
+        picks[:] = [p for p in picks if (p.get("title"), p.get("url")) != key]
+        picks.insert(0, pick)
+        chat["draft"]["picks"] = picks[:12]
+        flow = chat["draft"]["flow"]
+        line = title + (f"：{snippet}" if snippet else "")
+        if not flow.get("confirmed", {}).get("pick"):
+            flow["pick"] = line[:500]
+            flow["step"] = "pick"
+        # also stash into setting notes for create-novel summarize
+        notes = str(chat["draft"].get("setting_notes") or "")
+        stamp = f"【选材】{title}" + (f" — {snippet[:120]}" if snippet else "")
+        if stamp not in notes:
+            chat["draft"]["setting_notes"] = (notes + ("\n" if notes else "") + stamp).strip()[:4000]
+        self.save_chat(chat)
+        return chat
+
+    def confirm_consult_flow(self, step: str, *, text: str = "") -> dict:
+        """短剧确认流：选材 → 设定 → 大纲。"""
+        step = (step or "").strip().lower()
+        if step not in {"pick", "setting", "outline"}:
+            raise ValueError("步骤须为 pick / setting / outline")
+        chat = self.normalize_chat_draft(self.get_or_create_active_chat())
+        flow = chat["draft"]["flow"]
+        body = (text or "").strip()
+        if step == "pick":
+            if body:
+                flow["pick"] = body[:800]
+            if not flow.get("pick"):
+                # fallback from picks
+                picks = chat["draft"].get("picks") or []
+                if picks:
+                    p0 = picks[0]
+                    flow["pick"] = (
+                        f"{p0.get('title') or ''}"
+                        + (f"：{p0.get('snippet') or ''}" if p0.get("snippet") else "")
+                    )[:800]
+            if not flow.get("pick"):
+                raise ValueError("先点选检索卡片或填写选材")
+            flow["confirmed"]["pick"] = True
+            flow["step"] = "setting"
+        elif step == "setting":
+            if not flow.get("confirmed", {}).get("pick"):
+                raise ValueError("请先确认选材")
+            if body:
+                flow["setting"] = body[:1200]
+            if not flow.get("setting"):
+                # seed from pick + notes
+                seed = flow.get("pick") or ""
+                notes = str(chat["draft"].get("setting_notes") or "")
+                flow["setting"] = (f"选材：{seed}\n设定要点：{notes}".strip())[:1200]
+            flow["confirmed"]["setting"] = True
+            flow["step"] = "outline"
+        else:  # outline
+            if not flow.get("confirmed", {}).get("setting"):
+                raise ValueError("请先确认设定")
+            if body:
+                flow["outline"] = body[:2000]
+            if not flow.get("outline"):
+                setting = flow.get("setting") or flow.get("pick") or ""
+                flow["outline"] = (
+                    f"分集大纲草稿（基于设定）：\n"
+                    f"1. 开篇钩子 — {setting[:80]}\n"
+                    f"2. 中段加码冲突\n"
+                    f"3. 反转/兑现\n"
+                    f"4. 收束与下集悬念"
+                )[:2000]
+            flow["confirmed"]["outline"] = True
+            flow["step"] = "done"
+        chat["draft"]["flow"] = flow
+        # assistant system note in messages for visibility
+        label = {"pick": "选材", "setting": "设定", "outline": "大纲"}[step]
+        chat.setdefault("messages", []).append(
+            {
+                "role": "assistant",
+                "content": f"已确认「{label}」。"
+                + (
+                    "下一步：完善设定。"
+                    if flow["step"] == "setting"
+                    else "下一步：确认大纲。"
+                    if flow["step"] == "outline"
+                    else "选材→设定→大纲已齐，可点「短篇」开写或继续细化。"
+                ),
+                "agent": "短剧 Agent",
+                "flow_event": {"step": step, "next": flow["step"]},
+            }
+        )
+        self.save_chat(chat)
+        return chat
 
     def load_settings(self) -> dict:
         if not self.settings_path.exists():
@@ -502,12 +700,14 @@ class Store:
                 self.active_chat_path.write_text(
                     json.dumps({"id": cid}, ensure_ascii=False), encoding="utf-8"
                 )
-                return json.loads((self.chats / f"{cid}.json").read_text(encoding="utf-8"))
+                chat = json.loads((self.chats / f"{cid}.json").read_text(encoding="utf-8"))
+                return self.normalize_chat_draft(chat)
         if self.active_chat_path.exists():
             chat_id = json.loads(self.active_chat_path.read_text(encoding="utf-8")).get("id")
             path = self.chats / f"{chat_id}.json"
             if chat_id and path.exists():
-                return json.loads(path.read_text(encoding="utf-8"))
+                chat = json.loads(path.read_text(encoding="utf-8"))
+                return self.normalize_chat_draft(chat)
         return self.new_chat()
 
     def _create_chat_file(
@@ -541,7 +741,23 @@ class Store:
         elif kind == "short_drama" or label == self.SHORT_DRAMA_AGENT_NAME:
             greeting = (
                 "我是短剧 Agent。先把短剧设定聊清：题材钩子、人物欲望、每集冲突、分集节奏与目标集数。"
+                "可用下方确认流：选材 → 设定 → 大纲；检索卡片可点进选材。"
                 "偏短剧大纲/分集，不直接写长章正文；聊稳后优先点「短篇」走番茄短篇，再到书桌开视频提纯。"
+            )
+        elif kind == "writer":
+            greeting = (
+                f"我是「{label}」（编剧模板）。一起抠人物动机、冲突升级与可演对白；"
+                "需要市场参考时可问热点，卡片可点进设定。"
+            )
+        elif kind == "topic":
+            greeting = (
+                f"我是「{label}」（选题模板）。一起找题材切口、卖点与差异化；"
+                "可问「人们爱看什么」，点选检索卡片进设定。"
+            )
+        elif kind == "benchmark":
+            greeting = (
+                f"我是「{label}」（对标模板）。拆对标作品的钩子、节奏与可借鉴点；"
+                "检索到的对标条目可点进设定。"
             )
         else:
             greeting = f"我是「{label}」。先说你想聊什么；需要开书时仍可点「创建书 / 短篇」。"
@@ -555,6 +771,7 @@ class Store:
             "messages": [{"role": "assistant", "content": greeting}],
             "draft": {},
         }
+        self.normalize_chat_draft(chat)
         self.save_chat(chat)
         if set_active:
             self.active_chat_path.write_text(

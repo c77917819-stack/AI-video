@@ -24,6 +24,10 @@ export default {
     const agentMenuOpen = ref(false);
     const creatingAgent = ref(false);
     const newAgentName = ref("");
+    const agentTemplates = ref([]);
+    const newAgentTemplate = ref("custom");
+    const pickingCard = ref("");
+    const confirmingStep = ref("");
 
     const messages = computed(() => chat.value?.messages || []);
     const activeAgent = computed(
@@ -34,6 +38,18 @@ export default {
         builtin: true,
       }
     );
+    const chatDraft = computed(() => chat.value?.draft || {});
+    const consultFlow = computed(() => chatDraft.value?.flow || { step: "pick", confirmed: {} });
+    const draftPicks = computed(() =>
+      Array.isArray(chatDraft.value?.picks) ? chatDraft.value.picks : []
+    );
+    const showDramaFlow = computed(
+      () =>
+        activeAgent.value?.kind === "short_drama" ||
+        Boolean(consultFlow.value?.confirmed?.pick) ||
+        Boolean(consultFlow.value?.pick) ||
+        draftPicks.value.length > 0
+    );
 
     function tip(text, kind = "") {
       props.toast?.(text, kind);
@@ -43,12 +59,26 @@ export default {
       const pack = (await api("/api/chat/agents")) || {};
       agents.value = Array.isArray(pack.agents) ? pack.agents : [];
       activeAgentId.value = pack.active_id || pack.active?.id || "novel";
+      agentTemplates.value = Array.isArray(pack.templates) ? pack.templates : agentTemplates.value;
       if (!agents.value.length) {
         agents.value = [
           { id: "novel", name: "小说 Agent", kind: "novel", builtin: true },
           { id: "short_drama", name: "短剧 Agent", kind: "short_drama", builtin: true },
         ];
         activeAgentId.value = "novel";
+      }
+      if (!agentTemplates.value.length) {
+        try {
+          const t = await api("/api/chat/agents/templates");
+          agentTemplates.value = Array.isArray(t?.templates) ? t.templates : [];
+        } catch {
+          agentTemplates.value = [
+            { id: "writer", label: "编剧", default_name: "编剧 Agent", blurb: "人物动机与冲突" },
+            { id: "topic", label: "选题", default_name: "选题 Agent", blurb: "题材切口与卖点" },
+            { id: "benchmark", label: "对标", default_name: "对标 Agent", blurb: "对标拆解" },
+            { id: "custom", label: "自定义", default_name: "新 Agent", blurb: "自定侧重点" },
+          ];
+        }
       }
     }
 
@@ -85,29 +115,104 @@ export default {
 
     function startCreateAgent() {
       creatingAgent.value = true;
-      newAgentName.value = "";
+      newAgentTemplate.value = "custom";
+      const tpl = agentTemplates.value.find((t) => t.id === "custom");
+      newAgentName.value = tpl?.default_name || "";
       agentMenuOpen.value = true;
+    }
+
+    function onTemplatePick(id) {
+      newAgentTemplate.value = id;
+      const tpl = agentTemplates.value.find((t) => t.id === id);
+      if (tpl?.default_name) newAgentName.value = tpl.default_name;
     }
 
     async function confirmCreateAgent() {
       const name = newAgentName.value.trim();
-      if (!name) return tip("先给 Agent 起个名字", "err");
+      const template = newAgentTemplate.value || "custom";
+      if (!name && template === "custom") return tip("先给 Agent 起个名字", "err");
       try {
         const pack = await api("/api/chat/agents", {
           method: "POST",
-          body: JSON.stringify({ name }),
+          body: JSON.stringify({ name, template }),
         });
         agents.value = pack.agents || [];
+        if (Array.isArray(pack.templates)) agentTemplates.value = pack.templates;
         activeAgentId.value =
           pack.active_id || (agents.value.length ? agents.value[agents.value.length - 1].id : "novel");
         creatingAgent.value = false;
         newAgentName.value = "";
+        newAgentTemplate.value = "custom";
         agentMenuOpen.value = false;
         await refreshChat();
         tip(`已创建并切换到 ${activeAgent.value?.name || name}`, "ok");
       } catch (e) {
         tip(e.message, "err");
       }
+    }
+
+    async function pickResearchCard(hit) {
+      if (!hit || pickingCard.value) return;
+      const key = `${hit.title || ""}|${hit.url || ""}`;
+      pickingCard.value = key;
+      try {
+        const next = await api("/api/chat/draft/pick", {
+          method: "POST",
+          body: JSON.stringify({
+            title: hit.title || "",
+            snippet: hit.snippet || "",
+            url: hit.url || "",
+            source: hit.source || "",
+          }),
+        });
+        chat.value = next || chat.value;
+        tip("已点进选材/设定", "ok");
+      } catch (e) {
+        tip(e.message, "err");
+      } finally {
+        pickingCard.value = "";
+      }
+    }
+
+    function flowStepDone(step) {
+      return Boolean(consultFlow.value?.confirmed?.[step]);
+    }
+
+    function flowStepActive(step) {
+      const cur = consultFlow.value?.step || "pick";
+      if (cur === "done") return false;
+      return cur === step;
+    }
+
+    async function confirmFlowStep(step) {
+      if (!step || confirmingStep.value) return;
+      confirmingStep.value = step;
+      try {
+        const text = String(consultFlow.value?.[step] || "").trim();
+        const next = await api("/api/chat/flow/confirm", {
+          method: "POST",
+          body: JSON.stringify({ step, text }),
+        });
+        chat.value = next || chat.value;
+        const labels = { pick: "选材", setting: "设定", outline: "大纲" };
+        tip(`已确认${labels[step] || step}`, "ok");
+        await scrollLog();
+      } catch (e) {
+        tip(e.message, "err");
+      } finally {
+        confirmingStep.value = "";
+      }
+    }
+
+    function kindTag(a) {
+      if (!a) return "";
+      if (a.id === "novel") return "默认";
+      if (a.kind === "short_drama") return "短剧";
+      if (a.kind === "writer") return "编剧";
+      if (a.kind === "topic") return "选题";
+      if (a.kind === "benchmark") return "对标";
+      if (a.builtin) return "内置";
+      return a.template || "";
     }
 
     async function scrollLog() {
@@ -327,6 +432,13 @@ export default {
       agentMenuOpen,
       creatingAgent,
       newAgentName,
+      agentTemplates,
+      newAgentTemplate,
+      pickingCard,
+      confirmingStep,
+      consultFlow,
+      draftPicks,
+      showDramaFlow,
       coverOf,
       openBook,
       newChat,
@@ -337,7 +449,13 @@ export default {
       onDrop,
       selectAgent,
       startCreateAgent,
+      onTemplatePick,
       confirmCreateAgent,
+      pickResearchCard,
+      confirmFlowStep,
+      flowStepDone,
+      flowStepActive,
+      kindTag,
       removePending: (i) => pending.value.splice(i, 1),
       clean: cleanChatText,
       roleLabel: (m) => (m.role === "user" ? "你" : activeAgent.value?.name || "顾问"),
@@ -363,6 +481,32 @@ export default {
           </template>
         </div>
       </div>
+      <div v-if="showDramaFlow" class="consult-flow" aria-label="短剧确认流">
+        <div class="consult-flow__title">确认流 · 选材 → 设定 → 大纲</div>
+        <div class="consult-flow__steps">
+          <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('pick'), 'is-done': flowStepDone('pick') }">
+            <header>① 选材</header>
+            <p>{{ consultFlow.pick || (draftPicks[0] && (draftPicks[0].title + (draftPicks[0].snippet ? '：' + draftPicks[0].snippet : ''))) || '点选下方检索卡片，或聊出题材钩子后确认' }}</p>
+            <button type="button" class="primary" :disabled="confirmingStep === 'pick' || flowStepDone('pick')" @click="confirmFlowStep('pick')">
+              {{ flowStepDone('pick') ? '已确认' : '确认选材' }}
+            </button>
+          </article>
+          <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('setting'), 'is-done': flowStepDone('setting'), 'is-locked': !flowStepDone('pick') }">
+            <header>② 设定</header>
+            <p>{{ consultFlow.setting || '确认选材后，整理人物欲望 / 每集冲突 / 目标集数' }}</p>
+            <button type="button" class="primary" :disabled="!flowStepDone('pick') || confirmingStep === 'setting' || flowStepDone('setting')" @click="confirmFlowStep('setting')">
+              {{ flowStepDone('setting') ? '已确认' : '确认设定' }}
+            </button>
+          </article>
+          <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('outline'), 'is-done': flowStepDone('outline'), 'is-locked': !flowStepDone('setting') }">
+            <header>③ 大纲</header>
+            <p>{{ consultFlow.outline || '确认设定后生成分集大纲草稿，可再点「短篇」开写' }}</p>
+            <button type="button" class="primary" :disabled="!flowStepDone('setting') || confirmingStep === 'outline' || flowStepDone('outline')" @click="confirmFlowStep('outline')">
+              {{ flowStepDone('outline') ? '已确认' : '确认大纲' }}
+            </button>
+          </article>
+        </div>
+      </div>
       <div ref="logEl" class="chat-log" role="log" aria-live="polite">
         <article
           v-for="(m, i) in messages"
@@ -384,6 +528,20 @@ export default {
             <a v-for="(img, j) in m.images" :key="j" :href="img.url || img.data" target="_blank" rel="noopener">
               <img :src="img.url || img.data" :alt="img.name || '附图'" />
             </a>
+          </div>
+          <div v-if="m.research_hits?.length" class="research-cards" aria-label="检索结果，可点进设定">
+            <button
+              v-for="(hit, hi) in m.research_hits"
+              :key="hi"
+              type="button"
+              class="research-card"
+              :disabled="pickingCard === ((hit.title || '') + '|' + (hit.url || ''))"
+              @click="pickResearchCard(hit)"
+            >
+              <strong>{{ hit.title || '检索条目' }}</strong>
+              <span v-if="hit.snippet" class="research-card__snip">{{ hit.snippet }}</span>
+              <span class="research-card__meta">{{ hit.source || '检索' }} · 点选进设定</span>
+            </button>
           </div>
         </article>
       </div>
@@ -414,11 +572,20 @@ export default {
               @click="selectAgent(a.id)"
             >
               <span>{{ a.name }}</span>
-              <span v-if="a.id === 'novel'" class="chat-agent-option__tag">默认</span>
-              <span v-else-if="a.kind === 'short_drama'" class="chat-agent-option__tag">短剧</span>
-              <span v-else-if="a.builtin" class="chat-agent-option__tag">内置</span>
+              <span v-if="kindTag(a)" class="chat-agent-option__tag">{{ kindTag(a) }}</span>
             </button>
             <div v-if="creatingAgent" class="chat-agent-create">
+              <div class="chat-agent-tpls" role="group" aria-label="Agent 类型模板">
+                <button
+                  v-for="t in agentTemplates"
+                  :key="t.id"
+                  type="button"
+                  class="chat-agent-tpl"
+                  :class="{ 'is-on': newAgentTemplate === t.id }"
+                  :title="t.blurb || t.label"
+                  @click="onTemplatePick(t.id)"
+                >{{ t.label }}</button>
+              </div>
               <input
                 v-model="newAgentName"
                 type="text"

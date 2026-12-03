@@ -384,10 +384,23 @@ class ChatMessageIn(BaseModel):
 
 class ConsultAgentCreateIn(BaseModel):
     name: str = ""
+    template: str = "custom"  # writer | topic | benchmark | custom
 
 
 class ConsultAgentSelectIn(BaseModel):
     id: str = ""
+
+
+class ChatDraftPickIn(BaseModel):
+    title: str = ""
+    snippet: str = ""
+    url: str = ""
+    source: str = ""
+
+
+class ChatFlowConfirmIn(BaseModel):
+    step: str = ""  # pick | setting | outline
+    text: str = ""
 
 
 class CreateFromChatIn(BaseModel):
@@ -627,9 +640,16 @@ def list_chat_agents() -> dict:
 @app.post("/api/chat/agents")
 def create_chat_agent(body: ConsultAgentCreateIn) -> dict:
     name = (body.name or "").strip()
-    if not name:
+    template = (body.template or "custom").strip() or "custom"
+    # template agents may omit name → store fills default_name
+    if not name and template == "custom":
         raise HTTPException(status_code=400, detail="先给 Agent 起个名字")
-    return store.create_consult_agent(name)
+    return store.create_consult_agent(name, template=template)
+
+
+@app.get("/api/chat/agents/templates")
+def list_chat_agent_templates() -> dict:
+    return {"templates": store.list_consult_agent_templates()}
 
 
 @app.post("/api/chat/agents/select")
@@ -641,6 +661,29 @@ def select_chat_agent(body: ConsultAgentSelectIn) -> dict:
         return store.select_consult_agent(agent_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Agent 不存在") from exc
+
+
+@app.post("/api/chat/draft/pick")
+def pick_research_card(body: ChatDraftPickIn) -> dict:
+    """点选检索卡片 → 写入对话设定/选材。"""
+    try:
+        return store.pick_research_into_draft(
+            title=body.title or "",
+            snippet=body.snippet or "",
+            url=body.url or "",
+            source=body.source or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/chat/flow/confirm")
+def confirm_consult_flow_api(body: ChatFlowConfirmIn) -> dict:
+    """短剧确认流：选材 → 设定 → 大纲。"""
+    try:
+        return store.confirm_consult_flow(body.step or "", text=body.text or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/chat/new")

@@ -238,6 +238,12 @@ def rewrite_query(user_text: str, *, agent_kind: str = "") -> str:
         extras += ["抖音短剧", "短剧热点", "竖屏剧", "爆款题材", "三分钟钩子"]
     if any(k in t for k in ("短故事", "短篇", "番茄", "红果", "网文")) or kind == "novel":
         extras += ["番茄小说", "短篇爆款", "热门题材", "开篇入题", "完读率"]
+    if kind == "writer":
+        extras += ["人物冲突", "对白节奏", "场次设计"]
+    if kind == "topic":
+        extras += ["选题切口", "差异化卖点", "热门题材"]
+    if kind == "benchmark":
+        extras += ["对标作品", "爆款拆解", "钩子节奏"]
     if market or any(
         k in t
         for k in (
@@ -655,6 +661,41 @@ def novel_research_query(novel: dict | None, *, kind: str = "general", note: str
     return q[:120] or "短剧创作 参考"
 
 
+# Short TTL cache for trend / consult research (query + agent_kind)
+_RESEARCH_CACHE: dict[str, tuple[float, dict]] = {}
+_RESEARCH_CACHE_TTL_SEC = 180  # 3 minutes
+_RESEARCH_CACHE_MAX = 64
+
+
+def _research_cache_get(key: str) -> dict | None:
+    import time
+
+    row = _RESEARCH_CACHE.get(key)
+    if not row:
+        return None
+    ts, payload = row
+    if time.time() - ts > _RESEARCH_CACHE_TTL_SEC:
+        _RESEARCH_CACHE.pop(key, None)
+        return None
+    out = dict(payload)
+    out["cached"] = True
+    out["cache_age_sec"] = int(time.time() - ts)
+    return out
+
+
+def _research_cache_put(key: str, payload: dict) -> None:
+    import time
+
+    if len(_RESEARCH_CACHE) >= _RESEARCH_CACHE_MAX:
+        # drop oldest
+        oldest = sorted(_RESEARCH_CACHE.items(), key=lambda kv: kv[1][0])[:16]
+        for k, _ in oldest:
+            _RESEARCH_CACHE.pop(k, None)
+    # store without ephemeral flags
+    clean = {k: v for k, v in payload.items() if k not in {"cached", "cache_age_sec"}}
+    _RESEARCH_CACHE[key] = (time.time(), clean)
+
+
 def research_for_chat(
     store: Any | None,
     user_text: str,
@@ -666,6 +707,7 @@ def research_for_chat(
 
     Clock-only questions: inject Asia/Shanghai system time (no Bing).
     Market/audience questions (爱看什么 / 吸引用户…) search on demand — never every turn.
+    Trend searches are cached ~3 minutes by query+agent_kind.
     """
     from app.contextkit import clock_block, needs_clock
 
@@ -708,6 +750,11 @@ def research_for_chat(
         }
     market = needs_market_research(text)
     query = rewrite_query(text, agent_kind=kind)
+    cache_key = f"{kind}|{query}|force={int(bool(force))}"
+    if not force:
+        hit = _research_cache_get(cache_key)
+        if hit is not None:
+            return hit
     local = search_local(store, query, limit=6)
     # Always search cleaned query (never raw「你联网搜索…」→ Bing 百科「你」)
     web_raw = search_web(query, limit=8 if (force or needs_explicit_web(text) or market) else 5)
@@ -745,7 +792,7 @@ def research_for_chat(
             "\n\n【市场趋势】把检索消化成口语结论：人们爱看什么题材、为何爱看、可用钩子/吸引点；"
             "对准番茄小说或抖音短剧语境；勿整段照抄链接正文；没有命中就说不确定并给可试方向。"
         )
-    return {
+    result = {
         "used": bool(merged),
         "query": query,
         "hits": merged,
@@ -757,4 +804,8 @@ def research_for_chat(
         "explicit_web": bool(force or needs_explicit_web(text)),
         "market": bool(market),
         "agent_kind": kind,
+        "cached": False,
     }
+    if merged:
+        _research_cache_put(cache_key, result)
+    return result

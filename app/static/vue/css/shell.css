@@ -290,12 +290,145 @@ body:has(.vue-root) #home.vue-home,
   padding: 0.45rem 0.35rem 0.35rem;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
+.vue-home .chat-agent-tpls {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.vue-home .chat-agent-tpl {
+  padding: 0.28rem 0.55rem !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  background: #1e1e1e !important;
+  color: #c5d0d8 !important;
+  font-size: 0.78rem !important;
+  cursor: pointer;
+}
+.vue-home .chat-agent-tpl.is-on,
+.vue-home .chat-agent-tpl:hover {
+  border-color: rgba(6, 182, 212, 0.55) !important;
+  color: #e8eaed !important;
+  background: rgba(6, 182, 212, 0.12) !important;
+}
 .vue-home .chat-agent-create input {
   flex: 1 1 140px;
   min-width: 120px;
   background: #1e1e1e !important;
   color: #e8eaed !important;
   border: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+/* 检索卡片可点进设定 */
+.vue-home .research-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 0.45rem;
+  margin-top: 0.55rem;
+}
+.vue-home .research-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.28rem;
+  text-align: left;
+  padding: 0.55rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: #2d2d2d !important;
+  color: #e8eaed !important;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.vue-home .research-card:hover:not(:disabled) {
+  border-color: rgba(6, 182, 212, 0.55) !important;
+  background: rgba(6, 182, 212, 0.1) !important;
+}
+.vue-home .research-card:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.vue-home .research-card strong {
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.vue-home .research-card__snip {
+  font-size: 0.75rem;
+  color: #9aa0a6;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.vue-home .research-card__meta {
+  font-size: 0.7rem;
+  color: #06b6d4;
+}
+/* 短剧确认流：选材 → 设定 → 大纲 */
+.vue-home .consult-flow {
+  margin: 0.35rem 0 0.55rem;
+  padding: 0.55rem 0.65rem 0.7rem;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #1e1e1e;
+}
+.vue-home .consult-flow__title {
+  font-size: 0.78rem;
+  color: #9aa0a6;
+  margin-bottom: 0.45rem;
+  letter-spacing: 0.02em;
+}
+.vue-home .consult-flow__steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+@media (max-width: 900px) {
+  .vue-home .consult-flow__steps {
+    grid-template-columns: 1fr;
+  }
+}
+.vue-home .consult-flow-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-height: 0;
+  padding: 0.55rem 0.6rem;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #2d2d2d;
+}
+.vue-home .consult-flow-card header {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #e8eaed;
+}
+.vue-home .consult-flow-card p {
+  margin: 0;
+  flex: 1;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: #9aa0a6;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.vue-home .consult-flow-card.is-on {
+  border-color: rgba(6, 182, 212, 0.5);
+  box-shadow: inset 0 0 0 1px rgba(6, 182, 212, 0.15);
+}
+.vue-home .consult-flow-card.is-done {
+  border-color: rgba(139, 92, 246, 0.4);
+}
+.vue-home .consult-flow-card.is-locked {
+  opacity: 0.55;
+}
+.vue-home .consult-flow-card .primary {
+  align-self: flex-start;
+  padding: 0.28rem 0.65rem !important;
+  font-size: 0.78rem !important;
 }
 .vue-home .chat-input textarea {
   min-height: 64px;

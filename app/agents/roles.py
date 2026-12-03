@@ -109,16 +109,17 @@ class IdeationAgent(Agent):
         return path.read_text(encoding="utf-8") if path.is_file() else ""
 
     def _chat_agent_kind(self, chat: dict | None = None) -> str:
-        """novel | short_drama | custom — from chat meta or active consult agent."""
+        """novel | short_drama | writer | topic | benchmark | custom."""
+        known = {"novel", "short_drama", "writer", "topic", "benchmark", "custom"}
         kind = str((chat or {}).get("agent_kind") or "").strip()
-        if kind in {"novel", "short_drama", "custom"}:
+        if kind in known:
             return kind
         store = getattr(self.toolkit, "store", None)
         if store and hasattr(store, "active_consult_agent"):
             try:
                 active = store.active_consult_agent() or {}
                 k = str(active.get("kind") or "").strip()
-                if k in {"novel", "short_drama", "custom"}:
+                if k in known:
                     return k
                 if str(active.get("id") or "") == getattr(store, "SHORT_DRAMA_AGENT_ID", "short_drama"):
                     return "short_drama"
@@ -148,7 +149,23 @@ class IdeationAgent(Agent):
         if kind == "short_drama":
             parts.append(
                 "【短剧 Agent 焦点】优先澄清：钩子、人物欲望、单集冲突、分集节奏、目标集数；"
+                "引导确认流：选材 → 设定 → 大纲；检索卡片可点进选材；"
                 "给可执行的短剧大纲/分集建议；提示作者点「短篇」进番茄短篇，再到视频提纯。"
+            )
+        elif kind == "writer":
+            parts.append(
+                "【编剧模板焦点】抠人物动机、欲望障碍、冲突升级、可演对白与场次节奏；"
+                "检索结果可建议作者点选进设定。"
+            )
+        elif kind == "topic":
+            parts.append(
+                "【选题模板焦点】找题材切口、卖点、差异化与可拍/可写性；"
+                "市场趋势题可检索，卡片点选进设定。"
+            )
+        elif kind == "benchmark":
+            parts.append(
+                "【对标模板焦点】拆对标作品的钩子、节奏、人设与可借鉴点；勿整段照抄；"
+                "对标条目可点进设定。"
             )
         text = user_text or ""
         for keys, skill_name in _CHAT_SKILL_RULES:
@@ -456,25 +473,39 @@ class IdeationAgent(Agent):
         _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
         timings = list(research.get("timings") or [])
         timings.append({"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True})
+        hits = [
+            {
+                "title": h.get("title") or "",
+                "snippet": h.get("snippet") or "",
+                "url": h.get("url") or "",
+                "source": h.get("source") or "",
+            }
+            for h in (research.get("hits") or [])[:8]
+            if (h.get("title") or h.get("snippet"))
+        ]
         chat["last_research"] = {
             "used": bool(research.get("used")),
             "query": research.get("query") or "",
-            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            "sources": [h.get("title") for h in hits],
+            "hits": hits,
             "agents": agents,
             "briefs": {},
             "timings": timings,
             "models": {},
             "flow": "chat_direct",
+            "cached": bool(research.get("cached")),
+            "market": bool(research.get("market")),
         }
-        chat["messages"].append(
-            {
-                "role": "assistant",
-                "content": reply.strip(),
-                "agent": "顾问",
-                "agents": agents,
-                "skills": used,
-            }
-        )
+        asst: dict = {
+            "role": "assistant",
+            "content": reply.strip(),
+            "agent": "顾问",
+            "agents": agents,
+            "skills": used,
+        }
+        if hits:
+            asst["research_hits"] = hits
+        chat["messages"].append(asst)
         return self.use("save_chat", chat=chat)
 
     def reply_stream(self, chat_id: str, user_text: str, images: list[dict] | None = None) -> Iterator[dict]:
@@ -684,25 +715,39 @@ class IdeationAgent(Agent):
         timings.append(
             {"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True, "stream": True}
         )
+        hits = [
+            {
+                "title": h.get("title") or "",
+                "snippet": h.get("snippet") or "",
+                "url": h.get("url") or "",
+                "source": h.get("source") or "",
+            }
+            for h in (research.get("hits") or [])[:8]
+            if (h.get("title") or h.get("snippet"))
+        ]
         chat["last_research"] = {
             "query": research.get("query"),
-            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            "sources": [h.get("title") for h in hits],
+            "hits": hits,
             "agents": agents,
             "briefs": {},
             "timings": timings,
             "models": {},
             "flow": "chat_direct",
             "used": bool(research.get("used")),
+            "cached": bool(research.get("cached")),
+            "market": bool(research.get("market")),
         }
-        chat["messages"].append(
-            {
-                "role": "assistant",
-                "content": reply,
-                "agent": "顾问",
-                "agents": agents,
-                "skills": used,
-            }
-        )
+        asst: dict = {
+            "role": "assistant",
+            "content": reply,
+            "agent": "顾问",
+            "agents": agents,
+            "skills": used,
+        }
+        if hits:
+            asst["research_hits"] = hits
+        chat["messages"].append(asst)
         saved = self.use("save_chat", chat=chat)
         yield {"event": "done", "chat": saved}
 
@@ -713,6 +758,16 @@ class IdeationAgent(Agent):
             for item in chat.get("messages") or []
             if item.get("role") == "user" and item.get("content", "").strip()
         ]
+        # fold consult draft picks / 选材→设定→大纲 into topic seed
+        draft0 = chat.get("draft") if isinstance(chat.get("draft"), dict) else {}
+        notes = str((draft0 or {}).get("setting_notes") or "").strip()
+        flow = (draft0 or {}).get("flow") if isinstance((draft0 or {}).get("flow"), dict) else {}
+        for label, key in (("选材", "pick"), ("设定", "setting"), ("大纲", "outline")):
+            val = str((flow or {}).get(key) or "").strip()
+            if val:
+                user_bits.append(f"【{label}】{val}")
+        if notes:
+            user_bits.append(notes)
         if not user_bits:
             raise RuntimeError("先聊几句创意，再创建书。")
         is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
