@@ -1,6 +1,6 @@
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { assetUrl } from "../../api.js";
+import { assetUrl } from "../../api.js?v=20261203-force2";
 import {
   clipEngineOf,
   clipFluxPromptEn,
@@ -13,8 +13,8 @@ import {
   stripCjkPrompt,
   suggestFluxPrompt,
   statusLabelOf,
-} from "../../pipeline.js";
-import Modal from "../../components/Modal.js";
+} from "../../pipeline.js?v=20261203-force2";
+import Modal from "../../components/Modal.js?v=20261203-force2";
 
 const EP_STEPS = ["规划", "剧本", "分镜图", "成片视频", "通过"];
 const REPARSE_SECS = [3, 4, 5];
@@ -1174,7 +1174,7 @@ export default {
                 <div class="clip-lr-actions row">
                   <button
                     type="button"
-                    class="btn-sec clip-save-btn"
+                    class="btn-sec clip-save-btn" data-ui="force2"
                     :disabled="busy || isFrameLocked"
                     title="仅写入本镜编辑（画面/英文/片长/台词/口型），不触发生成"
                     @click="saveClip"

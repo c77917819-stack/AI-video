@@ -1,17 +1,17 @@
 import { createApp, computed, onMounted, ref } from "vue";
 import { createRouter, createWebHashHistory } from "vue-router";
 import { api } from "./api.js";
-import HomePage from "./pages/HomePage.js?v=20261203-card-dedupe";
-import ShelfPage from "./pages/ShelfPage.js";
-import DeskPage from "./pages/DeskPage.js";
-import VideoShell from "./pages/VideoShell.js";
-import PurifyPage from "./pages/video/PurifyPage.js";
-import CastPage from "./pages/video/CastPage.js";
-import AssetsPage from "./pages/video/AssetsPage.js";
-import EpisodesPage from "./pages/video/EpisodesPage.js";
-import EpisodeDetailPage from "./pages/video/EpisodeDetailPage.js";
-import ExportPage from "./pages/video/ExportPage.js";
-import Modal from "./components/Modal.js";
+import HomePage from "./pages/HomePage.js?v=20261203-force2";
+import ShelfPage from "./pages/ShelfPage.js?v=20261203-force2";
+import DeskPage from "./pages/DeskPage.js?v=20261203-force2";
+import VideoShell from "./pages/VideoShell.js?v=20261203-force2";
+import PurifyPage from "./pages/video/PurifyPage.js?v=20261203-force2";
+import CastPage from "./pages/video/CastPage.js?v=20261203-force2";
+import AssetsPage from "./pages/video/AssetsPage.js?v=20261203-force2";
+import EpisodesPage from "./pages/video/EpisodesPage.js?v=20261203-force2";
+import EpisodeDetailPage from "./pages/video/EpisodeDetailPage.js?v=20261203-force2";
+import ExportPage from "./pages/video/ExportPage.js?v=20261203-force2";
+import Modal from "./components/Modal.js?v=20261203-force2";
 
 const idProps = (r) => ({ novelId: r.params.id });
 

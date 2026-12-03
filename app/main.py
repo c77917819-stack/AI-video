@@ -34,6 +34,20 @@ engine.orch.tools.bind_video(video_pipe)
 app = FastAPI(title="妙笔生影")
 app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="static")
 
+
+@app.middleware("http")
+async def _no_cache_vue_assets(request: Request, call_next):
+    """Vue ES modules/CSS 易被浏览器强缓存；开发面板强制 revalidate。"""
+    response = await call_next(request)
+    path = request.url.path or ""
+    if path.startswith("/static/vue/") or path.startswith("/static/css/"):
+        if path.endswith((".js", ".css", ".html", ".map")):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+    return response
+
+
 _jobs: dict[str, threading.Thread] = {}
 _jobs_lock = threading.Lock()
 

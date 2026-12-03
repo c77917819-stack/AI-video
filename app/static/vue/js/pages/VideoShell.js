@@ -1,6 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, waitJob } from "../api.js";
+import { api, waitJob } from "../api.js?v=20261203-force2";
 import {
   PAGES,
   FLOW,
@@ -9,8 +9,8 @@ import {
   statusLabelOf,
   pageUnlocked,
   formatAgentLine,
-} from "../pipeline.js";
-import Modal from "../components/Modal.js";
+} from "../pipeline.js?v=20261203-force2";
+import Modal from "../components/Modal.js?v=20261203-force2";
 
 const WIPE_PHRASE = "全部重新提纯";
 

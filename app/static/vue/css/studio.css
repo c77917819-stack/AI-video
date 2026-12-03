@@ -1695,13 +1695,13 @@ button.confirm,
 .studio .ep-reparse-btn:hover {
   transform: none !important;
 }
-/* 次按钮：描边青/紫，清晰可读，不抢主「生成分镜图」实心青 */
+/* 次按钮：描边青（hover 紫），清晰可读，不抢主「生成分镜图」实心青 */
 .studio button.btn-sec,
 .studio .btn-sec {
-  background: rgba(6, 182, 212, 0.06) !important;
-  border: 1.5px solid rgba(6, 182, 212, 0.72) !important;
-  color: #7dd3fc !important;
-  font-weight: 600;
+  background: rgba(6, 182, 212, 0.1) !important;
+  border: 2px solid #22d3ee !important;
+  color: #a5f3fc !important;
+  font-weight: 650;
   box-shadow: none !important;
 }
 .studio button.btn-sec:hover:not(:disabled),
