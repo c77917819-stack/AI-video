@@ -11,6 +11,7 @@ from app.agents.base import SKILLS_DIR, Agent
 from app.llm import LLMError
 from app.prompts import (
     CHAT_SYSTEM,
+    CHAT_SYSTEM_SHORT_DRAMA,
     arc_user,
     architecture_user,
     batch_review_summary_user,
@@ -107,13 +108,33 @@ class IdeationAgent(Agent):
         path = SKILLS_DIR / name
         return path.read_text(encoding="utf-8") if path.is_file() else ""
 
-    def _chat_system(self, user_text: str) -> tuple[str, list[str]]:
-        """闲聊：ideation + 常驻番茄短篇要点；关键意图再挂对应 Skill；始终挂系统时钟。"""
+    def _chat_agent_kind(self, chat: dict | None = None) -> str:
+        """novel | short_drama | custom — from chat meta or active consult agent."""
+        kind = str((chat or {}).get("agent_kind") or "").strip()
+        if kind in {"novel", "short_drama", "custom"}:
+            return kind
+        store = getattr(self.toolkit, "store", None)
+        if store and hasattr(store, "active_consult_agent"):
+            try:
+                active = store.active_consult_agent() or {}
+                k = str(active.get("kind") or "").strip()
+                if k in {"novel", "short_drama", "custom"}:
+                    return k
+                if str(active.get("id") or "") == getattr(store, "SHORT_DRAMA_AGENT_ID", "short_drama"):
+                    return "short_drama"
+            except Exception:
+                pass
+        return "novel"
+
+    def _chat_system(self, user_text: str, *, chat: dict | None = None) -> tuple[str, list[str]]:
+        """闲聊：ideation + 常驻番茄短篇要点；短剧 Agent 偏分集节奏；始终挂系统时钟。"""
         from app.contextkit import clock_block
         from app.fanqie_rules import chat_rules_brief
 
+        kind = self._chat_agent_kind(chat)
+        system = CHAT_SYSTEM_SHORT_DRAMA if kind == "short_drama" else CHAT_SYSTEM
         parts = [
-            CHAT_SYSTEM,
+            system,
             clock_block(),
             self.skill or self._read_skill("ideation.md"),
             chat_rules_brief(),
@@ -122,7 +143,13 @@ class IdeationAgent(Agent):
         # 常驻挂 short_story skill 全文（与 fanqie_rules 同源摘要）
         short_body = self._read_skill("short_story.md")
         if short_body:
-            parts.append(f"【常驻技能 · short_story.md】\n{short_body}")
+            label = "短剧主技能" if kind == "short_drama" else "常驻技能"
+            parts.append(f"【{label} · short_story.md】\n{short_body}")
+        if kind == "short_drama":
+            parts.append(
+                "【短剧 Agent 焦点】优先澄清：钩子、人物欲望、单集冲突、分集节奏、目标集数；"
+                "给可执行的短剧大纲/分集建议；提示作者点「短篇」进番茄短篇，再到视频提纯。"
+            )
         text = user_text or ""
         for keys, skill_name in _CHAT_SKILL_RULES:
             if any(k in text for k in keys):
@@ -291,9 +318,11 @@ class IdeationAgent(Agent):
         messages.insert(1, {"role": "system", "content": "\n\n".join(b for b in bits if b)})
         return messages
 
-    def _prepare_reply(self, text: str) -> tuple[str, list[str], dict, dict, list[str]]:
+    def _prepare_reply(
+        self, text: str, *, chat: dict | None = None
+    ) -> tuple[str, list[str], dict, dict, list[str]]:
         """默认直出聊天；仅必要时静默搜网（不再每轮跑 Ideation 工序）。"""
-        system, used = self._chat_system(text)
+        system, used = self._chat_system(text, chat=chat)
         t_search = time.perf_counter()
         from app.searchkit import needs_explicit_web, needs_research
 
@@ -388,7 +417,7 @@ class IdeationAgent(Agent):
                 "clock": True,
             }
             return self.use("save_chat", chat=chat)
-        system, used, research, agent_pack, agents = self._prepare_reply(llm_text)
+        system, used, research, agent_pack, agents = self._prepare_reply(llm_text, chat=chat)
         messages = self._messages_chat_direct(
             chat,
             system=system,
@@ -497,17 +526,20 @@ class IdeationAgent(Agent):
         # 豆包式直出：默认不卡检索；仅「明确联网」或强需研究时后台搜，并持续 ping 防 UI 挂死
         will_search = force_web or needs_research(search_text)
         # 立刻告诉前端：直出模式，不要工序条；马上进入 typing
+        agent_kind = self._chat_agent_kind(chat)
+        agent_label = "短剧 Agent" if agent_kind == "short_drama" else "顾问"
         yield {
             "event": "meta",
-            "agents": ["顾问"],
+            "agents": [agent_label],
             "skills": [],
             "flow": "chat_direct",
             "flow_label": "",
             "typing": True,
+            "agent_kind": agent_kind,
         }
         yield {"event": "typing", "phase": "start"}
 
-        system, used = self._chat_system(llm_text)
+        system, used = self._chat_system(llm_text, chat=chat)
         t_search = time.perf_counter()
         if will_search:
             import concurrent.futures

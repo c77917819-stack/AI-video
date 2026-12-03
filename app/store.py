@@ -145,21 +145,38 @@ class Store:
         self.active_chat_path = root / "active_chat.json"
         self.consult_agents_path = root / "consult_agents.json"
 
-    # --- consult / 对话开书 agents (default 小说 Agent) ---
+    # --- consult / 对话开书 agents (default 小说 Agent; 短剧 Agent builtin) ---
     NOVEL_AGENT_ID = "novel"
     NOVEL_AGENT_NAME = "小说 Agent"
+    SHORT_DRAMA_AGENT_ID = "short_drama"
+    SHORT_DRAMA_AGENT_NAME = "短剧 Agent"
 
-    def _default_consult_agents(self, *, chat_id: str = "") -> dict:
+    def _builtin_agent_stub(self, *, agent_id: str, name: str, kind: str, chat_id: str = "") -> dict:
+        return {
+            "id": agent_id,
+            "name": name,
+            "kind": kind,
+            "builtin": True,
+            "chat_id": chat_id or "",
+            "created_at": _now(),
+        }
+
+    def _default_consult_agents(self, *, chat_id: str = "", short_chat_id: str = "") -> dict:
         return {
             "active_id": self.NOVEL_AGENT_ID,
             "agents": [
-                {
-                    "id": self.NOVEL_AGENT_ID,
-                    "name": self.NOVEL_AGENT_NAME,
-                    "builtin": True,
-                    "chat_id": chat_id or "",
-                    "created_at": _now(),
-                }
+                self._builtin_agent_stub(
+                    agent_id=self.NOVEL_AGENT_ID,
+                    name=self.NOVEL_AGENT_NAME,
+                    kind="novel",
+                    chat_id=chat_id or "",
+                ),
+                self._builtin_agent_stub(
+                    agent_id=self.SHORT_DRAMA_AGENT_ID,
+                    name=self.SHORT_DRAMA_AGENT_NAME,
+                    kind="short_drama",
+                    chat_id=short_chat_id or "",
+                ),
             ],
         }
 
@@ -178,8 +195,21 @@ class Store:
         )
         return data
 
+    def _agent_kind_of(self, agent: dict | None) -> str:
+        if not isinstance(agent, dict):
+            return "custom"
+        kind = str(agent.get("kind") or "").strip()
+        if kind in {"novel", "short_drama", "custom"}:
+            return kind
+        aid = str(agent.get("id") or "")
+        if aid == self.NOVEL_AGENT_ID:
+            return "novel"
+        if aid == self.SHORT_DRAMA_AGENT_ID:
+            return "short_drama"
+        return "custom"
+
     def ensure_consult_agents(self) -> dict:
-        """Ensure default 小说 Agent exists and is bound to a chat. Never forces re-pick."""
+        """Ensure 小说/短剧 builtins exist with independent chats. Default stays 小说."""
         data = self._read_consult_agents_raw()
         if not data:
             # Migrate: keep current active chat under 小说 Agent
@@ -192,47 +222,85 @@ class Store:
                 except Exception:
                     chat = None
             if not chat:
-                chat = self._create_chat_file(agent_name=self.NOVEL_AGENT_NAME, set_active=True)
-            data = self._default_consult_agents(chat_id=chat["id"])
+                chat = self._create_chat_file(
+                    agent_name=self.NOVEL_AGENT_NAME,
+                    agent_id=self.NOVEL_AGENT_ID,
+                    agent_kind="novel",
+                    set_active=True,
+                )
+            short_chat = self._create_chat_file(
+                agent_name=self.SHORT_DRAMA_AGENT_NAME,
+                agent_id=self.SHORT_DRAMA_AGENT_ID,
+                agent_kind="short_drama",
+                set_active=False,
+            )
+            data = self._default_consult_agents(
+                chat_id=chat["id"], short_chat_id=short_chat["id"]
+            )
             return self._write_consult_agents(data)
 
         agents = list(data.get("agents") or [])
         by_id = {str(a.get("id")): a for a in agents if isinstance(a, dict) and a.get("id")}
-        novel = by_id.get(self.NOVEL_AGENT_ID)
-        if not novel:
-            chat = self.get_or_create_active_chat()
-            novel = {
-                "id": self.NOVEL_AGENT_ID,
-                "name": self.NOVEL_AGENT_NAME,
-                "builtin": True,
-                "chat_id": chat["id"],
-                "created_at": _now(),
-            }
-            agents.insert(0, novel)
-            by_id[self.NOVEL_AGENT_ID] = novel
-        else:
-            novel["name"] = self.NOVEL_AGENT_NAME
-            novel["builtin"] = True
-            if not novel.get("chat_id"):
-                chat = self.get_or_create_active_chat()
-                novel["chat_id"] = chat["id"]
 
-        # Drop broken refs; ensure every agent has a chat
+        def _ensure_builtin(agent_id: str, name: str, kind: str, *, insert_at: int) -> None:
+            nonlocal agents, by_id
+            row = by_id.get(agent_id)
+            if not row:
+                chat = self._create_chat_file(
+                    agent_name=name, agent_id=agent_id, agent_kind=kind, set_active=False
+                )
+                row = self._builtin_agent_stub(
+                    agent_id=agent_id, name=name, kind=kind, chat_id=chat["id"]
+                )
+                agents.insert(min(insert_at, len(agents)), row)
+                by_id[agent_id] = row
+            else:
+                row["name"] = name
+                row["builtin"] = True
+                row["kind"] = kind
+                if not row.get("chat_id") or not (self.chats / f"{row.get('chat_id')}.json").exists():
+                    chat = self._create_chat_file(
+                        agent_name=name, agent_id=agent_id, agent_kind=kind, set_active=False
+                    )
+                    row["chat_id"] = chat["id"]
+
+        _ensure_builtin(self.NOVEL_AGENT_ID, self.NOVEL_AGENT_NAME, "novel", insert_at=0)
+        _ensure_builtin(
+            self.SHORT_DRAMA_AGENT_ID, self.SHORT_DRAMA_AGENT_NAME, "short_drama", insert_at=1
+        )
+
+        # Drop broken refs; ensure every agent has a chat; normalize kind
         fixed: list[dict] = []
+        seen: set[str] = set()
         for a in agents:
             if not isinstance(a, dict) or not a.get("id"):
                 continue
+            aid = str(a.get("id"))
+            if aid in seen:
+                continue
+            seen.add(aid)
+            a["kind"] = self._agent_kind_of(a)
             cid = str(a.get("chat_id") or "")
             if not cid or not (self.chats / f"{cid}.json").exists():
-                if str(a.get("id")) == self.NOVEL_AGENT_ID:
-                    chat = self.get_or_create_active_chat()
-                    a["chat_id"] = chat["id"]
-                else:
-                    chat = self._create_chat_file(
-                        agent_name=str(a.get("name") or "Agent"), set_active=False
-                    )
-                    a["chat_id"] = chat["id"]
+                chat = self._create_chat_file(
+                    agent_name=str(a.get("name") or "Agent"),
+                    agent_id=aid,
+                    agent_kind=str(a.get("kind") or "custom"),
+                    set_active=False,
+                )
+                a["chat_id"] = chat["id"]
             fixed.append(a)
+
+        # Keep builtins first: 小说 → 短剧 → others
+        def _sort_key(row: dict) -> tuple[int, str]:
+            aid = str(row.get("id") or "")
+            if aid == self.NOVEL_AGENT_ID:
+                return (0, aid)
+            if aid == self.SHORT_DRAMA_AGENT_ID:
+                return (1, aid)
+            return (2, str(row.get("created_at") or aid))
+
+        fixed.sort(key=_sort_key)
 
         active_id = str(data.get("active_id") or self.NOVEL_AGENT_ID)
         if active_id not in {str(a.get("id")) for a in fixed}:
@@ -249,6 +317,7 @@ class Store:
                 {
                     "id": a.get("id"),
                     "name": a.get("name") or "Agent",
+                    "kind": self._agent_kind_of(a),
                     "builtin": bool(a.get("builtin")),
                     "chat_id": a.get("chat_id") or "",
                     "created_at": a.get("created_at") or "",
@@ -264,10 +333,13 @@ class Store:
             name = name[:40]
         data = self.ensure_consult_agents()
         agent_id = uuid.uuid4().hex[:10]
-        chat = self._create_chat_file(agent_name=name, set_active=True)
+        chat = self._create_chat_file(
+            agent_name=name, agent_id=agent_id, agent_kind="custom", set_active=True
+        )
         agent = {
             "id": agent_id,
             "name": name,
+            "kind": "custom",
             "builtin": False,
             "chat_id": chat["id"],
             "created_at": _now(),
@@ -286,7 +358,10 @@ class Store:
         cid = str(agent.get("chat_id") or "")
         if not cid or not (self.chats / f"{cid}.json").exists():
             chat = self._create_chat_file(
-                agent_name=str(agent.get("name") or "Agent"), set_active=False
+                agent_name=str(agent.get("name") or "Agent"),
+                agent_id=str(agent.get("id") or ""),
+                agent_kind=self._agent_kind_of(agent),
+                set_active=False,
             )
             agent["chat_id"] = chat["id"]
             cid = chat["id"]
@@ -302,6 +377,7 @@ class Store:
         return pack.get("active") or {
             "id": self.NOVEL_AGENT_ID,
             "name": self.NOVEL_AGENT_NAME,
+            "kind": "novel",
             "builtin": True,
         }
 
@@ -434,14 +510,38 @@ class Store:
                 return json.loads(path.read_text(encoding="utf-8"))
         return self.new_chat()
 
-    def _create_chat_file(self, *, agent_name: str | None = None, set_active: bool = True) -> dict:
+    def _create_chat_file(
+        self,
+        *,
+        agent_name: str | None = None,
+        agent_id: str | None = None,
+        agent_kind: str | None = None,
+        set_active: bool = True,
+    ) -> dict:
         chat_id = uuid.uuid4().hex[:12]
-        label = (agent_name or self.NOVEL_AGENT_NAME).strip() or self.NOVEL_AGENT_NAME
-        if label == self.NOVEL_AGENT_NAME:
+        kind = (agent_kind or "").strip() or "custom"
+        if agent_id == self.NOVEL_AGENT_ID:
+            kind = "novel"
+        elif agent_id == self.SHORT_DRAMA_AGENT_ID:
+            kind = "short_drama"
+        label = (agent_name or "").strip()
+        if not label:
+            if kind == "short_drama":
+                label = self.SHORT_DRAMA_AGENT_NAME
+            elif kind == "novel":
+                label = self.NOVEL_AGENT_NAME
+            else:
+                label = "Agent"
+        if kind == "novel" or label == self.NOVEL_AGENT_NAME:
             greeting = (
                 "先聊你的小说想法——题材、人物、冲突、调性都可以说。"
                 "对话会挂上创意技能（立意；提到人设/世界观/框架/番茄短篇时再加深）。"
                 "聊稳后点「根据对话创建书」开连载，或「根据对话创建短篇」走番茄短篇。"
+            )
+        elif kind == "short_drama" or label == self.SHORT_DRAMA_AGENT_NAME:
+            greeting = (
+                "我是短剧 Agent。先把短剧设定聊清：题材钩子、人物欲望、每集冲突、分集节奏与目标集数。"
+                "偏短剧大纲/分集，不直接写长章正文；聊稳后优先点「短篇」走番茄短篇，再到书桌开视频提纯。"
             )
         else:
             greeting = f"我是「{label}」。先说你想聊什么；需要开书时仍可点「创建书 / 短篇」。"
@@ -449,6 +549,8 @@ class Store:
             "id": chat_id,
             "created_at": _now(),
             "updated_at": _now(),
+            "agent_id": agent_id or "",
+            "agent_kind": kind,
             "agent_name": label,
             "messages": [{"role": "assistant", "content": greeting}],
             "draft": {},
@@ -465,15 +567,20 @@ class Store:
         data = self._read_consult_agents_raw()
         active_id = self.NOVEL_AGENT_ID
         label = agent_name
+        kind = "novel"
         if data:
             active_id = str(data.get("active_id") or self.NOVEL_AGENT_ID)
             active = next(
                 (a for a in (data.get("agents") or []) if isinstance(a, dict) and str(a.get("id")) == active_id),
                 None,
             )
-            if active and not label:
-                label = str(active.get("name") or self.NOVEL_AGENT_NAME)
-        chat = self._create_chat_file(agent_name=label, set_active=True)
+            if active:
+                kind = self._agent_kind_of(active)
+                if not label:
+                    label = str(active.get("name") or self.NOVEL_AGENT_NAME)
+        chat = self._create_chat_file(
+            agent_name=label, agent_id=active_id, agent_kind=kind, set_active=True
+        )
         if data:
             for a in data.get("agents") or []:
                 if isinstance(a, dict) and str(a.get("id")) == active_id:

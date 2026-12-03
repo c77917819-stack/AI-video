@@ -30,6 +30,7 @@ export default {
       () => agents.value.find((a) => a.id === activeAgentId.value) || agents.value[0] || {
         id: "novel",
         name: "小说 Agent",
+        kind: "novel",
         builtin: true,
       }
     );
@@ -43,7 +44,10 @@ export default {
       agents.value = Array.isArray(pack.agents) ? pack.agents : [];
       activeAgentId.value = pack.active_id || pack.active?.id || "novel";
       if (!agents.value.length) {
-        agents.value = [{ id: "novel", name: "小说 Agent", builtin: true }];
+        agents.value = [
+          { id: "novel", name: "小说 Agent", kind: "novel", builtin: true },
+          { id: "short_drama", name: "短剧 Agent", kind: "short_drama", builtin: true },
+        ];
         activeAgentId.value = "novel";
       }
     }
@@ -300,6 +304,12 @@ export default {
 
     onMounted(() => {
       Promise.all([refreshAgents(), refreshChat()]).catch((e) => tip(e.message, "err"));
+      // headless/UI smoke: allow opening the agent menu without a real pointer
+      if (typeof window !== "undefined") {
+        window.__miaobiOpenAgentMenu = () => {
+          agentMenuOpen.value = true;
+        };
+      }
     });
 
     watch(messages, () => scrollLog(), { deep: true });
@@ -343,8 +353,14 @@ export default {
         </div>
         <div class="chat-header-actions">
           <button type="button" class="ghost" @click="newChat">新开对话</button>
-          <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">创建书</button>
-          <button type="button" class="ghost" :disabled="sending" @click="createNovel('short_story')">短篇</button>
+          <template v-if="activeAgent.kind === 'short_drama'">
+            <button type="button" class="primary" :disabled="sending" @click="createNovel('short_story')">短篇</button>
+            <button type="button" class="ghost" :disabled="sending" @click="createNovel('serial')">创建书</button>
+          </template>
+          <template v-else>
+            <button type="button" class="primary" :disabled="sending" @click="createNovel('serial')">创建书</button>
+            <button type="button" class="ghost" :disabled="sending" @click="createNovel('short_story')">短篇</button>
+          </template>
         </div>
       </div>
       <div ref="logEl" class="chat-log" role="log" aria-live="polite">
@@ -379,7 +395,7 @@ export default {
             :class="{ 'is-open': agentMenuOpen }"
             :aria-expanded="agentMenuOpen ? 'true' : 'false'"
             aria-haspopup="listbox"
-            @click="agentMenuOpen = !agentMenuOpen"
+            @click.stop="agentMenuOpen = !agentMenuOpen"
           >
             <span class="chat-agent-pill__dot" aria-hidden="true"></span>
             <span class="chat-agent-pill__name">{{ activeAgent.name }}</span>
@@ -398,7 +414,9 @@ export default {
               @click="selectAgent(a.id)"
             >
               <span>{{ a.name }}</span>
-              <span v-if="a.builtin" class="chat-agent-option__tag">默认</span>
+              <span v-if="a.id === 'novel'" class="chat-agent-option__tag">默认</span>
+              <span v-else-if="a.kind === 'short_drama'" class="chat-agent-option__tag">短剧</span>
+              <span v-else-if="a.builtin" class="chat-agent-option__tag">内置</span>
             </button>
             <div v-if="creatingAgent" class="chat-agent-create">
               <input
