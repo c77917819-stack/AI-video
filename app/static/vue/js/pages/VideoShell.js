@@ -302,7 +302,7 @@ export default {
             tip("尚无生产切片 · 请先确认设定或同步集列表", "err");
           }
         } else {
-          tip("已保存", "ok");
+          tip("已保存本镜编辑", "ok");
         }
       } catch (e) {
         tip(e.message || "保存失败", "err");
@@ -456,6 +456,48 @@ export default {
         force: !!opts?.force,
         drain: true,
       });
+    }
+    /** 有切片的集全部入队（同 generate-episode），最后统一 drain。 */
+    async function onGenerateAll(eps) {
+      const fromArg = Array.isArray(eps)
+        ? eps.map((n) => Number(n) || 0).filter((n) => n > 0)
+        : [];
+      const list =
+        fromArg.length > 0
+          ? fromArg
+          : (project.value?.episodes || [])
+              .filter((e) => (e.clips || []).length > 0)
+              .map((e) => Number(e.index) || 0)
+              .filter((n) => n > 0);
+      if (!list.length) {
+        tip("没有可生成的集（需有切片）", "err");
+        return;
+      }
+      setBusy(true);
+      tip(`全部生成：${list.length} 集入队…`);
+      try {
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          tip(`全部生成：入队第${n}集（${i + 1}/${list.length}）…`);
+          await api(`/api/novels/${novelId.value}/video/generate-episode`, {
+            method: "POST",
+            body: JSON.stringify({ ep: n, episode: n, force: false, drain: false }),
+          });
+        }
+        tip("全部生成·跑队列…");
+        const data = await api(`/api/novels/${novelId.value}/video/queue`, {
+          method: "POST",
+          body: JSON.stringify({ drain: true, max_steps: 1 }),
+        });
+        if (data?.run || data?.job_alive !== undefined) await waitJob(novelId.value);
+        await refresh();
+        tip(`全部生成完成：${list.length} 集`, "ok");
+      } catch (e) {
+        tip(e.message || "全部生成失败", "err");
+      } finally {
+        setBusy(false);
+        await refresh().catch(() => {});
+      }
     }
     async function onDrain() {
       await runJob("跑队列", `/api/novels/${novelId.value}/video/queue`, { drain: true, max_steps: 1 });
@@ -691,6 +733,7 @@ export default {
       onCastMasterLock,
       onCastBodyLock,
       onGenerate,
+      onGenerateAll,
       onDrain,
       onExport,
       onHeal,
@@ -812,6 +855,7 @@ export default {
           @cast-master-lock="onCastMasterLock"
           @cast-body-lock="onCastBodyLock"
           @generate="onGenerate"
+          @generate-all="onGenerateAll"
           @drain="onDrain"
           @export="onExport"
           @heal="onHeal"

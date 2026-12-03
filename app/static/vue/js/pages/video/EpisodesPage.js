@@ -9,7 +9,7 @@ export default {
     busy: { type: Boolean, default: false },
     toast: { type: Function, default: null },
   },
-  emits: ["generate", "drain", "goto", "heal"],
+  emits: ["generate", "generate-all", "drain", "goto", "heal"],
   setup(props, { emit }) {
     const planned = computed(() => {
       const n = Number(
@@ -122,14 +122,21 @@ export default {
       emit("goto", "episode", n);
     }
 
+    const canGenerateAll = computed(() => rows.value.some((r) => r.hasProd));
+
     return {
       rows,
       planned,
       thin,
+      canGenerateAll,
       openEp,
       gen: (ep, ev) => {
         ev?.stopPropagation?.();
         emit("generate", ep);
+      },
+      genAll: () => {
+        const eps = rows.value.filter((r) => r.hasProd).map((r) => r.index);
+        emit("generate-all", eps);
       },
       drain: () => emit("drain"),
       heal: () => emit("heal", 1),
@@ -141,6 +148,13 @@ export default {
     <p class="page-lead">规划 {{ planned || rows.length }} 集 · 展示 {{ rows.length }}。有切片的整行可进详情；片 0 点按提示「尚无切片」。</p>
     <div class="row" style="margin-bottom:0.85rem">
       <button class="primary" :disabled="busy" @click="drain">继续跑队列</button>
+      <button
+        class="primary"
+        type="button"
+        :disabled="busy || !canGenerateAll"
+        title="有切片的集全部入队（分镜→成片），与单集「一键生成」同源"
+        @click="genAll"
+      >全部生成</button>
       <button v-if="thin" class="ghost" :disabled="busy" @click="heal">修复：一场一片</button>
       <button class="ghost" @click="$emit('goto','cast')">← 定妆</button>
       <button class="ghost" @click="$emit('goto','export')">导出 →</button>

@@ -1062,8 +1062,28 @@ input[type="number"], select, textarea {
   list-style: none;
 }
 .ep-script-summary::-webkit-details-marker { display: none; }
-.ep-script-summary-l { flex: 1 1 auto; }
-.ep-reparse-btn { flex: 0 0 auto; }
+.ep-script-summary-l { flex: 1 1 auto; min-width: 0; }
+.ep-script-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 0 0 auto;
+}
+.ep-reparse-btn,
+.ep-auto-gen-btn {
+  flex: 0 0 auto;
+  white-space: nowrap !important;
+  writing-mode: horizontal-tb !important;
+  word-break: keep-all;
+  min-height: 2rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.82rem;
+  line-height: 1.25;
+  letter-spacing: normal;
+  width: auto;
+  transform: none !important;
+}
 .ep-render-lock {
   margin: 0.25rem 0 0;
   font-size: 0.84rem;
@@ -1648,6 +1668,58 @@ button.confirm,
 }
 .studio .lip-plan-field {
   margin-top: 0.15rem;
+}
+.studio .clip-lr {
+  grid-template-columns: minmax(0, 1.3fr) minmax(168px, 0.75fr);
+}
+.studio .clip-lr-actions button,
+.studio .clip-lr-side .clip-actions button,
+.studio .clip-flux-tools button,
+.studio .ep-auto-gen-btn,
+.studio .ep-reparse-btn {
+  white-space: nowrap !important;
+  writing-mode: horizontal-tb !important;
+  word-break: keep-all;
+  min-width: 3.25em;
+  min-height: 2rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.82rem;
+  line-height: 1.25;
+  letter-spacing: normal;
+  width: auto;
+  transform: none !important;
+}
+.studio .clip-lr-actions button:hover,
+.studio .clip-flux-tools button:hover,
+.studio .ep-auto-gen-btn:hover,
+.studio .ep-reparse-btn:hover {
+  transform: none !important;
+}
+/* 次按钮：描边青/紫，清晰可读，不抢主「生成分镜图」实心青 */
+.studio button.btn-sec,
+.studio .btn-sec {
+  background: rgba(6, 182, 212, 0.06) !important;
+  border: 1.5px solid rgba(6, 182, 212, 0.72) !important;
+  color: #7dd3fc !important;
+  font-weight: 600;
+  box-shadow: none !important;
+}
+.studio button.btn-sec:hover:not(:disabled),
+.studio .btn-sec:hover:not(:disabled) {
+  background: rgba(139, 92, 246, 0.12) !important;
+  border-color: rgba(167, 139, 250, 0.85) !important;
+  color: #c4b5fd !important;
+  transform: none !important;
+}
+.studio button.btn-sec:disabled,
+.studio .btn-sec:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.studio .clip-save-btn {
+  min-width: 4.2em;
+  padding: 0.4rem 0.95rem;
+  font-size: 0.86rem;
 }
 .studio .detail-preview-empty,
 .studio .detail-preview-media {

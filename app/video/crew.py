@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Callable
 
 from app.llm import LLMError, LocalLLM
@@ -11,6 +12,32 @@ from app.llm import LLMError, LocalLLM
 MAX_EPISODES = 60
 DEFAULT_EPISODE_SEC = 120  # 短集默认 2 分钟/集
 DEFAULT_CLIP_SEC = 10
+
+# 剧情钩子 / 占位文案：禁止写入台词字段
+_NON_DIALOGUE_RE = re.compile(
+    r"^(集尾留钩|闭环收束|本集对白待填|对白待填|待填对白|推进对白|"
+    r"推进本集主线|本集主线推进|无对白|（无对白）|\(无对白\))$"
+)
+
+
+def sanitize_clip_dialogue(text: Any) -> str:
+    """台词字段只保留对白；剧情钩子/占位语清空。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if _NON_DIALOGUE_RE.match(s):
+        return ""
+    return s
+
+
+def sanitize_dialogue_beats(beats: Any) -> list[str]:
+    """过滤 dialogue_beats 中的钩子/占位，只留可说的对白。"""
+    out: list[str] = []
+    for b in list(beats or []):
+        d = sanitize_clip_dialogue(b)
+        if d:
+            out.append(d)
+    return out
 
 
 def _chapter_body(ch: dict) -> str:
@@ -1047,9 +1074,11 @@ def expand_episode_scene_clips(
         need = max(need, len(existing), int(sc.get("shot_count") or 0) or 0)
         need = max(1, min(12, need))
         action = str(sc.get("action") or sc.get("title") or sc.get("summary") or "").strip()
-        dialogues = list(sc.get("dialogue_beats") or [])
+        dialogues = sanitize_dialogue_beats(sc.get("dialogue_beats") or [])
         if not dialogues:
-            dialogues = [str(c.get("dialogue") or "").strip() for c in existing if c.get("dialogue")]
+            dialogues = sanitize_dialogue_beats(
+                [str(c.get("dialogue") or "").strip() for c in existing if c.get("dialogue")]
+            )
         cast = list(sc.get("cast") or (existing[0].get("cast") if existing else []) or [])
         loc = sc.get("location") or (existing[0].get("location") if existing else "") or ""
         emotion = sc.get("emotion") or ""
@@ -1064,9 +1093,12 @@ def expand_episode_scene_clips(
                 cl["target_sec"] = normalize_clip_sec(cl.get("target_sec") or per)
                 if not cl.get("visual"):
                     cl["visual"] = f"{action} · 镜{i+1}/{need}" if action else f"{sid} 镜{i+1}"
+                cl["dialogue"] = sanitize_clip_dialogue(cl.get("dialogue"))
                 clips_out.append(cl)
             else:
-                dlg = dialogues[i] if i < len(dialogues) else (dialogues[0] if dialogues and i == 0 else "")
+                dlg = sanitize_clip_dialogue(
+                    dialogues[i] if i < len(dialogues) else (dialogues[0] if dialogues and i == 0 else "")
+                )
                 vis = action if action else (sc.get("title") or sid)
                 if need > 1:
                     vis = f"{vis} · 镜{i+1}/{need}"
@@ -1171,7 +1203,8 @@ def build_screenplay(
                         "location": "主场景",
                         "cast": [],
                         "action": meta.get("goal") or "推进本集主线",
-                        "dialogue_beats": [meta.get("hook") or "本集对白待填"],
+                        # 钩子只写在 episode.hook，勿塞进台词
+                        "dialogue_beats": [],
                         "emotion": "",
                         "framing": "中景",
                         "suggested_move": "static",
@@ -1212,7 +1245,8 @@ def build_screenplay(
                     "location": "主场景",
                     "cast": [],
                     "action": meta.get("goal") or "本集主线推进",
-                    "dialogue_beats": [meta.get("hook") or "对白待填"],
+                    # 钩子只写在 episode.hook，勿塞进台词
+                    "dialogue_beats": [],
                     "emotion": "",
                     "framing": "中景",
                     "suggested_move": "static",
@@ -1237,14 +1271,19 @@ def build_screenplay(
             if scene_sec <= 0:
                 scene_sec = float(n * clip_sec_default)
             per = normalize_clip_sec(scene_sec / n)
-            dialogues = list(sc.get("dialogue_beats") or [])
+            dialogues = sanitize_dialogue_beats(sc.get("dialogue_beats") or [])
             action = str(sc.get("action") or "")
             clips = []
             for i in range(n):
                 sec = per
                 if i == n - 1:
                     sec = normalize_clip_sec(max(per, scene_sec - per * (n - 1)))
-                dlg = dialogues[i] if i < len(dialogues) else ("；".join(dialogues) if dialogues and i == 0 else "")
+                raw_dlg = (
+                    dialogues[i]
+                    if i < len(dialogues)
+                    else ("；".join(dialogues) if dialogues and i == 0 else "")
+                )
+                dlg = sanitize_clip_dialogue(raw_dlg)
                 visual = action if i == 0 else (f"{action}（续）" if action else sc.get("title") or "")
                 if n > 1:
                     visual = f"{visual} · 镜{i+1}/{n}".strip(" ·")
@@ -1323,10 +1362,15 @@ def shots_from_screenplay(screenplay: dict) -> list[dict]:
             sid = sc.get("id") or "SC01"
             for cl in sc.get("clips") or []:
                 visual = (cl.get("visual") or cl.get("action") or sc.get("title") or "").strip()
-                dialogue = (cl.get("dialogue") or "").strip()
+                dialogue = sanitize_clip_dialogue(cl.get("dialogue") or "")
                 prompt = visual
                 if dialogue:
                     prompt = f"{visual}. Dialogue: {dialogue}" if visual else f"Dialogue: {dialogue}"
+                lip = str(cl.get("lip_plan") or cl.get("lip_scheme") or "").strip().lower()
+                if lip in {"native_audio", "hunyuan", "h3_native"}:
+                    lip = "h3"
+                if lip in {"tts", "tts+latentsync", "tts_latentsync", "skipped"}:
+                    lip = "latentsync"
                 shot = {
                     "scene_id": sid,
                     "beat_id": sid,
@@ -1346,6 +1390,11 @@ def shots_from_screenplay(screenplay: dict) -> list[dict]:
                     "target_sec": normalize_clip_sec(cl.get("target_sec") or 10),
                     "screenplay_note": cl.get("note") or "",
                 }
+                if lip:
+                    shot["lip_plan"] = lip
+                    shot["lip_scheme"] = lip
+                    shot["lip_plan_explicit_skip"] = lip == "skip"
+                    shot["camera"] = {"lip_plan": lip}
                 from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
 
                 if prompt_too_short(shot.get("prompt") or shot.get("visual")):

@@ -2208,12 +2208,37 @@ pre {
   margin-top: 0;
 }
 .clip-lr-actions button,
-.clip-lr-side .clip-actions button {
+.clip-lr-side .clip-actions button,
+.clip-flux-tools button {
   width: auto;
+  min-width: 3.25em;
+  min-height: 2rem;
   margin: 0;
-  font-size: 11px;
-  padding: 4px 8px;
-  line-height: 1.2;
+  font-size: 0.82rem;
+  padding: 0.35rem 0.75rem;
+  line-height: 1.25;
+  white-space: nowrap !important;
+  writing-mode: horizontal-tb !important;
+  word-break: keep-all;
+  letter-spacing: normal;
+  transform: none !important;
+}
+button.btn-sec,
+.btn-sec {
+  background: rgba(6, 182, 212, 0.06);
+  border: 1.5px solid rgba(6, 182, 212, 0.72);
+  color: #0e7490;
+  font-weight: 600;
+}
+button.btn-sec:hover:not(:disabled),
+.btn-sec:hover:not(:disabled) {
+  background: rgba(139, 92, 246, 0.1);
+  border-color: rgba(139, 92, 246, 0.75);
+  color: #6d28d9;
+}
+.clip-save-btn {
+  min-width: 4.2em;
+  padding: 0.4rem 0.95rem;
 }
 .clip-lr-side .clip-actions {
   display: flex;

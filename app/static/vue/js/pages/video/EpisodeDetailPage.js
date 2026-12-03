@@ -59,6 +59,19 @@ function castListOf(v) {
   }
   return [];
 }
+/** 台词字段只放对白；剧情钩子/占位文案清空。 */
+function sanitizeDialogueUi(text) {
+  const s = String(text || "").trim();
+  if (!s) return "";
+  if (
+    /^(集尾留钩|闭环收束|本集对白待填|对白待填|待填对白|推进对白|推进本集主线|本集主线推进|无对白|（无对白）|\(无对白\))$/.test(
+      s
+    )
+  ) {
+    return "";
+  }
+  return s;
+}
 
 export default {
   name: "EpisodeDetailPage",
@@ -93,6 +106,7 @@ export default {
     ];
     const showReparse = ref(false);
     const reparseSec = ref(5);
+    const lipDirty = ref(false);
     const fluxBusy = ref(false);
     const fluxBusyClip = ref("");
     const fluxBusyBaselineSb = ref(""); // regen 时旧分镜路径；有图也不能立刻清 loading
@@ -292,7 +306,7 @@ export default {
             ord: i + 1,
             status: cl.status || "—",
             visual: shot.visual || shot.prompt || shot.action || "",
-            dialogue: shot.dialogue || "",
+            dialogue: sanitizeDialogueUi(shot.dialogue || cl.dialogue || ""),
             framing: shot.framing || "",
             cast: castListOf(shot.cast || cl.cast),
             location: String(shot.location || cl.location || "").trim(),
@@ -339,7 +353,7 @@ export default {
             ord,
             status: "剧本",
             visual: cl.visual || cl.action || "",
-            dialogue: cl.dialogue || "",
+            dialogue: sanitizeDialogueUi(cl.dialogue || ""),
             framing: cl.framing || "",
             cast: castListOf(cl.cast || sc.cast),
             location: String(cl.location || sc.location || "").trim(),
@@ -469,6 +483,10 @@ export default {
       };
     });
 
+    watch(selectedId, () => {
+      lipDirty.value = false;
+    });
+
     watch(
       selected,
       (cl) => {
@@ -510,15 +528,16 @@ export default {
             : lipRaw === "skip"
               ? "skip"
               : "latentsync";
+        const keepLip = lipDirty.value ? draft.value.lip_plan : lip;
         draft.value = {
           visual: cl.visual || "",
-          dialogue: cl.dialogue || "",
+          dialogue: sanitizeDialogueUi(cl.dialogue || ""),
           note: cl.note || "",
           target_sec: clampClipSec(clipDurationSec(cl, clipSec.value), clipSec.value),
           flux_prompt: fp,
           cast: mapBindName(cast[0] || "", castOptions.value, "cast"),
           location: mapBindName(location || "", locOptions.value, "loc"),
-          lip_plan: lip,
+          lip_plan: keepLip || lip,
         };
       },
       { immediate: true }
@@ -709,26 +728,44 @@ export default {
       const sec = clampClipSec(draft.value.target_sec, clipSec.value);
       draft.value.target_sec = sec;
       const castName = String(draft.value.cast || "").trim();
-      const hasDlg = !!String(draft.value.dialogue || "").trim();
+      const dlg = sanitizeDialogueUi(draft.value.dialogue);
+      draft.value.dialogue = dlg;
+      const hasDlg = !!dlg;
+      const lip = String(draft.value.lip_plan || "").trim();
       return {
         ep: epn.value,
         clip_id: cl.id,
         visual: draft.value.visual,
-        dialogue: draft.value.dialogue,
+        dialogue: dlg,
         note: draft.value.note,
         target_sec: sec,
         flux_prompt: draft.value.flux_prompt,
         cast: castName ? [castName] : [],
         location: String(draft.value.location || "").trim(),
-        lip_plan: hasDlg
-          ? String(draft.value.lip_plan || "latentsync").trim() || "latentsync"
-          : String(draft.value.lip_plan || "").trim() || undefined,
+        // 用户显式选了口型方案就下发（含 h3）；勿因无台词漏传被刷回默认
+        lip_plan: lip
+          ? lip
+          : hasDlg
+            ? "latentsync"
+            : undefined,
       };
     }
     function saveClip() {
+      // 仅持久化本镜编辑字段，绝不带 _thenStoryboard / regenerate
       const p = payloadBase();
       if (!p) return;
-      emit("save-clip", p);
+      const { _thenStoryboard, regenerate, hasProd, unlock, locked, ...rest } = p;
+      emit("save-clip", rest);
+    }
+    function onLipPlanChange() {
+      lipDirty.value = true;
+      const p = payloadBase();
+      if (!p) return;
+      const { _thenStoryboard, regenerate, hasProd, unlock, locked, ...rest } = p;
+      emit("save-clip", {
+        ...rest,
+        lip_plan: String(draft.value.lip_plan || "latentsync").trim() || "latentsync",
+      });
     }
     function polishFlux() {
       const cl = selected.value;
@@ -756,6 +793,7 @@ export default {
       if (!cl || selectedGenerating.value) return;
       const id = String(next || "").toLowerCase() === "h3" ? "h3" : "ltx";
       draft.value.lip_plan = id === "h3" ? "h3" : "latentsync";
+      lipDirty.value = true;
       // 高危特写切引擎后立刻重跑分镜+成片路径
       const p = payloadBase();
       if (!p) return;
@@ -880,11 +918,13 @@ export default {
       openReparse,
       confirmReparse,
       clipRiskTags,
+      sanitizeDialogueUi,
       polishFlux,
       genStoryboard,
       regenStoryboard,
       lockFrame,
       onBindChange,
+      onLipPlanChange,
       gen: () => emit("generate", epn.value),
       genForce: () => emit("generate", epn.value, { force: true }),
     };
@@ -909,7 +949,7 @@ export default {
         <p v-if="summary" class="muted-line" style="margin-top:0.35rem">摘要：{{ summary.slice(0, 220) }}{{ summary.length > 220 ? '…' : '' }}</p>
       </div>
       <div class="video-detail-actions row">
-        <button v-if="canGen" class="primary" type="button" :disabled="busy" @click="gen">一键生成本集</button>
+        <button v-if="canGen" class="primary" type="button" :disabled="busy" title="入队本集分镜→成片并跑队列" @click="gen">自动化一键生成</button>
         <button v-if="canGen" class="ghost" type="button" :disabled="busy" @click="genForce">强制重生成</button>
         <a v-if="prodEp?.assemble" class="ghost" style="padding:0.55rem 0.95rem;border:1px solid var(--line);border-radius:10px;text-decoration:none;color:inherit"
            :href="'/api/novels/' + novelId + '/video/asset/' + encodeURIComponent(prodEp.assemble)" target="_blank" rel="noopener">打开合集</a>
@@ -920,12 +960,22 @@ export default {
     <details class="ep-script-panel" :open="!!scriptScenes.length">
       <summary class="ep-script-summary">
         <span class="ep-script-summary-l">本集剧本 · {{ scriptScenes.length }} 场 · {{ clips.length }} 片</span>
-        <button
-          type="button"
-          class="ghost ep-reparse-btn"
-          :disabled="busy"
-          @click.stop.prevent="openReparse"
-        >重新解析本集</button>
+        <span class="ep-script-summary-actions row">
+          <button
+            v-if="canGen"
+            type="button"
+            class="primary ep-auto-gen-btn"
+            :disabled="busy"
+            title="入队本集分镜→成片并跑队列"
+            @click.stop.prevent="gen"
+          >自动化一键生成</button>
+          <button
+            type="button"
+            class="ghost ep-reparse-btn"
+            :disabled="busy"
+            @click.stop.prevent="openReparse"
+          >重新解析本集</button>
+        </span>
       </summary>
       <div class="ep-script-body">
         <section v-for="(sc, si) in scriptScenes" :key="sc.id || si" class="ep-script-scene">
@@ -939,7 +989,7 @@ export default {
                 <span v-for="t in clipRiskTags(cl)" :key="t.id" class="risk-tag" :class="'tone-' + t.tone">{{ t.label }}</span>
               </span>
               <div class="ep-script-vis">{{ cl.visual || cl.action || '（无画面）' }}</div>
-              <div v-if="cl.dialogue" class="ep-script-dlg">「{{ String(cl.dialogue).slice(0, 160) }}」</div>
+              <div v-if="sanitizeDialogueUi(cl.dialogue)" class="ep-script-dlg">「{{ sanitizeDialogueUi(cl.dialogue).slice(0, 160) }}」</div>
             </li>
           </ol>
           <p v-else class="muted">本场尚无片</p>
@@ -1083,11 +1133,11 @@ export default {
                   <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="polishFlux">润色英文</button>
                 </div>
                 <label class="sp-field field"><span class="sp-label">台词</span>
-                  <textarea class="sp-dialogue detail-dialogue" rows="2" v-model="draft.dialogue" :disabled="busy || isFrameLocked"></textarea>
+                  <textarea class="sp-dialogue detail-dialogue" rows="2" v-model="draft.dialogue" :disabled="busy || isFrameLocked" placeholder="只填角色对白，勿写剧情钩子"></textarea>
                 </label>
-                <label v-if="String(draft.dialogue || '').trim()" class="sp-field field lip-plan-field">
+                <label v-if="String(draft.dialogue || '').trim() || draft.lip_plan === 'h3'" class="sp-field field lip-plan-field">
                   <span class="sp-label">口型 / 音频方案</span>
-                  <select v-model="draft.lip_plan" :disabled="busy || isFrameLocked">
+                  <select v-model="draft.lip_plan" :disabled="busy || isFrameLocked" @change="onLipPlanChange">
                     <option v-for="o in LIP_PLAN_OPTS" :key="o.id" :value="o.id">{{ o.label }}</option>
                   </select>
                   <span class="muted" style="display:block;margin-top:0.25rem;font-size:0.78rem">
@@ -1122,7 +1172,13 @@ export default {
                   <textarea class="sp-note clip-note" rows="2" v-model="draft.note" :disabled="busy || isFrameLocked" placeholder="构图、光线、动作…"></textarea>
                 </label>
                 <div class="clip-lr-actions row">
-                  <button type="button" class="ghost" :disabled="busy || isFrameLocked" @click="saveClip">保存</button>
+                  <button
+                    type="button"
+                    class="btn-sec clip-save-btn"
+                    :disabled="busy || isFrameLocked"
+                    title="仅写入本镜编辑（画面/英文/片长/台词/口型），不触发生成"
+                    @click="saveClip"
+                  >保存</button>
                 </div>
                 <div class="clip-flux-actions">
                   <button
