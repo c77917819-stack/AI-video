@@ -610,8 +610,14 @@ class Store:
             "content": content,
             "agent": "短剧 Agent" if kind == "short_drama" else "顾问",
             "flow_event": {"step": step, "next": flow["step"]},
+            # 确认后只挂下一步确认卡（有才出）
             "choice_cards": build_choice_cards(
-                reply=content, hits=[], chat=chat, agent_kind=kind, market=False
+                reply=content,
+                hits=[],
+                chat=chat,
+                agent_kind=kind,
+                market=False,
+                mode="flow_only",
             ),
         }
         chat.setdefault("messages", []).append(flow_msg)
@@ -800,12 +806,10 @@ class Store:
             )
         else:
             greeting = f"我是「{label}」。先说你想聊什么；需要开书时仍可点「创建书 / 短篇」。"
-        from app.choice_cards import starter_choice_cards
-
+        # 问候闲聊不刷选择卡
         greet_msg: dict = {
             "role": "assistant",
             "content": greeting,
-            "choice_cards": starter_choice_cards(agent_kind=kind),
         }
         chat = {
             "id": chat_id,

@@ -176,19 +176,8 @@ export default {
     }
 
     function cardsOf(m) {
+      // 仅服务端按需下发的 choice_cards；无卡不回退成满屏 research_hits
       if (Array.isArray(m?.choice_cards) && m.choice_cards.length) return m.choice_cards;
-      // fallback: map research_hits
-      if (Array.isArray(m?.research_hits) && m.research_hits.length) {
-        return m.research_hits.map((hit, i) => ({
-          id: `legacy_${i}`,
-          kind: "research",
-          title: hit.title || "检索条目",
-          subtitle: "检索 · 点进选材/设定",
-          text: hit.title || "",
-          action: "pick",
-          payload: hit,
-        }));
-      }
       return [];
     }
 
