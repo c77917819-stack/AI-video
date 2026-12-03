@@ -181,6 +181,122 @@ body:has(.vue-root) #home.vue-home,
   margin-top: 0.65rem;
   background: transparent !important;
 }
+/* 对话开书 · Agent 选择器（默认小说 Agent，可切换/新建） */
+.vue-home .chat-agent-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-height: 36px;
+  margin-bottom: 0.15rem;
+}
+.vue-home .chat-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: min(100%, 280px);
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid rgba(6, 182, 212, 0.45) !important;
+  background: #2d2d2d !important;
+  color: #e8eaed !important;
+  font-size: 0.88rem;
+  font-weight: 550;
+  cursor: pointer;
+}
+.vue-home .chat-agent-pill.is-open,
+.vue-home .chat-agent-pill:hover {
+  border-color: #06b6d4 !important;
+  background: rgba(6, 182, 212, 0.12) !important;
+}
+.vue-home .chat-agent-pill__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #06b6d4;
+  box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.18);
+  flex-shrink: 0;
+}
+.vue-home .chat-agent-pill__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vue-home .chat-agent-pill__caret {
+  color: #9aa0a6;
+  font-size: 0.75rem;
+}
+.vue-home .chat-agent-new {
+  padding: 0.3rem 0.65rem !important;
+  font-size: 0.82rem !important;
+  color: #c5d0d8 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  background: transparent !important;
+}
+.vue-home .chat-agent-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  min-width: 220px;
+  max-width: min(92vw, 320px);
+  padding: 0.35rem;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #2d2d2d;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.vue-home .chat-agent-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  text-align: left;
+  padding: 0.55rem 0.65rem;
+  border-radius: 9px;
+  border: 0 !important;
+  background: transparent !important;
+  color: #e8eaed !important;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.vue-home .chat-agent-option:hover,
+.vue-home .chat-agent-option.is-on {
+  background: rgba(6, 182, 212, 0.14) !important;
+  color: #f3f4f6 !important;
+}
+.vue-home .chat-agent-option__tag {
+  font-size: 0.72rem;
+  color: #06b6d4;
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  border-radius: 999px;
+  padding: 0.05rem 0.4rem;
+}
+.vue-home .chat-agent-option--create {
+  color: #9aa0a6 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 0 0 9px 9px !important;
+  margin-top: 0.15rem;
+}
+.vue-home .chat-agent-create {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.45rem 0.35rem 0.35rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.vue-home .chat-agent-create input {
+  flex: 1 1 140px;
+  min-width: 120px;
+  background: #1e1e1e !important;
+  color: #e8eaed !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
 .vue-home .chat-input textarea {
   min-height: 64px;
   background: #2d2d2d !important;

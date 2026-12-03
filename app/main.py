@@ -382,6 +382,14 @@ class ChatMessageIn(BaseModel):
     images: list[ChatImageIn] = Field(default_factory=list)
 
 
+class ConsultAgentCreateIn(BaseModel):
+    name: str = ""
+
+
+class ConsultAgentSelectIn(BaseModel):
+    id: str = ""
+
+
 class CreateFromChatIn(BaseModel):
     format: str = "serial"  # serial | short_story
 
@@ -607,11 +615,37 @@ def list_novels() -> list[dict]:
 
 @app.get("/api/chat")
 def get_chat() -> dict:
+    store.ensure_consult_agents()
     return store.get_or_create_active_chat()
+
+
+@app.get("/api/chat/agents")
+def list_chat_agents() -> dict:
+    return store.list_consult_agents()
+
+
+@app.post("/api/chat/agents")
+def create_chat_agent(body: ConsultAgentCreateIn) -> dict:
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="先给 Agent 起个名字")
+    return store.create_consult_agent(name)
+
+
+@app.post("/api/chat/agents/select")
+def select_chat_agent(body: ConsultAgentSelectIn) -> dict:
+    agent_id = (body.id or "").strip()
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="缺少 Agent id")
+    try:
+        return store.select_consult_agent(agent_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Agent 不存在") from exc
 
 
 @app.post("/api/chat/new")
 def new_chat() -> dict:
+    store.ensure_consult_agents()
     return store.new_chat()
 
 

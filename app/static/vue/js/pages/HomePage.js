@@ -19,11 +19,33 @@ export default {
     const pending = ref([]);
     const sending = ref(false);
     const logEl = ref(null);
+    const agents = ref([]);
+    const activeAgentId = ref("novel");
+    const agentMenuOpen = ref(false);
+    const creatingAgent = ref(false);
+    const newAgentName = ref("");
 
     const messages = computed(() => chat.value?.messages || []);
+    const activeAgent = computed(
+      () => agents.value.find((a) => a.id === activeAgentId.value) || agents.value[0] || {
+        id: "novel",
+        name: "小说 Agent",
+        builtin: true,
+      }
+    );
 
     function tip(text, kind = "") {
       props.toast?.(text, kind);
+    }
+
+    async function refreshAgents() {
+      const pack = (await api("/api/chat/agents")) || {};
+      agents.value = Array.isArray(pack.agents) ? pack.agents : [];
+      activeAgentId.value = pack.active_id || pack.active?.id || "novel";
+      if (!agents.value.length) {
+        agents.value = [{ id: "novel", name: "小说 Agent", builtin: true }];
+        activeAgentId.value = "novel";
+      }
     }
 
     async function refreshChat() {
@@ -34,6 +56,54 @@ export default {
         }
       }
       await scrollLog();
+    }
+
+    async function selectAgent(id) {
+      if (!id || id === activeAgentId.value) {
+        agentMenuOpen.value = false;
+        return;
+      }
+      try {
+        const pack = await api("/api/chat/agents/select", {
+          method: "POST",
+          body: JSON.stringify({ id }),
+        });
+        agents.value = pack.agents || agents.value;
+        activeAgentId.value = pack.active_id || id;
+        agentMenuOpen.value = false;
+        creatingAgent.value = false;
+        await refreshChat();
+        tip(`已切换到 ${activeAgent.value?.name || "Agent"}`, "ok");
+      } catch (e) {
+        tip(e.message, "err");
+      }
+    }
+
+    function startCreateAgent() {
+      creatingAgent.value = true;
+      newAgentName.value = "";
+      agentMenuOpen.value = true;
+    }
+
+    async function confirmCreateAgent() {
+      const name = newAgentName.value.trim();
+      if (!name) return tip("先给 Agent 起个名字", "err");
+      try {
+        const pack = await api("/api/chat/agents", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        agents.value = pack.agents || [];
+        activeAgentId.value =
+          pack.active_id || (agents.value.length ? agents.value[agents.value.length - 1].id : "novel");
+        creatingAgent.value = false;
+        newAgentName.value = "";
+        agentMenuOpen.value = false;
+        await refreshChat();
+        tip(`已创建并切换到 ${activeAgent.value?.name || name}`, "ok");
+      } catch (e) {
+        tip(e.message, "err");
+      }
     }
 
     async function scrollLog() {
@@ -228,7 +298,9 @@ export default {
       }
     }
 
-    onMounted(() => refreshChat().catch((e) => tip(e.message, "err")));
+    onMounted(() => {
+      Promise.all([refreshAgents(), refreshChat()]).catch((e) => tip(e.message, "err"));
+    });
 
     watch(messages, () => scrollLog(), { deep: true });
 
@@ -239,6 +311,12 @@ export default {
       sending,
       logEl,
       messages,
+      agents,
+      activeAgentId,
+      activeAgent,
+      agentMenuOpen,
+      creatingAgent,
+      newAgentName,
       coverOf,
       openBook,
       newChat,
@@ -247,12 +325,16 @@ export default {
       addFiles,
       onPaste,
       onDrop,
+      selectAgent,
+      startCreateAgent,
+      confirmCreateAgent,
       removePending: (i) => pending.value.splice(i, 1),
       clean: cleanChatText,
+      roleLabel: (m) => (m.role === "user" ? "你" : activeAgent.value?.name || "顾问"),
     };
   },
   template: `
-  <div id="home" class="vue-home">
+  <div id="home" class="vue-home" @click="agentMenuOpen = false">
     <section class="chat-panel">
       <div class="chat-header chat-header--compact">
         <div class="chat-header-brand" aria-label="妙笔生影">
@@ -272,7 +354,7 @@ export default {
           class="chat-msg"
           :class="m.role === 'user' ? 'chat-msg--user' : 'chat-msg--assistant'"
         >
-          <div class="chat-msg__role">{{ m.role === 'user' ? '你' : '顾问' }}</div>
+          <div class="chat-msg__role">{{ roleLabel(m) }}</div>
           <div class="chat-msg__text" :class="{ 'is-typing': m.typing && !m.content }">
             <template v-if="m.typing && !m.content">
               <span class="chat-typing" aria-label="对方正在输入">
@@ -290,6 +372,50 @@ export default {
         </article>
       </div>
       <div class="chat-input" @paste="onPaste" @dragover.prevent @drop="onDrop">
+        <div class="chat-agent-bar" @click.stop>
+          <button
+            type="button"
+            class="chat-agent-pill"
+            :class="{ 'is-open': agentMenuOpen }"
+            :aria-expanded="agentMenuOpen ? 'true' : 'false'"
+            aria-haspopup="listbox"
+            @click="agentMenuOpen = !agentMenuOpen"
+          >
+            <span class="chat-agent-pill__dot" aria-hidden="true"></span>
+            <span class="chat-agent-pill__name">{{ activeAgent.name }}</span>
+            <span class="chat-agent-pill__caret" aria-hidden="true">▾</span>
+          </button>
+          <button type="button" class="chat-agent-new ghost" @click="startCreateAgent">＋ 新建 Agent</button>
+          <div v-if="agentMenuOpen" class="chat-agent-menu" role="listbox">
+            <button
+              v-for="a in agents"
+              :key="a.id"
+              type="button"
+              class="chat-agent-option"
+              :class="{ 'is-on': a.id === activeAgentId }"
+              role="option"
+              :aria-selected="a.id === activeAgentId ? 'true' : 'false'"
+              @click="selectAgent(a.id)"
+            >
+              <span>{{ a.name }}</span>
+              <span v-if="a.builtin" class="chat-agent-option__tag">默认</span>
+            </button>
+            <div v-if="creatingAgent" class="chat-agent-create">
+              <input
+                v-model="newAgentName"
+                type="text"
+                maxlength="40"
+                placeholder="新 Agent 名称"
+                @keydown.enter.prevent="confirmCreateAgent"
+              />
+              <button type="button" class="primary" @click="confirmCreateAgent">创建</button>
+              <button type="button" class="ghost" @click="creatingAgent = false">取消</button>
+            </div>
+            <button v-else type="button" class="chat-agent-option chat-agent-option--create" @click="startCreateAgent">
+              ＋ 创建其他 Agent
+            </button>
+          </div>
+        </div>
         <div v-if="pending.length" class="chat-attach-preview">
           <div v-for="(p, i) in pending" :key="i" class="chat-attach-thumb">
             <img :src="p.data" :alt="p.name" />
