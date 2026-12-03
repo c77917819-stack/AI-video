@@ -600,7 +600,7 @@ class Store:
             if flow["step"] == "setting"
             else "下一步：确认大纲。"
             if flow["step"] == "outline"
-            else "选材→设定→大纲已齐，可点「短篇」开写或继续细化。"
+            else "选材→设定→大纲已齐，可点「短剧」开写或继续细化。"
         )
         from app.choice_cards import build_choice_cards
 
@@ -787,7 +787,7 @@ class Store:
             greeting = (
                 "我是短剧 Agent。先把短剧设定聊清：题材钩子、人物欲望、每集冲突、分集节奏与目标集数。"
                 "可用下方确认流：选材 → 设定 → 大纲；检索卡片可点进选材。"
-                "偏短剧大纲/分集，不直接写长章正文；聊稳后优先点「短篇」走番茄短篇，再到书桌开视频提纯。"
+                "偏短剧大纲/分集，不直接写长章正文；聊稳后优先点「短剧」开写，再到书桌开视频提纯。"
             )
         elif kind == "writer":
             greeting = (

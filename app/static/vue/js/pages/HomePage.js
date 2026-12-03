@@ -305,16 +305,20 @@ export default {
 
     async function createNovel(format) {
       emit("busy", true);
-      tip(format === "short_story" ? "根据对话创建短篇…" : "根据对话创建书…");
+      const drama = activeAgent.value?.kind === "short_drama";
+      const shortLabel = drama ? "短剧" : "短篇";
+      const isShort = format === "short_story" || format === "short_drama";
+      tip(isShort ? `根据对话创建${shortLabel}…` : "根据对话创建书…");
       try {
         const novel = await api("/api/chat/create-novel", {
           method: "POST",
-          body: JSON.stringify({ format }),
+          // 短剧 Agent 仍走 short_story 开书链路，仅文案区分
+          body: JSON.stringify({ format: isShort ? "short_story" : format }),
         });
         emit("refresh-books");
         await refreshChat();
         await openBook(novel.id);
-        tip(format === "short_story" ? "短篇已创建" : "书已创建", "ok");
+        tip(isShort ? `${shortLabel}已创建` : "书已创建", "ok");
       } catch (e) {
         tip(e.message, "err");
       } finally {
@@ -539,7 +543,7 @@ export default {
         <div class="chat-header-actions">
           <button type="button" class="ghost" @click="newChat">新开对话</button>
           <template v-if="activeAgent.kind === 'short_drama'">
-            <button type="button" class="primary" :disabled="sending" @click="createNovel('short_story')">短篇</button>
+            <button type="button" class="primary" :disabled="sending" @click="createNovel('short_drama')" title="根据对话创建短剧（短篇开书链路）">短剧</button>
             <button type="button" class="ghost" :disabled="sending" @click="createNovel('serial')">创书</button>
           </template>
           <template v-else>
@@ -577,7 +581,7 @@ export default {
           </article>
           <article class="consult-flow-card" :class="{ 'is-on': flowStepActive('outline'), 'is-done': flowStepDone('outline'), 'is-locked': !flowStepDone('setting') }">
             <header>③ 大纲</header>
-            <p>{{ consultFlow.outline || '确认设定后生成分集大纲草稿，可再点「短篇」开写' }}</p>
+            <p>{{ consultFlow.outline || (activeAgent.kind === 'short_drama' ? '确认设定后生成分集大纲草稿，可再点「短剧」开写' : '确认设定后生成分集大纲草稿，可再点「短篇」开写') }}</p>
             <button type="button" class="primary" :disabled="!flowStepDone('setting') || confirmingStep === 'outline' || flowStepDone('outline')" @click="confirmFlowStep('outline')">
               {{ flowStepDone('outline') ? '已确认' : '确认大纲' }}
             </button>

@@ -150,7 +150,7 @@ class IdeationAgent(Agent):
             parts.append(
                 "【短剧 Agent 焦点】优先澄清：钩子、人物欲望、单集冲突、分集节奏、目标集数；"
                 "引导确认流：选材 → 设定 → 大纲；检索卡片可点进选材；"
-                "给可执行的短剧大纲/分集建议；提示作者点「短篇」进番茄短篇，再到视频提纯。"
+                "给可执行的短剧大纲/分集建议；提示作者点「短剧」开写，再到视频提纯。"
             )
         elif kind == "writer":
             parts.append(
@@ -794,7 +794,13 @@ class IdeationAgent(Agent):
             user_bits.append(notes)
         if not user_bits:
             raise RuntimeError("先聊几句创意，再创建书。")
-        is_short = (format or "serial").strip().lower() in {"short", "short_story", "短篇"}
+        is_short = (format or "serial").strip().lower() in {
+            "short",
+            "short_story",
+            "short_drama",
+            "短篇",
+            "短剧",
+        }
         try:
             from app.fanqie_rules import as_int as _as_int
             cfg_wpc = _as_int((self.toolkit.store.load_settings() or {}).get("words_per_chapter"), 1800)
