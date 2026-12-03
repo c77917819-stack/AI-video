@@ -170,24 +170,38 @@ export default {
       }
     }
 
-    async function pickResearchCard(hit) {
-      if (!hit || pickingCard.value) return;
-      const key = `${hit.title || ""}|${hit.url || ""}`;
+    async function pickResearchCard(hit, lockKey = "") {
+      if (!hit) return;
+      const key = lockKey || `${hit.title || ""}|${hit.url || ""}|${hit.snippet || ""}`;
+      // 允许同一张卡的外层 pickChoiceCard 已持锁；勿因 pickingCard 已设而空返回
+      if (pickingCard.value && pickingCard.value !== key) return;
       pickingCard.value = key;
       try {
+        const title = String(hit.title || "").replace(/[*#`]+/g, "").trim();
+        const snippet = String(hit.snippet || "").replace(/[*#`]+/g, "").trim();
+        if (!title && !snippet) {
+          tip("这张检索卡没有可写入的内容", "err");
+          return;
+        }
         const next = await api("/api/chat/draft/pick", {
           method: "POST",
           body: JSON.stringify({
-            title: hit.title || "",
-            snippet: hit.snippet || "",
+            title: title || snippet.slice(0, 40),
+            snippet,
             url: hit.url || "",
             source: hit.source || "",
           }),
         });
         chat.value = next || chat.value;
-        tip("已点进选材/设定", "ok");
+        // 点进选材后若确认流被收起，自动展开以便推进
+        if (flowComplete.value === false) {
+          flowDismissed.value = false;
+          flowPeekOpen.value = false;
+        }
+        tip("已写入选材/设定", "ok");
+        await scrollLog();
       } catch (e) {
-        tip(e.message, "err");
+        tip(e.message || "点选失败", "err");
       } finally {
         pickingCard.value = "";
       }
@@ -224,42 +238,63 @@ export default {
     }
 
     function cardsOf(m) {
-      // 仅服务端按需下发的 choice_cards；无卡不回退成满屏 research_hits
       if (Array.isArray(m?.choice_cards) && m.choice_cards.length) return m.choice_cards;
+      // 有检索命中但未挂 choice_cards 时，仍提供可点检索卡（写入选材）
+      if (Array.isArray(m?.research_hits) && m.research_hits.length) {
+        return m.research_hits.slice(0, 4).map((hit, i) => ({
+          id: `hit_${i}_${hit.title || i}`,
+          kind: "research",
+          title: String(hit.title || "检索条目").replace(/[*#`]+/g, "").trim() || "检索条目",
+          subtitle: "检索 · 点进选材/设定",
+          text: hit.title || "",
+          action: "pick",
+          payload: hit,
+        }));
+      }
       return [];
     }
 
     async function pickChoiceCard(card) {
-      if (!card || pickingCard.value || sending.value) return;
-      const action = card.action || "send";
-      const key = card.id || `${card.kind}|${card.title}`;
-      pickingCard.value = key;
+      if (!card || sending.value) return;
+      if (pickingCard.value) return;
+      const kind = card.kind || "";
+      const action =
+        card.action || (kind === "research" ? "pick" : kind === "flow" ? "flow" : "send");
+      const key = card.id || `${kind}|${card.title}`;
       try {
-        if (action === "pick") {
+        if (action === "pick" || kind === "research") {
           const p = card.payload || {};
-          await pickResearchCard({
-            title: p.title || card.title || "",
-            snippet: p.snippet || "",
-            url: p.url || "",
-            source: p.source || card.kind || "",
-          });
+          await pickResearchCard(
+            {
+              title: p.title || card.title || "",
+              snippet: p.snippet || "",
+              url: p.url || "",
+              source: p.source || kind || "",
+            },
+            key
+          );
           return;
         }
         if (action === "flow") {
-          const step = card.payload?.step || "pick";
-          await confirmFlowStep(step);
+          pickingCard.value = key;
+          try {
+            const step = card.payload?.step || "pick";
+            await confirmFlowStep(step);
+          } finally {
+            pickingCard.value = "";
+          }
           return;
         }
         // send / optimize / topic / hook / next → 写入对话并继续
-        const text = String(card.text || card.title || "").trim();
+        const text = String(card.text || card.title || "")
+          .replace(/\*\*/g, "")
+          .trim();
         if (!text) return tip("这张卡片没有可发送的内容", "err");
         draft.value = text;
-        pickingCard.value = "";
         await send();
-        tip(card.kind === "optimize" ? "已选优化方向，继续改…" : "已写入对话", "ok");
+        tip(kind === "optimize" ? "已选优化方向，继续改…" : "已写入对话", "ok");
       } catch (e) {
-        tip(e.message, "err");
-      } finally {
+        tip(e.message || "点选失败", "err");
         pickingCard.value = "";
       }
     }
@@ -610,18 +645,18 @@ export default {
               <img :src="img.url || img.data" :alt="img.name || '附图'" />
             </a>
           </div>
-          <div v-if="cardsOf(m).length" class="choice-cards" aria-label="可点选卡片">
+          <div v-if="cardsOf(m).length" class="choice-cards" aria-label="可点选卡片" @click.stop>
             <button
               v-for="card in cardsOf(m)"
               :key="card.id || card.title"
               type="button"
               class="choice-card"
               :class="'choice-card--' + (card.kind || 'next')"
-              :disabled="sending || pickingCard === (card.id || (card.kind + '|' + card.title))"
-              @click="pickChoiceCard(card)"
+              :disabled="sending || !!pickingCard"
+              @click.stop.prevent="pickChoiceCard(card)"
             >
               <span class="choice-card__kind">{{ cardKindLabel(card.kind) }}</span>
-              <strong>{{ card.title }}</strong>
+              <strong class="choice-card__title">{{ card.title }}</strong>
               <span v-if="card.subtitle" class="choice-card__sub">{{ card.subtitle }}</span>
             </button>
           </div>

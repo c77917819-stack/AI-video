@@ -14,9 +14,11 @@ def _cid(prefix: str = "c") -> str:
 
 
 def _clean_line(s: str) -> str:
-    s = re.sub(r"^[\s\d]+[\.\)、．]\s*", "", (s or "").strip())
-    s = re.sub(r"^[\-•\*]\s*", "", s)
+    s = re.sub(r"[*`#]+", "", s or "")
+    s = re.sub(r"^[\s\d]+[\.\)、．]\s*", "", s.strip())
+    s = re.sub(r"^[\-•]\s*", "", s)
     s = re.sub(r"^【[^】]+】\s*", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
     return s.strip(" ：:，,。；;、")
 
 
