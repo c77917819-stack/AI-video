@@ -30,6 +30,9 @@ _SEARCH_KEYS = (
     "爆款",
     "为什么火",
     "为什么好看",
+    "为什么爱看",
+    "为啥爱看",
+    "为啥火",
     "读者多",
     "留存",
     "完读",
@@ -42,6 +45,10 @@ _SEARCH_KEYS = (
     "市场",
     "流行",
     "趋势",
+    "热点",
+    "热门",
+    "排行",
+    "榜单",
     "类似作品",
     "竞品",
     "写法",
@@ -54,6 +61,56 @@ _SEARCH_KEYS = (
     "不要虚构",
     "不用虚构",
     "别虚构",
+    # audience / market: 当前人们爱看什么、怎么吸引用户…
+    "爱看",
+    "喜欢看",
+    "想看",
+    "追看",
+    "人们爱看",
+    "大家爱看",
+    "用户爱",
+    "吸引用户",
+    "吸引读者",
+    "拉新",
+    "转化",
+    "题材火",
+    "什么火",
+    "什么题材",
+    "番茄",
+    "抖音",
+    "快手",
+    "红果",
+)
+
+# Market / audience questions (on-demand research; never every turn)
+_MARKET_TREND_KEYS = (
+    "爱看",
+    "喜欢看",
+    "想看什么",
+    "人们爱看",
+    "大家爱看",
+    "当前人们",
+    "现在人们",
+    "用户爱",
+    "吸引用户",
+    "吸引读者",
+    "怎么火",
+    "为何火",
+    "为什么火",
+    "为什么爱看",
+    "热点",
+    "热门",
+    "趋势",
+    "市场",
+    "排行",
+    "榜单",
+    "题材火",
+    "什么火",
+    "什么题材",
+    "爆款题材",
+    "抖音短剧",
+    "番茄短剧",
+    "番茄小说",
 )
 
 # Explicit "go online" — must hit Bing and prefer web hits
@@ -88,6 +145,26 @@ def needs_explicit_web(text: str) -> bool:
     return any(k in t for k in _EXPLICIT_WEB_KEYS)
 
 
+def needs_market_research(text: str) -> bool:
+    """Audience / trend questions: 爱看什么、为什么爱看、怎么吸引用户…"""
+    t = text or ""
+    if any(k in t for k in _MARKET_TREND_KEYS):
+        return True
+    if ("什么" in t or "哪些" in t) and any(
+        k in t for k in ("爱看", "喜欢看", "火", "热点", "热门", "题材", "趋势")
+    ):
+        return True
+    if ("怎么" in t or "如何" in t or "怎样" in t) and any(
+        k in t for k in ("吸引", "用户", "读者", "留存", "完读", "拉新")
+    ):
+        return True
+    if ("为什么" in t or "为啥" in t or "为何" in t) and any(
+        k in t for k in ("爱看", "好看", "火", "追", "留存", "完读")
+    ):
+        return True
+    return False
+
+
 def needs_research(text: str) -> bool:
     from app.contextkit import needs_clock
 
@@ -99,9 +176,11 @@ def needs_research(text: str) -> bool:
         return False
     if needs_explicit_web(t) or any(k in t for k in _SEARCH_KEYS):
         return True
+    if needs_market_research(t):
+        return True
     # question about craft/market
-    if ("怎么" in t or "如何" in t or "为何" in t) and any(
-        k in t for k in ("写", "读者", "火", "短", "剧", "漫")
+    if ("怎么" in t or "如何" in t or "为何" in t or "怎样" in t) and any(
+        k in t for k in ("写", "读者", "用户", "火", "短", "剧", "漫", "吸引", "钩子")
     ):
         return True
     return False
@@ -147,32 +226,63 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def rewrite_query(user_text: str) -> str:
+def rewrite_query(user_text: str, *, agent_kind: str = "") -> str:
     """Bias query toward craft/market intel the author asked about."""
     t = _STRIP_SEARCH_META.sub(" ", user_text or "")
     t = re.sub(r"^[你您]+\s*", "", t.strip())
     t = t.strip()
+    kind = (agent_kind or "").strip().lower()
     extras: list[str] = []
-    if any(k in t for k in ("漫剧", "短剧", "竖屏")):
-        extras += ["漫剧", "短剧", "竖屏剧", "爆款结构", "三分钟钩子"]
-    if any(k in t for k in ("短故事", "短篇", "番茄")):
-        extras += ["番茄小说", "短篇爆款", "开篇入题", "完读率"]
-    if any(k in t for k in ("读者", "为什么火", "为什么好看", "留存", "完读")):
-        extras += ["读者心理", "爽点", "情绪钩子", "为何好看"]
-    if any(k in t for k in ("写法", "特性", "技巧", "怎么写")):
-        extras += ["写作技巧", "叙事节奏", "冲突设计"]
+    market = needs_market_research(t)
+    if any(k in t for k in ("漫剧", "短剧", "竖屏", "抖音", "快手")) or kind == "short_drama":
+        extras += ["抖音短剧", "短剧热点", "竖屏剧", "爆款题材", "三分钟钩子"]
+    if any(k in t for k in ("短故事", "短篇", "番茄", "红果", "网文")) or kind == "novel":
+        extras += ["番茄小说", "短篇爆款", "热门题材", "开篇入题", "完读率"]
+    if market or any(
+        k in t
+        for k in (
+            "读者",
+            "用户",
+            "爱看",
+            "喜欢看",
+            "为什么火",
+            "为什么好看",
+            "为什么爱看",
+            "留存",
+            "完读",
+            "吸引",
+            "热点",
+            "趋势",
+            "市场",
+        )
+    ):
+        extras += ["市场趋势", "读者心理", "爽点钩子", "热门题材", "为何好看"]
+    if any(k in t for k in ("写法", "特性", "技巧", "怎么写", "怎么吸引")):
+        extras += ["写作技巧", "叙事节奏", "冲突设计", "吸引读者"]
     if any(k in t for k in ("AI岗位", "AI 岗位", "新兴岗位", "兴起")):
         extras += ["2026 AI岗位", "人工智能 新兴职业", "生成式AI 就业"]
+    if kind == "short_drama" and market:
+        extras = ["抖音短剧热点", "短剧爆款题材", "竖屏钩子"] + extras
+    elif kind == "novel" and market:
+        extras = ["番茄小说热点", "短篇热门题材", "开篇钩子"] + extras
     # keep user nouns；弱化「今年/那些」以免 Bing 只命中百科「今年」
+    # 勿删「为什么」里的「什么」
     core = re.sub(r"[？?！!。，,、\s]+", " ", t)
-    core = re.sub(r"(今年|那些|一下|什么)", " ", core)
+    core = re.sub(r"(今年|那些|一下)", " ", core)
+    core = re.sub(r"(^什么|什么$)", " ", core)
     core = re.sub(r"\s+", " ", core).strip()
     # 关键主题词提前，避免首词带偏检索
     lead: list[str] = []
     if re.search(r"AI|人工智能", core, re.I):
         lead.append("AI新兴岗位")
+    if market and not lead:
+        lead.append("短剧小说热门趋势")
     parts = lead + extras + ([core] if core else [])
     q = " ".join(dict.fromkeys(p for p in parts if p)).strip()
+    if market and kind == "short_drama":
+        return q[:120] or "抖音短剧 热点题材 钩子"
+    if market and kind == "novel":
+        return q[:120] or "番茄小说 热门题材 开篇钩子"
     return q[:120] or "短篇爆款写法 读者心理"
 
 
@@ -434,9 +544,9 @@ def _hits_on_topic(hits: list[dict], q: str) -> list[dict]:
     return out or [h for h in hits if not _is_junk_title(str(h.get("title") or ""))]
 
 
-def search_web(query: str, *, limit: int = 5) -> list[dict]:
+def search_web(query: str, *, limit: int = 5, agent_kind: str = "") -> list[dict]:
     """Multi-source web search: Tavily(optional) → Baidu → Sogou → Bing. Soft-fail []."""
-    q = rewrite_query(query)
+    q = rewrite_query(query or "", agent_kind=agent_kind)
     errors: list[str] = []
     weak: list[dict] = []
     for name, fn in (
@@ -545,14 +655,22 @@ def novel_research_query(novel: dict | None, *, kind: str = "general", note: str
     return q[:120] or "短剧创作 参考"
 
 
-def research_for_chat(store: Any | None, user_text: str, *, force: bool = False) -> dict:
+def research_for_chat(
+    store: Any | None,
+    user_text: str,
+    *,
+    force: bool = False,
+    agent_kind: str = "",
+) -> dict:
     """Run local + web research when needed; always returns a dict.
 
     Clock-only questions: inject Asia/Shanghai system time (no Bing).
+    Market/audience questions (爱看什么 / 吸引用户…) search on demand — never every turn.
     """
     from app.contextkit import clock_block, needs_clock
 
     text = (user_text or "").strip()
+    kind = (agent_kind or "").strip()
     clock_only = needs_clock(text) and not needs_research(text)
     if clock_only:
         brief = clock_block() + "\n（本机系统时钟，可直接回答作者「几点了」。）"
@@ -572,8 +690,8 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
             "skills": [],
             "clock": True,
         }
-    explicit = force or needs_explicit_web(text) or needs_research(text)
-    if not force and not needs_research(text):
+    want = force or needs_explicit_web(text) or needs_research(text)
+    if not want:
         # still attach clock so model never invents wall time
         return {
             "used": False,
@@ -585,18 +703,21 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
             "web_hits": 0,
             "local_hits": 0,
             "explicit_web": False,
+            "market": False,
+            "agent_kind": kind,
         }
-    query = rewrite_query(text)
+    market = needs_market_research(text)
+    query = rewrite_query(text, agent_kind=kind)
     local = search_local(store, query, limit=6)
     # Always search cleaned query (never raw「你联网搜索…」→ Bing 百科「你」)
-    web_raw = search_web(query, limit=8 if (force or needs_explicit_web(text)) else 5)
+    web_raw = search_web(query, limit=8 if (force or needs_explicit_web(text) or market) else 5)
     web = [h for h in web_raw if (h.get("source") or "").startswith("web")]
     web_err = [h for h in web_raw if h.get("source") == "web_error"]
     local_pref = [h for h in local if h.get("source") in {"local_intel", "skill"}]
     novel_hits = [h for h in local if h.get("source") == "novel"]
-    if force or needs_explicit_web(text):
-        # 用户明确要联网：网页优先
-        hits = web[:6] + local_pref[:2] + novel_hits[:1]
+    if force or needs_explicit_web(text) or market:
+        # 明确联网或市场趋势：网页优先，本地情报垫底
+        hits = web[:6] + local_pref[:3] + novel_hits[:1]
         if not web and web_err:
             hits = web_err[:1] + hits
     else:
@@ -619,6 +740,11 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
             "\n\n【硬约束】作者要求联网/真实信息：答复必须依据上方检索摘要；"
             "禁止写「虚构设定」；摘要无效就直说检索未命中，不要编造岗位/事实清单。"
         )
+    elif market:
+        brief += (
+            "\n\n【市场趋势】把检索消化成口语结论：人们爱看什么题材、为何爱看、可用钩子/吸引点；"
+            "对准番茄小说或抖音短剧语境；勿整段照抄链接正文；没有命中就说不确定并给可试方向。"
+        )
     return {
         "used": bool(merged),
         "query": query,
@@ -629,4 +755,6 @@ def research_for_chat(store: Any | None, user_text: str, *, force: bool = False)
         "web_hits": len(web),
         "local_hits": len(local),
         "explicit_web": bool(force or needs_explicit_web(text)),
+        "market": bool(market),
+        "agent_kind": kind,
     }

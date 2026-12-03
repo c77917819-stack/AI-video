@@ -183,14 +183,17 @@ class IdeationAgent(Agent):
                 messages.append({"role": item["role"], "content": content})
         return messages
 
-    def _research_context(self, user_text: str, *, force: bool = False) -> dict:
-        """顾问检索：默认按 needs_research；force/明确「联网」时必搜网页。"""
+    def _research_context(
+        self, user_text: str, *, force: bool = False, chat: dict | None = None
+    ) -> dict:
+        """顾问检索：默认按 needs_research；市场趋势按需搜；force/明确「联网」时必搜网页。"""
         from app.contextkit import clock_block
         from app.searchkit import research_for_chat
 
         store = getattr(self.toolkit, "store", None)
+        kind = self._chat_agent_kind(chat)
         try:
-            return research_for_chat(store, user_text, force=force)
+            return research_for_chat(store, user_text, force=force, agent_kind=kind)
         except Exception as exc:
             return {
                 "used": False,
@@ -200,6 +203,7 @@ class IdeationAgent(Agent):
                 "skills": [],
                 "clock": True,
                 "error": f"{type(exc).__name__}: {exc}",
+                "agent_kind": kind,
             }
 
     def _focus_novel(self) -> dict | None:
@@ -308,6 +312,11 @@ class IdeationAgent(Agent):
                 bits.append(
                     f"作者要真实/联网：只依据【联网摘要】；网页命中 {web_n} 条；无效就直说未命中。"
                 )
+            elif research.get("market"):
+                bits.append(
+                    "作者在问市场/爱看什么/吸引用户：把【检索摘要】收成口语结论"
+                    "（题材趋势、为何爱看、可用钩子）；对准番茄或抖音短剧语境；勿整段照抄。"
+                )
             else:
                 bits.append("外部事实以检索为准；没检索到的别假装查过。")
             bits.append((research.get("brief") or clock_block()).strip())
@@ -329,7 +338,7 @@ class IdeationAgent(Agent):
         force_web = needs_explicit_web(text)
         do_search = force_web or needs_research(text)
         if do_search:
-            research = self._research_context(text, force=force_web)
+            research = self._research_context(text, force=force_web, chat=chat)
         else:
             from app.contextkit import clock_block
 
@@ -546,7 +555,9 @@ class IdeationAgent(Agent):
 
             research = None
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(self._research_context, search_text, force=force_web)
+                fut = pool.submit(
+                    lambda: self._research_context(search_text, force=force_web, chat=chat)
+                )
                 # 最长等待：明确联网 8s，其它 3.5s；超时则降级时钟块，先出字
                 deadline = time.perf_counter() + (8.0 if force_web else 3.5)
                 while research is None:
