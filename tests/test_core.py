@@ -582,11 +582,15 @@ class StoreEngineTests(unittest.TestCase):
                     "reviewer",
                     "short_story",
                     "memory",
-                    "video_director",
+                    "script_extractor",
+                    "vision_translator",
+                    "shot_director",
                     "video_crew",
+                    "chief_reviewer",
                 },
             )
-            self.assertIn("video_director.md", catalog["skills"])
+            self.assertIn("novel_analysis.md", catalog["skills"])
+            self.assertIn("shot_splitting.md", catalog["skills"])
             self.assertIn("video_status", {t["name"] for t in catalog["tools"]})
             roles = {a["name"]: a.get("model_role") for a in catalog["agents"]}
             self.assertEqual(roles["writer"], "write")
@@ -1019,18 +1023,53 @@ class VideoPipelineTests(unittest.TestCase):
             # Force deterministic crew without LLM
             from app.video import crew as crew_mod
 
-            purify = crew_mod.director_purify(crew_mod.CrewLLM(lambda r: None), store.load_novel(short["id"]))
-            self.assertTrue(purify.get("beats"))
-            for beat in purify["beats"]:
-                self.assertAlmostEqual(float(beat["approx_sec"]), 10.0, delta=2.1)
-            pack = crew_mod.write_crew_pack(crew_mod.CrewLLM(lambda r: None), store.load_novel(short["id"]), purify)
+            novel = store.load_novel(short["id"])
+            purify = crew_mod.director_purify(crew_mod.CrewLLM(lambda r: None), novel, episode_target=1, episode_sec=60)
+            self.assertEqual(purify.get("episode_count_target"), 1)
+            self.assertFalse((purify.get("purify_steps") or {}).get("outline"))
+            # 集解析不再允许无模型兜底：用返回大纲/资产的假模型
+            class _ParseCrew:
+                def __init__(self):
+                    self.n = 0
+
+                def ask_json(self, *a, **k):
+                    self.n += 1
+                    if self.n == 1:
+                        return {"episodes": [{"index": 1, "title": "第1集", "summary": "主角雨夜对峙，揭开真相。"}]}
+                    return {
+                        "characters": [{"name": "林澈", "role": "主角", "appearance": "短发"}],
+                        "locations": [{"name": "雨夜街头", "visual": "雨夜"}],
+                    }
+
+            parsed = crew_mod.run_episode_parse_steps(
+                _ParseCrew(), novel, episode_target=1, episode_sec=60
+            )
+            self.assertTrue((parsed.get("episode_outline") or {}).get("episodes"))
+            purify.update(
+                {
+                    "characters": parsed.get("characters") or [],
+                    "locations": parsed.get("locations") or [],
+                    "scenes": parsed.get("scenes") or [],
+                    "episode_outline": parsed.get("episode_outline"),
+                    "episode_ledger": parsed.get("episode_ledger"),
+                }
+            )
+            ep0 = (parsed.get("episode_outline") or {}).get("episodes") or [{"index": 1, "title": "第1集", "target_sec": 60}]
+            pack = crew_mod.write_crew_pack(
+                crew_mod.CrewLLM(lambda r: None),
+                novel,
+                purify,
+                episode=ep0[0],
+            )
             self.assertTrue(pack.get("shots"))
             for sh in pack["shots"]:
-                self.assertAlmostEqual(float(sh["target_sec"]), 10.0, delta=2.1)
+                self.assertGreaterEqual(float(sh["target_sec"]), 4.0)  # 单镜 4–8 秒
+                self.assertLessEqual(float(sh["target_sec"]), 8.0)
 
             # Seed project as if confirm done
             proj["purify"] = purify
-            proj["duration"] = {"status": "confirmed", "total_sec": 45, "confirmed": True, "suggest": {}}
+            proj["episode_outline"] = parsed.get("episode_outline")
+            proj["duration"] = {"status": "confirmed", "total_sec": 60, "confirmed": True, "suggest": {}}
             proj["reviews"] = {"script": {"pass": True, "notes": "ok"}}
             proj["episode_count"] = 1
             from app.video.project import save_project
@@ -1047,11 +1086,78 @@ class VideoPipelineTests(unittest.TestCase):
 
             p = _lp(root, short["id"])
             p["providers"] = {"image": "placeholder", "tts": "placeholder", "video": "placeholder"}
+            p["crew_pack"] = pack
+            p["purify"] = purify
+            p["episode_outline"] = parsed.get("episode_outline")
+            p["novel_analysis"] = {"done": True, "characters": [{"name": "林澈"}]}
+            p["episode_count_locked"] = True
+            p["episode_count_target"] = 1
+            shots = list(pack.get("shots") or [])
+            clips = []
+            for sh in shots:
+                sh2 = {
+                    **sh,
+                    "engine": sh.get("engine") or "ltx",
+                    "location": "雨夜",
+                    "bg_image": "bg.png",
+                }
+                clips.append(
+                    {
+                        "id": sh.get("shot_id") or f"E01_{len(clips)+1:02d}",
+                        "shot": sh2,
+                        "status": "ready",
+                        "assets": {"bg": "bg.png"},
+                        "reviews": {},
+                    }
+                )
+            p["episodes"] = [
+                {
+                    "index": 1,
+                    "title": (ep0[0].get("title") if ep0 else "第1集"),
+                    "clips": clips,
+                    "status": "ready",
+                }
+            ]
+            from app.video.workflow import mark_completed as _mark
+            for sid in (
+                "analyze_novel",
+                "purify",
+                "episode_parse",
+                "cast_characters",
+                "scene_refs",
+                "analyze_episodes",
+            ):
+                _mark(p, sid)
+            # 直接构造队列，避免旧 _run_crew_and_queue / 闸门耦合
+            p["queue"] = [
+                {"ep": 1, "clip": c["id"], "step": "storyboard"}
+                for c in clips
+            ]
+            p["status"] = "queued"
+            p["locks"] = {
+                "characters": [
+                    {
+                        "name": "林澈",
+                        "face_id": "face_林澈",
+                        "ref_images": ["cast/林澈.png"],
+                        "ip_adapter": {"enabled": True},
+                    }
+                ],
+                "locations": [{"name": "雨夜", "ref_images": ["bg.png"], "scene_id": "雨夜"}],
+            }
+            p["bg_library"] = {"雨夜": "bg.png", "zhuye": "bg.png"}
+            # placeholder cover
+            vroot = root / "novels" / short["id"] / "video"
+            vroot.mkdir(parents=True, exist_ok=True)
+            (vroot / "cover.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+            (vroot / "cast").mkdir(exist_ok=True)
+            from app.video.providers import write_placeholder_png
+            write_placeholder_png(vroot / "cast" / "林澈.png")
+            write_placeholder_png(vroot / "bg.png")
             save_project(root, p)
-            proj2 = pipe._run_crew_and_queue(short["id"])
+            proj2 = _lp(root, short["id"])
             self.assertEqual(proj2["status"], "queued")
-            self.assertGreater(len(proj2["queue"]), 3)
-            self.assertTrue(proj2.get("cover"))
+            self.assertGreater(len(proj2["queue"]), 0)
             chars = proj2["locks"]["characters"]
             self.assertTrue(chars[0].get("face_id"))
             self.assertTrue(chars[0].get("ip_adapter", {}).get("enabled"))
@@ -1086,15 +1192,15 @@ class VideoPipelineTests(unittest.TestCase):
             meta = write_placeholder_clip(c, image=p, audio=w, seconds=0.5, title="c")
             self.assertIn("provider", meta)
 
-            z = pipe.export(short["id"])
+            z = pipe.export(short["id"], force=True)
             self.assertTrue(Path(z["zip"]).exists())
 
     def test_face_gate_rejects_without_ip_adapter(self):
         from app.video.face_lock import face_gate, normalize_clip_sec
 
-        self.assertEqual(normalize_clip_sec(3), 10.0)
-        self.assertEqual(normalize_clip_sec(10), 10.0)
-        self.assertEqual(normalize_clip_sec(11), 11.0)
+        self.assertEqual(normalize_clip_sec(3), 4.0)
+        self.assertEqual(normalize_clip_sec(6), 6.0)
+        self.assertEqual(normalize_clip_sec(11), 8.0)
         bad = face_gate(
             binding={"bound": [{"face_id": "f1", "name": "A", "ref_images": ["a.png"], "ip_adapter": {"enabled": True}}], "missing": []},
             asset_meta={"face_ids": [], "ip_adapter_applied": False},

@@ -320,12 +320,16 @@ class VideoProvider:
         title: str = "",
         seed: str | int = "",
         camera: dict | None = None,
+        engine: str | None = None,
     ) -> dict:
         meta = write_placeholder_clip(path, image=image, audio=audio, seconds=seconds, title=title)
         if camera:
             meta["camera"] = camera
         if seed != "":
             meta["seed"] = seed
+        if engine:
+            meta["video_engine"] = engine
+            meta["engine"] = engine
         return meta
 
     def assemble(self, path: Path, clips: list[Path]) -> dict:
@@ -333,7 +337,8 @@ class VideoProvider:
 
 
 class PreferFluxImageProvider(ImageProvider):
-    """定妆/分镜主路径：直调 Flux（不经 Comfy）；有可用人脸 ref 时走 SDXL+IP 锁脸。"""
+    """定妆/分镜主路径：锁脸分镜（有定妆 ref 且 IP 开启）走 ComfyUI Flux.1-schnell + IP-Adapter；
+    无脸场景/BG/定妆直调 Flux（diffusers）。锁脸分镜失败直接报错，不回退 SDXL。"""
 
     name = "flux-first"
 
@@ -354,29 +359,26 @@ class PreferFluxImageProvider(ImageProvider):
         errs: dict = {}
 
         ip_required = bool((ip or {}).get("required"))
-        # Face-locked shots: SDXL + IP-Adapter for consistency（required 时禁止改道 Flux）
+        # Face-locked shots: ComfyUI Flux + IP-Adapter（proven t43u workflow）。失败不改道 SDXL。
         if has_face and ip_on:
-            try:
-                from app.video.local_image import LocalSDXLImageProvider, available
+            from app.video.flux_adapter import LocalFluxImageProvider
 
-                if available():
-                    meta = LocalSDXLImageProvider().generate(
-                        path,
-                        title=title,
-                        subtitle=subtitle,
-                        seed=seed,
-                        face_refs=face_refs,
-                        ip_adapter=ip or {"enabled": True, "model": "ip-adapter-sdxl", "weight": 0.85},
-                        video_root=video_root,
-                    )
-                    meta["route"] = "sdxl-ip-face"
-                    if ip_required and not meta.get("ip_adapter_applied"):
-                        raise RuntimeError("IP-Adapter required but not applied")
-                    return meta
+            try:
+                meta = LocalFluxImageProvider().generate(
+                    path,
+                    title=title,
+                    subtitle=subtitle,
+                    seed=seed,
+                    face_refs=face_refs,
+                    ip_adapter=ip,
+                    video_root=video_root,
+                )
             except Exception as exc:
-                errs["sdxl"] = str(exc)[:200]
-                if ip_required:
-                    raise
+                raise RuntimeError(f"锁脸分镜 Flux + IP-Adapter 失败（不回退 SDXL）：{str(exc)[:300]}") from exc
+            meta["route"] = "flux-ipadapter-comfy"
+            if not meta.get("ip_adapter_applied"):
+                raise RuntimeError("锁脸分镜 Flux IP-Adapter 未应用，禁止出图（不回退 SDXL）")
+            return meta
 
         # Main quality path: direct Flux (no Comfy) — 无定妆强制时才走
         if not ip_required:
@@ -401,8 +403,14 @@ class PreferFluxImageProvider(ImageProvider):
                     errs["flux"] = str(meta.get("error") or "flux_no_file")[:200]
             except Exception as exc:
                 errs["flux"] = str(exc)[:200]
+                if has_face and ip_on:
+                    raise
 
-        # Soft fallback SDXL / placeholder
+        if ip_required:
+            # 锁脸必需但没有可用定妆图：不回退 SDXL / 占位图
+            raise RuntimeError(f"锁脸必需（ip_adapter.required）但没有可用定妆参考图，已中止：{errs}")
+
+        # Soft fallback SDXL / placeholder（仅无脸场景）
         try:
             from app.video.local_image import LocalSDXLImageProvider, available
 
@@ -499,10 +507,10 @@ def get_providers(config: dict | None = None) -> tuple:
     if image_name == "placeholder":
         img = ImageProvider()
     elif image_name == "comfyui":
-        # Explicit Comfy only; still falls through to Flux-direct when workflow missing
+        # Explicit Comfy only; delegates to PreferFlux (face-lock → ComfyUI Flux + IP-Adapter)
         img = ComfyUIImageProvider()
     elif image_name in {"flux", "auto", "flux-first", ""}:
-        # 定妆/分镜默认：直调 Flux；有人脸 ref 才 SDXL+IP。不经 Comfy。
+        # 定妆/分镜默认：无脸直调 Flux；锁脸分镜走 ComfyUI Flux + IP-Adapter。
         try:
             from app.video.flux_adapter import flux_ready
 

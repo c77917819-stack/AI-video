@@ -19,18 +19,24 @@
   let videoPageHistory = []; // stack of prior pages for ← 返回
   /** 提纯页未保存草稿：避免重渲染把输入冲回旧锁定值 */
   let videoPlanDraft = null; // { episode_count, episode_min, note } | null
-  const VIDEO_PAGES = [
-    ["purify", "提纯"],
-    ["cast", "定妆"],
-    ["assets", "素材库"],
-    ["episodes", "集列表"],
+    const VIDEO_PAGES = [
+    ["analyze", "①分析小说"],
+    ["purify", "②提纯"],
+    ["episode_parse", "③集解析"],
+    ["cast", "④人物入库"],
+    ["scenes", "⑤场景入库"],
+    ["episodes", "⑥切片对镜"],
+    ["images", "⑦生成合成"],
     ["export", "导出"],
   ];
   const VIDEO_PAGE_BACK = {
-    purify: null,
-    cast: "purify",
-    assets: "cast",
-    episodes: "assets",
+    purify: "analyze",
+    episode_parse: "purify",
+    cast: "episode_parse",
+    scenes: "cast",
+    assets: "scenes",
+    episodes: "scenes",
+    images: "episodes",
     export: "episodes",
     detail: "episodes",
   };
@@ -241,26 +247,27 @@
   function videoHashFor(bookId, page, ep) {
     const id = bookId || current?.id;
     if (!id) return "";
-    let seg = page || "purify";
+    let seg = page || "analyze";
     if (seg === "assets") seg = "library";
     if (seg === "detail") {
       const n = Number(ep || videoSelectedEp || 0);
       if (n > 0) return `#/book/${id}/video/episode/${n}`;
       return `#/book/${id}/video/episodes`;
     }
-    if (!["purify", "cast", "library", "episodes", "export"].includes(seg)) seg = "purify";
+    if (!["analyze", "purify", "cast", "scenes", "library", "episode_parse", "episodes", "images", "export"].includes(seg)) seg = "purify";
     return `#/book/${id}/video/${seg}`;
   }
 
   function parseVideoHash(hash) {
     const h = String(hash || location.hash || "");
     const m = h.match(
-      /^#\/book\/([a-zA-Z0-9]+)\/video(?:\/(purify|cast|library|assets|episodes|export|episode)(?:\/(\d+))?)?\/?$/
+      /^#\/book\/([a-zA-Z0-9]+)\/video(?:\/(analyze|purify|cast|scenes|library|assets|episode_parse|episodes|images|export|episode)(?:\/(\d+))?)?\/?$/
     );
     if (!m) return null;
-    let page = m[2] || "purify";
+    let page = m[2] || "analyze";
     const ep = m[3] ? Number(m[3]) : null;
-    if (page === "assets") page = "library";
+    if (page === "assets" || page === "library") page = "scenes";
+    if (page === "images") page = "images";
     if (page === "episode") {
       return { id: m[1], page: "detail", ep: ep && ep > 0 ? ep : null };
     }
@@ -425,7 +432,7 @@
         videoSelectedClipId = null;
       }
     }
-    if (!["purify", "cast", "assets", "episodes", "export", "detail"].includes(videoStudioView)) {
+    if (!["analyze", "purify", "cast", "scenes", "assets", "episode_parse", "episodes", "images", "export", "detail"].includes(videoStudioView)) {
       videoStudioView = "purify";
     }
     const want = videoHashFor(current.id, videoStudioView, videoSelectedEp);
@@ -470,9 +477,14 @@
     if (!studio) return;
     // 子路由（定妆/素材/集列表/详情/导出）收起左侧钉栏，只留顶栏导航
     const sub =
+      videoStudioView === "analyze" ||
+      videoStudioView === "purify" ||
       videoStudioView === "cast" ||
+      videoStudioView === "scenes" ||
       videoStudioView === "assets" ||
+      videoStudioView === "episode_parse" ||
       videoStudioView === "episodes" ||
+      videoStudioView === "images" ||
       videoStudioView === "detail" ||
       videoStudioView === "export";
     studio.classList.toggle("video-studio--sub", sub);
@@ -512,7 +524,47 @@
   }
 
   function goVideoPage(page, { push = true, ep = null } = {}) {
-    const next = page || "purify";
+    let next = page || "analyze";
+    if (next === "assets" || next === "library") next = "scenes";
+    // 四模块门禁：未完成上一步不能进下一步页
+    const wf = videoState?.workflow || videoState?.project?.workflow || {};
+    const completed = { ...(wf.completed || {}) };
+    const order = wf.order || ["analyze_novel", "purify", "episode_parse", "cast_characters", "scene_refs", "analyze_episodes", "generate_images"];
+    const pageNeed = {
+      analyze: null,
+      purify: "analyze_novel",
+      cast: "setting_pack",
+      scenes: "cast_characters",
+      episode_parse: "purify",
+      episodes: "episode_parse",
+      images: "analyze_episodes",
+      detail: "analyze_episodes",
+      export: "analyze_episodes",
+    };
+    const need = pageNeed[next];
+    if (need) {
+      const idx = order.indexOf(need);
+      const blocked = idx >= 0 && order.slice(0, idx + 1).some((s) => !completed[s]);
+      // also infer from artifacts when completed flags stale
+      const inferredOk = (() => {
+        if (need === "analyze_novel") return !!(videoState?.project?.novel_analysis?.done || videoState?.project?.novel_analysis?.characters?.length);
+        if (need === "purify") return !!(videoState?.project?.episode_count_locked || videoState?.project?.episode_plan?.user_locked || (videoState?.project?.reviews?.script?.pass && videoState?.project?.duration?.confirmed));
+        if (need === "cast_characters") {
+          const chars = videoState?.project?.locks?.characters || [];
+          return chars.length && chars.every((c) => (c.ref_images || []).length);
+        }
+        if (need === "scene_refs") return !!(videoState?.project?.bg_library && Object.keys(videoState.project.bg_library).length);
+        if (need === "episode_parse") return !!(videoState?.project?.episode_outline?.done) || !!completed.analyze_episodes;
+        if (need === "setting_pack") return !!(wf.freezes?.setting_pack);
+        if (need === "analyze_episodes") return !!completed.analyze_episodes;
+        return true;
+      })();
+      if (blocked && !inferredOk && !completed[need]) {
+        const labels = { analyze_novel: "分析小说", purify: "提纯", episode_parse: "集解析", setting_pack: "冻结设定（在集解析页点「🔒 冻结设定，进入定妆」）", cast_characters: "人物入库", scene_refs: "场景入库", analyze_episodes: "切片对镜", generate_images: "生成合成" };
+        status(`请先完成「${labels[need] || need}」再进入此步`, "err");
+        return;
+      }
+    }
     if (push && videoStudioView && videoStudioView !== next) {
       videoPageHistory.push({
         view: videoStudioView,
@@ -728,17 +780,22 @@
     const qLeft = Number(prog.queue_remaining || 0) || 0;
     const queueBusy = ["queued", "running_queue"].includes(st) || qLeft > 0;
     // 侧栏全集流程按钮常显，避免阶段切换后「消失」
+    const wfDone = videoState?.workflow?.completed || videoState?.project?.workflow?.completed || {};
     const actions = [
-      ["导演提纯", "director", st && st !== "awaiting_script_review" ? "ghost" : "primary", false],
+      ["分析小说", "analyze_novel", !wfDone.analyze_novel ? "primary" : "ghost", !videoState.exists && !current?.id],
+      ["导演提纯", "director", wfDone.analyze_novel && st !== "awaiting_script_review" ? (st === "purifying" || !wfDone.purify ? "primary" : "ghost") : "ghost", !wfDone.analyze_novel],
+      ["集解析（分集规划）", "episode_parse", wfDone.purify && !wfDone.episode_parse ? "primary" : "ghost", !wfDone.purify],
       [
-        st === "awaiting_script_review" ? "通过剧本→建集列表" : "通过剧本（已确认可再点）",
+        st === "awaiting_setting_confirm" ? "冻结设定，进入定妆" : "确认设定集（已冻结可再点）",
         "confirm",
-        st === "awaiting_script_review" ? "primary" : "ghost",
-        !videoState.exists,
+        st === "awaiting_setting_confirm" ? "primary" : "ghost",
+        !wfDone.purify || !videoState.exists,
       ],
-      ["继续跑队列", "drain", queueBusy ? "primary" : "ghost", !videoState.exists],
-      ["只跑 1 步", "step", "ghost", !videoState.exists],
-      ["导出视频包", "export", "ghost", !videoState.exists],
+      ["人物定妆入库", "cast_refs", videoState?.workflow?.freezes?.setting_pack && !wfDone.cast_characters ? "primary" : "ghost", !videoState?.workflow?.freezes?.setting_pack],
+      ["场景入库", "scene_refs", wfDone.cast_characters && !wfDone.scene_refs ? "primary" : "ghost", !wfDone.cast_characters],
+      ["切片对镜", "analyze_episodes", wfDone.scene_refs && !wfDone.analyze_episodes ? "primary" : "ghost", !wfDone.scene_refs],
+      ["继续跑队列", "drain", queueBusy ? "primary" : "ghost", !wfDone.analyze_episodes],
+      ["导出视频包", "export", "ghost", !wfDone.analyze_episodes],
     ];
     $("video-actions").innerHTML =
       actions
@@ -748,11 +805,14 @@
         )
         .join("") +
       `<nav class="video-side-jumps video-page-nav" aria-label="视频工作室分页">
-         <button type="button" class="ghost" data-vpage="purify">①提纯</button>
-         <button type="button" class="ghost" data-vpage="cast">②定妆</button>
-         <button type="button" class="ghost" data-vpage="assets">③素材库</button>
-         <button type="button" class="ghost" data-vpage="episodes">④集列表</button>
-         <button type="button" class="ghost" data-vpage="export">⑤导出</button>
+         <button type="button" class="ghost" data-vpage="analyze">①分析小说</button>
+         <button type="button" class="ghost" data-vpage="purify">②提纯</button>
+         <button type="button" class="ghost" data-vpage="episode_parse">③集解析</button>
+         <button type="button" class="ghost" data-vpage="cast">④人物入库</button>
+         <button type="button" class="ghost" data-vpage="scenes">⑤场景入库</button>
+         <button type="button" class="ghost" data-vpage="episodes">⑥切片对镜</button>
+         <button type="button" class="ghost" data-vpage="images">⑦生成合成</button>
+         <button type="button" class="ghost" data-vpage="export">导出</button>
        </nav>`;
     $("video-actions").querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
@@ -801,7 +861,7 @@
       proj.episode_count_target || plan0.episode_count || screenplay.episode_count || proj.episode_count || 0
     ) || 0;
     let epSuggest = userLocked && lockedN > 0 ? lockedN : rawStored || purifySuggest || planFromRationale || epsWithClips || 1;
-    epSuggest = Math.max(1, Math.min(60, epSuggest));
+    epSuggest = Math.max(1, Math.min(200, epSuggest));
     const chapN = Number(plan0.chapter_count || (current?.chapters || []).length || 0) || 0;
     let shortSpanHint = "";
     if (userLocked && lockedN >= 8) {
@@ -823,7 +883,7 @@
     const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 1));
     const clipsEpDef =
       Number(plan0.clips_per_episode || durSug.clips_per_episode || Math.round(epSecDef / 10)) || 6;
-    const clipSecDef = Number(plan0.clip_sec || screenplay.clip_sec || durSug.clip_sec_default || 10) || 10;
+    const clipSecDef = Number(plan0.clip_sec || screenplay.clip_sec || durSug.clip_sec_default || 6) || 6;
     const spClipTotal =
       Number(screenplay.clip_count || 0) ||
       spEps.reduce((n, e) => n + Number(e.clip_count || 0), 0);
@@ -831,7 +891,7 @@
     const rend0 = proj.render || {};
     const epInputVal =
       videoPlanDraft && videoPlanDraft.episode_count != null
-        ? Math.max(1, Math.min(60, Number(videoPlanDraft.episode_count) || 1))
+        ? Math.max(1, Math.min(200, Number(videoPlanDraft.episode_count) || 1))
         : epSuggest;
     const epMinInputVal =
       videoPlanDraft && videoPlanDraft.episode_min != null
@@ -951,7 +1011,7 @@
       }
       if (!unified.length && Number(spEp?.clip_count || 0) > 0) {
         // screenplay 仅有计数无 scenes.clips 时占位
-        for (let i = 1; i <= Math.min(60, Number(spEp.clip_count)); i++) {
+        for (let i = 1; i <= Math.min(200, Number(spEp.clip_count)); i++) {
           unified.push({
             id: `E${epn}_${i}`,
             ord: i,
@@ -1194,7 +1254,7 @@
     }
 
     // —— Paged views: purify | cast | episodes | export (detail handled above) ——
-    const page = ["purify", "cast", "assets", "episodes", "export"].includes(videoStudioView)
+    const page = ["analyze", "purify", "cast", "scenes", "assets", "episode_parse", "episodes", "images", "export"].includes(videoStudioView)
       ? videoStudioView
       : "purify";
     if (videoStudioView !== page && videoStudioView !== "detail") videoStudioView = page;
@@ -1218,6 +1278,10 @@
     );
     const bySp = Object.fromEntries(
       (spEps || []).map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
+    );
+    const outlineEps = (proj.episode_outline || {}).episodes || [];
+    const byOutline = Object.fromEntries(
+      outlineEps.map((ep) => [Number(ep.index || 0), ep]).filter(([i]) => i > 0)
     );
     // 列表张数 = 锁定/规划集数；锁定后绝不因旧 screenplay/薄壳多出一张
     const listN = epSuggest;
@@ -1256,7 +1320,8 @@
         const stInfo = clipStatusHint(prod.clips || []);
         listSource.push({
           idx: i,
-          title: prod.title || sp?.title || `第${i}集`,
+          title: byOutline[i]?.title || prod.title || sp?.title || `第${i}集`,
+          summary: byOutline[i]?.summary || prod.summary || "",
           n: stInfo.n,
           done: stInfo.done,
           status: prod.assemble ? "已合集" : stInfo.statusLabel || prod.status || "—",
@@ -1271,11 +1336,13 @@
               ? "可打开合集"
               : stInfo.hint + " · 点击进入",
         });
-      } else if (sp) {
+      } else if (sp || byOutline[i]) {
         const n = pipe.spClipN;
+        const ou = byOutline[i] || {};
         listSource.push({
           idx: i,
-          title: sp.title || `第${i}集`,
+          title: ou.title || sp?.title || `第${i}集`,
+          summary: ou.summary || "",
           n,
           done: 0,
           status: n ? "剧本" : "规划",
@@ -1289,7 +1356,8 @@
       } else if (prod) {
         listSource.push({
           idx: i,
-          title: prod.title || `第${i}集`,
+          title: byOutline[i]?.title || prod.title || `第${i}集`,
+          summary: byOutline[i]?.summary || prod.summary || "",
           n: 0,
           done: 0,
           status: prod.status === "planned" ? "规划" : prod.status || "空",
@@ -1301,18 +1369,22 @@
           hint: `尚无切片 · 当前「${stepLabel}」`,
         });
       } else {
+        const ou = byOutline[i] || {};
         listSource.push({
           idx: i,
-          title: `第${i}集`,
+          title: ou.title || `第${i}集`,
+          summary: ou.summary || "",
           n: 0,
           done: 0,
-          status: "规划",
+          status: ou.title ? "大纲" : "规划",
           assemble: "",
           ready: false,
           clickable: true,
           pipe,
           stepLabel,
-          hint: `按规划占位 · 当前「${stepLabel}」`,
+          hint: ou.summary
+            ? `${String(ou.summary).slice(0, 80)} · 当前「${stepLabel}」`
+            : `按规划占位 · 当前「${stepLabel}」`,
         });
       }
     }
@@ -1390,15 +1462,48 @@
     const coverGateSt = coverGate.status || (proj.cover ? "pending" : "");
 
     let bodyHtml = "";
-    if (page === "purify") {
+    const wf = videoState?.workflow || {};
+    const wfSteps = (wf.steps || []).map((s) => {
+      const mark = s.done ? "✓" : s.current ? "●" : "○";
+      return `<li class="wf-step ${s.done ? "is-done" : ""} ${s.current ? "is-current" : ""}"><span>${mark}</span> ${esc(s.label || s.id)}</li>`;
+    }).join("");
+    const wfBar = wfSteps
+      ? `<ol class="wf-modules" aria-label="四模块进度">${wfSteps}</ol>
+         <p class="muted">闸门：设定集 ${wf.freezes?.setting_pack ? "已冻" : "未冻"} · 视觉宪法 ${wf.freezes?.visual_constitution ? "已冻" : "未冻"} · 分镜表 ${wf.freezes?.shot_table ? "已冻" : "未冻"}</p>`
+      : "";
+
+    if (page === "analyze") {
+      const na = proj.novel_analysis || {};
+      const chars = na.characters || [];
+      const locs = na.locations || [];
+      const sum = na.summary || {};
+      bodyHtml = `
+        <div class="video-page video-analyze-card">
+          ${videoPageHeader("①分析小说", { backLabel: "返回" })}
+          ${wfBar}
+          <p class="lede">模块一前置：用 Qwen 读完全文，抽出世界观、冲突、人物清单、场景清单与 Voice_ID 草稿。确认后再提纯。</p>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0">
+            <button type="button" class="primary" data-vact="analyze_novel">${na.done ? "重新分析小说" : "开始分析小说"}</button>
+            <button type="button" class="ghost" data-vpage="purify" ${na.done ? "" : "disabled"}>下一步：提纯 →</button>
+          </div>
+          <div class="video-analyze-summary">
+            <p><strong>主线</strong>：${esc(sum.logline || "（尚未分析）")}</p>
+            <p><strong>基调</strong>：${esc(sum.tone || "—")} · <strong>主角</strong>：${esc(sum.protagonist || "—")}</p>
+          </div>
+          <div class="section-h">人物清单 · ${chars.length}</div>
+          <ul class="video-scene-list">${chars.length ? chars.map((c) => `<li><strong>${esc(c.name || "")}</strong> · ${esc(c.role || "")} · ${esc(c.appearance || "")}</li>`).join("") : "<li class=\"muted\">暂无</li>"}</ul>
+          <div class="section-h">场景清单 · ${locs.length}</div>
+          <ul class="video-scene-list">${locs.length ? locs.map((l) => `<li><strong>${esc(l.name || "")}</strong> · ${esc(l.note || "")}</li>`).join("") : "<li class=\"muted\">暂无</li>"}</ul>
+        </div>`;
+    } else if (page === "purify") {
       bodyHtml = `
         <div class="video-page video-purify-card">
           ${videoPageHeader("提纯 · 规划", { backLabel: "回书桌" })}
           <div class="section-h">导演提纯 · 规划</div>
-          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。改完先「保存规划」再提纯。</p>
+          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。本页只保存规划；分集大纲在下一步「集解析」生成。可用「重新调整集数」改到最多 200 集。</p>
           <div class="video-plan-grid">
             <label class="video-plan-field">目标集数
-              <input id="v-ep-target" name="episode_count" type="number" min="1" max="60" value="${esc(epInputVal)}" />
+              <input id="v-ep-target" name="episode_count" type="number" min="1" max="200" value="${esc(epInputVal)}" />
               <span class="plan-unit">集</span>
             </label>
             <label class="video-plan-field">每集时长
@@ -1412,7 +1517,8 @@
           </label>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:8px 0">
             <button type="button" class="primary" data-save-plan id="v-btn-save-plan">保存规划</button>
-            <button type="button" class="ghost" data-vact="director" id="v-btn-director">运行导演提纯</button>
+            <button type="button" class="primary" data-vact="director" id="v-btn-director">开始提纯（保存规划）</button>
+            <button type="button" class="ghost" data-vact="director" id="v-btn-replan">重新调整集数</button>
           </div>
           <p class="video-ep-stats">
             <strong>${esc(epSuggest)} 集</strong>（已存） · 输入 <strong>${esc(epInputVal)}</strong> 集 · 每集 ${esc(epMinInputVal)} 分钟 · 总 ${esc(totalMinHint)} 分钟
@@ -1475,20 +1581,18 @@
               </label>
             </div>
             <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">
-              <button type="button" class="${st === "awaiting_script_review" ? "primary" : "ghost"}" data-vact="confirm">通过剧本→建集列表</button>
-              <button type="button" class="ghost" data-vpage="cast">下一步：定妆 →</button>
+              <button type="button" class="${st === "awaiting_script_review" ? "primary" : "ghost"}" data-vpage="episode_parse">下一步：集解析 →</button>
             </div>
           </div>
         </div>`;
     } else if (page === "cast") {
       bodyHtml = `
         <div class="video-page video-cast-card">
-          ${videoPageHeader("定妆", { backLabel: "返回提纯" })}
+          ${videoPageHeader("④人物定妆入库", { backLabel: "返回集解析" })}
           <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
             <div class="section-h" style="margin:0">定妆 / 场景 BG · ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</div>
             <div class="row" style="gap:8px">
-              <button type="button" class="ghost" data-vpage="assets">素材库 →</button>
-              <button type="button" class="ghost" data-vpage="episodes">集列表 →</button>
+              <button type="button" class="primary" data-vpage="scenes">下一步：场景入库 →</button>
             </div>
           </div>
           <p class="muted">定妆主路径 Flux 直调；有人脸参考时 SDXL+IP 锁脸。生成集时自动引用。</p>
@@ -1497,10 +1601,121 @@
             <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
             <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
           </div>
+          ${manualAddCharacterHtml("cast")}
+        </div>`;
+    } else if (page === "scenes") {
+      const locs = (proj.locks?.locations || []);
+      const bgLib = proj.bg_library || {};
+      const bgN = Object.keys(bgLib).length;
+      const locCards = locs.length
+        ? locs.map((l) => {
+            const refs = l.ref_images_ready || l.ref_images || [];
+            const thumb = refs[0]
+              ? `<img class="cast-thumb-img" src="/api/novels/${esc(current.id)}/video/asset/${esc(refs[0])}" alt="" />`
+              : `<div class="cast-thumb cast-thumb-empty"><span>缺场景图</span></div>`;
+            return `<article class="cast-card"><div class="cast-thumb-wrap">${thumb}</div>
+              <div class="cast-meta"><strong>${esc(l.name || "")}</strong>
+              <div class="muted">${esc(l.scene_id || l.id || l.bg_key || "")}</div></div></article>`;
+          }).join("")
+        : `<p class="muted">尚无场景清单。请先完成集解析与人物入库。</p>`;
+      bodyHtml = `
+        <div class="video-page video-scenes-card">
+          ${videoPageHeader("⑤场景入库", { backLabel: "返回人物" })}
+          ${wfBar}
+          <p class="lede">模块二：按场景清单用 Flux 生成 BG，锁定 Scene_ID。未做完禁止切片。</p>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0">
+            <button type="button" class="primary" data-vact="scene_refs">${bgN ? "补跑/重跑场景入库" : "生成场景参考图"}</button>
+            <button type="button" class="ghost" data-vpage="episodes" ${bgN || locs.every((l)=> (l.ref_images||[]).length) ? "" : "disabled"}>下一步：切片对镜 →</button>
+          </div>
+          <p class="muted">已入库 BG：${esc(bgN)} · 场景条目：${esc(locs.length)}</p>
+          <div class="cast-grid">${locCards}</div>
+        </div>`;
+    } else if (page === "episode_parse") {
+      const outline = proj.episode_outline || {};
+      const oeps = outline.episodes || [];
+      const parseDone = !!outline.done && oeps.length > 0;
+      const chars = (() => {
+        const list = [...(purify.characters || [])];
+        const seen = new Set(list.map((c) => (c?.name || "").trim()));
+        // 冻结后 locks 里的角色（含后续手动补充）也展示出来
+        for (const c of proj.locks?.characters || []) {
+          if (!(c?.manual || c?.source === "manual")) continue;
+          const nm = (c?.name || "").trim();
+          if (nm && !seen.has(nm)) {
+            seen.add(nm);
+            list.push(c);
+          }
+        }
+        return list;
+      })();
+      const locs = purify.locations || (purify.scenes || []).map((s) => ({ name: s.location || s.title, visual: s.visual || s.action || "" }));
+      const frozen = !!wf.freezes?.setting_pack;
+      const rows = oeps
+        .map(
+          (e) => `<tr>
+            <td>第 ${esc(e.index)} 集</td>
+            <td>${esc(e.title || "")}</td>
+            <td>${esc(e.target_sec || "")} 秒</td>
+            <td>${esc(e.summary || e.core_conflict || "")}</td>
+            <td>${esc(e.hook || "")}</td>
+            <td>${esc((e.chapters || []).join("、"))}</td>
+          </tr>`
+        )
+        .join("");
+      const charList = chars.length
+        ? `<ul class="video-scene-list">${chars
+            .map((c) => `<li><strong>${esc(c.name || "")}</strong> · ${esc(c.appearance || c.role || "")}</li>`)
+            .join("")}</ul>`
+        : `<p class="muted">尚无角色清单</p>`;
+      const locList = locs.length
+        ? `<ul class="video-scene-list">${locs
+            .map((l) => `<li><strong>${esc(l.name || l.location || "")}</strong> · ${esc(l.visual || "")}</li>`)
+            .join("")}</ul>`
+        : `<p class="muted">尚无场景清单</p>`;
+      bodyHtml = `
+        <div class="video-page video-episode-parse-card">
+          ${videoPageHeader("③集解析（大纲 · 主资产 · 原文切分）", { backLabel: "返回提纯" })}
+          ${wfBar}
+          <p class="lede">提纯之后 · 剧本提取师：①按目标集数生成大纲 ②从大纲提取主要角色/场景 ③原文切成 N 份。确认清单后冻结，再进定妆。不拆镜头。</p>
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0">
+            <button type="button" class="primary" data-vact="episode_parse">${parseDone ? "重新集解析" : "开始集解析"}</button>
+            <button type="button" class="ghost" data-vpage="cast" ${frozen ? "" : "disabled"} title="${frozen ? "" : "需先冻结设定"}">下一步：人物入库 →</button>
+            <button type="button" class="ghost" data-vpage="episodes" ${parseDone ? "" : "disabled"}>查看集列表</button>
+          </div>
+          <div class="section-h">分集大纲（${esc(oeps.length)} 集）</div>
+          ${
+            oeps.length
+              ? `<table class="episode-outline-table"><thead><tr><th>集</th><th>标题</th><th>时长</th><th>摘要/冲突</th><th>结尾钩子</th><th>章节</th></tr></thead><tbody>${rows}</tbody></table>`
+              : `<p class="muted">尚无分集大纲。提纯保存规划后，在本页点「开始集解析」。</p>`
+          }
+          <div class="section-h" style="margin-top:14px">角色清单（确认闸）</div>
+          ${charList}
+          ${parseDone ? manualAddCharacterHtml("parse") : ""}
+          <div class="section-h" style="margin-top:14px">场景清单（确认闸）</div>
+          ${locList}
+          <div class="freeze-gate" style="margin-top:18px">
+            ${
+              frozen
+                ? `<button type="button" class="freeze-big-btn is-frozen" data-vpage="cast">✅ 设定已冻结 · 进入定妆 →</button>`
+                : `<button type="button" class="freeze-big-btn" data-vact="confirm" ${parseDone ? "" : "disabled"}>🔒 冻结设定，进入定妆 →</button>
+                   <p class="muted" style="margin-top:6px">${parseDone ? "确认上方角色清单与场景清单后，点此冻结；冻结前不能生成定妆图。" : "完成集解析后才能冻结设定。"}</p>`
+            }
+          </div>
+        </div>`;
+    } else if (page === "images") {
+      bodyHtml = `
+        <div class="video-page">
+          ${videoPageHeader("⑥生成与合成", { backLabel: "返回切片" })}
+          ${wfBar}
+          <p class="lede">模块四：按分镜表批量出 Flux 首帧 → Edge-TTS（Voice_ID）→ H3/LTX 成片 → 审片合片。请从集列表进入某一集，点「一键生成本集」。</p>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="primary" data-vpage="episodes">打开集列表生成 →</button>
+            <button type="button" class="ghost" data-vpage="export">导出</button>
+          </div>
         </div>`;
     } else if (page === "assets") {
       bodyHtml = `<div class="video-page" id="v-library-page">
-          ${videoPageHeader("素材库", { backLabel: "返回定妆" })}
+          ${videoPageHeader("素材库（资产层）", { backLabel: "返回场景" })}
         <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
           <div class="section-h" style="margin:0">定妆图 · 场景BG · 分镜 · BGM</div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -1521,7 +1736,7 @@
         : "";
       bodyHtml = listSource.length
         ? `<div class="video-page">
-            ${videoPageHeader("集列表", { backLabel: "返回素材库" })}
+            ${videoPageHeader("⑥切片对镜 / 集列表", { backLabel: "返回场景入库" })}
             <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
               <div class="section-h" style="margin:0">集列表 · 规划 ${esc(epSuggest)} 集 · 展示 ${esc(listSource.length)}</div>
               <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -1570,7 +1785,7 @@
               .join("")}
             </div>
           </div>`
-        : `<div class="video-page">${videoPageHeader("集列表", { backLabel: "返回" })}
+        : `<div class="video-page">${videoPageHeader("⑥切片对镜 / 集列表", { backLabel: "返回" })}
             <p class="video-plan-lead">尚无集——先到「提纯」设集数并保存规划。</p>
             <button type="button" class="primary" data-vpage="purify">← 去提纯</button></div>`;
     } else {
@@ -1621,7 +1836,7 @@
 
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
-      const n = Math.max(1, Math.min(60, Number($("v-ep-target")?.value || epSuggest) || 1));
+      const n = Math.max(1, Math.min(200, Number($("v-ep-target")?.value || epSuggest) || 1));
       const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 1));
       const note = ($("v-director-note")?.value || "").trim();
       videoPlanDraft = { episode_count: n, episode_min: mins, note };
@@ -1641,7 +1856,10 @@
     $("v-director-note")?.addEventListener("input", syncEpPlanHint);
 
     panel.querySelectorAll("[data-vpage]").forEach((btn) => {
-      btn.onclick = () => goVideoPage(btn.dataset.vpage || "purify");
+      btn.onclick = () => goVideoPage(btn.dataset.vpage || "analyze");
+    });
+    panel.querySelectorAll("[data-vact]").forEach((btn) => {
+      btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
     });
     panel.querySelectorAll("[data-video-page-back]").forEach((btn) => {
       btn.onclick = () => videoPageBack();
@@ -1655,6 +1873,7 @@
     panel.querySelectorAll("[data-vact]").forEach((btn) => {
       btn.onclick = () => runVideoAction(btn.dataset.vact).catch((e) => status(e.message, "err"));
     });
+    bindManualAddCharacter(panel);
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
     });
@@ -1847,6 +2066,7 @@
         }
       };
     });
+    bindManualAddCharacter(panel);
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
     });
@@ -2270,6 +2490,66 @@
     box.classList.add("on");
   }
 
+
+  function manualAddCharacterHtml(where) {
+    const id = `manual-char-${where}`;
+    return `<div class="manual-char-add" data-manual-char-box="${esc(where)}" style="margin-top:10px">
+        <button type="button" class="ghost" data-manual-char-toggle="${esc(where)}">+ 手动添加角色</button>
+        <div class="row manual-char-form" id="${id}" hidden style="gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center">
+          <input type="text" data-manual-char-name placeholder="角色名（必填）" maxlength="40" />
+          <input type="text" data-manual-char-appearance placeholder="外貌描述（用于定妆）" maxlength="300" style="min-width:260px" />
+          <input type="text" data-manual-char-role placeholder="身份/角色（可选）" maxlength="60" />
+          <button type="button" class="primary" data-manual-char-save="${esc(where)}">添加</button>
+          <button type="button" class="ghost" data-manual-char-cancel="${esc(where)}">取消</button>
+        </div>
+        <p class="muted" style="margin:4px 0 0">大纲漏掉的重要角色可在此补充；冻结后、定妆页也能随时添加，已有角色不会被删除。</p>
+      </div>`;
+  }
+
+  function bindManualAddCharacter(panel) {
+    panel.querySelectorAll("[data-manual-char-toggle]").forEach((btn) => {
+      btn.onclick = () => {
+        const box = btn.closest("[data-manual-char-box]");
+        const form = box?.querySelector(".manual-char-form");
+        if (!form) return;
+        form.hidden = !form.hidden;
+        if (!form.hidden) form.querySelector("[data-manual-char-name]")?.focus();
+      };
+    });
+    panel.querySelectorAll("[data-manual-char-cancel]").forEach((btn) => {
+      btn.onclick = () => {
+        const form = btn.closest("[data-manual-char-box]")?.querySelector(".manual-char-form");
+        if (form) form.hidden = true;
+      };
+    });
+    panel.querySelectorAll("[data-manual-char-save]").forEach((btn) => {
+      btn.onclick = async () => {
+        const form = btn.closest("[data-manual-char-box]")?.querySelector(".manual-char-form");
+        const name = (form?.querySelector("[data-manual-char-name]")?.value || "").trim();
+        const appearance = (form?.querySelector("[data-manual-char-appearance]")?.value || "").trim();
+        const role = (form?.querySelector("[data-manual-char-role]")?.value || "").trim();
+        if (!name) {
+          status("请填写角色名", "err");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/novels/${current.id}/video/characters`, {
+            method: "POST",
+            body: JSON.stringify({ name, appearance, role }),
+          });
+          await refreshVideo();
+          renderVideoStudio();
+          status(res?.added === false ? `角色「${name}」已在清单中` : `已添加角色「${name}」，可在定妆页生成定妆图`, "ok");
+        } catch (err) {
+          status(err.message || "添加角色失败", "err");
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    });
+  }
+
   function readVideoPlanInputs() {
     const fromDraft = videoPlanDraft || {};
     const epN = Math.max(
@@ -2388,7 +2668,33 @@
     let path = "";
     let body = {};
     let label = "";
-    if (act === "director") {
+    if (act === "analyze_novel") {
+      path = `/api/novels/${current.id}/video/analyze-novel`;
+      label = "分析小说";
+      body = {};
+      status("分析小说中…", "ok");
+    } else if (act === "scene_refs") {
+      path = `/api/novels/${current.id}/video/scene-refs`;
+      label = "场景入库";
+      body = {};
+      status("场景入库中…", "ok");
+    } else if (act === "episode_parse") {
+      path = `/api/novels/${current.id}/video/episode-parse`;
+      label = "集解析";
+      body = {};
+      status("集解析中（宏观分集规划）…", "ok");
+    } else if (act === "analyze_episodes") {
+      path = `/api/novels/${current.id}/video/analyze-episodes`;
+      label = "切片对镜";
+      body = {};
+      status("分集切片对镜中…", "ok");
+    } else if (act === "cast_refs") {
+      path = `/api/novels/${current.id}/video/cast-ref`;
+      label = "人物定妆入库";
+      body = { missing_only: true, force: false, wait: false };
+      status("人物定妆入库排队…", "ok");
+      goVideoPage("cast", { push: true });
+    } else if (act === "director") {
       path = `/api/novels/${current.id}/video/director`;
       label = "导演提纯";
       const { epN, epMin, note } = readVideoPlanInputs();
@@ -2440,12 +2746,21 @@
       body = { episode_count: epN, episode_min: epMin, note };
     } else if (act === "confirm") {
       path = `/api/novels/${current.id}/video/confirm`;
-      label = "通过剧本→建集列表";
-      const { epN, epMin } = readVideoPlanInputs();
+      label = "确认设定集并冻结";
+      // 集解析页没有集数输入框：沿用提纯保存的规划，避免被重置为 1 集
+      const savedProj = videoState?.project || {};
+      const savedEpN = Number(savedProj.episode_count_target || savedProj.episode_plan?.episode_count || savedProj.episode_count || 0) || 0;
+      const savedEpSec = Number(savedProj.episode_sec || savedProj.episode_plan?.episode_sec || savedProj.duration?.episode_sec || 0) || 0;
+      const hasPlanInputs = !!$("v-ep-target");
+      let { epN, epMin } = readVideoPlanInputs();
+      if (!hasPlanInputs && savedEpN > 0) {
+        epN = savedEpN;
+        epMin = savedEpSec > 0 ? Math.max(1, Math.round(savedEpSec / 60)) : epMin;
+      }
       body = {
         accepted: true,
         episode_count: epN,
-        total_sec: epN * epMin * 60,
+        total_sec: !hasPlanInputs && savedEpN > 0 && savedEpSec > 0 ? epN * savedEpSec : epN * epMin * 60,
         aspect: $("v-aspect")?.value || "16:9",
         resolution: $("v-resolution")?.value || "720p",
         style: $("v-style")?.value || "live",
@@ -2454,7 +2769,11 @@
       try {
         const saved = await api(`/api/novels/${current.id}/video/plan`, {
           method: "POST",
-          body: JSON.stringify({ episode_count: epN, episode_min: epMin }),
+          body: JSON.stringify(
+            !hasPlanInputs && savedEpN > 0
+              ? { episode_count: epN, episode_sec: savedEpSec || epMin * 60 }
+              : { episode_count: epN, episode_min: epMin }
+          ),
         });
         videoPlanDraft = null;
         videoState = {
@@ -2500,24 +2819,42 @@
         videoStudioView = "purify";
         renderVideoStudio();
         const n = Number(videoState?.project?.episode_count_target || 0) || 0;
-        status(`导演提纯完成 · 锁定 ${n} 集`, "ok");
+        status(`导演提纯完成 · 锁定 ${n} 集 · 请确认设定集冻结`, "ok");
+        goVideoPage("purify", { push: false });
+      } else if (act === "analyze_novel") {
+        goVideoPage("purify", { push: true });
+        status("分析小说完成 · 进入提纯", "ok");
       } else if (act === "confirm") {
-        const pst = videoState?.project?.status || "";
-        videoStudioView = pst === "ready" || (videoState?.project?.episodes || []).length ? "episodes" : "cast";
-        videoSelectedEp = null;
-        renderVideoStudio();
-        status(label + "完成", "ok");
+        // 模块一冻结后 → 模块二人物入库
+        goVideoPage("cast", { push: true });
+        status("设定集已冻结 · 请生成人物定妆入库", "ok");
+      } else if (act === "cast_refs") {
+        goVideoPage("cast", { push: false });
+        status("人物定妆已入队 · 全部完成后再场景入库", "ok");
+      } else if (act === "scene_refs") {
+        goVideoPage("scenes", { push: true });
+        status("场景入库完成 · 视觉宪法已冻结，下一步切片对镜", "ok");
+      } else if (act === "episode_parse") {
+        goVideoPage("episode_parse", { push: false });
+        status("集解析完成 · 请确认角色/场景清单后冻结设定，进入定妆", "ok");
+      } else if (act === "analyze_episodes") {
+        goVideoPage("episodes", { push: true });
+        status("切片对镜完成 · 可生成首帧/成片", "ok");
       } else {
         status(label + "完成", "ok");
       }
       renderBookCover();
     } catch (err) {
-      status(err.message || label + "失败", "err");
+      const errMsg = err.message || label + "失败";
+      status(errMsg, "err");
       syncVideoTaskBar(videoState?.progress, videoState?.project, false, {
         forceShow: true,
         error: true,
-        message: err.message || label + "失败",
+        message: errMsg,
       });
+      if (act === "episode_parse" && errMsg.includes("未检测到本地大模型")) {
+        window.alert(errMsg);
+      }
       await refreshVideo().catch(() => {});
     } finally {
       if (act === "director") {
@@ -5084,6 +5421,17 @@
         videoSelectedClipId = null;
       }
       await openVideoStudio({ syncHash: false, page, ep });
+      // 直接用链接打开定妆页：未冻结设定则退回集解析
+      if (
+        page === "cast" &&
+        videoState?.exists &&
+        !((videoState?.workflow || videoState?.project?.workflow || {}).freezes || {}).setting_pack
+      ) {
+        status("请先在集解析页点「🔒 冻结设定，进入定妆」", "err");
+        videoStudioView = "episode_parse";
+        syncVideoHash({ push: false, replace: true });
+        renderVideoStudio();
+      }
       return;
     }
     // 仅书桌：不要用前缀匹配，否则会吃掉 /video

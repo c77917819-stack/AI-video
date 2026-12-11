@@ -208,7 +208,7 @@ def llm_expand_clip(crew: Any, clip: dict, *, scene: dict | None = None, note: s
 输出 JSON：{{"visual":"", "framing":"", "suggested_move":"", "emotion":"", "prompt":""}}"""
     data = {}
     try:
-        data = crew.ask_json(prompt, temperature=0.45) or {}
+        data = crew.ask_json(prompt, temperature=0.45, agent="shot_director") or {}
     except Exception:
         data = {}
     if data.get("visual"):

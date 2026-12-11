@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Callable
 
 from app.llm import LLMError, LocalLLM
 
-MAX_EPISODES = 60
+MAX_EPISODES = 200
 DEFAULT_EPISODE_SEC = 60
-DEFAULT_CLIP_SEC = 10
+DEFAULT_CLIP_SEC = 6  # 单镜 4–8 秒（默认 6）
+CLIP_SEC_MIN = 4
+CLIP_SEC_MAX = 8
 
 
 def chapter_count(novel: dict) -> int:
@@ -57,18 +60,18 @@ def compute_episode_plan(
     """全书拆集算法：目标集数 × 每集时长 → 每集片数与片时长。
 
     规则提炼自 drama-skills / ai-short-film / ai-drama：
-    先分集账本，再拆场；默认约 1 分/集；单片约 8–12s。
+    先分集账本，再拆场；默认约 1 分/集；单片 4–8s。
     """
     # 每集秒数与规划页一致：1–10 分钟；用户传入的集数严格采用，不因篇幅偷偷改小
     ep_sec = max(30, min(600, int(episode_sec or DEFAULT_EPISODE_SEC)))
-    c_sec = max(8, min(12, int(clip_sec or DEFAULT_CLIP_SEC)))
+    c_sec = max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, int(clip_sec or DEFAULT_CLIP_SEC)))
     if episode_count is not None and int(episode_count) > 0:
         ep_n = max(1, min(MAX_EPISODES, int(episode_count)))
     else:
         ep_n = max(1, min(MAX_EPISODES, suggest_episode_count(novel, episode_sec=ep_sec)))
     # 仅作导演参考建议，真正片数/秒数/提示词由导演 Agent 按集时长决定
-    clips_suggest = max(2, min(12, round(ep_sec / c_sec)))
-    clip_sec_final = max(8, min(12, round(ep_sec / max(1, clips_suggest))))
+    clips_suggest = max(2, min(20, round(ep_sec / c_sec)))
+    clip_sec_final = max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, round(ep_sec / max(1, clips_suggest))))
     total_sec = ep_n * ep_sec
     n_ch = chapter_count(novel)
     return {
@@ -164,24 +167,52 @@ def _clip_text(novel: dict, limit: int = 12000) -> str:
     return head + text[:limit]
 
 
+NO_LOCAL_MODEL_MSG = (
+    "未检测到本地大模型（Qwen），无法进行智能剧情提炼。请在设置中配置模型，或连接 11434 端口。"
+)
+
+
+class LocalModelUnavailable(RuntimeError):
+    """集解析所需的本地大模型不可用，或模型没有产出可用大纲/资产。"""
+
+
 class CrewLLM:
     def __init__(self, llm_factory: Callable[[str], LocalLLM]) -> None:
         self._llm_factory = llm_factory
+        # 5 核心视频 Agent 之一；设置后把该 Agent 挂载的全部 skill .md 注入 system
+        self.agent_name: str = ""
 
-    def ask_json(self, prompt: str, *, role: str = "write", temperature: float = 0.4) -> dict:
+    def ask_json(
+        self,
+        prompt: str,
+        *,
+        role: str = "write",
+        temperature: float = 0.4,
+        agent: str | None = None,
+    ) -> dict:
         from app.contextkit import clock_block
 
         llm = self._llm_factory(role)
+        skill_block = ""
+        agent_name = agent or self.agent_name
+        if agent_name:
+            try:
+                from app.agents.video_matrix import agent_skill_block
+
+                skill_block = agent_skill_block(agent_name)
+            except Exception:
+                skill_block = ""
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "你是短剧视频剧组中的专职成员（导演/运镜/审美/创意）。只输出一个 JSON 对象，不要 Markdown。"
+                    "你是短剧视频剧组中的专职成员（剧本提取师 script_extractor／视觉翻译官 vision_translator／分镜导演 shot_director／执行剧组 video_crew／终审导演 chief_reviewer）。只输出一个 JSON 对象，不要 Markdown。"
                     "内容简体中文；禁止乱码；禁止输出 <think> 或思考过程。"
                     "写分镜/片提示必须含：视觉细节（姿态/站位/环境/光影）+ 景别 + 运镜；禁止空壳短句（如仅「中景」「对话」）。"
                     "【今天】以【今天 = Asia/Shanghai 真实日期】为准；禁止把当前年说成 2023。"
                     "涉及时事/趋势/外部事实必须依据【检索摘要】/search_web，勿整段照抄。"
                     f"\n{clock_block()}"
+                    + (f"\n\n【{agent_name} 技能说明】\n{skill_block}" if skill_block else "")
                 ),
             },
             {"role": "user", "content": prompt},
@@ -351,12 +382,21 @@ def normalize_purify_scenes(data: dict, *, episode_target: int | None = None, no
     for i, sc in enumerate(scenes):
         sid = sc.get("id") or f"SC{i+1:02d}"
         sc["id"] = sid
-        n = max(1, min(3, int(sc.get("shot_count") or 1)))
+        n = max(1, min(12, int(sc.get("shot_count") or 1)))
         sc["shot_count"] = n
-        # scene duration ≈ n × ~10s
-        sec = normalize_clip_sec(sc.get("target_sec") or sc.get("approx_sec") or (n * 10))
-        if n > 1 and sec < n * 8:
-            sec = normalize_clip_sec(n * 10)
+        # 场景总时长 ≈ n × 单镜（单镜 4–8s）；场景总时长本身不夹到单镜上限
+        try:
+            sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
+        except (TypeError, ValueError):
+            sec = 0.0
+        if sec <= 0:
+            sec = float(n * DEFAULT_CLIP_SEC)
+        if sec > n * 8:
+            # 单镜不得超过 8 秒 → 增加镜数
+            n = max(n, min(12, math.ceil(sec / 8)))
+            sc["shot_count"] = n
+        if sec < n * 4:
+            sec = float(n * 4)
         sc["target_sec"] = sec
         sc["approx_sec"] = sec  # legacy alias
         sc["suggested_move"] = normalize_move(sc.get("suggested_move") or sc.get("movement") or "static")
@@ -389,11 +429,526 @@ def normalize_purify_scenes(data: dict, *, episode_target: int | None = None, no
     dur = data.setdefault("duration", {})
     dur.setdefault("total_sec_suggest", total)
     dur["avg_beat_sec"] = normalize_clip_sec(dur.get("avg_beat_sec") or dur.get("clip_sec_default") or 10)
-    dur["clip_sec_default"] = 10
+    dur["clip_sec_default"] = DEFAULT_CLIP_SEC
     dur["scene_count"] = len(scenes)
     dur["episode_count"] = data["episode_count_suggest"]
     dur.setdefault("rationale", "按场景规划；单镜约10秒，场景时长≈镜数×单镜；按章/场拆多集")
     return data
+
+
+def _novel_brief_for_outline(novel: dict, *, head_chars: int = 180) -> str:
+    """大纲用短摘要：分析摘要/章节标题/章首几句，禁止塞全文。"""
+    meta = novel.get("meta") or {}
+    analysis = novel.get("novel_analysis") or {}
+    if not analysis and isinstance(novel.get("video"), dict):
+        analysis = (novel.get("video") or {}).get("novel_analysis") or {}
+    summary = analysis.get("summary") if isinstance(analysis, dict) else {}
+    if not isinstance(summary, dict):
+        summary = {}
+    parts = [
+        f"书名：{meta.get('title') or ''}",
+        f"题材：{meta.get('topic') or meta.get('theme') or ''}",
+        f"风格：{meta.get('style') or ''}",
+        f"一句话：{summary.get('logline') or meta.get('logline') or meta.get('synopsis') or ''}",
+        f"主题：{summary.get('theme') or meta.get('theme') or ''}",
+    ]
+    # 若有人物/地点粗清单，只给名字作参考（不替代大纲提资产）
+    chars = analysis.get("characters") if isinstance(analysis, dict) else None
+    if isinstance(chars, list) and chars:
+        names = []
+        for c in chars[:12]:
+            if isinstance(c, dict) and c.get("name"):
+                names.append(str(c.get("name")))
+            elif isinstance(c, str) and c.strip():
+                names.append(c.strip())
+        if names:
+            parts.append("已知角色名（仅供参考）：" + "、".join(names))
+    locs = analysis.get("locations") if isinstance(analysis, dict) else None
+    if isinstance(locs, list) and locs:
+        lnames = []
+        for loc in locs[:12]:
+            if isinstance(loc, dict) and loc.get("name"):
+                lnames.append(str(loc.get("name")))
+            elif isinstance(loc, str) and loc.strip():
+                lnames.append(loc.strip())
+        if lnames:
+            parts.append("已知场景名（仅供参考）：" + "、".join(lnames))
+    chapter_lines = []
+    for j, ch in enumerate(novel.get("chapters") or [], start=1):
+        n = ch.get("number") or j
+        title = (ch.get("title") or "").strip()
+        body = (ch.get("text") or ch.get("draft") or "").strip().replace("\n", " ")
+        head = body[:head_chars]
+        chapter_lines.append(f"第{n}章 {title}｜开头：{head}")
+    # 控制篇幅：最多约 80 章行，再截断总长
+    if len(chapter_lines) > 80:
+        chapter_lines = chapter_lines[:40] + ["…（中间章节省略）…"] + chapter_lines[-39:]
+    parts.append("章节目录与开头：\n" + "\n".join(chapter_lines))
+    text = "\n".join(parts)
+    return text[:12000]
+
+
+def plan_episode_outline(
+    crew: "CrewLLM",
+    novel: dict,
+    *,
+    episode_count: int,
+    episode_sec: int,
+    note: str = "",
+) -> dict:
+    """集解析第一步：按目标集数生成分集大纲（planning Skill）。不拆镜头、不提路人。"""
+    ep_n = max(1, min(MAX_EPISODES, int(episode_count)))
+    ep_sec = max(30, min(600, int(episode_sec)))
+    director_note = (note or "").strip()
+    note_block = (
+        f"\n人工导演意见（优先落实，但仍须输出恰好 {ep_n} 集）：\n{director_note}\n"
+        if director_note
+        else ""
+    )
+    brief = _novel_brief_for_outline(novel)
+    prompt = f"""你是一个爆款短剧编剧。现在有一部小说，你需要将其改编为 {ep_n} 集，每集 {ep_sec} 秒的短剧。请根据这个容量，提取核心爽点，输出 {ep_n} 集的标题与剧情摘要。
+
+硬性约束：
+- 集数必须恰好为 {ep_n}，每集 target_sec 默认 {ep_sec}（可微调但总和≈{ep_n * ep_sec}）。
+- 只输出宏观大纲：title、summary、core_conflict、hook、chapters（覆盖章节号）。
+- 禁止输出镜头列表、shot_count、单镜秒数、Face_ID、引擎调度。
+- 禁止把全文当输入；下面只给章节标题与很短的章首，请据此规划。
+{note_block}
+素材（摘要级，非全文）：
+{brief}
+
+输出 JSON：
+{{
+  "logline": "",
+  "style_brief": "",
+  "episodes": [
+    {{
+      "index": 1,
+      "title": "",
+      "target_sec": {ep_sec},
+      "core_conflict": "",
+      "hook": "",
+      "chapters": [1],
+      "summary": ""
+    }}
+  ]
+}}"""
+    data = crew.ask_json(
+        _ground(prompt, novel, kind="director", note=director_note),
+        temperature=0.45,
+        agent="script_extractor",
+    ) or {}
+    by_idx: dict[int, dict] = {}
+    for row in data.get("episodes") or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx = int(row.get("index") or 0)
+        except (TypeError, ValueError):
+            continue
+        if idx >= 1:
+            by_idx[idx] = row
+    # 禁止用章节账本兜底：大纲必须由大模型产出，缺集/空摘要直接中断
+    if not by_idx:
+        raise LocalModelUnavailable(NO_LOCAL_MODEL_MSG)
+    missing = [
+        i
+        for i in range(1, ep_n + 1)
+        if not str((by_idx.get(i) or {}).get("summary") or "").strip()
+    ]
+    if missing:
+        raise LocalModelUnavailable(NO_LOCAL_MODEL_MSG)
+    episodes = []
+    for i in range(1, ep_n + 1):
+        row = by_idx.get(i) or {}
+        try:
+            t_sec = int(row.get("target_sec") or ep_sec)
+        except (TypeError, ValueError):
+            t_sec = ep_sec
+        episodes.append(
+            {
+                "index": i,
+                "title": str(row.get("title") or f"第{i}集"),
+                "target_sec": t_sec,
+                "core_conflict": str(row.get("core_conflict") or ""),
+                "hook": str(row.get("hook") or ""),
+                "chapters": list(row.get("chapters") or []),
+                "summary": str(row.get("summary") or ""),
+            }
+        )
+    return {
+        "done": True,
+        "agent": "script_extractor",
+        "episode_count": ep_n,
+        "episode_sec": ep_sec,
+        "episodes": episodes,
+        "logline": str(data.get("logline") or ""),
+        "style_brief": str(data.get("style_brief") or ""),
+        "llm_used": True,
+    }
+
+
+def extract_global_assets_from_outline(
+    crew: "CrewLLM",
+    novel: dict,
+    outline: dict,
+    *,
+    note: str = "",
+) -> dict:
+    """集解析第二步：只从 N 集大纲提取主要角色与主要场景（characters + worldbuilding）。"""
+    ep_n = int(outline.get("episode_count") or len(outline.get("episodes") or []) or 1)
+    eps = list(outline.get("episodes") or [])
+    outline_compact = [
+        {
+            "index": e.get("index"),
+            "title": e.get("title"),
+            "summary": e.get("summary"),
+            "core_conflict": e.get("core_conflict"),
+            "hook": e.get("hook"),
+        }
+        for e in eps
+        if isinstance(e, dict)
+    ]
+    prompt = f"""请阅读上述生成的 {ep_n} 集大纲。提取出全剧中出现的所有主要角色和主要场景。输出为 JSON，角色需包含外貌特征描述。
+
+硬性：
+- 只要主要角色和主要场景（通常主角约 3～8 人，主场景约 5～15 个）。
+- 不要从原文里把路人甲（卖包子的老王、出租车司机、一闪而过的群众）全提出来；没有外貌戏份的龙套一律省略。
+- 角色字段：name、role、gender、age_range、appearance（中文外貌）、description_en（英文外貌，供 Flux 定妆，例如 "A young man wearing gold-rimmed glasses, short black hair"）、clothing、voice_hint。
+- description_en 必须是纯英文外貌描述，不要中文，不要留空（有外貌戏份的主要角色都要写）。
+- 场景字段：name、visual、lighting、time_of_day。
+- 禁止输出分集镜头表。
+
+{ep_n} 集大纲：
+{json.dumps(outline_compact, ensure_ascii=False)[:8000]}
+
+书名：{(novel.get('meta') or {}).get('title') or ''}
+logline：{outline.get('logline') or ''}
+
+输出 JSON：
+{{
+  "logline": "",
+  "style_brief": "",
+  "characters": [
+    {{"name": "", "role": "主角", "gender": "", "age_range": "", "appearance": "", "description_en": "A young woman with long black hair, oval face", "clothing": "", "voice_hint": ""}}
+  ],
+  "locations": [
+    {{"name": "", "visual": "", "lighting": "", "time_of_day": ""}}
+  ]
+}}"""
+    data = crew.ask_json(
+        _ground(prompt, novel, kind="director", note=(note or "").strip()),
+        temperature=0.35,
+        agent="script_extractor",
+    ) or {}
+    characters = []
+    for c in data.get("characters") or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        characters.append(
+            {
+                "name": name,
+                "role": str(c.get("role") or ""),
+                "gender": str(c.get("gender") or ""),
+                "age_range": str(c.get("age_range") or ""),
+                "appearance": str(c.get("appearance") or c.get("look") or ""),
+                "description_en": str(c.get("description_en") or c.get("appearance_en") or "").strip(),
+                "clothing": str(c.get("clothing") or ""),
+                "voice_hint": str(c.get("voice_hint") or ""),
+            }
+        )
+    locations = []
+    for loc in data.get("locations") or data.get("scenes") or []:
+        if isinstance(loc, str) and loc.strip():
+            locations.append({"name": loc.strip(), "visual": loc.strip(), "lighting": "", "time_of_day": ""})
+            continue
+        if not isinstance(loc, dict):
+            continue
+        name = str(loc.get("name") or loc.get("location") or "").strip()
+        if not name:
+            continue
+        locations.append(
+            {
+                "name": name,
+                "visual": str(loc.get("visual") or loc.get("description") or name),
+                "lighting": str(loc.get("lighting") or ""),
+                "time_of_day": str(loc.get("time_of_day") or ""),
+            }
+        )
+    # 禁止硬兜底（小说人设 / 「主场景」）：模型完全没返回资产时中断；
+    # 只返回了部分清单（如只有角色没有场景）时保留模型结果。
+    if not characters and not locations:
+        raise LocalModelUnavailable(NO_LOCAL_MODEL_MSG)
+    return {
+        "logline": str(data.get("logline") or outline.get("logline") or ""),
+        "style_brief": str(data.get("style_brief") or outline.get("style_brief") or ""),
+        "characters": characters[:12],
+        "locations": locations[:20],
+        "llm_used": bool(data.get("characters") or data.get("locations")),
+    }
+
+
+_SENT_END = "。！？!?"
+_CLOSERS = "”’」』）)》\"'"
+_LEVEL_CHAPTER = 3
+_LEVEL_PARAGRAPH = 2
+_LEVEL_SENTENCE = 1
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    """按换行切段；返回的段落首尾相接可还原原文。"""
+    parts = re.split(r"(\n+)", text)
+    paras: list[str] = []
+    for k in range(0, len(parts), 2):
+        piece = parts[k] + (parts[k + 1] if k + 1 < len(parts) else "")
+        if piece:
+            paras.append(piece)
+    return paras
+
+
+def _split_sentences(par: str) -> list[str]:
+    """按 。！？!? 切句，句末后紧跟的引号/括号归入前一句；无标点时整段为一句。"""
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(par)
+    while i < n:
+        ch = par[i]
+        buf.append(ch)
+        i += 1
+        if ch in _SENT_END:
+            while i < n and par[i] in _SENT_END:
+                buf.append(par[i])
+                i += 1
+            while i < n and par[i] in _CLOSERS:
+                buf.append(par[i])
+                i += 1
+            out.append("".join(buf))
+            buf = []
+    if buf:
+        if out and not "".join(buf).strip():
+            out[-1] += "".join(buf)
+        else:
+            out.append("".join(buf))
+    return out
+
+
+def _source_units(chapters: list[dict]) -> list[dict]:
+    """把原文拆成最小单元（句子），每个单元带其后边界等级：3=章末 2=段末 1=句末。"""
+    units: list[dict] = []
+    for ci, ch in enumerate(chapters):
+        paras = _split_paragraphs(ch["text"])
+        for pi, par in enumerate(paras):
+            sents = _split_sentences(par)
+            for si, s in enumerate(sents):
+                if si < len(sents) - 1:
+                    lvl = _LEVEL_SENTENCE
+                elif pi < len(paras) - 1:
+                    lvl = _LEVEL_PARAGRAPH
+                else:
+                    lvl = _LEVEL_CHAPTER
+                units.append(
+                    {"text": s, "level": lvl, "chapter": ci, "weight": len(s.strip())}
+                )
+    return units
+
+
+def _choose_cuts(units: list[dict], ep_n: int) -> list[int]:
+    """选 ep_n-1 个切点。优先章界，其次段界，最后句界；只在更高等级边界不够分时才降级。
+    同一等级内选最接近均分字数的位置。返回每个切点后第一集之后的单元下标（切点=该下标之前）。"""
+    m = len(units)
+    if ep_n <= 1 or m == 0:
+        return []
+    cuts_needed = ep_n - 1
+    cum = [0]
+    for u in units:
+        cum.append(cum[-1] + u["weight"])
+    total = cum[-1]
+    pool: list[int] = []
+    for lvl in (_LEVEL_CHAPTER, _LEVEL_PARAGRAPH, _LEVEL_SENTENCE):
+        pool = [p for p in range(1, m) if units[p - 1]["level"] >= lvl]
+        if len(pool) >= cuts_needed:
+            break
+    # 可用边界少于需要的切点数：用完所有边界，部分集允许为空（不能劈开句子）
+    cuts_needed = min(cuts_needed, len(pool))
+    chosen: list[int] = []
+    prev = 0
+    for k in range(1, cuts_needed + 1):
+        target = total * k / ep_n
+        remaining_after = cuts_needed - k
+        best = None
+        for idx, p in enumerate(pool):
+            if p <= prev:
+                continue
+            # 后面还要留够剩余切点
+            if len(pool) - idx - 1 < remaining_after:
+                break
+            dist = abs(cum[p] - target)
+            key = (dist, -units[p - 1]["level"])
+            if best is None or key < best[0]:
+                best = (key, p)
+        if best is None:
+            break
+        chosen.append(best[1])
+        prev = best[1]
+    return chosen
+
+
+def _outline_hint_groups(chapters: list[dict], by_outline: dict[int, dict], ep_n: int) -> list[int] | None:
+    """大纲 chapters 提示可用时，返回每章所属集（长度=章数）；不可用返回 None。
+    可用条件：章数 ≥ 集数；提示按原文顺序、不重叠、不重复；每集至少分到一章。"""
+    if len(chapters) < ep_n:
+        return None
+    pos_by_num: dict[int, int] = {}
+    for idx, ch in enumerate(chapters):
+        pos_by_num.setdefault(ch["number"], idx)
+    owner: dict[int, int] = {}
+    hinted = False
+    last_pos = -1
+    for i in range(1, ep_n + 1):
+        row = by_outline.get(i) or {}
+        nums = []
+        for x in row.get("chapters") or []:
+            try:
+                nums.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        positions = []
+        for num in nums:
+            if num not in pos_by_num:
+                continue
+            p = pos_by_num[num]
+            if p in owner:
+                return None  # 同一章被多集声明 → 提示不可用
+            positions.append(p)
+        if not positions:
+            return None  # 有集没拿到提示 → 不用提示
+        hinted = True
+        positions.sort()
+        if positions[0] <= last_pos:
+            return None  # 顺序错乱
+        # 同一集内部必须连续
+        if positions[-1] - positions[0] != len(positions) - 1:
+            return None
+        for p in positions:
+            owner[p] = i
+        last_pos = positions[-1]
+    if not hinted:
+        return None
+    # 未声明的章：归入前一章所在集（开头的归入第一集）
+    result: list[int] = []
+    cur = None
+    first_owned = next((owner[p] for p in range(len(chapters)) if p in owner), 1)
+    for p in range(len(chapters)):
+        if p in owner:
+            cur = owner[p]
+        result.append(cur if cur is not None else first_owned)
+    if set(result) != set(range(1, ep_n + 1)):
+        return None
+    return result
+
+
+def assign_source_text_to_episodes(novel: dict, outline_episodes: list[dict], ep_n: int) -> list[dict]:
+    """集解析第三步：按大纲 N 集把原文切成 N 份（不调用模型）。
+
+    边界优先级：章节 > 段落换行 > 句子（。！？!? 及随后的引号）。绝不在句子中间切开；
+    切不开时宁可某一集更长。章数少于集数时，在大章内部按段落/句子边界继续切，
+    只要有足够的完整句子就不让某一集为空。原文按顺序连续分配，不重复、不遗漏。
+    """
+    ep_n = max(1, min(MAX_EPISODES, int(ep_n)))
+    chapters = []
+    for j, ch in enumerate(novel.get("chapters") or [], start=1):
+        body = (ch.get("text") or ch.get("draft") or "").strip()
+        if not body:
+            continue
+        chapters.append(
+            {
+                "number": int(ch.get("number") or j),
+                "title": ch.get("title") or "",
+                "text": body,
+                "synthetic": False,
+            }
+        )
+    if not chapters:
+        meta = novel.get("meta") or {}
+        blob = str(meta.get("synopsis") or meta.get("topic") or novel.get("synopsis") or "").strip()
+        if blob:
+            chapters.append({"number": 1, "title": "", "text": blob, "synthetic": True})
+    by_outline = {int(e.get("index") or 0): e for e in (outline_episodes or []) if isinstance(e, dict)}
+
+    pieces: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
+    if chapters:
+        units = _source_units(chapters)
+        hint = _outline_hint_groups(chapters, by_outline, ep_n)
+        groups: list[list[dict]] = []
+        if hint is not None:
+            cur_ep = hint[0]
+            bucket: list[dict] = []
+            for u in units:
+                e = hint[u["chapter"]]
+                if e != cur_ep and bucket:
+                    groups.append(bucket)
+                    bucket = []
+                cur_ep = e
+                bucket.append(u)
+            if bucket:
+                groups.append(bucket)
+        else:
+            cuts = _choose_cuts(units, ep_n)
+            start = 0
+            for c in cuts + [len(units)]:
+                groups.append(units[start:c])
+                start = c
+        # groups 按顺序对应各集；若边界不足，后面的集为空
+        for gi, g in enumerate(groups):
+            if gi + 1 > ep_n:
+                break
+            pieces[gi + 1] = g
+
+    out = []
+    for i in range(1, ep_n + 1):
+        row = dict(by_outline.get(i) or {})
+        segs: list[dict] = []
+        for u in pieces.get(i) or []:
+            ch = chapters[u["chapter"]]
+            if segs and segs[-1]["_ci"] == u["chapter"]:
+                segs[-1]["text"] += u["text"]
+            else:
+                segs.append(
+                    {
+                        "_ci": u["chapter"],
+                        "number": ch["number"],
+                        "title": ch.get("title") or "",
+                        "text": u["text"],
+                        "synthetic": ch.get("synthetic", False),
+                    }
+                )
+        blocks = []
+        for s in segs:
+            body = s["text"].strip()
+            if s["synthetic"]:
+                blocks.append(body)
+            else:
+                blocks.append(f"## 第{s['number']}章 {s['title']}\n{body}")
+        source_text = "\n\n".join(blocks)
+        ch_nums: list[int] = []
+        for s in segs:
+            if not s["synthetic"] and s["number"] not in ch_nums:
+                ch_nums.append(s["number"])
+        row.update(
+            {
+                "index": i,
+                "title": row.get("title") or f"第{i}集",
+                "chapters": ch_nums,
+                "source_text": source_text,
+                "source_char_count": len(source_text),
+            }
+        )
+        out.append(row)
+    return out
 
 
 def director_purify(
@@ -405,10 +960,7 @@ def director_purify(
     clip_sec: int | None = None,
     note: str = "",
 ) -> dict:
-    from app.video.novel_cast import character_bible
-
-    cast_names = [c.get("name") for c in character_bible(novel) if c.get("name")][:6]
-    cast_hint = "、".join(cast_names) if cast_names else "（从正文推断，姓名须稳定）"
+    """提纯：只锁定用户集数/单集时长规划。不分集大纲（大纲在集解析完成）。"""
     plan = compute_episode_plan(
         novel,
         episode_count=episode_target,
@@ -420,165 +972,145 @@ def director_purify(
     c_sec = int(plan["clip_sec"])
     clips_ep = int(plan["clips_per_episode"])
     total_sec = int(plan["total_sec"])
-    n_ch = int(plan["chapter_count"])
     director_note = (note or "").strip()
-    note_block = (
-        f"\n人工导演意见（必须优先落实，可改节奏/强调场次/集数侧重点，但仍须输出 {ep_n} 集结构）：\n{director_note}\n"
-        if director_note
-        else ""
-    )
-    prompt = f"""你是导演。按【整部小说】规划可拍短剧——先定集数/每集时长，再由你决定每集场次、片数、单片秒数与画面提示（禁止整部糊成 1 集，也禁止每集只 1 场 1 片敷衍）。
-硬性：
-- 目标集数 episode_count_suggest = {ep_n}（正文 {n_ch} 章）
-- 每集时长 episode_sec = {ep_sec} 秒（用户规划）；总时长约 {total_sec} 秒
-- 【你规划】每集拆几场、每场 shot_count、每片 target_sec（单片宜 8～12 秒）：使「该集所有场 target_sec 之和 ≈ {ep_sec}」
-- 参考（非写死）：单片约 {c_sec}s 时大约 {clips_ep} 片/集——你可按节奏增减，但不得整集只留 1 片
-- 每场 action / dialogue_beats 要够厚，便于后拆成多镜画面+台词
-每个 scene 必须带 "episode": 1..{ep_n}，并给稳定 location（同地点可复用场景背景图）。
-同一集场景连续推进；章与场对应 source_refs.chapter。
-规则：地点变/时间跳/人物组合变/冲突节拍变 → 新场景。人物宜少；开篇入题；必须完结闭环。
-已知人设角色：{cast_hint}。cast 只能用这些人名（或正文明确配角），禁止改名。
-suggested_move ∈ static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|orbit_slow。
-{note_block}
-正文与设定：
-{_clip_text(novel)}
-
-输出 JSON：
-{{
-  "logline": "",
-  "style_brief": "",
-  "episode_count_suggest": {ep_n},
-  "episode_sec": {ep_sec},
-  "clips_per_episode": "由你按集时长自定（整数）",
-  "scenes": [
-    {{
-      "id": "SC01",
-      "episode": 1,
-      "title": "",
-      "location": "办公室",
-      "bg_key": "办公室",
-      "cast": ["角色"],
-      "action": "本场可见动作（构图/光影/姿态写清）",
-      "dialogue_beats": ["对白1", "对白2"],
-      "emotion": "",
-      "framing": "中景",
-      "suggested_move": "push_in",
-      "shot_count": 3,
-      "target_sec": 30,
-      "source_refs": [{{"chapter": 1, "quote_hint": ""}}]
-    }}
-  ],
-  "duration": {{
-    "total_sec_suggest": {total_sec},
-    "total_sec_min": {max(30, total_sec - ep_sec)},
-    "total_sec_max": {total_sec + ep_sec},
-    "episode_sec": {ep_sec},
-    "avg_beat_sec": {c_sec},
-    "clip_sec_default": {c_sec},
-    "clips_per_episode": "导演自定",
-    "tts_pace": "normal",
-    "rationale": "片数与秒数由导演按每集 {ep_sec}s 规划"
-  }},
-  "payoff": ""
-}}"""
-    data = crew.ask_json(
-        _ground(prompt, novel, kind="director", note=director_note),
-        temperature=0.5,
-    )
-    if not data.get("scenes") and not data.get("beats"):
-        title = (novel.get("meta") or {}).get("title") or "短篇"
-        data = {
-            "logline": (novel.get("meta") or {}).get("topic") or title,
-            "style_brief": (novel.get("meta") or {}).get("style") or "",
-            "episode_count_suggest": ep_n,
+    meta = novel.get("meta") or {}
+    out = {
+        "logline": meta.get("logline") or meta.get("synopsis") or meta.get("topic") or "",
+        "style_brief": meta.get("style") or "",
+        "episode_count_suggest": ep_n,
+        "episode_count_target": ep_n,
+        "episode_sec": ep_sec,
+        "clips_per_episode": clips_ep,
+        "clips_per_episode_suggest": clips_ep,
+        "characters": [],
+        "locations": [],
+        "scenes": [],
+        "beats": [],
+        "episode_plan": plan,
+        "episode_ledger": build_episode_ledger(novel, plan),
+        "purify_steps": {
+            "plan_saved": True,
+            "outline": False,
+            "assets_from_outline": False,
+            "source_text_split": False,
+        },
+        "duration": {
+            "total_sec_suggest": total_sec,
+            "total_sec_min": max(30, total_sec - ep_sec),
+            "total_sec_max": total_sec + ep_sec,
             "episode_sec": ep_sec,
+            "avg_beat_sec": c_sec,
+            "clip_sec_default": c_sec,
             "clips_per_episode": clips_ep,
-            "scenes": _fallback_scenes(novel, episode_target=ep_n),
-            "duration": {
-                "total_sec_suggest": total_sec,
-                "total_sec_min": max(30, total_sec - ep_sec),
-                "total_sec_max": total_sec + ep_sec,
-                "episode_sec": ep_sec,
-                "avg_beat_sec": c_sec,
-                "clip_sec_default": c_sec,
-                "clips_per_episode": clips_ep,
-                "tts_pace": "normal",
-                "rationale": plan["rationale"] + "（模型不可用，按章占位）",
-            },
-            "payoff": "闭环",
-        }
-    data["episode_count_suggest"] = ep_n
-    data["episode_count_target"] = ep_n
-    data["episode_sec"] = ep_sec
-    data["clips_per_episode_suggest"] = clips_ep
-    data["episode_plan"] = plan
-    data["episode_ledger"] = build_episode_ledger(novel, plan)
-    dur = dict(data.get("duration") or {})
-    dur["total_sec_suggest"] = int(dur.get("total_sec_suggest") or total_sec)
-    dur["episode_sec"] = ep_sec
-    dur["clip_sec_default"] = c_sec
-    dur["clips_per_episode_suggest"] = clips_ep
-    dur["rationale"] = dur.get("rationale") or plan["rationale"]
-    data["duration"] = dur
-    # ensure location/bg_key；按场时长补 shot_count（导演未填或仍为 1 时）
-    for sc in data.get("scenes") or []:
-        loc = (sc.get("location") or sc.get("bg_key") or "主场景").strip() or "主场景"
-        sc["location"] = loc
-        sc["bg_key"] = normalize_bg_key(sc.get("bg_key") or loc)
-        try:
-            sc_sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
-        except (TypeError, ValueError):
-            sc_sec = 0.0
-        try:
-            n = int(sc.get("shot_count") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if sc_sec > 0 and n < 2:
-            # 场够长却只有 1 镜 → 按场时长拆镜数（仍服从导演已给的更大 shot_count）
-            n2 = max(1, min(12, round(sc_sec / max(8, c_sec))))
-            sc["shot_count"] = max(n, n2)
-        elif n <= 0:
-            sc["shot_count"] = 1
-    out = normalize_purify_scenes(data, episode_target=ep_n, novel=novel)
-    # 汇总导演实际规划片数（按 episode 分组）
-    by_ep_shots: dict[int, int] = {}
-    for sc in out.get("scenes") or []:
-        try:
-            ei = int(sc.get("episode") or 1)
-        except (TypeError, ValueError):
-            ei = 1
-        try:
-            sn = max(1, int(sc.get("shot_count") or 1))
-        except (TypeError, ValueError):
-            sn = 1
-        by_ep_shots[ei] = by_ep_shots.get(ei, 0) + sn
-    if by_ep_shots:
-        avg = max(1, round(sum(by_ep_shots.values()) / max(1, len(by_ep_shots))))
-        out["clips_per_episode"] = avg
-        out["clips_per_episode_suggest"] = clips_ep
-        out.setdefault("duration", {})["clips_per_episode"] = avg
-    else:
-        out["clips_per_episode"] = clips_ep
-        out["clips_per_episode_suggest"] = clips_ep
-    # hard guarantee: multi-chapter novels never collapse to 1 episode after normalize
-    used = {int(s.get("episode") or 1) for s in (out.get("scenes") or [])}
-    if ep_n > 1 and len(used) < 2 and (out.get("scenes") or []):
-        assign_scenes_to_episodes(out["scenes"], ep_n, novel)
-        for i, sc in enumerate(out["scenes"]):
-            sc["episode"] = min(ep_n, max(1, math.ceil((i + 1) * ep_n / len(out["scenes"]))))
-        out["episode_count_suggest"] = ep_n
-        # resync beats episode
-        for b, sc in zip(out.get("beats") or [], out["scenes"]):
-            if isinstance(b, dict):
-                b["episode"] = sc.get("episode")
+            "tts_pace": "normal",
+            "rationale": f"用户选定 {ep_n} 集×{ep_sec}s；大纲与主资产在下一步「集解析」生成",
+        },
+        "payoff": "",
+    }
+    if director_note:
+        out["director_note"] = director_note
     return out
+
+
+def run_episode_parse_steps(
+    crew: CrewLLM,
+    novel: dict,
+    *,
+    episode_target: int | None = None,
+    episode_sec: int | None = None,
+    clip_sec: int | None = None,
+    note: str = "",
+) -> dict:
+    """集解析三步：①大纲 ②从大纲提主要角色/场景 ③原文切成 N 份。"""
+    plan = compute_episode_plan(
+        novel,
+        episode_count=episode_target,
+        episode_sec=episode_sec,
+        clip_sec=clip_sec,
+    )
+    ep_n = int(plan["episode_count"])
+    ep_sec = int(plan["episode_sec"])
+    c_sec = int(plan["clip_sec"])
+    clips_ep = int(plan["clips_per_episode"])
+    director_note = (note or "").strip()
+
+    outline = plan_episode_outline(
+        crew, novel, episode_count=ep_n, episode_sec=ep_sec, note=director_note
+    )
+    assets = extract_global_assets_from_outline(crew, novel, outline, note=director_note)
+    outline_eps = assign_source_text_to_episodes(novel, outline.get("episodes") or [], ep_n)
+    outline["episodes"] = outline_eps
+    outline["done"] = True
+
+    scenes = []
+    for i, loc in enumerate(assets.get("locations") or [], start=1):
+        name = loc.get("name") or f"场景{i}"
+        scenes.append(
+            {
+                "id": f"SC{i:02d}",
+                "episode": 0,
+                "title": name,
+                "location": name,
+                "bg_key": normalize_bg_key(name),
+                "cast": [c.get("name") for c in (assets.get("characters") or [])[:3] if c.get("name")],
+                "action": loc.get("visual") or name,
+                "dialogue_beats": [],
+                "emotion": "",
+                "framing": "全景",
+                "suggested_move": "static",
+                "shot_count": 0,
+                "target_sec": 0,
+                "visual": loc.get("visual") or "",
+                "lighting": loc.get("lighting") or "",
+                "time_of_day": loc.get("time_of_day") or "",
+                "source_refs": [],
+            }
+        )
+    characters = list(assets.get("characters") or [])
+    ledger = []
+    for e in outline_eps:
+        ledger.append(
+            {
+                "index": e.get("index"),
+                "title": e.get("title"),
+                "goal": e.get("core_conflict") or e.get("summary") or "",
+                "hook": e.get("hook") or "",
+                "chapters": list(e.get("chapters") or []),
+                "target_sec": int(e.get("target_sec") or ep_sec),
+                "clips_suggest": clips_ep,
+                "clip_sec": c_sec,
+                "summary": e.get("summary") or "",
+                "source_char_count": int(e.get("source_char_count") or 0),
+            }
+        )
+    return {
+        "episode_outline": outline,
+        "episode_plan": plan,
+        "episode_ledger": ledger,
+        "characters": characters,
+        "locations": list(assets.get("locations") or []),
+        "scenes": scenes,
+        "logline": assets.get("logline") or outline.get("logline") or "",
+        "style_brief": assets.get("style_brief") or outline.get("style_brief") or "",
+        "episode_count": ep_n,
+        "episode_sec": ep_sec,
+        "purify_steps": {
+            "outline": True,
+            "assets_from_outline": True,
+            "source_text_split": True,
+            "outline_llm": bool(outline.get("llm_used")),
+            "assets_llm": bool(assets.get("llm_used")),
+        },
+        "payoff": (outline_eps[-1].get("hook") if outline_eps else "") or "闭环",
+    }
+
 
 
 def script_review(crew: CrewLLM, purify: dict) -> dict:
     prompt = f"""你是提纯审核。检查场次表是否可拍、有无漏主线、时长是否合理、有无违规。
 场次：{json.dumps(purify, ensure_ascii=False)[:8000]}
 输出 JSON：{{"pass": true, "notes": "", "risks": [], "fix_duration": true}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.2)
+    data = crew.ask_json(prompt, role="review", temperature=0.2, agent="script_extractor")
     if not data:
         data = {"pass": True, "notes": "自动放行（审核模型不可用，请人确认）", "risks": [], "fix_duration": True}
     data["pass"] = bool(data.get("pass", True))
@@ -629,7 +1161,7 @@ def build_screenplay(
             n = max(1, min(12, int(sc.get("shot_count") or 0)))
             scene_sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
             if n <= 0 and scene_sec > 0:
-                n = max(1, min(12, round(scene_sec / max(8, clip_sec_default))))
+                n = max(1, min(12, round(scene_sec / max(4, clip_sec_default))))
             n = max(1, n)
             if scene_sec <= 0:
                 scene_sec = float(n * clip_sec_default)
@@ -756,7 +1288,7 @@ def rewrite_screenplay_clip(crew: CrewLLM, clip: dict, *, note: str, scene: dict
 人工意见：{suggestion}
 
 输出 JSON：{{"visual":"", "dialogue":"", "emotion":"", "framing":"", "target_sec":10, "note":""}}"""
-    data = crew.ask_json(prompt, temperature=0.55)
+    data = crew.ask_json(prompt, temperature=0.55, agent="shot_director")
     if not data:
         base["note"] = suggestion
         base["visual"] = f"{base.get('visual') or ''}（改：{suggestion[:80]}）".strip()
@@ -793,7 +1325,7 @@ def densify_screenplay_episode(
     hint_n = int(clips_target or 0) or None
     suggestion = (note or "").strip() or (
         f"按本集时长 {ep_sec} 秒，由你决定场次数、片数、每片秒数与画面/台词提示词；"
-        "单片宜 8～12 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
+        "单片 4～8 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
     )
 
     flat: list[tuple[dict, dict]] = []
@@ -951,7 +1483,7 @@ def _llm_densify_episode(
     hint_line = (
         f"- 参考（非写死）：若单片约 {int(clip_sec)}s，大约 {clips_hint} 片/集——你可按节奏增减\n"
         if clips_hint
-        else f"- 参考单片约 {int(clip_sec)} 秒（8～12），片数由你定\n"
+        else f"- 参考单片约 {int(clip_sec)} 秒（4～8），片数由你定\n"
     )
     prompt = f"""你是本集导演。按「集时长」规划本集场次、片数、每片秒数与画面/台词提示词。
 硬性：
@@ -994,7 +1526,7 @@ def _llm_densify_episode(
     }}
   ]
 }}"""
-    data = crew.ask_json(prompt, temperature=0.55) or {}
+    data = crew.ask_json(prompt, temperature=0.55, agent="shot_director") or {}
     scenes = data.get("scenes") if isinstance(data, dict) else None
     if not isinstance(scenes, list) or not scenes:
         return None
@@ -1068,7 +1600,7 @@ def rewrite_screenplay_episode(
 ) -> dict:
     """重写本集：导演按集时长重规划片数/秒数/提示词，再必要时润色偏短片。"""
     suggestion = (note or "").strip() or (
-        "按本集时长规划场次与片数；画面可拍（构图光影动作人物）、台词加厚；单片 8～12 秒。"
+        "按本集时长规划场次与片数；画面可拍（构图光影动作人物）、台词加厚；单片 4～8 秒。"
     )
     ep = dict(episode)
     if densify:
@@ -1135,7 +1667,7 @@ def review_screenplay_episode(
     hint = (note or "").strip()
     prompt = f"""你是短剧分集审查。评本集剧本切片质量：
 1) 画面是否可拍（构图/动作/光影是否具体）
-2) 时长是否合理（单片约 8～12s，整集节奏）
+2) 时长是否合理（单片 4～8s，整集节奏）
 3) 人物一致性（出场角色是否连贯）
 4) 台词与画面是否匹配
 集：{json.dumps({"index": episode_sp.get("index"), "title": episode_sp.get("title"), "clip_count": episode_sp.get("clip_count")}, ensure_ascii=False)}
@@ -1143,7 +1675,7 @@ def review_screenplay_episode(
 生产状态：{json.dumps(prod_sum, ensure_ascii=False)[:1500]}
 人工关注：{hint or "无"}
 输出 JSON：{{"pass": true, "score": 0, "notes": "", "issues": [{{"clip_id":"", "severity":"", "severity":""}}], "fix_clips": []}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.2) or {}
+    data = crew.ask_json(prompt, role="review", temperature=0.2, agent="chief_reviewer") or {}
     if not data:
         short = [c["id"] for c in clips_sp if len(str(c.get("visual") or "")) < 24]
         data = {
@@ -1197,7 +1729,7 @@ def _fallback_shots_from_scenes(scenes: list[dict], *, aspect: str, style_label:
     shots: list[dict] = []
     for sc in scenes:
         sid = sc.get("id") or "SC01"
-        n = max(1, min(3, int(sc.get("shot_count") or 1)))
+        n = max(1, min(12, int(sc.get("shot_count") or 1)))
         scene_sec = float(sc.get("target_sec") or sc.get("approx_sec") or (n * 10))
         per = normalize_clip_sec(scene_sec / n)
         # distribute remainder on last shot
@@ -1232,9 +1764,16 @@ def _fallback_shots_from_scenes(scenes: list[dict], *, aspect: str, style_label:
     return shots
 
 
-def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None = None) -> dict:
-    """描述撰稿 + 表演指导 + 摄影师：按场景拆镜、定时长。"""
-    from app.video.face_lock import normalize_clip_sec
+def write_crew_pack_for_episode(
+    crew: CrewLLM,
+    novel: dict,
+    purify: dict,
+    episode: dict,
+    *,
+    render: dict | None = None,
+    asset_manifest: dict | None = None,
+) -> dict:
+    """切片对镜：只处理单集（大纲+本集原文片段+资产清单），单镜 4–8 秒。"""
     from app.video.novel_cast import character_bible, format_character_block
 
     rend = render or {}
@@ -1242,10 +1781,191 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
     style_label = rend.get("style_label") or rend.get("style") or "真人"
     kind_label = rend.get("video_kind_label") or rend.get("video_kind") or "短剧场次"
     chars = character_bible(novel)
+    # 优先用提纯锁定的主要角色外貌
+    purify_chars = list(purify.get("characters") or [])
+    if purify_chars:
+        # merge appearance into bible block via synthetic list
+        by = {c.get("name"): c for c in chars if c.get("name")}
+        for c in purify_chars:
+            name = c.get("name")
+            if not name:
+                continue
+            if name in by:
+                by[name] = {**by[name], **{k: v for k, v in c.items() if v}}
+            else:
+                by[name] = c
+        chars = list(by.values())
+    ep_i = int(episode.get("index") or 1)
+    ep_sec = int(episode.get("target_sec") or purify.get("episode_sec") or DEFAULT_EPISODE_SEC)
+    source_text = str(episode.get("source_text") or "")[:8000]
+    outline_one = {
+        "index": ep_i,
+        "title": episode.get("title"),
+        "target_sec": ep_sec,
+        "core_conflict": episode.get("core_conflict") or episode.get("goal") or "",
+        "hook": episode.get("hook") or "",
+        "summary": episode.get("summary") or "",
+        "chapters": list(episode.get("chapters") or []),
+    }
+    asset_block = (
+        "【素材库资产清单】每个镜头必须绑定其中的 face_id / scene_id / voice_id，禁止编造：\n"
+        + json.dumps(asset_manifest, ensure_ascii=False)[:3000]
+        + "\n"
+        if asset_manifest
+        else ""
+    )
+    prompt = f"""你是分镜导演（shot_director）。现在只处理第 {ep_i} 集，把这一集拆成镜头（微观分镜）。
+画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
+硬性：
+- 只处理本集，不要重新规划全集数，不要输出其他集的镜头。
+- 单镜 4～8 秒（禁止 8～12 秒）。本集总时长约 {ep_sec} 秒，镜头数按总时长÷单镜估算。
+- 每个镜头必须绑定资产清单中的 face_id / scene_id（若有）/ voice_id。
+- 每个镜头必须输出纯英文 action_desc_en（供 Flux 首帧，禁止中文），例如 "modern office desk, Li Ming sitting in a chair wearing a dress shirt"。
+- 如果某句台词字数过多，请拆成两个镜头：一个说话镜头，一个倾听/反应镜头（勿在一句台词中间截断）。
+- 每个分镜的切分必须紧凑，严禁生成没有台词且无新动作推进的冗余过渡镜头。
+- prompt / visual 可用中文写清姿态/环境/光影/景别/运镜；action_desc_en 必须纯英文且具体。
+
+本集大纲：
+{json.dumps(outline_one, ensure_ascii=False)}
+
+本集原文片段（已按集切分，勿索要全文）：
+{source_text or '（无原文片段，仅按大纲拆镜）'}
+
+人设：
+{format_character_block(chars)}
+
+主要场景（全局）：
+{json.dumps(purify.get('locations') or [{'name': s.get('location')} for s in (purify.get('scenes') or [])], ensure_ascii=False)[:2500]}
+{asset_block}
+输出 JSON：
+{{
+  "shots": [
+    {{
+      "scene_id": "E{ep_i:02d}_S01",
+      "beat_id": "E{ep_i:02d}_S01",
+      "shot_id": "E{ep_i:02d}_01",
+      "episode": {ep_i},
+      "framing": "中景",
+      "movement": "缓推",
+      "suggested_move": "push_in",
+      "cast": [],
+      "location": "",
+      "emotion": "",
+      "visual": "",
+      "prompt": "",
+      "action_desc_en": "modern office desk, character sitting in a chair wearing a dress shirt",
+      "dialogue": "",
+      "target_sec": 6,
+      "ambient_sound": ""
+    }}
+  ]
+}}"""
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55, agent="shot_director") or {}
+    shots = [s for s in (data.get("shots") or []) if isinstance(s, dict)]
+    if not shots:
+        from app.video.engine_schedule import AGENT_SLICE_FAIL
+
+        raise RuntimeError(AGENT_SLICE_FAIL)
+    from app.video.engine_schedule import split_overlong_shot
+
+    fixed: list[dict] = []
+    for sh in shots:
+        sh = dict(sh)
+        sh["episode"] = ep_i
+        if not sh.get("shot_id"):
+            sh["shot_id"] = f"E{ep_i:02d}_{len(fixed)+1:02d}"
+        # >8s must split (or raise); never clamp with normalize_clip_sec here
+        fixed.extend(split_overlong_shot(sh))
+    shots = fixed
+    from app.video.prompt_en import has_cjk
+    from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+
+    for sh in shots:
+        if prompt_too_short(sh.get("prompt") or sh.get("visual")):
+            expand_shot_inplace(sh, force=True)
+        ade = str(sh.get("action_desc_en") or "").strip()
+        if not ade or has_cjk(ade):
+            sid = sh.get("shot_id") or "?"
+            raise RuntimeError(
+                f"镜头 {sid} 缺少纯英文 action_desc_en（禁止用中文词表翻译凑 Flux 提示词），请重试切片。"
+            )
+    return {
+        "episode": ep_i,
+        "descriptions": data.get("descriptions") or [],
+        "performance": data.get("performance") or [],
+        "shots": shots,
+        "scene_count": 1,
+    }
+
+
+def write_crew_pack(
+    crew: CrewLLM,
+    novel: dict,
+    purify: dict,
+    *,
+    render: dict | None = None,
+    episode_outline: dict | None = None,
+    asset_manifest: dict | None = None,
+    episode_index: int | None = None,
+    episode: dict | None = None,
+) -> dict:
+    """描述撰稿 + 表演指导 + 摄影师。
+
+    默认按单集调用（episode_index / episode）；若未指定单集且只有大纲，则拒绝一次吞全集，
+    仅在传入 episode 时拆镜。兼容旧调用：若仍有 purify.scenes 场次且无大纲，走旧场景拆镜。
+    """
+    outline = episode_outline or purify.get("episode_outline") or {}
+    outline_eps = list((outline or {}).get("episodes") or [])
+    if episode is None and episode_index is not None and outline_eps:
+        episode = next((e for e in outline_eps if int(e.get("index") or 0) == int(episode_index)), None)
+    if episode is not None:
+        return write_crew_pack_for_episode(
+            crew,
+            novel,
+            purify,
+            episode,
+            render=render,
+            asset_manifest=asset_manifest,
+        )
+    # 兼容：无大纲时按旧场景表一次拆（仅短篇/旧项目）
     scenes = _scenes_from_purify(purify)
-    prompt = f"""你同时扮演：描述撰稿、表演指导、摄影师。画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
+    if outline_eps:
+        # 有大纲却未指定单集：逐集合并（调用方应改为按集；此处兜底）
+        all_shots = []
+        desc = []
+        perf = []
+        for e in outline_eps:
+            part = write_crew_pack_for_episode(
+                crew, novel, purify, e, render=render, asset_manifest=asset_manifest
+            )
+            all_shots.extend(part.get("shots") or [])
+            desc.extend(part.get("descriptions") or [])
+            perf.extend(part.get("performance") or [])
+        return {
+            "descriptions": desc,
+            "performance": perf,
+            "shots": all_shots,
+            "scene_count": len(outline_eps),
+            "scenes": scenes,
+            "per_episode": True,
+        }
+    from app.video.novel_cast import character_bible, format_character_block
+
+    rend = render or {}
+    aspect = rend.get("aspect") or "16:9"
+    style_label = rend.get("style_label") or rend.get("style") or "真人"
+    kind_label = rend.get("video_kind_label") or rend.get("video_kind") or "短剧场次"
+    chars = character_bible(novel)
+    asset_block = (
+        "【素材库资产清单】每个镜头必须绑定其中的 face_id / scene_id / voice_id，禁止编造：\n"
+        + json.dumps(asset_manifest, ensure_ascii=False)[:3000]
+        + "\n"
+        if asset_manifest
+        else ""
+    )
+    prompt = f"""你是分镜导演（shot_director）。按场景拆镜、定时长。画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
 【硬约束】以场景为单位拆镜：每个 scene 拆 shot_count 镜（1～3），该场所有镜 target_sec 之和 ≈ 场景 target_sec。
-单镜约 8～12 秒。prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
+单镜 4～8 秒（禁止 8～12 秒）。prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
 景别写在 framing；movement / suggested_move 写运镜（运镜 Agent 稍后细化机器参数）。
 【硬约束·提示词】每镜 prompt 必须 ≥80 字，且同时写清：①视觉（姿态/站位/环境/光影）②景别 ③运镜意图；禁止只写「中景」「对话」等空壳。
 
@@ -1254,7 +1974,7 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
 
 书讯：{(novel.get('meta') or {})}
 场景表：{json.dumps(scenes, ensure_ascii=False)[:7500]}
-
+{asset_block}
 输出 JSON：
 {{
   "descriptions": [{{"scene_id": "SC01", "beat_id": "SC01", "visual": "", "prompt": "", "negative": ""}}],
@@ -1272,46 +1992,32 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
       "emotion": "",
       "visual": "中文画面描述（姿态/环境/光影）",
       "prompt": "完整可拍提示（含景别+运镜，≥80字）",
-      "target_sec": 10
+      "target_sec": 6,
+      "ambient_sound": "环境音，如 雨声/叹气"
     }}
   ]
 }}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55)
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55, agent="shot_director") or {}
     if not data.get("shots"):
-        shots = _fallback_shots_from_scenes(scenes, aspect=aspect, style_label=style_label)
-        data = {
-            "descriptions": [
-                {
-                    "scene_id": s.get("id"),
-                    "beat_id": s.get("id"),
-                    "visual": s.get("action"),
-                    "prompt": s.get("action"),
-                    "negative": "text, watermark, different face",
-                }
-                for s in scenes
-            ],
-            "performance": [
-                {
-                    "scene_id": s.get("id"),
-                    "beat_id": s.get("id"),
-                    "emotion": s.get("emotion"),
-                    "blocking": "",
-                    "eyeline": "",
-                }
-                for s in scenes
-            ],
-            "shots": shots,
-        }
+        from app.video.engine_schedule import AGENT_SLICE_FAIL
+
+        raise RuntimeError(AGENT_SLICE_FAIL)
+
+    from app.video.engine_schedule import split_overlong_shot
+    from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
 
     by_scene = {s.get("id"): s for s in scenes if s.get("id")}
+    fixed: list[dict] = []
     for sh in data.get("shots") or []:
+        sh = dict(sh)
         sid = sh.get("scene_id") or sh.get("beat_id")
         if sid and not sh.get("scene_id"):
             sh["scene_id"] = sid
         if sid and not sh.get("beat_id"):
             sh["beat_id"] = sid
         sc = by_scene.get(sid) or {}
-        sh["target_sec"] = normalize_clip_sec(sh.get("target_sec") or sc.get("target_sec") or 10)
+        if sh.get("target_sec") in (None, "", 0, "0"):
+            sh["target_sec"] = sc.get("target_sec") or DEFAULT_CLIP_SEC
         if not sh.get("cast"):
             sh["cast"] = list(sc.get("cast") or [])
         if not sh.get("location"):
@@ -1323,14 +2029,15 @@ def write_crew_pack(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | 
             sh["suggested_move"] = sh.get("movement") or sc.get("suggested_move") or "static"
         if not sh.get("emotion"):
             sh["emotion"] = sc.get("emotion") or ""
-        # 导演落镜后立刻规则补齐短提示（审美审前）
-        from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
-
-        if prompt_too_short(sh.get("prompt") or sh.get("visual")):
-            expand_shot_inplace(sh, force=True)
+        for piece in split_overlong_shot(sh):
+            if prompt_too_short(piece.get("prompt") or piece.get("visual")):
+                expand_shot_inplace(piece, force=True)
+            fixed.append(piece)
+    data["shots"] = fixed
     data["scene_count"] = len(scenes)
     data["scenes"] = scenes
     return data
+
 
 
 def plan_camera_moves(crew: CrewLLM, purify: dict, shots: list[dict]) -> list[dict]:
@@ -1356,7 +2063,7 @@ def plan_camera_moves(crew: CrewLLM, purify: dict, shots: list[dict]) -> list[di
   ]
 }}
 move 仅限：static|push_in|pull_out|pan_left|pan_right|tilt_up|tilt_down|orbit_slow；intensity 0.25～1.0。"""
-    data = crew.ask_json(prompt, temperature=0.35)
+    data = crew.ask_json(prompt, temperature=0.35, agent="video_crew")
     plans = list((data or {}).get("shots") or [])
     return enrich_shots_with_camera(shots, plans)
 
@@ -1387,7 +2094,7 @@ logline：{purify.get('logline') or ''}
   "highlight_shot_ids": [],
   "platform_notes": ""
 }}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="creative"), temperature=0.55)
+    data = crew.ask_json(_ground(prompt, novel, kind="creative"), temperature=0.55, agent="script_extractor")
     if not data:
         title = (novel.get("meta") or {}).get("title") or "短篇"
         data = {
@@ -1455,7 +2162,7 @@ def plan_aesthetic(
 }}
 规则：prompt 过短或缺景别/运镜 → need_expand=true 并列入 expand_shot_ids；全部可拍才 pass=true。"""
     # 审美审提示用 review 角色（面板 review_model = novel-qwen / 32B）
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), role="review", temperature=0.35)
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), role="review", temperature=0.35, agent="vision_translator")
     if not data:
         data = {
             "palette": {"primary": "amber", "secondary": "teal", "accent": "skin", "avoid": ["neon purple"]},
@@ -1557,7 +2264,7 @@ def build_locks(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None
 }}
 硬约束：每个角色必须有稳定且互不相同的 face_id（格式 face_姓名，禁止 face_xxx）；
 ref_prompt 必须强制写出性别/年龄/发型（从人设推断）；禁止变脸/改名/发型串人/复用同图。"""
-    data = crew.ask_json(_ground(prompt, novel, kind="cast"), temperature=0.45)
+    data = crew.ask_json(_ground(prompt, novel, kind="cast"), temperature=0.45, agent="vision_translator")
     from app.video.novel_cast import prepare_character_lock
 
     if not data.get("characters"):
@@ -1622,7 +2329,7 @@ def image_review(crew: CrewLLM, shot: dict, path: str, *, face_gate_result: dict
 文件：{path}
 锁脸闸：{json.dumps(face_gate_result or {}, ensure_ascii=False)[:1500]}
 输出 JSON：{{"pass": true, "face_ok": true, "notes": "", "rework_step": "storyboard", "feedback": ""}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.1)
+    data = crew.ask_json(prompt, role="review", temperature=0.1, agent="chief_reviewer")
     if not data:
         data = {"pass": True, "face_ok": True, "notes": "文案审占位", "rework_step": "storyboard", "feedback": ""}
     data = _normalize_review(data, default_rework="storyboard")
@@ -1645,7 +2352,7 @@ def tts_review(crew: CrewLLM, clip: dict, shot: dict) -> dict:
 镜头：{json.dumps(shot, ensure_ascii=False)[:1500]}
 片：{json.dumps({k: clip.get(k) for k in ('id','status','assets','reviews')}, ensure_ascii=False)[:1500]}
 输出 JSON：{{"pass": true, "notes": "", "rework_step": "tts", "feedback": ""}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.1)
+    data = crew.ask_json(prompt, role="review", temperature=0.1, agent="chief_reviewer")
     if not data:
         data = {"pass": True, "notes": "配音审占位放行", "rework_step": "tts", "feedback": ""}
     return _normalize_review(data, default_rework="tts")
@@ -1657,7 +2364,7 @@ def clip_review(crew: CrewLLM, clip: dict, *, face_gate_result: dict | None = No
 片信息：{json.dumps(clip, ensure_ascii=False)[:2200]}
 锁脸闸：{json.dumps(face_gate_result or {}, ensure_ascii=False)[:1500]}
 输出 JSON：{{"pass": true, "face_ok": true, "notes": "", "rework_step": "render", "feedback": ""}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.1)
+    data = crew.ask_json(prompt, role="review", temperature=0.1, agent="chief_reviewer")
     if not data:
         data = {"pass": True, "face_ok": True, "notes": "成片审占位", "rework_step": "render", "feedback": ""}
     data = _normalize_review(data, default_rework="render")
@@ -1691,7 +2398,7 @@ def episode_review(crew: CrewLLM, episode: dict, *, assemble_meta: dict | None =
 片摘要：{json.dumps(summary, ensure_ascii=False)[:3000]}
 合集元数据：{json.dumps(assemble_meta or {}, ensure_ascii=False)[:1000]}
 输出 JSON：{{"pass": true, "notes": "", "rework_step": "assemble", "rework_clips": [], "feedback": ""}}"""
-    data = crew.ask_json(prompt, role="review", temperature=0.1)
+    data = crew.ask_json(prompt, role="review", temperature=0.1, agent="chief_reviewer")
     if not data:
         # rule fallback: all clips approved + assemble path present
         missing = [c.get("id") for c in clips if c.get("status") != "approved"]

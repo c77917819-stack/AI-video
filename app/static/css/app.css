@@ -2752,3 +2752,58 @@ pre {
   font-weight: 650;
 }
 .workspace-chrome .panel-title { display: none; }
+
+
+/* —— 视频工作室：四模块进度与按钮层级 —— */
+.wf-modules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  list-style: none;
+  padding: 8px 0;
+  margin: 0 0 8px;
+}
+.wf-step { opacity: 0.55; font-size: 13px; }
+.wf-step.is-done { opacity: 0.9; color: #7dcea0; }
+.wf-step.is-current { opacity: 1; font-weight: 600; color: #5dade2; }
+#video-studio, .video-page {
+  background: #14181f;
+  color: #e8eaed;
+  border-radius: 10px;
+}
+.video-page .lede, .video-page .muted { color: #9aa3af; }
+.video-page button.primary {
+  background: #3b82f6;
+  color: #fff;
+  border: none;
+  font-weight: 600;
+}
+.video-page button.ghost {
+  background: transparent;
+  border: 1px solid #4b5563;
+  color: #e5e7eb;
+}
+.video-page button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* 集解析：大绿色冻结按钮 */
+.freeze-big-btn {
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  padding: 18px 28px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #fff;
+  background: #1f9d55;
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(31, 157, 85, 0.35);
+}
+.freeze-big-btn:hover:not(:disabled) { background: #18864a; }
+.freeze-big-btn:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+.freeze-big-btn.is-frozen { background: #1f6b4a; }
+.manual-char-add input[type="text"] { padding: 6px 8px; }

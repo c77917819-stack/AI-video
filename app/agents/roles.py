@@ -1549,11 +1549,26 @@ class MemoryAgent(Agent):
         return self.use("unlock_chapter", novel_id=novel_id, number=number)
 
 
-class VideoDirectorAgent(Agent):
-    """短篇视频：提纯 + 时长；实际推理在 video.crew / pipeline。"""
+# ---------------------------------------------------------------------------
+# 妙笔生影 · 视频 5 核心 Agent（四大模块）
+#   模块一 前置与提纯（文本）      script_extractor  分析小说 / 提纯 / 集解析（大纲→主资产→原文切分）（大纲→主资产→原文切分）
+#   模块二 视觉资产建立（图片）    vision_translator 人物定妆入库 / 场景入库
+#   模块三 核心切片与对镜（导演）  shot_director     切片对镜（微观分镜，单镜 4–8 秒）
+#   模块四 视频生成与成片（合成）  video_crew + chief_reviewer
+# ---------------------------------------------------------------------------
 
-    name = "video_director"
-    skill_file = "video_director.md"
+
+class ScriptExtractorAgent(Agent):
+    """剧本提取师：分析小说 → 提纯（保存规划）→ 集解析（大纲→主资产→原文切分）。不拆镜头。"""
+
+    name = "script_extractor"
+    label = "剧本提取师"
+    skill_files = (
+        "novel_analysis.md",
+        "script_characters.md",
+        "script_worldbuilding.md",
+        "episode_planning.md",
+    )
     model_role = "write"
     allowed_tools = ("get_novel", "video_status", "video_open", "video_run_director", "video_confirm")
 
@@ -1562,11 +1577,37 @@ class VideoDirectorAgent(Agent):
         return self.use("video_run_director", novel_id=novel_id)
 
 
+class VisionTranslatorAgent(Agent):
+    """视觉翻译官 & 定妆师：中文设定 → 英文 Flux Prompt；定妆/场景入库与风格统一。"""
+
+    name = "vision_translator"
+    label = "视觉翻译官&定妆师"
+    skill_files = ("prompt_translation.md", "asset_management.md", "video_aesthetic.md")
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status")
+
+
+class ShotDirectorAgent(Agent):
+    """分镜导演 & 调度员：单集微观切片（4–8 秒）+ 资产绑定 + 引擎调度 + 声音设计。"""
+
+    name = "shot_director"
+    label = "分镜导演&调度员"
+    skill_files = (
+        "shot_splitting.md",
+        "asset_binding.md",
+        "engine_dispatch.md",
+        "audio_design.md",
+    )
+    model_role = "write"
+    allowed_tools = ("get_novel", "video_status", "video_open")
+
+
 class VideoCrewAgent(Agent):
-    """定妆 / 队列 / 重跑；生图 TTS 由本机 provider 执行。"""
+    """执行剧组：Flux 首帧 / edge-tts 配音 / H3·LTX 视频；任务队列与运镜。"""
 
     name = "video_crew"
-    skill_file = "video_crew.md"
+    label = "执行剧组"
+    skill_files = ("render_queue.md", "video_camera.md")
     model_role = "write"
     allowed_tools = (
         "get_novel",
@@ -1580,38 +1621,12 @@ class VideoCrewAgent(Agent):
         return self.use("video_queue_step", novel_id=novel_id, max_steps=max_steps)
 
 
-class VideoCameraAgent(Agent):
-    """运镜：场景内每镜推拉摇移 → Ken Burns / I2V 参数（实际由 crew.plan_camera_moves 执行）。"""
+class ChiefReviewerAgent(Agent):
+    """终审导演：审片风控（脸崩/嘴型/闪烁/手部畸形）+ 合片。"""
 
-    name = "video_camera"
-    skill_file = "video_camera.md"
-    model_role = "write"
-    allowed_tools = ("get_novel", "video_status")
-
-
-class VideoAestheticAgent(Agent):
-    """审美：调色构图风格一致 → locks.style / 分镜 aesthetic（crew.plan_aesthetic）。"""
-
-    name = "video_aesthetic"
-    skill_file = "video_aesthetic.md"
-    model_role = "review"  # 审片提示走 review_model（novel-qwen / 32B）
-    allowed_tools = ("get_novel", "video_status")
-
-
-class VideoCreativeAgent(Agent):
-    """创意：卖点/钩子/片种包装（crew.plan_creative）。"""
-
-    name = "video_creative"
-    skill_file = "video_creative.md"
-    model_role = "write"
-    allowed_tools = ("get_novel", "video_status", "video_open")
-
-
-class VideoReviewAgent(Agent):
-    """逐步审查：图审/声审/片审/合集审；不过回上一步（pipeline 回修环）。"""
-
-    name = "video_review"
-    skill_file = "video_review.md"
+    name = "chief_reviewer"
+    label = "终审导演"
+    skill_files = ("quality_control.md", "timeline_merge.md")
     model_role = "review"
     allowed_tools = (
         "get_novel",
@@ -1619,6 +1634,27 @@ class VideoReviewAgent(Agent):
         "video_queue_step",
         "video_retry_clip",
     )
+
+
+# 已退役的旧视频角色：保留类名避免旧 import 报错，但不再进入视频花名册。
+class VideoDirectorAgent(ScriptExtractorAgent):
+    """Retired → script_extractor."""
+
+
+class VideoCreativeAgent(ScriptExtractorAgent):
+    """Retired → script_extractor."""
+
+
+class VideoCameraAgent(VideoCrewAgent):
+    """Retired → video_crew (video_camera.md)."""
+
+
+class VideoAestheticAgent(VisionTranslatorAgent):
+    """Retired → vision_translator (video_aesthetic.md)."""
+
+
+class VideoReviewAgent(ChiefReviewerAgent):
+    """Retired → chief_reviewer."""
 
 
 class AgentRoster:
@@ -1630,12 +1666,17 @@ class AgentRoster:
         self.reviewer = ReviewerAgent(llm_factory, tools)
         self.short_story = ShortStoryAgent(llm_factory, tools)
         self.memory = MemoryAgent(llm_factory, tools)
-        self.video_director = VideoDirectorAgent(llm_factory, tools)
-        self.video_creative = VideoCreativeAgent(llm_factory, tools)
-        self.video_camera = VideoCameraAgent(llm_factory, tools)
-        self.video_aesthetic = VideoAestheticAgent(llm_factory, tools)
+        self.script_extractor = ScriptExtractorAgent(llm_factory, tools)
+        self.vision_translator = VisionTranslatorAgent(llm_factory, tools)
+        self.shot_director = ShotDirectorAgent(llm_factory, tools)
         self.video_crew = VideoCrewAgent(llm_factory, tools)
-        self.video_review = VideoReviewAgent(llm_factory, tools)
+        self.chief_reviewer = ChiefReviewerAgent(llm_factory, tools)
+        # 兼容旧属性名（指向替代它的新 Agent）
+        self.video_director = self.script_extractor
+        self.video_creative = self.script_extractor
+        self.video_camera = self.video_crew
+        self.video_aesthetic = self.vision_translator
+        self.video_review = self.chief_reviewer
 
     def list_agents(self) -> list[dict]:
         return [
@@ -1648,11 +1689,23 @@ class AgentRoster:
                 self.reviewer,
                 self.short_story,
                 self.memory,
-                self.video_director,
-                self.video_creative,
-                self.video_camera,
-                self.video_aesthetic,
+                self.script_extractor,
+                self.vision_translator,
+                self.shot_director,
                 self.video_crew,
-                self.video_review,
+                self.chief_reviewer,
+            )
+        ]
+
+    def list_video_agents(self) -> list[dict]:
+        """视频工作室花名册：5 个核心 Agent，按四大模块排列。"""
+        return [
+            agent.info()
+            for agent in (
+                self.script_extractor,
+                self.vision_translator,
+                self.shot_director,
+                self.video_crew,
+                self.chief_reviewer,
             )
         ]

@@ -33,7 +33,19 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "title": title,
         "aspect": "16:9",
         "status": "new",  # new|purifying|awaiting_script_review|crew|queued|done|error
-        "phase": "",
+        "phase": "analyze_novel",
+        "workflow": {
+            "stage": "analyze_novel",
+            "completed": {
+                "analyze_novel": False,
+                "purify": False,
+                "cast_characters": False,
+                "scene_refs": False,
+                "analyze_episodes": False,
+                "generate_images": False,
+            },
+        },
+        "novel_analysis": {},
         "created_at": _now(),
         "updated_at": _now(),
         "cover": "",
@@ -60,6 +72,12 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "reviews": {
             "script": {"pass": None, "notes": "", "by": ""},
             "look": {"pass": None, "notes": ""},
+        },
+        "asset_library": {
+            "clothing": [],  # 服装资产：{id,name,ref_images,prompt}
+            "characters": [],
+            "scenes": [],
+            "voices": [],
         },
         "locks": {
             "style": {
@@ -103,6 +121,15 @@ def load_project(store_root: Path, novel_id: str) -> dict[str, Any]:
     data.setdefault("render", empty_project(novel_id)["render"])
     data.setdefault("episode_count", 1)
     data.setdefault("aspect", "16:9")
+    data.setdefault("workflow", empty_project(novel_id)["workflow"])
+    data.setdefault("novel_analysis", {})
+    data.setdefault("asset_library", empty_project(novel_id).get("asset_library") or {"clothing": [], "characters": [], "scenes": [], "voices": []})
+    try:
+        from app.video.workflow import sync_workflow
+
+        sync_workflow(data)
+    except Exception:
+        pass
     return data
 
 

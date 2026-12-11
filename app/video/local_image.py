@@ -17,6 +17,8 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 _LOCAL_CANDIDATES = [
     Path.home() / "Models" / "sdxl-turbo",
     Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "sdxl-turbo",
+    Path("/data4/data2_backup/models-home/modelscope/models/AI-ModelScope--sdxl-turbo/snapshots/master"),
+    Path("/data5/Models/modelscope/models/AI-ModelScope--sdxl-turbo"),
 ]
 
 
@@ -55,6 +57,8 @@ def resolve_ip_adapter_root() -> Path | None:
         IP_ADAPTER_DIR,
         Path.home() / "Models" / "modelscope" / "models" / "AI-ModelScope--IP-Adapter" / "snapshots" / "master",
         Path.home() / "Models" / "modelscope" / "AI-ModelScope" / "IP-Adapter",
+        Path("/data4/data2_backup/models-home/modelscope/models/AI-ModelScope--IP-Adapter/snapshots/master"),
+        Path("/data5/Models/modelscope/models/AI-ModelScope--IP-Adapter/snapshots/master"),
     ]
     # HF hub snapshot layouts
     hf = Path.home() / "Models" / "hf" / "hub"
@@ -73,6 +77,11 @@ def ip_adapter_ready() -> bool:
 
 
 def _conda_python() -> Path | None:
+    env_py = (os.environ.get("AI_VIDEO_IMAGE_PYTHON") or "").strip()
+    if env_py:
+        cand = Path(env_py)
+        if cand.exists():
+            return cand
     if CONDA_PY.exists():
         return CONDA_PY
     return None

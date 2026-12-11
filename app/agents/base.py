@@ -17,9 +17,29 @@ def _short_model_error(text: str, *, limit: int = 160) -> str:
     return one[: limit - 1] + "…"
 
 
+def load_skill_texts(names) -> str:
+    """Read and concatenate skill .md files, each headed by its file name."""
+    names = [str(n) for n in (names or [])]
+    multi = len(names) > 1
+    parts: list[str] = []
+    for name in names:
+        path = SKILLS_DIR / str(name)
+        if not path.exists():
+            continue
+        body = path.read_text(encoding="utf-8").strip()
+        if not body:
+            continue
+        parts.append(f"【技能 · {name}】\n{body}" if multi else body)
+    return "\n\n".join(parts)
+
+
 class Agent:
     name: str = "agent"
     skill_file: str = ""
+    # Multiple skill files for one agent (video matrix). When set, takes precedence
+    # over the single skill_file; skill_file is kept for backward compatibility.
+    skill_files: tuple[str, ...] = ()
+    label: str = ""
     allowed_tools: tuple[str, ...] = ()
     # write | review — which settings model slot to use
     model_role: str = "write"
@@ -29,11 +49,16 @@ class Agent:
         self.toolkit = toolkit
         self.skill = self._load_skill()
 
+    def skill_names(self) -> list[str]:
+        names: list[str] = []
+        for n in tuple(self.skill_files or ()) or ((self.skill_file,) if self.skill_file else ()):
+            n = str(n or "").strip()
+            if n and n not in names:
+                names.append(n)
+        return names
+
     def _load_skill(self) -> str:
-        if not self.skill_file:
-            return ""
-        path = SKILLS_DIR / self.skill_file
-        return path.read_text(encoding="utf-8") if path.exists() else ""
+        return load_skill_texts(self.skill_names())
 
     def llm(self) -> LocalLLM:
         return self._llm_factory(self.model_role)
@@ -148,9 +173,12 @@ class Agent:
         return self.toolkit.call(tool_name, **kwargs)
 
     def info(self) -> dict:
+        names = self.skill_names()
         return {
             "name": self.name,
-            "skill": self.skill_file,
+            "label": self.label or self.name,
+            "skill": self.skill_file or (names[0] if names else ""),
+            "skills": names,
             "tools": list(self.__class__.allowed_tools),
             "model_role": self.model_role,
         }

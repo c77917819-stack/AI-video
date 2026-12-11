@@ -86,10 +86,14 @@ def assign_voices_to_locks(locks: dict) -> dict:
             ch["tts_voice"] = voice
             ch["tts_voice_locked"] = True
         used.add(str(ch["tts_voice"]))
+        ch["voice_id"] = str(ch.get("voice_id") or ch["tts_voice"])
         ch.setdefault("tts_profile", infer_gender(ch))
     locks["characters"] = chars
     voice_map = {str(c.get("name") or ""): c.get("tts_voice") for c in chars if c.get("name")}
     locks["voice_map"] = voice_map
+    locks["voice_id_map"] = {
+        str(c.get("name") or ""): c.get("voice_id") or c.get("tts_voice") for c in chars if c.get("name")
+    }
     locks["narrator_voice"] = locks.get("narrator_voice") or NARRATOR_VOICE
     style = dict(locks.get("style") or {})
     style["tts_policy"] = "one_character_one_voice"

@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 
-DEFAULT_CLIP_SEC = 10.0
-CLIP_SEC_MIN = 8.0
-CLIP_SEC_MAX = 12.0
+# 单镜 4–8 秒（H3 主力；长镜易脸崩/动作发软）。不再使用 8–12 秒。
+DEFAULT_CLIP_SEC = 6.0
+CLIP_SEC_MIN = 4.0
+CLIP_SEC_MAX = 8.0
 FACE_FAIL_LIMIT = 2  # consecutive face fails → pause that clip (red)
 
 
@@ -18,8 +19,8 @@ def normalize_clip_sec(value: Any, default: float = DEFAULT_CLIP_SEC) -> float:
         sec = default
     if sec <= 0:
         sec = default
-    # MVP：单片约 10 秒；允许小幅浮动
-    return max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, sec if abs(sec - default) <= 4 else default))
+    # 单镜强制夹在 4–8 秒；旧数据里的 10–12 秒镜头压到 8 秒
+    return max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, sec))
 
 
 def ensure_character_face_lock(ch: dict) -> dict:
@@ -50,11 +51,23 @@ def ensure_character_face_lock(ch: dict) -> dict:
     ip["weight"] = clamp_ref_only(ip.get("weight") or ip.get("ref_only_weight") or REF_ONLY_WEIGHT_DEFAULT)
     ip["ref_only_weight"] = clamp_ref_only(ip.get("ref_only_weight") or ip["weight"])
     ip["model"] = ip.get("model") or "ip-adapter-sdxl"  # vit-h RefOnly；FaceID 另层
+    # 模块二：定妆多角度槽位 + LoRA 挂载点（可空，UI/上传后续填）
+    ref_slots = dict(ch.get("ref_slots") or {})
+    for slot in ("frontal", "side", "full_body", "expression"):
+        ref_slots.setdefault(slot, list(ref_slots.get(slot) or ([] if slot != "frontal" else list(refs))))
+    if refs and not ref_slots.get("frontal"):
+        ref_slots["frontal"] = list(refs)
+    clothing_ids = list(ch.get("clothing_ids") or [])
+    if ch.get("clothing") and ch.get("clothing") not in clothing_ids:
+        clothing_ids.append(str(ch.get("clothing")))
     ch.update(
         {
             "name": name,
             "face_id": face_id,
             "ref_images": refs,
+            "ref_slots": ref_slots,
+            "lora_path": ch.get("lora_path") or None,
+            "clothing_ids": clothing_ids,
             "do_not": do_not,
             "ip_adapter": ip,
             "face_lock": True,
@@ -76,9 +89,18 @@ def harden_locks(locks: dict) -> dict:
     chars = [ensure_character_face_lock(dict(c)) for c in (locks.get("characters") or [])]
     if not chars:
         chars = [ensure_character_face_lock({"name": "主角", "ref_prompt": "protagonist face sheet"})]
+    # ASCII keys for backends/prompts; UI still shows Chinese name / face_id label
+    for i, ch in enumerate(chars, start=1):
+        ch.setdefault("face_key", f"face_id_{i:03d}")
+        ch["face_key"] = str(ch.get("face_key") or f"face_id_{i:03d}")
+    locs = list(locks.get("locations") or [])
+    for i, loc in enumerate(locs, start=1):
+        if isinstance(loc, dict):
+            loc.setdefault("scene_key", f"scene_id_{i:03d}")
+            loc["scene_key"] = str(loc.get("scene_key") or f"scene_id_{i:03d}")
     locks["style"] = style
     locks["characters"] = chars
-    locks.setdefault("locations", locks.get("locations") or [])
+    locks["locations"] = locs
     # 一人一声：edge-tts 声线写入 locks（全片一致）
     locks = assign_voices_to_locks(locks)
     return locks

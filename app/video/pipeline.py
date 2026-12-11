@@ -32,6 +32,14 @@ from app.video.face_lock import (
 )
 from app.video.providers import get_providers
 
+from app.video.workflow import (
+    WorkflowGateError,
+    mark_completed,
+    require_stage,
+    status_payload as workflow_status_payload,
+    sync_workflow,
+)
+
 CLIP_STEPS = (
     "storyboard",
     "image_review",
@@ -64,6 +72,85 @@ CLIP_STEP_LABEL = {
 REVIEW_FAIL_LIMIT = 2
 
 
+
+def _has_episode_shells(proj: dict) -> bool:
+    eps = proj.get("episodes") or []
+    if not eps:
+        return False
+    return any((e.get("clips") or []) for e in eps)
+
+
+def _setting_frozen(proj: dict) -> bool:
+    wf = proj.get("workflow") or {}
+    return bool(proj.get("setting_confirmed") or (wf.get("freezes") or {}).get("setting_pack"))
+
+
+def confirmed_cast_names(proj: dict) -> set[str] | None:
+    """定妆页允许出现的角色名：冻结时确认的角色清单 + 之后手动添加的角色。
+
+    返回 None 表示该项目还没走「集解析→冻结」（旧流程），不做过滤。
+    """
+    purify = proj.get("purify") or {}
+    outline = proj.get("episode_outline") or {}
+    frozen = _setting_frozen(proj)
+    via_parse = bool((purify.get("purify_steps") or {}).get("assets_from_outline"))
+    if not (frozen or via_parse or outline.get("done")):
+        return None
+    names: set[str] = set()
+    for c in purify.get("characters") or []:
+        if isinstance(c, dict) and (c.get("name") or "").strip():
+            names.add(c["name"].strip())
+    locks = proj.get("locks") or {}
+    for key in ("confirmed_cast",):
+        for n in locks.get(key) or proj.get(key) or []:
+            if isinstance(n, str) and n.strip():
+                names.add(n.strip())
+    for c in locks.get("characters") or []:
+        if isinstance(c, dict) and (c.get("manual") or c.get("source") == "manual"):
+            n = (c.get("name") or "").strip()
+            if n:
+                names.add(n)
+    return names
+
+
+def filter_costume_characters(proj: dict, chars: list) -> list:
+    allowed = confirmed_cast_names(proj)
+    out = []
+    for c in chars or []:
+        if not isinstance(c, dict):
+            continue
+        name = (c.get("name") or "").strip()
+        manual = bool(c.get("manual") or c.get("source") == "manual")
+        if allowed is None:
+            # 旧流程项目：至少去掉占位「主角」
+            if name == "主角" and not manual and str(c.get("source") or "") in {"fallback", "placeholder", ""} and not (
+                c.get("appearance") or c.get("role")
+            ):
+                continue
+            out.append(c)
+            continue
+        if name in allowed or manual:
+            out.append(c)
+    return out
+
+
+def costume_view_project(proj: dict) -> dict:
+    """返回给前端的项目副本：定妆角色列表只保留确认/手动添加的角色（不改磁盘文件）。"""
+    import copy
+
+    locks = proj.get("locks") or {}
+    chars = list(locks.get("characters") or [])
+    kept = filter_costume_characters(proj, chars)
+    if len(kept) == len(chars):
+        return proj
+    view = dict(proj)
+    view["locks"] = {**copy.deepcopy({k: v for k, v in locks.items() if k != "characters"}), "characters": kept}
+    view["locks"]["costume_hidden"] = [
+        (c.get("name") or "") for c in chars if isinstance(c, dict) and c not in kept
+    ]
+    return view
+
+
 class VideoPipeline:
     def __init__(self, store: Store, llm_factory: Callable[[str], Any]) -> None:
         self.store = store
@@ -82,6 +169,23 @@ class VideoPipeline:
 
     def _crew(self) -> crew_mod.CrewLLM:
         return crew_mod.CrewLLM(self.llm_factory)
+
+    def _require_local_model(self) -> None:
+        """集解析前强拦截：设置里没有写作模型则直接报错，不走任何硬切兜底。"""
+        model = ""
+        try:
+            llm = self.llm_factory("write")
+            model = str(getattr(llm, "model", "") or "").strip()
+        except Exception:
+            model = ""
+        if not model:
+            try:
+                cfg = self.store.load_settings() or {}
+                model = str(cfg.get("model") or "").strip()
+            except Exception:
+                model = ""
+        if not model:
+            raise crew_mod.LocalModelUnavailable(crew_mod.NO_LOCAL_MODEL_MSG)
 
     def _root(self) -> Path:
         return self.store.root
@@ -129,12 +233,14 @@ class VideoPipeline:
         except Exception:
             pass
         self._annotate_cast_refs(novel_id, proj)
+        sync_workflow(proj)
         return {
             "exists": True,
             "eligible": True,
-            "project": proj,
+            "project": costume_view_project(proj),
             "progress": progress_snapshot(proj),
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+            "workflow": workflow_status_payload(proj),
         }
 
     def _ensure_screenplay(self, proj: dict, *, save: bool = False, novel_id: str | None = None) -> dict:
@@ -270,9 +376,23 @@ class VideoPipeline:
         cast = list(shot.get("cast") or [])
         if not cast:
             # 无名片也绑主角，禁止无脸分镜
-            names = [c.get("name") for c in (locks.get("characters") or []) if c.get("name")]
-            cast = names[:2] or ["主角"]
+            names = [
+                c.get("name")
+                for c in filter_costume_characters(proj, locks.get("characters") or [])
+                if c.get("name")
+            ]
+            cast = names[:2]
             shot["cast"] = cast
+        cast = [
+            n
+            for n in cast
+            if not (
+                n == "主角"
+                and confirmed_cast_names(proj) is not None
+                and "主角" not in (confirmed_cast_names(proj) or set())
+            )
+        ]
+        shot["cast"] = cast
         locks = ensure_all_cast_locked(locks, cast)
         try:
             novel = self.store.load_novel(novel_id)
@@ -313,11 +433,19 @@ class VideoPipeline:
             ref_path = refs_dir / f"{safe}_face.png"
             gender = ch.get("gender") or "男"
             hair = ch.get("hair") or "短发"
+            from app.video.prompt_en import english_only, gender_en, visual_en
+
             img.generate(
                 ref_path,
                 title=name or safe,
-                subtitle=ref_prompt_for_character(ch)[:400]
-                or f"portrait face reference of {name}, {gender}, hairstyle {hair}, front view",
+                subtitle=(
+                    ref_prompt_for_character(ch)
+                    or english_only(
+                        f"portrait face reference, {gender_en(gender)} "
+                        f"{'woman' if gender_en(gender) == 'female' else 'man'}, "
+                        f"hairstyle {visual_en(hair)}, front view"
+                    )
+                )[:400],
                 seed=ch.get("seed") or face_id,
                 face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
                 ip_adapter={"enabled": False},
@@ -385,9 +513,9 @@ class VideoPipeline:
             sp_n = int(sp.get("episode_count") or 0) or len(sp.get("episodes") or [])
             target = int(proj.get("episode_count_target") or 0)
             if target > 0:
-                ep_n = max(1, min(60, target))
+                ep_n = max(1, min(crew_mod.MAX_EPISODES, target))
             else:
-                ep_n = max(1, min(60, int(proj.get("episode_count") or sp_n or 1)))
+                ep_n = max(1, min(crew_mod.MAX_EPISODES, int(proj.get("episode_count") or sp_n or 1)))
             proj["episode_count"] = ep_n
             if not target:
                 proj["episode_count_target"] = ep_n
@@ -490,7 +618,7 @@ class VideoPipeline:
     @staticmethod
     def _sync_episode_count_fields(proj: dict, ep_n: int, *, ep_sec: int | None = None, lock: bool = True) -> None:
         """Write episode count everywhere UI/heal read; optionally lock against auto-heal."""
-        ep_n = max(1, min(60, int(ep_n)))
+        ep_n = max(1, min(crew_mod.MAX_EPISODES, int(ep_n)))
         if ep_sec is None:
             ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
         ep_sec = max(30, min(600, int(ep_sec)))
@@ -504,8 +632,8 @@ class VideoPipeline:
         plan["episode_count"] = ep_n
         plan["episode_sec"] = ep_sec
         plan["total_sec"] = total_sec
-        clip_sec = int(plan.get("clip_sec") or 10)
-        plan["clips_per_episode"] = max(3, min(12, round(ep_sec / max(8, clip_sec))))
+        clip_sec = int(plan.get("clip_sec") or 6)
+        plan["clips_per_episode"] = max(3, min(20, round(ep_sec / max(4, min(8, clip_sec)))))
         if lock:
             plan["user_locked"] = True
             plan["source"] = plan.get("source") or "user"
@@ -532,18 +660,39 @@ class VideoPipeline:
     @staticmethod
     def _rebuild_episode_shells(proj: dict, ep_n: int, *, strict: bool | None = None) -> None:
         """Ensure episodes[] has exactly 1..ep_n shells when locked/strict; else may keep extras with clips."""
-        ep_n = max(1, min(60, int(ep_n)))
+        ep_n = max(1, min(crew_mod.MAX_EPISODES, int(ep_n)))
         if strict is None:
             strict = bool(proj.get("episode_count_locked") or (proj.get("episode_plan") or {}).get("user_locked"))
         existing = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+        outline = proj.get("episode_outline") or (proj.get("purify") or {}).get("episode_outline") or {}
+        outline_by = {
+            int(e.get("index") or 0): e
+            for e in (outline.get("episodes") or [])
+            if isinstance(e, dict)
+        }
+        ledger_by = {
+            int(e.get("index") or 0): e
+            for e in (proj.get("episode_ledger") or [])
+            if isinstance(e, dict)
+        }
         episodes = []
         for i in range(1, ep_n + 1):
             prev = existing.get(i) or {}
+            o = outline_by.get(i) or {}
+            lg = ledger_by.get(i) or {}
+            title = o.get("title") or lg.get("title") or prev.get("title") or f"第{i}集"
             episodes.append(
                 {
                     **prev,
                     "index": i,
-                    "title": prev.get("title") or f"第{i}集",
+                    "title": title,
+                    "summary": o.get("summary") or prev.get("summary") or lg.get("summary") or "",
+                    "goal": o.get("core_conflict") or lg.get("goal") or prev.get("goal") or "",
+                    "hook": o.get("hook") or lg.get("hook") or prev.get("hook") or "",
+                    "target_sec": int(o.get("target_sec") or lg.get("target_sec") or prev.get("target_sec") or proj.get("episode_sec") or 60),
+                    "chapters": list(o.get("chapters") or lg.get("chapters") or prev.get("chapters") or []),
+                    "source_text": o.get("source_text") if o.get("source_text") is not None else prev.get("source_text") or "",
+                    "source_char_count": int(o.get("source_char_count") or prev.get("source_char_count") or 0),
                     "clips": list(prev.get("clips") or []),
                     "status": prev.get("status") or ("ready" if prev.get("clips") else "planned"),
                     "assemble": prev.get("assemble") or "",
@@ -573,7 +722,7 @@ class VideoPipeline:
         locked_n = int(proj.get("episode_count_target") or plan.get("episode_count") or 0)
         # 用户锁定：只把列表张数对齐到锁定值（可补空壳），禁止偷偷改成有片数
         if locked and locked_n > 0:
-            locked_n = max(1, min(60, locked_n))
+            locked_n = max(1, min(crew_mod.MAX_EPISODES, locked_n))
             if len(eps) != locked_n:
                 VideoPipeline._rebuild_episode_shells(proj, locked_n, strict=True)
                 return True
@@ -726,6 +875,857 @@ class VideoPipeline:
         novel["meta"] = meta
         self.store.save_novel(novel)
 
+
+    # ---- workflow stages: 分析小说 → 提纯 → 人物 → 场景 → 分析集 → 生成图片 ----
+
+    def analyze_novel(self, novel_id: str, *, force: bool = False) -> dict:
+        """Step 1: 分析小说 — extract cast / locations / logline before purify."""
+        from app.video.novel_cast import prepare_character_lock
+        from app.video.workflow import mark_completed, sync_workflow
+
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = self.create_or_open(novel_id)
+            sync_workflow(proj)
+            existing = proj.get("novel_analysis") or {}
+            if existing.get("done") and not force:
+                mark_completed(proj, "analyze_novel")
+                save_project(self._root(), proj)
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "novel_analysis": existing,
+                    "workflow": workflow_status_payload(proj),
+                    "project": costume_view_project(proj),
+                }
+            runlog.bind(novel_id)
+            self._set_run(
+                novel_id,
+                status="running",
+                step="analyze_novel",
+                message="分析小说：人物 / 场景 / 主线",
+                progress=3,
+            )
+            meta = novel.get("meta") or {}
+            memory = novel.get("memory") or {}
+            chars_src = list(memory.get("characters") or [])
+            if not chars_src:
+                # fall back to architecture / short_story blobs
+                for key in ("architecture", "short_story", "setting"):
+                    blob = novel.get(key) or meta.get(key) or {}
+                    if isinstance(blob, dict) and blob.get("characters"):
+                        chars_src = list(blob.get("characters") or [])
+                        break
+            characters = []
+            for raw in chars_src:
+                if isinstance(raw, str):
+                    ch = {"name": raw.strip()}
+                elif isinstance(raw, dict):
+                    ch = dict(raw)
+                else:
+                    continue
+                if not (ch.get("name") or "").strip():
+                    continue
+                ch = prepare_character_lock(
+                    ch,
+                    novel,
+                    style_label=(proj.get("render") or {}).get("style_label") or "真人",
+                    aspect=proj.get("aspect") or "16:9",
+                )
+                characters.append(
+                    {
+                        "name": ch.get("name"),
+                        "role": ch.get("role") or "",
+                        "gender": ch.get("gender") or "",
+                        "appearance": ch.get("appearance") or ch.get("look") or "",
+                        "identity": ch.get("identity") or "",
+                        "face_id": ch.get("face_id") or f"face_{ch.get('name')}",
+                    }
+                )
+            # locations from memory or chapter heuristics
+            locations = []
+            for loc in memory.get("locations") or memory.get("places") or []:
+                if isinstance(loc, str) and loc.strip():
+                    locations.append({"name": loc.strip()})
+                elif isinstance(loc, dict) and (loc.get("name") or "").strip():
+                    locations.append({"name": str(loc.get("name")).strip(), "note": loc.get("note") or ""})
+            # LLM enrich when possible
+            summary = {
+                "title": proj.get("title") or meta.get("title") or novel_id,
+                "format": meta.get("format") or "",
+                "logline": meta.get("logline") or meta.get("synopsis") or "",
+                "theme": meta.get("theme") or "",
+            }
+            try:
+                crew = self._crew()
+                brief = {
+                    "title": summary["title"],
+                    "characters": characters[:16],
+                    "locations": locations[:16],
+                    "meta": {k: meta.get(k) for k in ("format", "genre", "tone", "logline", "synopsis") if meta.get(k)},
+                }
+                # chapters sample
+                chapters = novel.get("chapters") or []
+                sample = []
+                for chp in chapters[:4]:
+                    sample.append(
+                        {
+                            "n": chp.get("number") or chp.get("n"),
+                            "title": chp.get("title") or "",
+                            "text": str(chp.get("text") or "")[:800],
+                        }
+                    )
+                prompt = (
+                    "你是网文改编短剧的前期分析。根据小说信息提炼：主角/配角名单、关键场景、一句话主线、情绪基调。\n"
+                    "硬性：先分析小说，不要写分镜，不要提纯场次表。\n"
+                    f"输入：{json.dumps({'brief': brief, 'chapters': sample}, ensure_ascii=False)[:6000]}\n"
+                    "输出 JSON："
+                    '{"logline":"","tone":"","protagonist":"","characters":[{"name":"","role":"","appearance":""}],'
+                    '"locations":[{"name":"","note":""}],"notes":""}'
+                )
+                data = crew.ask_json(prompt, temperature=0.3, agent="script_extractor") or {}
+                if isinstance(data, dict):
+                    if data.get("logline"):
+                        summary["logline"] = str(data.get("logline"))
+                    if data.get("tone"):
+                        summary["tone"] = str(data.get("tone"))
+                    if data.get("protagonist"):
+                        summary["protagonist"] = str(data.get("protagonist"))
+                    if isinstance(data.get("characters"), list) and data["characters"]:
+                        merged = {c["name"]: c for c in characters if c.get("name")}
+                        for c in data["characters"]:
+                            if not isinstance(c, dict) or not c.get("name"):
+                                continue
+                            name = str(c["name"]).strip()
+                            prev = merged.get(name) or {"name": name}
+                            prev.update({k: c.get(k) for k in ("role", "appearance", "identity", "gender") if c.get(k)})
+                            merged[name] = prev
+                        characters = list(merged.values())
+                    if isinstance(data.get("locations"), list) and data["locations"]:
+                        by = {l["name"]: l for l in locations if l.get("name")}
+                        for loc in data["locations"]:
+                            if isinstance(loc, dict) and loc.get("name"):
+                                by[str(loc["name"]).strip()] = {
+                                    "name": str(loc["name"]).strip(),
+                                    "note": loc.get("note") or "",
+                                }
+                            elif isinstance(loc, str) and loc.strip():
+                                by[loc.strip()] = {"name": loc.strip()}
+                        locations = list(by.values())
+                    if data.get("notes"):
+                        summary["notes"] = str(data.get("notes"))
+            except Exception as exc:
+                runlog.log(f"分析小说 LLM 弱化：{exc}", kind="video")
+            if not characters:
+                characters = [{"name": "主角", "role": "男主/女主", "face_id": "face_主角"}]
+            analysis = {
+                "done": True,
+                "summary": summary,
+                "characters": characters,
+                "locations": locations,
+                "updated_at": __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ).isoformat(timespec="seconds"),
+            }
+            proj["novel_analysis"] = analysis
+            # seed lock stubs (text only, no images)
+            locks = dict(proj.get("locks") or {})
+            if not locks.get("characters"):
+                locks["characters"] = [
+                    {
+                        "name": c.get("name"),
+                        "role": c.get("role") or "",
+                        "gender": c.get("gender") or "",
+                        "appearance": c.get("appearance") or "",
+                        "face_id": c.get("face_id") or f"face_{c.get('name')}",
+                        "ref_images": [],
+                    }
+                    for c in characters
+                ]
+            if locations and not locks.get("locations"):
+                locks["locations"] = [
+                    {"id": f"L{i+1}", "name": loc.get("name"), "note": loc.get("note") or "", "ref_images": []}
+                    for i, loc in enumerate(locations)
+                ]
+            proj["locks"] = harden_locks(locks) if locks.get("characters") else locks
+            mark_completed(proj, "analyze_novel")
+            proj["status"] = proj.get("status") or "new"
+            if proj.get("status") == "new":
+                proj["status"] = "analyzed"
+            save_project(self._root(), proj)
+            runlog.log(
+                f"分析小说完成：人物 {len(characters)} · 场景 {len(locations)} · {str(summary.get('logline') or '')[:60]}",
+                kind="video",
+            )
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="analyze_novel_done",
+                message=f"分析完成 · 人物{len(characters)} · 下一步提纯",
+                progress=8,
+            )
+            return {
+                "ok": True,
+                "novel_analysis": analysis,
+                "workflow": workflow_status_payload(proj),
+                "project": costume_view_project(proj),
+            }
+
+    def _after_purify_confirmed(self, novel_id: str) -> dict:
+        """After human confirms purify: build character lock stubs only (no images / no episodes pack)."""
+        from app.video.novel_cast import prepare_character_lock
+        from app.video.workflow import mark_completed
+
+        novel = self.store.load_novel(novel_id)
+        proj = load_project(self._root(), novel_id)
+        render = proj.get("render") or {}
+        purify = crew_mod.normalize_purify_scenes(proj.get("purify") or {})
+        proj["purify"] = purify
+        analysis = proj.get("novel_analysis") or {}
+        # 提纯第二步产出的主要角色优先
+        purify_chars = list(purify.get("characters") or [])
+        runlog.log("提纯已确认 → 准备人物锁（不出图，不建集）", kind="video")
+        try:
+            locks = harden_locks(
+                crew_mod.build_locks(self._crew(), novel, purify, render=render)
+            )
+        except Exception as exc:
+            runlog.log(f"build_locks 弱化：{exc}", kind="video")
+            locks = harden_locks(dict(proj.get("locks") or {}))
+        # merge analysis characters
+        by_name = {c.get("name"): c for c in (locks.get("characters") or []) if c.get("name")}
+        for c in purify_chars:
+            name = (c.get("name") or "").strip()
+            if not name:
+                continue
+            cur = dict(by_name.get(name) or {"name": name, "ref_images": []})
+            for k, v in c.items():
+                if v and k not in {"ref_images"}:
+                    cur[k] = v
+            cur.setdefault("face_id", f"face_{name}")
+            by_name[name] = cur
+        for c in analysis.get("characters") or []:
+            name = (c.get("name") or "").strip()
+            if not name:
+                continue
+            if name not in by_name:
+                by_name[name] = {
+                    "name": name,
+                    "role": c.get("role") or "",
+                    "gender": c.get("gender") or "",
+                    "appearance": c.get("appearance") or "",
+                    "face_id": c.get("face_id") or f"face_{name}",
+                    "ref_images": [],
+                }
+        style_label = render.get("style_label") or "真人"
+        aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+        chars = []
+        for ch in by_name.values():
+            ch = prepare_character_lock(ch, novel, style_label=style_label, aspect=aspect)
+            ch.setdefault("ref_images", [])
+            chars.append(ch)
+        locks["characters"] = chars
+        confirmed = confirmed_cast_names({**proj, "locks": locks, "setting_confirmed": True})
+        if confirmed is not None:
+            locks["characters"] = [
+                c for c in chars if (c.get("name") or "").strip() in confirmed
+                or c.get("manual") or c.get("source") == "manual"
+            ]
+        # seed locations from purify + analysis (no images yet)
+        loc_names = []
+        for loc in purify.get("locations") or []:
+            n = (loc.get("name") if isinstance(loc, dict) else str(loc or "")).strip()
+            if n:
+                loc_names.append(n)
+        for sc in purify.get("scenes") or purify.get("beats") or []:
+            n = (sc.get("location") or sc.get("bg_key") or "").strip()
+            if n:
+                loc_names.append(n)
+        for loc in analysis.get("locations") or []:
+            n = (loc.get("name") if isinstance(loc, dict) else str(loc or "")).strip()
+            if n:
+                loc_names.append(n)
+        existing_locs = {
+            (l.get("name") or ""): l for l in (locks.get("locations") or []) if l.get("name")
+        }
+        for name in dict.fromkeys(loc_names):
+            if name not in existing_locs:
+                existing_locs[name] = {
+                    "id": f"L{len(existing_locs) + 1}",
+                    "name": name,
+                    "bg_key": crew_mod.normalize_bg_key(name),
+                    "ref_images": [],
+                    "ref_prompt": "empty establishing background plate, cinematic set, no people",
+                }
+        locks["locations"] = list(existing_locs.values())
+        proj["locks"] = harden_locks(locks)
+        mark_completed(proj, "purify")
+        # purify done → current stage is cast_characters
+        proj["status"] = "crew"
+        proj["phase"] = "cast_characters"
+        save_project(self._root(), proj)
+        self._sync_novel_pointer(novel_id, proj)
+        self._set_run(
+            novel_id,
+            status="idle",
+            step="cast_characters",
+            message="提纯完成 · 请生成主角与人物定妆图",
+            progress=28,
+        )
+        runlog.log(
+            f"人物锁就绪（未出图）：{len(chars)} 人 · 场景名 {len(locks.get('locations') or [])} · 下一步生成人物",
+            kind="video",
+        )
+        return proj
+
+    def generate_scene_refs(self, novel_id: str, *, force: bool = False) -> dict:
+        """Step 4: 场景参考图 — location BG plates. Requires cast_characters done."""
+        from app.video.render_spec import compose_image_prompt
+        from app.video.novel_cast import scene_prompt_for_location
+        from app.video.workflow import mark_completed, require_completed, require_stage
+
+        require_stage(load_project(self._root(), novel_id), "scene_refs")
+        # cast must be completed
+        with self._lock(novel_id):
+            proj = load_project(self._root(), novel_id)
+            require_completed(proj, "cast_characters")
+            novel = self.store.load_novel(novel_id)
+            render = proj.get("render") or {}
+            purify = crew_mod.normalize_purify_scenes(proj.get("purify") or {})
+            locks = harden_locks(dict(proj.get("locks") or {}))
+            aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+            vroot = video_dir(self._root(), novel_id)
+            bg_dir = vroot / "locks" / "bgs"
+            bg_dir.mkdir(parents=True, exist_ok=True)
+            img, _, _ = get_providers(proj.get("providers"))
+            self._set_run(
+                novel_id,
+                status="running",
+                step="scene_refs",
+                message="生成场景参考图…",
+                progress=35,
+            )
+            scene_locs = []
+            for sc in purify.get("scenes") or purify.get("beats") or []:
+                loc_name = (sc.get("location") or sc.get("bg_key") or "").strip()
+                if loc_name:
+                    scene_locs.append(loc_name)
+            for loc in list(locks.get("locations") or []):
+                if loc.get("name"):
+                    scene_locs.append(str(loc.get("name")))
+            for loc in (proj.get("novel_analysis") or {}).get("locations") or []:
+                n = (loc.get("name") if isinstance(loc, dict) else str(loc or "")).strip()
+                if n:
+                    scene_locs.append(n)
+            by_loc_name = {(l.get("name") or l.get("id") or ""): l for l in (locks.get("locations") or [])}
+            bg_index = dict(proj.get("bg_library") or {})
+            generated = []
+            reused = []
+            for loc_name in dict.fromkeys(scene_locs):
+                key = crew_mod.normalize_bg_key(loc_name)
+                path = bg_dir / f"{key}.png"
+                rel = str(path.relative_to(vroot))
+                if path.is_file() and not force:
+                    bg_index[key] = rel
+                    reused.append(loc_name)
+                else:
+                    existing = by_loc_name.get(loc_name) or {}
+                    loc_prompt = scene_prompt_for_location(loc_name, existing)
+                    img.generate(
+                        path,
+                        title=loc_name,
+                        subtitle=compose_image_prompt(
+                            loc_prompt,
+                            style=render.get("style"),
+                            aspect=aspect,
+                            video_kind=render.get("video_kind"),
+                        ),
+                        seed=f"bg::{key}",
+                        video_root=vroot,
+                    )
+                    bg_index[key] = rel
+                    generated.append(loc_name)
+                    runlog.log(f"🏞 场景BG：{loc_name} → {rel}", kind="video")
+                if loc_name in by_loc_name:
+                    by_loc_name[loc_name]["ref_images"] = [rel]
+                    by_loc_name[loc_name]["bg_key"] = key
+                else:
+                    locks.setdefault("locations", []).append(
+                        {
+                            "id": f"L{len(locks.get('locations') or []) + 1}",
+                            "name": loc_name,
+                            "bg_key": key,
+                            "ref_images": [rel],
+                            "ref_prompt": "empty establishing background plate, cinematic set, no people",
+                        }
+                    )
+                    by_loc_name[loc_name] = locks["locations"][-1]
+            for sc in purify.get("scenes") or []:
+                key = crew_mod.normalize_bg_key(sc.get("bg_key") or sc.get("location"))
+                if key in bg_index:
+                    sc["bg_image"] = bg_index[key]
+            proj["bg_library"] = bg_index
+            proj["locks"] = harden_locks(locks)
+            proj["purify"] = purify
+            mark_completed(proj, "scene_refs")
+            proj["phase"] = "episode_parse"
+            save_project(self._root(), proj)
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="scene_refs_done",
+                message=f"场景参考图完成 · 新{len(generated)} · 复用{len(reused)} · 下一步集解析",
+                progress=42,
+            )
+            return {
+                "ok": True,
+                "generated": generated,
+                "reused": reused,
+                "bg_library": bg_index,
+                "workflow": workflow_status_payload(proj),
+                "project": costume_view_project(proj),
+            }
+
+    def parse_episodes(self, novel_id: str, *, force: bool = False) -> dict:
+        """集解析（提纯之后）：①大纲 ②主角色/主场景 ③原文切 N 份。不拆镜头。"""
+        from app.video.workflow import require_stage
+
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            sync_workflow(proj)
+            require_stage(proj, "episode_parse")
+            existing = proj.get("episode_outline") or {}
+            # 旧版无模型时按章节账本兜底生成的大纲（llm_used=False）不算完成，必须重新由大模型生成
+            existing_from_llm = existing.get("llm_used") is not False
+            if existing.get("done") and existing.get("episodes") and existing_from_llm and not force:
+                ep_n = max(
+                    1,
+                    min(
+                        crew_mod.MAX_EPISODES,
+                        int(
+                            existing.get("episode_count")
+                            or proj.get("episode_count_target")
+                            or len(existing.get("episodes") or [])
+                            or 1
+                        ),
+                    ),
+                )
+                self._rebuild_episode_shells(proj, ep_n, strict=True)
+                save_project(self._root(), proj)
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "episode_outline": existing,
+                    "characters": (proj.get("purify") or {}).get("characters") or [],
+                    "locations": (proj.get("purify") or {}).get("locations") or [],
+                    "awaiting_setting_confirm": True,
+                    "workflow": workflow_status_payload(proj),
+                    "project": costume_view_project(proj),
+                }
+
+            runlog.bind(novel_id)
+            plan = dict(proj.get("episode_plan") or {})
+            if not plan.get("episode_count"):
+                plan = crew_mod.compute_episode_plan(
+                    novel,
+                    episode_count=proj.get("episode_count_target"),
+                    episode_sec=proj.get("episode_sec"),
+                )
+            ep_n = max(
+                1,
+                min(
+                    crew_mod.MAX_EPISODES,
+                    int(plan.get("episode_count") or proj.get("episode_count") or 1),
+                ),
+            )
+            ep_sec = int(plan.get("episode_sec") or proj.get("episode_sec") or 60)
+            note = str(proj.get("director_note") or "")
+            self._set_run(
+                novel_id,
+                status="running",
+                step="episode_parse",
+                message=f"集解析①大纲 · {ep_n} 集×{ep_sec}s",
+                progress=22,
+            )
+            runlog.log(
+                f"集解析三步开始：{ep_n} 集×{ep_sec}s（大纲→主资产→原文切分）",
+                kind="video",
+            )
+
+            self._require_local_model()
+            try:
+                parsed = crew_mod.run_episode_parse_steps(
+                    self._crew(),
+                    novel,
+                    episode_target=ep_n,
+                    episode_sec=ep_sec,
+                    clip_sec=plan.get("clip_sec") or proj.get("clip_sec"),
+                    note=note,
+                )
+            except crew_mod.LocalModelUnavailable as exc:
+                # 不保存任何兜底大纲；恢复为空闲并抛出给接口
+                runlog.log(f"集解析中断：{exc}", kind="video")
+                self._set_run(
+                    novel_id,
+                    status="error",
+                    step="episode_parse",
+                    message=str(exc),
+                    progress=20,
+                )
+                raise
+            outline = parsed.get("episode_outline") or {}
+            purify = dict(proj.get("purify") or {})
+            manual_chars = [
+                c for c in (purify.get("characters") or []) if isinstance(c, dict) and c.get("manual")
+            ]
+            parsed_chars = list(parsed.get("characters") or [])
+            parsed_names = {(c.get("name") or "").strip() for c in parsed_chars if isinstance(c, dict)}
+            parsed_chars.extend(
+                c for c in manual_chars if (c.get("name") or "").strip() not in parsed_names
+            )
+            purify.update(
+                {
+                    "logline": parsed.get("logline") or purify.get("logline") or "",
+                    "style_brief": parsed.get("style_brief") or purify.get("style_brief") or "",
+                    "characters": parsed_chars,
+                    "locations": parsed.get("locations") or [],
+                    "scenes": parsed.get("scenes") or [],
+                    "episode_outline": outline,
+                    "episode_ledger": parsed.get("episode_ledger") or [],
+                    "payoff": parsed.get("payoff") or "",
+                    "purify_steps": {
+                        **(purify.get("purify_steps") or {}),
+                        **(parsed.get("purify_steps") or {}),
+                        "plan_saved": True,
+                    },
+                }
+            )
+            proj["purify"] = purify
+            proj["episode_outline"] = outline
+            proj["episode_ledger"] = parsed.get("episode_ledger") or []
+            if parsed.get("episode_plan"):
+                proj["episode_plan"] = {
+                    **(proj.get("episode_plan") or {}),
+                    **parsed["episode_plan"],
+                    "user_locked": True,
+                }
+            self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
+            self._rebuild_episode_shells(proj, ep_n, strict=True)
+            proj["screenplay"] = {
+                "logline": purify.get("logline") or "",
+                "episode_count": ep_n,
+                "episode_sec": ep_sec,
+                "clip_count": 0,
+                "episodes": [
+                    {
+                        "index": e.get("index"),
+                        "title": e.get("title"),
+                        "summary": e.get("summary"),
+                        "hook": e.get("hook"),
+                        "core_conflict": e.get("core_conflict"),
+                        "target_sec": e.get("target_sec") or ep_sec,
+                        "chapters": list(e.get("chapters") or []),
+                        "clips": [],
+                    }
+                    for e in (outline.get("episodes") or [])
+                    if isinstance(e, dict)
+                ],
+            }
+            proj["status"] = "awaiting_setting_confirm"
+            proj["phase"] = "episode_parse_review"
+            save_project(self._root(), proj)
+            runlog.log(
+                f"集解析完成：大纲 {ep_n} 集 · 主角 {len(purify.get('characters') or [])} · "
+                f"主场景 {len(purify.get('locations') or [])} · 待确认冻结",
+                kind="video",
+            )
+            self._set_run(
+                novel_id,
+                status="idle",
+                step="awaiting_setting_confirm",
+                message="请确认角色/场景清单后冻结设定，进入定妆",
+                progress=28,
+            )
+            return {
+                "ok": True,
+                "episode_outline": outline,
+                "characters": purify.get("characters") or [],
+                "locations": purify.get("locations") or [],
+                "awaiting_setting_confirm": True,
+                "workflow": workflow_status_payload(proj),
+                "project": costume_view_project(proj),
+            }
+
+    def analyze_episodes(self, novel_id: str, *, force: bool = False) -> dict:
+        """切片对镜：按集逐个调用 shot_director（单镜 4–8 秒），禁止一次吞全集。"""
+        from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
+        from app.video.look_bind import stamp_look_on_shot
+        from app.video.workflow import mark_completed, require_completed, require_stage, require_freeze
+
+        with self._lock(novel_id):
+            proj0 = load_project(self._root(), novel_id)
+            require_stage(proj0, "analyze_episodes")
+            require_completed(proj0, "episode_parse")
+            require_completed(proj0, "scene_refs")
+            require_freeze(proj0, "visual_constitution", trying="analyze_episodes")
+            outline0 = proj0.get("episode_outline") or (proj0.get("purify") or {}).get("episode_outline") or {}
+            if not (outline0.get("episodes") or outline0.get("done")):
+                raise RuntimeError("缺少提纯大纲。请先完成提纯（生成分集大纲）。")
+            if _has_episode_shells(proj0) and not force:
+                mark_completed(proj0, "analyze_episodes")
+                save_project(self._root(), proj0)
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "workflow": workflow_status_payload(proj0),
+                    "project": costume_view_project(proj0),
+                }
+
+        novel = self.store.load_novel(novel_id)
+        proj = load_project(self._root(), novel_id)
+        render = proj.get("render") or {}
+        purify = dict(proj.get("purify") or {})
+        outline = proj.get("episode_outline") or purify.get("episode_outline") or {}
+        outline_eps = [e for e in (outline.get("episodes") or []) if isinstance(e, dict)]
+        # 把集壳上的 source_text 补回大纲（若大纲缺）
+        shell_by = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+        for e in outline_eps:
+            ei = int(e.get("index") or 0)
+            if not e.get("source_text") and shell_by.get(ei, {}).get("source_text"):
+                e["source_text"] = shell_by[ei]["source_text"]
+        ep_n = max(1, min(crew_mod.MAX_EPISODES, int(proj.get("episode_count") or len(outline_eps) or 1)))
+        if not outline_eps:
+            outline_eps = [
+                {
+                    "index": i,
+                    "title": (shell_by.get(i) or {}).get("title") or f"第{i}集",
+                    "target_sec": proj.get("episode_sec") or 60,
+                    "source_text": (shell_by.get(i) or {}).get("source_text") or "",
+                }
+                for i in range(1, ep_n + 1)
+            ]
+
+        self._set_run(
+            novel_id,
+            status="running",
+            step="analyze_episodes",
+            message=f"切片对镜：按集拆镜 1/{ep_n}…",
+            progress=48,
+        )
+        runlog.log("💡 创意 Agent：卖点/钩子/片种包装", kind="video")
+        creative = crew_mod.plan_creative(self._crew(), novel, purify, render=render)
+        purify["creative"] = creative
+        proj["purify"] = purify
+
+        locks_for_manifest = proj.get("locks") or {}
+        asset_manifest = {
+            "characters": [
+                {
+                    "name": c.get("name"),
+                    "face_id": c.get("face_id") or f"face_{c.get('name')}",
+                    "voice_id": c.get("voice_id") or c.get("tts_voice") or "",
+                    "clothing_ids": list(c.get("clothing_ids") or []),
+                }
+                for c in locks_for_manifest.get("characters") or []
+                if c.get("name")
+            ],
+            "scenes": [
+                {
+                    "name": l.get("name"),
+                    "scene_id": l.get("scene_id") or l.get("id") or "",
+                }
+                for l in locks_for_manifest.get("locations") or []
+                if l.get("name")
+            ],
+        }
+
+        all_shots: list[dict] = []
+        descriptions: list[dict] = []
+        performance: list[dict] = []
+        crew = self._crew()
+        crew.agent_name = "shot_director"
+        for e in outline_eps:
+            ei = int(e.get("index") or 0)
+            if ei < 1 or ei > ep_n:
+                continue
+            self._set_run(
+                novel_id,
+                status="running",
+                step="analyze_episodes",
+                message=f"切片对镜：第 {ei}/{ep_n} 集",
+                progress=48 + int(40 * ei / max(1, ep_n)),
+            )
+            runlog.log(f"🎬 shot_director：第 {ei} 集微观切片对镜（单镜 4–8 秒）", kind="video")
+            part = crew_mod.write_crew_pack(
+                crew,
+                novel,
+                purify,
+                render=render,
+                episode_outline=outline,
+                asset_manifest=asset_manifest,
+                episode=e,
+            )
+            for sh in part.get("shots") or []:
+                sh["episode"] = ei
+                all_shots.append(sh)
+            descriptions.extend(part.get("descriptions") or [])
+            performance.extend(part.get("performance") or [])
+
+        pack = {
+            "agent": "shot_director",
+            "creative": creative,
+            "descriptions": descriptions,
+            "performance": performance,
+            "shots": all_shots,
+            "per_episode": True,
+        }
+        pack["shots"] = crew_mod.plan_camera_moves(self._crew(), purify, list(pack.get("shots") or []))
+        for sh in pack.get("shots") or []:
+            if prompt_too_short(sh.get("prompt") or sh.get("visual")):
+                expand_shot_inplace(sh, force=True)
+        aesthetic = crew_mod.plan_aesthetic(
+            self._crew(), novel, purify, list(pack.get("shots") or []), render=render
+        )
+        pack["aesthetic"] = aesthetic
+        purify["aesthetic"] = aesthetic
+        from app.video.engine_schedule import AGENT_SLICE_FAIL, enforce_shot_list
+
+        stamped: list[dict] = []
+        for sh in pack.get("shots") or []:
+            stamp_look_on_shot(sh, proj={"purify": purify, "crew_pack": pack}, force=True)
+            bg_rel, _ = self._resolve_shot_bg(proj, sh, {})
+            if bg_rel:
+                sh["bg_image"] = bg_rel
+            stamped.append(sh)
+        # Strong validation: MISSING fake IDs, split >8s (no clamp), Python engine override
+        try:
+            pack["shots"] = enforce_shot_list(
+                stamped,
+                locks=proj.get("locks") or {},
+                bg_library=proj.get("bg_library") or {},
+            )
+        except RuntimeError as exc:
+            if str(exc) == AGENT_SLICE_FAIL:
+                raise
+            raise
+        proj["purify"] = purify
+        proj["crew_pack"] = pack
+        locks = harden_locks(dict(proj.get("locks") or {}))
+        proj["locks"] = locks
+        shots = list(pack.get("shots") or [])
+        if not shots:
+            raise RuntimeError(AGENT_SLICE_FAIL)
+
+        buckets: dict[int, list[dict]] = {i: [] for i in range(1, ep_n + 1)}
+        orphan: list[dict] = []
+        for sh in shots:
+            try:
+                ep = int(sh.get("episode") or 0)
+            except (TypeError, ValueError):
+                ep = 0
+            if 1 <= ep <= ep_n:
+                buckets[ep].append(sh)
+            else:
+                orphan.append(sh)
+        for i, sh in enumerate(orphan):
+            buckets[(i % ep_n) + 1].append(sh)
+
+        ledger = {int(e.get("index") or 0): e for e in (proj.get("episode_ledger") or [])}
+        outline_by = {int(e.get("index") or 0): e for e in outline_eps}
+        prev_by_ep = {int(e.get("index") or 0): e for e in (proj.get("episodes") or [])}
+        episodes = []
+        for ei in range(1, ep_n + 1):
+            chunk = buckets.get(ei) or []
+            clips = []
+            prev_clips = {
+                c.get("id"): c for c in (prev_by_ep.get(ei) or {}).get("clips") or [] if c.get("id")
+            }
+            for sh in chunk:
+                cid = sh.get("shot_id") or f"E{ei:02d}_{len(clips)+1:02d}"
+                prev = prev_clips.get(cid) or {}
+                assets = dict(prev.get("assets") or {})
+                if sh.get("bg_image"):
+                    assets.setdefault("bg", sh.get("bg_image"))
+                clips.append(
+                    {
+                        "id": cid,
+                        "scene_id": sh.get("scene_id") or sh.get("beat_id"),
+                        "beat_id": sh.get("beat_id") or sh.get("scene_id"),
+                        "shot": sh,
+                        "status": prev.get("status") if prev.get("assets", {}).get("storyboard") else "ready",
+                        "locked": bool(prev.get("locked")),
+                        "face_fail_count": int(prev.get("face_fail_count") or 0),
+                        "review_fail_count": int(prev.get("review_fail_count") or 0),
+                        "assets": assets,
+                        "reviews": prev.get("reviews") or {},
+                        "rework_feedback": prev.get("rework_feedback") or "",
+                    }
+                )
+            meta = ledger.get(ei) or {}
+            o = outline_by.get(ei) or {}
+            prev_ep = prev_by_ep.get(ei) or {}
+            episodes.append(
+                {
+                    "index": ei,
+                    "title": o.get("title") or meta.get("title") or prev_ep.get("title") or f"第{ei}集",
+                    "summary": o.get("summary") or prev_ep.get("summary") or "",
+                    "goal": o.get("core_conflict") or meta.get("goal") or prev_ep.get("goal") or "",
+                    "hook": o.get("hook") or meta.get("hook") or prev_ep.get("hook") or "",
+                    "target_sec": o.get("target_sec") or meta.get("target_sec") or proj.get("episode_sec") or 60,
+                    "chapters": list(o.get("chapters") or meta.get("chapters") or prev_ep.get("chapters") or []),
+                    "source_text": o.get("source_text") or prev_ep.get("source_text") or "",
+                    "source_char_count": int(o.get("source_char_count") or prev_ep.get("source_char_count") or 0),
+                    "clips": clips,
+                    "assemble": prev_ep.get("assemble") or "",
+                    "status": "ready" if clips else (prev_ep.get("status") or "planned"),
+                }
+            )
+        proj["episodes"] = episodes
+        # 同步 screenplay clips
+        sp = dict(proj.get("screenplay") or {})
+        sp["episode_count"] = ep_n
+        sp["episodes"] = [
+            {
+                "index": e["index"],
+                "title": e.get("title"),
+                "summary": e.get("summary"),
+                "clips": [
+                    {
+                        "id": c.get("id"),
+                        "dialogue": (c.get("shot") or {}).get("dialogue") or "",
+                        "visual": (c.get("shot") or {}).get("visual") or "",
+                        "target_sec": (c.get("shot") or {}).get("target_sec"),
+                    }
+                    for c in (e.get("clips") or [])
+                ],
+            }
+            for e in episodes
+        ]
+        sp["clip_count"] = sum(len(e.get("clips") or []) for e in episodes)
+        proj["screenplay"] = sp
+        mark_completed(proj, "analyze_episodes")
+        proj["phase"] = "generate_images"
+        save_project(self._root(), proj)
+        runlog.log(
+            f"切片对镜完成：{ep_n} 集逐集拆镜 · 共 {sp['clip_count']} 片",
+            kind="video",
+        )
+        self._set_run(
+            novel_id,
+            status="idle",
+            step="analyze_episodes_done",
+            message=f"切片对镜完成 · {ep_n} 集 · {sp['clip_count']} 片",
+            progress=55,
+        )
+        return {
+            "ok": True,
+            "workflow": workflow_status_payload(proj),
+            "project": costume_view_project(proj),
+            "episode_count": ep_n,
+            "clip_count": sp["clip_count"],
+        }
+
     def run_director(
         self,
         novel_id: str,
@@ -735,12 +1735,16 @@ class VideoPipeline:
         clip_sec: int | None = None,
         note: str = "",
     ) -> dict:
+        """提纯：保存用户集数/单集时长规划。不生成分集大纲（下一步集解析）。"""
+        from app.video.workflow import mark_completed
+
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = self.create_or_open(novel_id)
+            sync_workflow(proj)
+            require_stage(proj, "purify")
             runlog.bind(novel_id)
             director_note = (note or "").strip()
-            # 用户填数 / 已锁 target 优先；禁止 suggest 覆盖手动集数
             user_ep = episode_count if episode_count is not None else proj.get("episode_count_target")
             plan = crew_mod.compute_episode_plan(
                 novel,
@@ -750,27 +1754,16 @@ class VideoPipeline:
             )
             tip = f" · 意见：{director_note[:80]}" if director_note else ""
             runlog.log(
-                f"🎬 导演：全书拆集 · 目标 {plan['episode_count']} 集 × {plan['episode_sec']}s"
-                f" · 每集约 {plan['clips_per_episode']} 片×{plan['clip_sec']}s{tip}",
+                f"提纯：保存规划 · {plan['episode_count']} 集 × {plan['episode_sec']}s（大纲留给集解析）{tip}",
                 kind="video",
             )
             self._set_run(
                 novel_id,
                 status="running",
                 step="director",
-                message=f"导演提纯 · {plan['episode_count']}集×{plan['episode_sec']}s",
-                progress=5,
+                message=f"提纯·保存规划 {plan['episode_count']}集×{plan['episode_sec']}s",
+                progress=8,
             )
-            proj["status"] = "purifying"
-            proj["phase"] = "director"
-            # 提纯一开始就锁定用户集数，避免中途 heal/刷新把数改掉
-            self._sync_episode_count_fields(
-                proj, int(plan["episode_count"]), ep_sec=int(plan["episode_sec"]), lock=True
-            )
-            proj["episode_plan"] = {**(proj.get("episode_plan") or {}), **plan, "user_locked": True}
-            if director_note:
-                proj["director_note"] = director_note
-            save_project(self._root(), proj)
             purify = crew_mod.director_purify(
                 self._crew(),
                 novel,
@@ -781,65 +1774,53 @@ class VideoPipeline:
             )
             if director_note:
                 purify["director_note"] = director_note
+                proj["director_note"] = director_note
             proj["purify"] = purify
-            proj["episode_ledger"] = purify.get("episode_ledger") or crew_mod.build_episode_ledger(novel, plan)
-            # 以规划目标为准，不用章数污染集数；用户/表单传入的集数锁定
-            ep_n = max(1, min(60, int(plan["episode_count"])))
+            proj["episode_plan"] = {**(proj.get("episode_plan") or {}), **plan, "user_locked": True}
+            proj["episode_ledger"] = purify.get("episode_ledger") or []
+            if not ((proj.get("workflow") or {}).get("freezes") or {}).get("setting_pack"):
+                proj["episode_outline"] = {}
+                wf = proj.get("workflow") or {}
+                completed = dict(wf.get("completed") or {})
+                completed["episode_parse"] = False
+                wf["completed"] = completed
+                proj["workflow"] = wf
+            ep_n = max(1, min(crew_mod.MAX_EPISODES, int(plan["episode_count"])))
             ep_sec = int(plan["episode_sec"])
-            purify["episode_count_suggest"] = ep_n
-            purify["episode_count_target"] = ep_n
-            screenplay = crew_mod.build_screenplay(
-                purify,
-                plan=plan,
-                ledger=proj.get("episode_ledger"),
-            )
-            proj["screenplay"] = screenplay
-            dur = purify.get("duration") or {}
             total_sec = ep_n * ep_sec
             proj["duration"] = {
-                "status": "suggested",
+                "status": "planned",
                 "total_sec": total_sec,
                 "episode_sec": ep_sec,
                 "clip_sec": plan["clip_sec"],
                 "clips_per_episode": plan["clips_per_episode"],
-                "suggest": {**(dur if isinstance(dur, dict) else {}), "total_sec_suggest": total_sec, "episode_count": ep_n},
+                "suggest": {
+                    **(purify.get("duration") or {}),
+                    "total_sec_suggest": total_sec,
+                    "episode_count": ep_n,
+                },
                 "confirmed": False,
             }
-            # 提纯用的集数来自表单/已存目标 → 锁定，避免刷新被 heal 打回
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
-            self._rebuild_episode_shells(proj, ep_n)
-            proj["status"] = "awaiting_script_review"
-            proj["phase"] = "script_review"
-            save_project(self._root(), proj)
-            review = crew_mod.script_review(self._crew(), purify)
+            self._rebuild_episode_shells(proj, ep_n, strict=True)
+            mark_completed(proj, "purify")
+            proj["status"] = "crew"
+            proj["phase"] = "episode_parse"
+            proj.setdefault("reviews", {})
             proj["reviews"]["script"] = {
-                "pass": review.get("pass"),
-                "notes": review.get("notes") or "",
-                "by": "script_reviewer",
-                "raw": review,
+                "pass": True,
+                "notes": "规划已保存，请进入集解析生成大纲与主资产",
+                "by": "plan_gate",
             }
             save_project(self._root(), proj)
-            used_eps = sorted(
-                {
-                    int(s.get("episode") or 0)
-                    for s in (purify.get("scenes") or purify.get("beats") or [])
-                    if int(s.get("episode") or 0) > 0
-                }
-            )
-            runlog.log(
-                f"提纯完成：{len(purify.get('scenes') or purify.get('beats') or [])} 场 · "
-                f"{proj['episode_count']} 集{used_eps} · 剧本 {screenplay.get('clip_count') or 0} 片 · "
-                f"建议 {proj['duration']['total_sec']}s · "
-                f"AI审={'过' if review.get('pass') else '驳'}",
-                kind="video",
-            )
+            runlog.log(f"提纯规划已保存：{ep_n} 集×{ep_sec}s · 下一步集解析", kind="video")
             self._sync_novel_pointer(novel_id, proj)
             self._set_run(
                 novel_id,
                 status="idle",
-                step="awaiting_script_review",
-                message="请确认提纯与时长后继续",
-                progress=20,
+                step="purify_done",
+                message="规划已保存 · 下一步：集解析",
+                progress=18,
             )
             return proj
 
@@ -856,47 +1837,60 @@ class VideoPipeline:
         video_kind: str | None = None,
         notes: str = "",
     ) -> dict:
+        """确认角色/场景清单并冻结设定，进入人物定妆。需已完成集解析大纲。"""
         from app.video.render_spec import apply_confirm_to_project
+        from app.video.workflow import mark_completed
 
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
+            outline = proj.get("episode_outline") or {}
+            purify = proj.get("purify") or {}
             if not accepted:
-                proj["status"] = "purifying"
-                proj["duration"]["confirmed"] = False
+                proj["status"] = "awaiting_setting_confirm"
+                proj.setdefault("reviews", {}).setdefault("script", {})
                 proj["reviews"]["script"]["pass"] = False
-                proj["reviews"]["script"]["notes"] = notes or "人驳回，请导演重跑"
+                proj["reviews"]["script"]["notes"] = notes or "人驳回，请重新集解析"
                 save_project(self._root(), proj)
                 return proj
-            # 严格用请求集数（用户填写）；无则沿用已锁 target
+            if not (outline.get("done") and outline.get("episodes")):
+                raise RuntimeError("请先完成集解析（生成分集大纲与角色/场景清单）")
+            if not (purify.get("characters") or purify.get("locations") or purify.get("scenes")):
+                raise RuntimeError("集解析尚未产出角色/场景清单")
+
             ep_n = max(
                 1,
                 min(
-                    60,
+                    crew_mod.MAX_EPISODES,
                     int(
                         episode_count
                         if episode_count is not None
-                        else (proj.get("episode_count_target") or proj.get("episode_count") or 1)
+                        else (
+                            proj.get("episode_count_target")
+                            or outline.get("episode_count")
+                            or proj.get("episode_count")
+                            or 1
+                        )
                     ),
                 ),
             )
-            ep_sec = int(proj.get("episode_sec") or (proj.get("duration") or {}).get("episode_sec") or 60)
-            # 若 confirm 带了 total_sec 且与集数不符，优先从 total 反推每集秒（前端传 epN×epMin×60）
+            ep_sec = int(
+                proj.get("episode_sec")
+                or (proj.get("duration") or {}).get("episode_sec")
+                or outline.get("episode_sec")
+                or 60
+            )
             if total_sec and ep_n > 0:
                 derived = max(30, min(600, int(round(int(total_sec) / ep_n))))
                 if abs(derived - ep_sec) > 5:
                     ep_sec = derived
-            # 总时长强制 = 集数 × 每集秒
             computed_total = ep_n * ep_sec
-            if total_sec and abs(int(total_sec) - computed_total) > 5:
-                runlog.log(
-                    f"总时长以集数×每集为准：{ep_n}×{ep_sec}s={computed_total}s（传入 {total_sec}s）",
-                    kind="video",
-                )
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
-            self._rebuild_episode_shells(proj, ep_n)
+            self._rebuild_episode_shells(proj, ep_n, strict=True)
             proj.setdefault("duration", {})
             proj["duration"]["confirmed"] = True
             proj["duration"]["status"] = "confirmed"
+            proj["duration"]["total_sec"] = computed_total
+            proj.setdefault("reviews", {}).setdefault("script", {})
             proj["reviews"]["script"]["pass"] = True
             if notes:
                 proj["reviews"]["script"]["notes"] = notes
@@ -909,30 +1903,35 @@ class VideoPipeline:
                 style=style,
                 video_kind=video_kind,
             )
-            # apply_confirm 可能只写 count；再次锁定并同步 purify/plan
             self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
-            render = proj.get("render") or {}
+            mark_completed(proj, "episode_parse")
+            proj["setting_confirmed"] = True  # 用户点击「冻结设定，进入定妆」
+            proj["confirmed_cast"] = [
+                (c.get("name") or "").strip()
+                for c in (proj.get("purify") or {}).get("characters") or []
+                if isinstance(c, dict) and (c.get("name") or "").strip()
+            ]
             proj["status"] = "crew"
-            proj["phase"] = "crew_pack"
+            proj["phase"] = "cast_characters"
             save_project(self._root(), proj)
             runlog.log(
-                f"人确认 · {proj['duration']['total_sec']}s · {proj.get('episode_count')}集 · "
-                f"{render.get('aspect')} {render.get('resolution')} · "
-                f"{render.get('style_label')}/{render.get('video_kind_label')}",
+                f"设定冻结 · 大纲 {ep_n} 集 · 角色 {len(purify.get('characters') or [])} · "
+                f"场景 {len(purify.get('locations') or [])} · 进入定妆",
                 kind="video",
             )
             self._set_run(
                 novel_id,
                 status="running",
-                step="crew_pack",
-                message="剧组：描述/表演/摄影 + 定妆 lock",
+                step="cast_characters",
+                message="设定已冻结 · 准备人物锁（不出图）",
                 progress=30,
             )
-            return self._run_crew_and_queue(novel_id)
+            return self._after_purify_confirmed(novel_id)
 
     def _run_crew_and_queue(self, novel_id: str) -> dict:
         from app.video.novel_cast import ref_prompt_for_character
         from app.video.render_spec import compose_image_prompt
+        from app.video.novel_cast import scene_prompt_for_location
 
         novel = self.store.load_novel(novel_id)
         proj = load_project(self._root(), novel_id)
@@ -1103,10 +2102,8 @@ class VideoPipeline:
             path = bg_dir / f"{key}.png"
             rel = str(path.relative_to(vroot))
             if not path.is_file():
-                loc_prompt = f"empty establishing background plate, {loc_name}, no people, cinematic set, reusable scene library"
                 existing = by_loc_name.get(loc_name) or {}
-                if existing.get("ref_prompt"):
-                    loc_prompt = existing["ref_prompt"]
+                loc_prompt = scene_prompt_for_location(loc_name, existing)
                 img.generate(
                     path,
                     title=loc_name,
@@ -1133,7 +2130,7 @@ class VideoPipeline:
                         "name": loc_name,
                         "bg_key": key,
                         "ref_images": [rel],
-                        "ref_prompt": f"location establishing shot, {loc_name}",
+                        "ref_prompt": "empty establishing background plate, cinematic set, no people",
                     }
                 )
         for sc in (purify.get("scenes") or []):
@@ -1316,6 +2313,14 @@ class VideoPipeline:
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
+            sync_workflow(proj)
+            # 必须先：模块一→二→三冻结后，才能模块四生成
+            require_stage(proj, "generate_images")
+            from app.video.workflow import require_completed, require_freeze
+
+            require_completed(proj, "analyze_episodes")
+            require_freeze(proj, "shot_table", trying="generate_images")
+            require_freeze(proj, "visual_constitution", trying="generate_images")
             self._stabilize_cast_locks(proj, novel)
             episode = None
             for e in proj.get("episodes") or []:
@@ -1324,8 +2329,8 @@ class VideoPipeline:
                     break
             # Allow generate when episode shells already exist (even if confirm/crew was interrupted)
             if not episode:
-                if proj.get("status") in {"purifying", "awaiting_script_review"}:
-                    raise RuntimeError("请先通过剧本（确认风格画幅）再建集列表")
+                if proj.get("status") in {"purifying", "awaiting_script_review", "analyzed", "crew"}:
+                    raise RuntimeError("请先按顺序完成：分析小说→提纯→生成人物→场景参考图→分析集")
                 raise RuntimeError(f"找不到第 {ep} 集")
             # Bind BG onto each clip before enqueue
             for cl in episode.get("clips") or []:
@@ -1704,18 +2709,35 @@ class VideoPipeline:
             base_ip.update({"enabled": True, "model": "ip-adapter-sdxl", "required": True})
             ip = base_ip
             from app.video.novel_cast import shot_cast_prompt_suffix
+            from app.video.prompt_en import has_cjk
             from app.video.render_spec import compose_image_prompt
 
             rend = proj.get("render") or {}
             style_id = rend.get("style") or (locks.get("style") or {}).get("visual_style")
-            loc = shot.get("location") or shot.get("bg_key") or "scene"
-            bg_hint = f" | establish ON locked scene BG「{loc}」({bg_rel}); match set lighting; characters from cast face refs only"
+            # Flux text prompt: action_desc_en only (+ English cast look). No Face_ID /
+            # Scene_ID / Chinese paths — ref images go to IP-Adapter in code.
+            action = str(shot.get("action_desc_en") or "").strip()
+            if not action or has_cjk(action):
+                raise RuntimeError(
+                    f"片 {clip_id} 缺少纯英文 action_desc_en，禁止用中文词表翻译凑 Flux 提示词"
+                )
+            bg_hint = (
+                " | establish ON locked scene background plate; match set lighting; "
+                "characters from cast face reference images only"
+            )
+            # Omit bg file path if it contains CJK (would pollute Flux)
+            if bg_rel and not has_cjk(str(bg_rel)):
+                bg_hint += f"; locked bg plate file={bg_rel}"
             prompt_full = compose_image_prompt(
-                str(prompt) + shot_cast_prompt_suffix(shot, locks) + bg_hint,
+                action + shot_cast_prompt_suffix(shot, locks) + bg_hint,
                 style=style_id,
                 aspect=rend.get("aspect") or (locks.get("style") or {}).get("aspect"),
                 video_kind=rend.get("video_kind"),
             )
+            if has_cjk(prompt_full):
+                raise RuntimeError(
+                    f"片 {clip_id} Flux 提示词仍含中文，已中止：{prompt_full[:180]}"
+                )
             neg = str(shot.get("negative") or "")
             gen_kw: dict[str, Any] = {
                 "title": clip_id,
@@ -1751,6 +2773,7 @@ class VideoPipeline:
             cl.setdefault("assets", {})["storyboard"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["storyboard_meta"] = meta
             cl["status"] = "storyboarded"
+            self._maybe_mark_images_stage(proj)
             if not proj.get("cover"):
                 proj["cover"] = "cover.png"
         elif step == "image_review":
@@ -1988,6 +3011,20 @@ class VideoPipeline:
             shot["camera"] = cam
             cl["shot"] = shot
             face_seed = (binding.get("bound") or [{}])[0].get("face_id") or ""
+            # 模块四：按分镜表引擎调度（H3 对口型 / LTX 空镜）
+            engine = (
+                (shot.get("engine") if isinstance(shot, dict) else None)
+                or (cam or {}).get("engine")
+                or (cl.get("engine") if isinstance(cl, dict) else None)
+            )
+            if isinstance(cam, dict):
+                cam = dict(cam)
+                cam.setdefault("engine", engine)
+                cam.setdefault("dialogue", shot.get("dialogue") or "")
+                cam.setdefault("framing", shot.get("framing") or "")
+                cam.setdefault("cast", shot.get("cast") or [])
+                cam.setdefault("shot_kind", shot.get("shot_kind") or "")
+                cam.setdefault("high_risk_closeup", shot.get("high_risk_closeup"))
             meta = vid.render_clip(
                 path,
                 image=sb if sb.exists() else None,
@@ -1996,6 +3033,7 @@ class VideoPipeline:
                 title=clip_id,
                 seed=face_seed,
                 camera=cam or None,
+                engine=engine,
             )
             meta = dict(meta or {})
             if not meta.get("ok"):
@@ -2683,7 +3721,7 @@ class VideoPipeline:
                 f" · 问题{(review.get('issues') or [])[:3]}",
                 kind="video",
             )
-            return {"project": proj, "review": review, "ep": ep}
+            return {"project": costume_view_project(proj), "review": review, "ep": ep}
 
     def review_all_episodes(self, novel_id: str, *, note: str = "") -> dict:
         """全集审查：逐集 review_episode，汇总。"""
@@ -2716,7 +3754,7 @@ class VideoPipeline:
             proj.setdefault("reviews", {})["episodes_all"] = summary
             save_project(self._root(), proj)
         runlog.log(f"全集审查：{passed}/{len(results)} 通过", kind="video")
-        return {"project": proj, "summary": summary}
+        return {"project": costume_view_project(proj), "summary": summary}
 
     def update_plan(
         self,
@@ -2759,7 +3797,7 @@ class VideoPipeline:
                 ep_n = int(episode_count)
             else:
                 ep_n = int(proj.get("episode_count_target") or proj.get("episode_count") or 1)
-            ep_n = max(1, min(60, ep_n))
+            ep_n = max(1, min(crew_mod.MAX_EPISODES, ep_n))
             if episode_min is not None:
                 mins = max(1, min(10, int(episode_min)))
                 ep_sec = mins * 60
@@ -3184,6 +4222,105 @@ class VideoPipeline:
             cur["updated_at"] = time.time()
             bucket[name] = cur
 
+    def add_character(
+        self,
+        novel_id: str,
+        *,
+        name: str,
+        appearance: str = "",
+        role: str = "",
+        gender: str = "",
+        clothing: str = "",
+    ) -> dict:
+        """手动添加角色到角色清单（集解析页 / 定妆页）。不删除已有角色。
+
+        写入 purify.characters；若已冻结设定（locks 已建立），同步追加到 locks.characters，
+        以便定妆直接使用。同名角色已存在时不重复添加。
+        """
+        from app.video.novel_cast import prepare_character_lock
+
+        nm = (name or "").strip()
+        if not nm:
+            raise ValueError("角色名不能为空")
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            sync_workflow(proj)
+            outline = proj.get("episode_outline") or {}
+            if not (outline.get("done") and outline.get("episodes")):
+                raise RuntimeError("请先完成集解析（生成分集大纲与角色清单），再手动添加角色")
+            purify = dict(proj.get("purify") or {})
+            chars = list(purify.get("characters") or [])
+            locks = dict(proj.get("locks") or {})
+            lock_chars = list(locks.get("characters") or [])
+            frozen = bool((proj.get("workflow") or {}).get("freezes", {}).get("setting_pack"))
+            in_list = any((c.get("name") or "").strip() == nm for c in chars if isinstance(c, dict))
+            in_locks = any((c.get("name") or "").strip() == nm for c in lock_chars if isinstance(c, dict))
+            added = False
+            if not in_list:
+                chars.append(
+                    {
+                        "name": nm,
+                        "role": (role or "").strip(),
+                        "gender": (gender or "").strip(),
+                        "age_range": "",
+                        "appearance": (appearance or "").strip(),
+                        "clothing": (clothing or "").strip(),
+                        "voice_hint": "",
+                        "manual": True,
+                    }
+                )
+                added = True
+            purify["characters"] = chars
+            proj["purify"] = purify
+            if frozen or lock_chars:
+                if not in_locks:
+                    render = proj.get("render") or {}
+                    style_label = render.get("style_label") or (locks.get("style") or {}).get("medium") or "真人"
+                    aspect = render.get("aspect") or proj.get("aspect") or "16:9"
+                    entry = prepare_character_lock(
+                        {
+                            "name": nm,
+                            "role": (role or "").strip(),
+                            "gender": (gender or "").strip(),
+                            "appearance": (appearance or "").strip(),
+                            "clothing": (clothing or "").strip(),
+                            "face_id": f"face_{nm}",
+                            "ref_images": [],
+                            "manual": True,
+                            "source": "manual",
+                        },
+                        novel,
+                        style_label=style_label,
+                        aspect=aspect,
+                    )
+                    entry.setdefault("ref_images", [])
+                    lock_chars.append(entry)
+                    locks["characters"] = lock_chars
+                    proj["locks"] = harden_locks(locks)
+                    added = True
+            save_project(self._root(), proj)
+            runlog.log(
+                f"手动添加角色：{nm}" + ("" if added else "（已存在，未重复添加）") + ("（冻结后补充）" if frozen else ""),
+                kind="video",
+            )
+            self._annotate_cast_refs(novel_id, proj)
+            return {
+                "ok": True,
+                "added": added,
+                "name": nm,
+                "characters": purify.get("characters") or [],
+                "locks_characters": [
+                    c.get("name")
+                    for c in filter_costume_characters(
+                        proj, (proj.get("locks") or {}).get("characters") or []
+                    )
+                    if c.get("name")
+                ],
+                "project": costume_view_project(proj),
+                "workflow": workflow_status_payload(proj),
+            }
+
     def enqueue_cast_refs(
         self,
         novel_id: str,
@@ -3197,17 +4334,24 @@ class VideoPipeline:
         suggestion = (note or "").strip()
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
+            from app.video.workflow import require_freeze
+
+            sync_workflow(proj)
+            require_freeze(proj, "setting_pack", trying="cast_characters")
             locks = proj.get("locks") or {}
             chars = list(locks.get("characters") or [])
             if not chars:
-                raise RuntimeError("尚无角色 lock——请先「确认开拍」让剧组定妆，或先跑导演提纯后再确认")
+                raise RuntimeError("尚无角色 lock——请先在集解析页点「🔒 冻结设定，进入定妆」")
             target = (name or "").strip()
             if target:
                 names = [c.get("name") or "" for c in chars if (c.get("name") or "") == target]
                 if not names:
                     raise RuntimeError(f"locks 中找不到角色：{target}")
             else:
-                names = [c.get("name") or "char" for c in chars]
+                names = [
+                    c.get("name") or "char"
+                    for c in filter_costume_characters(proj, chars)
+                ]
 
         queued: list[str] = []
         already: list[str] = []
@@ -3301,6 +4445,13 @@ class VideoPipeline:
                             message="定妆完成",
                             rel=result.get("rel") or "",
                         )
+                        try:
+                            with self._lock(novel_id):
+                                proj_done = load_project(self._root(), novel_id)
+                                self._maybe_mark_cast_stage(proj_done)
+                                save_project(self._root(), proj_done)
+                        except Exception:
+                            pass
                 except Exception as exc:
                     runlog.log(f"定妆失败：{name} · {exc}", kind="error")
                     self._set_cast_job(
@@ -3447,6 +4598,37 @@ class VideoPipeline:
             "hair": ch.get("hair"),
         }
 
+
+    def _maybe_mark_cast_stage(self, proj: dict) -> None:
+        """If every locked character has ref_images, mark cast_characters completed."""
+        chars = [
+            c
+            for c in filter_costume_characters(proj, (proj.get("locks") or {}).get("characters") or [])
+            if c.get("name")
+        ]
+        if chars and all((c.get("ref_images") or []) for c in chars):
+            mark_completed(proj, "cast_characters")
+            if proj.get("phase") in {"cast_characters", "crew_pack", "crew"}:
+                proj["phase"] = "scene_refs"
+
+    def _maybe_mark_images_stage(self, proj: dict) -> None:
+        """If any storyboard exists (or all clips imaged), mark generate_images completed."""
+        any_sb = False
+        all_ready = True
+        clips = 0
+        for ep in proj.get("episodes") or []:
+            for cl in ep.get("clips") or []:
+                clips += 1
+                assets = cl.get("assets") or {}
+                if assets.get("storyboard"):
+                    any_sb = True
+                else:
+                    st = str(cl.get("status") or "")
+                    if st not in {"storyboarded", "voiced", "tts_approved", "rendered", "approved", "assembled", "done"}:
+                        all_ready = False
+        if clips and (any_sb or all_ready):
+            mark_completed(proj, "generate_images")
+
     def ensure_cast_refs(
         self,
         novel_id: str,
@@ -3491,6 +4673,8 @@ class VideoPipeline:
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             self._annotate_cast_refs(novel_id, proj)
+            self._maybe_mark_cast_stage(proj)
+            save_project(self._root(), proj)
         with self._cast_lock:
             raw = dict((self._cast_jobs.get(novel_id) or {}))
         generated = [n for n in watch if (raw.get(n) or {}).get("status") == "done"]
@@ -3498,9 +4682,10 @@ class VideoPipeline:
         return {
             "accepted": True,
             "async": False,
-            "project": proj,
+            "project": costume_view_project(proj),
             "generated": generated,
             "skipped": skipped,
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
             "progress": progress_snapshot(proj),
+            "workflow": workflow_status_payload(proj),
         }

@@ -263,7 +263,7 @@ class CreateFromChatIn(BaseModel):
 class VideoConfirmIn(BaseModel):
     accepted: bool = True
     total_sec: int | None = Field(default=None, ge=15, le=7200)
-    episode_count: int | None = Field(default=None, ge=1, le=60)
+    episode_count: int | None = Field(default=None, ge=1, le=200)
     aspect: str | None = None  # 16:9 | 9:16 | 1:1 | 4:3
     resolution: str | None = None  # 720p | 1080p
     style: str | None = None  # live | 3d | anime | comic | ink
@@ -272,17 +272,17 @@ class VideoConfirmIn(BaseModel):
 
 
 class VideoDirectorIn(BaseModel):
-    episode_count: int | None = Field(default=None, ge=1, le=60)
+    episode_count: int | None = Field(default=None, ge=1, le=200)
     episode_min: int | None = Field(default=None, ge=1, le=10)  # UI minutes → backend *60
-    episode_sec: int | None = Field(default=None, ge=30, le=600)  # legacy; prefer episode_min
-    clip_sec: int | None = Field(default=None, ge=8, le=12)
+    episode_sec: int | None = Field(default=None, ge=30, le=2000)  # legacy; prefer episode_min
+    clip_sec: int | None = Field(default=None, ge=4, le=8)  # 单镜 4–8 秒
     note: str = ""  # optional director opinion fed into导演 Agent
 
 
 class VideoPlanIn(BaseModel):
-    episode_count: int | None = Field(default=None, ge=1, le=60)
+    episode_count: int | None = Field(default=None, ge=1, le=200)
     episode_min: int | None = Field(default=None, ge=1, le=10)
-    episode_sec: int | None = Field(default=None, ge=30, le=600)
+    episode_sec: int | None = Field(default=None, ge=30, le=2000)
     # 精修：BGM / 音效 / 字幕样式（合集时生效）
     bgm_enabled: bool | None = None
     bgm_volume: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -297,7 +297,7 @@ class VideoQueueIn(BaseModel):
 
 
 class VideoGenerateEpisodeIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    ep: int = Field(ge=1, le=200)
     force: bool = False  # re-run clips even if already rendered
     drain: bool = True  # start queue after enqueue
 
@@ -320,11 +320,11 @@ class VideoScreenplayIn(BaseModel):
 
 
 class VideoScreenplayClipIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    ep: int = Field(ge=1, le=200)
     clip_id: str
     visual: str | None = None
     dialogue: str | None = None
-    target_sec: float | None = Field(default=None, ge=8, le=12)
+    target_sec: float | None = Field(default=None, ge=4, le=8)  # 单镜 4–8 秒
     note: str = ""
     rewrite: bool = False  # LLM rewrite from note
     expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
@@ -333,12 +333,12 @@ class VideoScreenplayClipIn(BaseModel):
 
 
 class VideoEpisodeRewriteIn(BaseModel):
-    ep: int = Field(ge=1, le=60)
+    ep: int = Field(ge=1, le=200)
     note: str = ""  # optional director/user suggestion
 
 
 class VideoEpisodeReviewIn(BaseModel):
-    ep: int | None = Field(default=None, ge=1, le=60)  # omit = 全集审查
+    ep: int | None = Field(default=None, ge=1, le=200)  # omit = 全集审查
     note: str = ""
     all: bool = False  # True = review every episode
 
@@ -1288,6 +1288,71 @@ def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
         raise _fail(exc) from exc
 
 
+
+@app.post("/api/novels/{novel_id}/video/analyze-novel")
+def video_analyze_novel(novel_id: str, force: bool = False) -> dict:
+    """模块一：分析小说（世界观/冲突/人物场景清单）— 提纯前置。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.analyze_novel(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/scene-refs")
+def video_scene_refs(novel_id: str, force: bool = False) -> dict:
+    """模块二：场景参考图入库（视觉宪法）。人物定妆未完成则 409。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.generate_scene_refs(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/episode-parse")
+def video_episode_parse(novel_id: str, force: bool = False) -> dict:
+    """③集解析：提纯之后生成大纲+主资产+原文切分（script_extractor）。不拆镜头。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.parse_episodes(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/analyze-episodes")
+def video_analyze_episodes(novel_id: str, force: bool = False) -> dict:
+    """⑥切片对镜：微观分镜（shot_director，按集调用，单镜 4–8 秒）。需集解析 + 场景入库。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.analyze_episodes(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/director")
 def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> dict:
     try:
@@ -1353,7 +1418,13 @@ def video_sync_episodes(novel_id: str, force: bool = False) -> dict:
         return video_pipe.sync_episodes_from_screenplay(novel_id, force=force)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if isinstance(exc, (RuntimeError, ValueError)):
+            raise _fail(exc) from exc
         raise _fail(exc) from exc
 
 
@@ -1403,7 +1474,9 @@ def video_queue(novel_id: str, body: VideoQueueIn) -> dict:
 
     try:
         proj = video_pipe.process_queue(novel_id, max_steps=body.max_steps)
-        return {"project": proj, "progress": proj and video_pipe.status(novel_id).get("progress")}
+        from app.video.pipeline import costume_view_project
+
+        return {"project": costume_view_project(proj), "progress": proj and video_pipe.status(novel_id).get("progress")}
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
@@ -1422,7 +1495,13 @@ def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if isinstance(exc, (RuntimeError, ValueError)):
+            raise _fail(exc) from exc
         raise _fail(exc) from exc
 
     if _job_alive(novel_id):
@@ -1497,6 +1576,34 @@ def video_episode_review(novel_id: str, body: VideoEpisodeReviewIn = VideoEpisod
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
+
+
+class VideoCharacterAddIn(BaseModel):
+    name: str
+    appearance: str = ""
+    role: str = ""
+    gender: str = ""
+    clothing: str = ""
+
+
+@app.post("/api/novels/{novel_id}/video/characters")
+def video_add_character(novel_id: str, body: VideoCharacterAddIn) -> dict:
+    """手动添加角色到角色清单（集解析 / 定妆页）。不删除已有角色。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.add_character(
+            novel_id,
+            name=body.name,
+            appearance=body.appearance or "",
+            role=body.role or "",
+            gender=body.gender or "",
+            clothing=body.clothing or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
 
 
 @app.post("/api/novels/{novel_id}/video/cast-ref")

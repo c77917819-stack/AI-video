@@ -52,28 +52,50 @@ class Orchestrator:
         status = provider_status()
         return {
             "pipeline": (
-                "open→confirm→creative→director(scenes)→crew/locks(voice)→aesthetic→camera"
-                "→queue(storyboard/image_review/tts/tts_review/render/clip_review)"
-                "→assemble→episode_review→export"
+                "分析小说→提纯(保存规划)→集解析(大纲→主资产→原文切分)→人物定妆→场景入库→切片对镜"
+                "→切片对镜(微观分镜·单镜4–8秒)→生成合成(首帧/TTS/H3·LTX/审片/合片)"
             ),
             "aspect": "configurable",
-            "clip_sec_default": 10,
+            "clip_sec_default": 6,
+            "clip_sec_range": [4, 8],
             "eligible": "short_story",
             "agents": [
+                "script_extractor",
+                "vision_translator",
+                "shot_director",
+                "video_crew",
+                "chief_reviewer",
+            ],
+            "agent_modules": {
+                "script_extractor": {"module": "模块一·前置与提纯", "stages": ["analyze_novel", "purify", "episode_parse"]},
+                "vision_translator": {"module": "模块二·视觉资产建立", "stages": ["cast_characters", "scene_refs"]},
+                "shot_director": {"module": "模块三·核心切片与对镜", "stages": ["analyze_episodes"]},
+                "video_crew": {"module": "模块四·视频生成与成片", "stages": ["generate_images"]},
+                "chief_reviewer": {"module": "模块四·视频生成与成片", "stages": ["generate_images"]},
+            },
+            "skills": [
+                "novel_analysis.md",
+                "script_characters.md",
+                "script_worldbuilding.md",
+                "episode_planning.md",
+                "prompt_translation.md",
+                "asset_management.md",
+                "video_aesthetic.md",
+                "shot_splitting.md",
+                "asset_binding.md",
+                "engine_dispatch.md",
+                "audio_design.md",
+                "render_queue.md",
+                "video_camera.md",
+                "quality_control.md",
+                "timeline_merge.md",
+            ],
+            "retired_agents": [
                 "video_director",
                 "video_creative",
                 "video_camera",
                 "video_aesthetic",
-                "video_crew",
                 "video_review",
-            ],
-            "skills": [
-                "video_director.md",
-                "video_creative.md",
-                "video_camera.md",
-                "video_aesthetic.md",
-                "video_crew.md",
-                "video_review.md",
             ],
             "providers": status,
             "face_lock": "IP-Adapter / face_id hard gate",

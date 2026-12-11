@@ -380,39 +380,89 @@ def ref_prompt_for_character(
     aspect: str = "16:9",
     note: str = "",
 ) -> str:
+    """English-only costume reference prompt for Flux/SDXL.
+
+    Chinese names are identifiers only and are not sent; gender/hair/appearance/
+    role/wardrobe/redraw notes are translated to English (unknown Chinese dropped).
+    """
+    from app.video.prompt_en import english_only, gender_en, has_cjk, visual_en
+
     enriched = enrich_character_traits(ch, note=note)
-    name = enriched.get("name") or "角色"
+    name = str(enriched.get("name") or "").strip()
     gender = enriched.get("gender") or "男"
     age = enriched.get("age") or 30
     hair = enriched.get("hair") or "短发"
+    # Prefer model-written English description so dictionary gaps do not drop details
+    desc_en = str(
+        enriched.get("description_en")
+        or ch.get("description_en")
+        or enriched.get("appearance_en")
+        or ""
+    ).strip()
     appearance = enriched.get("appearance") or enriched.get("identity") or ""
     role = enriched.get("role") or ""
     wardrobe = (
-        "、".join(enriched.get("wardrobe") or [])
+        ", ".join(str(w) for w in (enriched.get("wardrobe") or []))
         if isinstance(enriched.get("wardrobe"), list)
         else (enriched.get("wardrobe") or "")
     )
-    gender_en = "female woman" if gender == "女" else "male man"
+    g = gender_en(gender)
+    subject = "woman" if g == "female" else "man"
     from app.video.face_weights import CAST_REF_PROMPT_SUFFIX
 
+    appearance_bit = ""
+    if desc_en and not has_cjk(desc_en):
+        appearance_bit = desc_en
+    else:
+        appearance_bit = visual_en(appearance)
     bits = [
-        f"solo character face reference sheet of {name}",
-        f"MUST be {gender_en}, {gender}性",
+        "solo character face reference sheet",
+        # Latin names may be kept as identifiers; Chinese names are omitted
+        f"of {name}" if name and not has_cjk(name) else "",
+        f"MUST be {g} {subject}",
         f"{age} years old",
-        f"hairstyle: {hair}",
-        appearance,
-        role,
-        wardrobe,
-        f"{style_label} style",
-        f"{aspect} frame",
+        f"hairstyle: {visual_en(hair)}" if visual_en(hair) else "",
+        appearance_bit,
+        visual_en(role),
+        f"wearing {visual_en(wardrobe)}" if visual_en(wardrobe) else "",
+        f"{visual_en(style_label)} style" if visual_en(style_label) else "",
+        f"{aspect} frame" if not has_cjk(aspect) else "",
         "one person only, distinct unique face identity",
         "do not reuse another character's face or hairstyle",
         CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
-    if suggestion:
-        bits.append(f"user redraw note: {suggestion}")
-    return ", ".join(str(b) for b in bits if b)
+    if suggestion and visual_en(suggestion):
+        bits.append(f"user redraw note: {visual_en(suggestion)}")
+    return english_only(", ".join(str(b) for b in bits if b))
+
+
+def scene_prompt_for_location(loc_name: str, existing: dict | None = None) -> str:
+    """English-only empty background plate prompt for scene library images."""
+    from app.video.prompt_en import english_only, visual_en
+
+    existing = existing or {}
+    bits = ["empty establishing background plate"]
+    stored = str(existing.get("ref_prompt") or "").strip()
+    detail = visual_en(stored) if stored else ""
+    name_en = visual_en(loc_name)
+    if detail:
+        bits.append(detail)
+    if name_en and name_en.lower() not in detail.lower():
+        bits.append(name_en)
+    for k in ("visual", "environment", "description", "desc", "mood", "lighting"):
+        v = visual_en(existing.get(k) or "")
+        if v and v.lower() not in ", ".join(bits).lower():
+            bits.append(v)
+    bits += ["no people", "cinematic set", "reusable scene library"]
+    seen: set[str] = set()
+    out = []
+    for b in bits:
+        for part in (x.strip() for x in str(b).split(",")):
+            if part and part.lower() not in seen:
+                seen.add(part.lower())
+                out.append(part)
+    return english_only(", ".join(out))
 
 
 def prepare_character_lock(
@@ -436,19 +486,36 @@ def prepare_character_lock(
 
 
 def shot_cast_prompt_suffix(shot: dict, locks: dict) -> str:
-    """Append locked character appearance into image prompt."""
+    """Append English cast look only into Flux prompt.
+
+    Never inject Face_ID / Scene_ID / Chinese names. IP-Adapter receives ref images
+    in code; the text prompt stays CJK-free.
+    """
+    from app.video.prompt_en import has_cjk
+
     chars = {c.get("name"): c for c in (locks.get("characters") or []) if c.get("name")}
     for c in list(chars.values()):
         for a in c.get("aliases") or []:
             chars[str(a)] = c
     bits = []
-    for name in shot.get("cast") or []:
+    cast = shot.get("cast") or []
+    if isinstance(cast, str):
+        cast = [cast]
+    for name in cast:
+        if not name or str(name) == "MISSING":
+            continue
         ch = chars.get(name) or next((c for n, c in chars.items() if name in n or n in name), None)
         if not ch:
             continue
-        appearance = ch.get("appearance") or ch.get("ref_prompt") or ch.get("identity") or ""
-        bits.append(f"{ch.get('name')}: {appearance}"[:160])
-    return " | cast look: " + " / ".join(bits) if bits else ""
+        desc_en = str(ch.get("description_en") or "").strip()
+        if desc_en and not has_cjk(desc_en):
+            bits.append(desc_en)
+        else:
+            stored = str(ch.get("ref_prompt") or "").strip()
+            if stored and not has_cjk(stored):
+                bits.append(stored[:160])
+            # do NOT fall back to dictionary visual_en here for Flux cast look
+    return (" | cast look: " + " / ".join(bits)) if bits else ""
 
 
 def seed_locks_from_novel(novel: dict | None, *, style: str = "live", aspect: str = "16:9") -> dict:

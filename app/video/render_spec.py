@@ -50,6 +50,14 @@ VIDEO_KINDS: dict[str, dict[str, str]] = {
 }
 
 
+VIDEO_KIND_PROMPT_EN: dict[str, str] = {
+    "short_drama": "short drama scene",
+    "trailer": "movie trailer",
+    "recap": "story recap",
+    "highlight": "highlight montage",
+}
+
+
 def normalize_aspect(aspect: str | None) -> str:
     a = (aspect or "16:9").strip()
     return a if a in ASPECT_PRESETS else "16:9"
@@ -105,7 +113,8 @@ def compose_image_prompt(
 ) -> str:
     style_bit, _ = style_prompt_bits(style)
     aspect_bit = aspect_prompt_bit(aspect)
-    kind = VIDEO_KINDS[normalize_video_kind(video_kind)]["label"]
+    # English mood words: this string is sent to the image model (was the Chinese UI label)
+    kind = VIDEO_KIND_PROMPT_EN[normalize_video_kind(video_kind)]
     core = (base or "").strip() or "cinematic still"
     return f"{core}, {style_bit}, {aspect_bit}, {kind} mood, highly detailed"
 

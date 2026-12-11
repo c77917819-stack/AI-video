@@ -1,4 +1,7 @@
-"""Clip render: LTX-2.5 I2V only (hard-fail; no Wan/SVD/KenBurns fallback)."""
+"""Clip render: H3 Ref2VA (dialogue/lip-sync) or LTX draft (empty/transition).
+
+H3-scheduled shots never silently fall back to LTX 2s loop-stretch.
+"""
 
 from __future__ import annotations
 
@@ -204,32 +207,89 @@ def render_still_motion_clip(
     title: str = "",
     seed: str | int = "",
     camera: dict | None = None,
+    engine: str | None = None,
 ) -> dict:
-    """Default engine = LTX only. No Wan/SVD/KenBurns fallback — hard fail on error."""
+    """H3 for dialogue/lip-sync; LTX only for empty/transition drafts. No Wan/SVD fallback."""
     from app.video.camera import normalize_camera
+    from app.video.engine_schedule import ENGINE_H3, ENGINE_LTX, choose_engine
     from app.video.ltx_worker import clamp_motion_scale, generate_i2v as ltx_generate_i2v, serial_unload
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = _find_ffmpeg()
-    sec = max(0.5, float(seconds or 10))
+    sec = max(0.5, float(seconds or 6))
     cam = normalize_camera(camera)
-    engine_id = "ltx-2.5-distilled-Q5_K_M"
+    # Resolve engine: explicit arg > camera.engine > heuristics on camera/title
+    hint_shot = {
+        "engine": engine or (camera or {}).get("engine") or (camera or {}).get("video_engine"),
+        "dialogue": (camera or {}).get("dialogue") or "",
+        "framing": (camera or {}).get("framing") or "",
+        "cast": (camera or {}).get("cast") or [],
+        "shot_kind": (camera or {}).get("shot_kind") or "",
+        "high_risk_closeup": (camera or {}).get("high_risk_closeup"),
+    }
+    sched = choose_engine(hint_shot)
+    use_h3 = sched["engine"] == ENGINE_H3
+    engine_id = sched["engine"] if use_h3 else "ltx-2.5-distilled-Q5_K_M"
     meta: dict = {
         "ok": False,
-        "provider": "ltx-2.5-q5km",
+        "provider": engine_id,
         "ffmpeg": bool(ffmpeg),
         "seconds": sec,
         "title": title,
-        "lip_sync": "reserved",
+        "lip_sync": "h3_ref2va" if use_h3 else "none",
         "i2v": engine_id,
         "video_engine": engine_id,
+        "engine_reason": sched.get("engine_reason"),
         "ltx_ready": ltx_ready(),
         "ltx_runnable": ltx_runnable(),
         "camera": cam,
-        "default_engine": engine_id,
+        "default_engine": ENGINE_H3,
         "fallback_disabled": True,
     }
+    # --- H3 path: clear fail if Ref2VA incomplete; never LTX-loop fallback ---
+    if use_h3:
+        from app.video.h3_worker import generate_ref2va, ref2va_status
+
+        st = ref2va_status()
+        meta["h3_ref2va"] = st
+        if not ffmpeg:
+            meta["error"] = "h3_ffmpeg_missing"
+            meta["error_message"] = "H3 成片需要 ffmpeg"
+            path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            return meta
+        if not image or not Path(image).exists():
+            meta["error"] = "h3_image_missing"
+            meta["error_message"] = "H3 成片缺少 Flux 首帧"
+            path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            return meta
+        if not audio or not Path(audio).exists():
+            meta["error"] = "h3_audio_missing"
+            meta["error_message"] = "H3 对口型需要 edge-tts 音频；已禁止改走 LTX 循环"
+            path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            return meta
+        h3_sec = max(5.0, min(8.0, float(sec)))
+        seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
+        h3_meta = generate_ref2va(
+            Path(image),
+            Path(audio),
+            path,
+            prompt=str((camera or {}).get("note") or title or ""),
+            seconds=h3_sec,
+            seed=seed_i,
+        )
+        meta.update(h3_meta)
+        meta["video_engine"] = ENGINE_H3
+        meta["i2v"] = ENGINE_H3
+        if not meta.get("ok"):
+            # Explicit: do not call LTX
+            meta["error_message"] = str(
+                meta.get("error_message")
+                or "H3 Ref2VA 失败（已禁止回落 LTX 2 秒循环拉长）"
+            )
+        path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
+
 
     seed_i = int(str(seed).strip() or "0") if str(seed).strip().isdigit() else abs(hash(str(seed))) % (2**31)
     intensity = float(cam.get("intensity") or 0.5)
@@ -324,6 +384,7 @@ class LocalVideoProvider:
         title: str = "",
         seed: str | int = "",
         camera: dict | None = None,
+        engine: str | None = None,
     ) -> dict:
         return render_still_motion_clip(
             path,
@@ -333,6 +394,7 @@ class LocalVideoProvider:
             title=title,
             seed=seed,
             camera=camera,
+            engine=engine,
         )
 
     def assemble(self, path: Path, clips: list[Path], srt_path: Path | None = None, **kwargs) -> dict:
