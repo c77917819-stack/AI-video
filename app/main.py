@@ -13,7 +13,7 @@ os.environ.setdefault("AI_VIDEO_WAN_PREFER", "14b")
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -22,6 +22,7 @@ from app.engine import NovelEngine
 from app.jobctl import CONTROL, StopJob
 from app.llm import LLMError
 from app.store import Store
+from app.formats import FORMAT_SHORT_DRAMA, FORMAT_SHORT_STORY, normalize_format
 from app.fanqie_rules import as_int
 from app.video import VideoPipeline
 
@@ -254,6 +255,7 @@ class JobControlIn(BaseModel):
 
 class ChatMessageIn(BaseModel):
     message: str
+    agent: str = ""  # @选择 的对话 Agent：advisor / short_drama，空则从 @mention 或默认顾问
 
 
 class CreateFromChatIn(BaseModel):
@@ -283,6 +285,7 @@ class VideoPlanIn(BaseModel):
     episode_count: int | None = Field(default=None, ge=1, le=200)
     episode_min: int | None = Field(default=None, ge=1, le=10)
     episode_sec: int | None = Field(default=None, ge=30, le=2000)
+    director_note: str | None = Field(default=None, max_length=2000)  # 提纯意见（可选）
     # 精修：BGM / 音效 / 字幕样式（合集时生效）
     bgm_enabled: bool | None = None
     bgm_volume: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -351,8 +354,86 @@ class VideoCastRefIn(BaseModel):
     note: str = ""  # optional redraw suggestion fed into image prompt
 
 
+class VideoSceneRefsIn(BaseModel):
+    force: bool = False  # True = regenerate every listed scene
+    names: list[str] = []  # non-empty = only redraw these scenes (单卡重绘)
+
+
+class ShortDramaUpdateIn(BaseModel):
+    draft: dict = {}
+
+
+class EpisodeScriptGenerateIn(BaseModel):
+    ep: int = Field(ge=1, le=200)
+    note: str = ""
+    force: bool = False
+
+
+class AdaptDramaIn(BaseModel):
+    episode_count: int | None = Field(default=None, ge=1, le=200)
+    episode_sec: int | None = Field(default=None, ge=30, le=600)
+    title: str = ""
+
+
+class EpisodeScriptConfirmIn(BaseModel):
+    ep: int = Field(ge=1, le=200)
+    accepted: bool = True
+    note: str = ""
+    script: dict | None = None
+
+
+class StoryBibleSaveIn(BaseModel):
+    story_bible: dict | None = None
+    characters: list[dict] = []
+    scenes: list[dict] = []
+
+
+class StoryBibleSyncIn(BaseModel):
+    apply: bool = False  # False = 只校验差异（不落盘）；True = 兼容回填
+    resolutions: dict[str, str] = {}  # conflict key -> "use_source"（显式确认才替换）
+
+
+class StoryBibleStateIn(BaseModel):
+    kind: str = "character"  # character | scene
+    name: str
+    action: str = "append"  # append = 追加动态状态版本；select = 切换生效版本
+    version_id: str = ""
+    at: str = ""
+    label: str = ""
+    state: str = ""
+    outfit: str = ""
+    injury: str = ""
+    damage: str = ""
+    note: str = ""
+    ref_images: list[str] = []
+    activate: bool = False
+    state_en: str = ""
+    outfit_en: str = ""
+    injury_en: str = ""
+    damage_en: str = ""
+    label_en: str = ""
+    note_en: str = ""
+
+
 def _fail(exc: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
+
+
+def _reject_short_drama(novel_id: str, action: str) -> None:
+    """短剧（short_drama）不走小说逐章正文 / 连写 / 番茄发布 / 全书审校。"""
+    try:
+        novel = store.load_novel(novel_id)
+    except FileNotFoundError:
+        return
+    fmt = normalize_format((novel.get("meta") or {}).get("format"))
+    if fmt == FORMAT_SHORT_DRAMA:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"短剧（short_drama）不支持「{action}」：短剧只维护分集底稿与逐场剧本，不写成小说正文；"
+                "请在短剧台（视频工作室）编辑短剧底稿与逐场剧本。"
+            ),
+        )
 
 
 @app.get("/")
@@ -361,6 +442,27 @@ def index() -> FileResponse:
         ROOT / "app" / "static" / "index.html",
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
+
+
+@app.get("/book/{novel_id}")
+def book_route(novel_id: str) -> RedirectResponse:
+    """SPA 路径入口：统一转到 hash 路由。"""
+    return RedirectResponse(url=f"/#/book/{novel_id}", status_code=302)
+
+
+@app.get("/book/{novel_id}/desk")
+def book_desk_route(novel_id: str) -> RedirectResponse:
+    """书桌路由拦截：short_drama 不进写小说书桌，重定向到短剧台短剧底稿页。"""
+    try:
+        novel = store.load_novel(novel_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="书籍不存在")
+    fmt = normalize_format((novel.get("meta") or {}).get("format"))
+    if fmt == FORMAT_SHORT_DRAMA:
+        return RedirectResponse(
+            url=f"/#/book/{novel_id}/video/draft", status_code=302
+        )
+    return RedirectResponse(url=f"/#/book/{novel_id}", status_code=302)
 
 
 @app.get("/api/settings")
@@ -392,9 +494,153 @@ def get_models() -> dict:
         raise _fail(exc) from exc
 
 
+@app.get("/api/system/h3")
+def system_h3() -> dict:
+    """H3 量化权重状态 + 一键把权重挂进 ComfyUI models 目录。
+
+    量化权重在 /data4，ComfyUI 在 /data5，用软链不用拷贝（省 45G）。
+    权重没下完时也返回每片的真实百分比，前端不用猜。
+    """
+    from app.video import h3_comfy, h3_worker
+
+    out: dict = {"quant": h3_comfy.quant_status(), "comfy_online": h3_comfy.comfy_online()}
+    try:
+        st = h3_worker.ref2va_status()
+        out["engine"] = st.get("engine")
+        out["ready"] = bool(st.get("ready"))
+        out["need_gib"] = round(h3_worker.estimate_ref2va_ram_gib(st), 1)
+    except Exception as exc:
+        out["ready"] = False
+        out["error"] = str(exc)[:200]
+    return out
+
+
+@app.post("/api/system/h3/link-models")
+def system_h3_link_models() -> dict:
+    """把已下完的量化权重软链进 ComfyUI；下载没完的文件会跳过并说明。"""
+    from app.video import h3_comfy
+
+    return h3_comfy.setup_comfy_models()
+
+
 @app.get("/api/system")
 def system_catalog() -> dict:
     return engine.system_catalog()
+
+
+@app.get("/api/system/memory")
+def system_memory() -> dict:
+    """内存/swap/显存实况 + H3 成片可行性判定（前端用来提前劝阻）。"""
+    from app.video import memguard, h3_worker
+
+    snap = memguard.snapshot()
+    info: dict = {"memory": snap}
+    try:
+        st = h3_worker.ref2va_status()
+        need = h3_worker.estimate_ref2va_ram_gib(st)
+        quant: dict = {}
+        try:
+            from app.video import h3_comfy
+
+            q = h3_comfy.quant_status()
+            quant = {
+                "ready": bool(q.get("ready")),
+                "root": q.get("root") or "",
+                "have_gib": q.get("have_gib"),
+                "missing": q.get("missing") or [],
+                "comfy_online": h3_comfy.comfy_online(),
+                "files": {
+                    role: {
+                        "pct": m.get("pct"),
+                        "bytes": m.get("bytes"),
+                        "want": m.get("want"),
+                        "ok": m.get("ok"),
+                    }
+                    for role, m in (q.get("files") or {}).items()
+                },
+            }
+        except Exception as exc:  # 量化路径坏了不能拖垮整个诊断接口
+            quant = {"ready": False, "error": str(exc)[:200]}
+        # 量化路径不看主机内存（权重分阶段进显存），只看权重齐不齐 + ComfyUI 在不在
+        quant_runnable = bool(quant.get("ready")) and bool(quant.get("comfy_online"))
+        info["h3"] = {
+            "ready": bool(st.get("ready")),
+            "engine": st.get("engine"),
+            "quant": st.get("quant", False),
+            "need_gib": round(need, 1),
+            "runnable": quant_runnable
+            or (bool(st.get("ready")) and snap["mem_available_gib"] >= need),
+            "quant_runnable": quant_runnable,
+            "path": "comfy_quant" if quant_runnable else "diffusers_fp",
+            "reason": (
+                ""
+                if quant_runnable
+                else (
+                    ""
+                    if snap["mem_available_gib"] >= need
+                    else f"需要约 {need:.0f}G 可用内存，当前 {snap['mem_available_gib']:.0f}G；"
+                    "强行加载会卡死整机"
+                )
+            ),
+            "quant_files": quant,
+        }
+    except Exception as exc:
+        info["h3"] = {"ready": False, "error": str(exc)[:200]}
+    return info
+
+
+def _resume_interrupted_queues() -> None:
+    """启动时把「上次被打断」的视频队列接着跑完。
+
+    以前进程被 OOM kill / 手动重启后，队列停在 running_queue，
+    界面看着像卡住不动。现在启动就自动续跑（记忆队列游标已在磁盘）。
+    """
+    try:
+        novels = store.list_novels()
+    except Exception:
+        return
+    for n in novels:
+        nid = str(n.get("id") or "")
+        if not nid:
+            continue
+        try:
+            proj = video_pipe.load_project_public(nid)
+        except Exception:
+            continue
+        if not isinstance(proj, dict):
+            continue
+        status = str(proj.get("status") or "")
+        queue = proj.get("queue") or []
+        cursor = int(proj.get("queue_cursor") or 0)
+        if status not in {"running_queue", "queued"} or cursor >= len(queue):
+            continue
+        if _job_alive(nid):
+            continue
+        runlog.bind(nid)
+        runlog.log(
+            f"↻ 检测到未完成的视频队列（{cursor}/{len(queue)}），自动续跑",
+            kind="system",
+        )
+
+        def worker(novel_id: str = nid) -> None:
+            try:
+                video_pipe.drain_queue(novel_id)
+            except StopJob:
+                runlog.log("续跑被用户停止", kind="system")
+            except Exception as exc:
+                runlog.log(f"续跑中止：{exc}", kind="error")
+
+        try:
+            _start_background(nid, worker)
+        except HTTPException:
+            continue
+        except Exception:
+            continue
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    threading.Thread(target=_resume_interrupted_queues, name="resume-queues", daemon=True).start()
 
 
 @app.get("/api/novels")
@@ -412,11 +658,17 @@ def new_chat() -> dict:
     return store.new_chat()
 
 
+@app.get("/api/chat/agents")
+def chat_agents() -> dict:
+    """对话区 @ 可选的 Agent 列表（顾问 / 短剧）。"""
+    return {"default": "advisor", "agents": engine.chat_agents()}
+
+
 @app.post("/api/chat/message")
 def chat_message(body: ChatMessageIn) -> dict:
     chat = store.get_or_create_active_chat()
     try:
-        return engine.chat_reply(chat["id"], body.message)
+        return engine.chat_reply(chat["id"], body.message, agent=body.agent)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
@@ -427,10 +679,11 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
     chat = store.get_or_create_active_chat()
     chat_id = chat["id"]
     message = body.message
+    agent = body.agent
 
     def generate():
         try:
-            for evt in engine.chat_reply_stream(chat_id, message):
+            for evt in engine.chat_reply_stream(chat_id, message, agent=agent):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
@@ -477,8 +730,8 @@ def get_novel(novel_id: str) -> dict:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     meta = novel.get("meta") or {}
-    fmt = str(meta.get("format") or "").lower()
-    if fmt in {"short", "short_story", "短篇"}:
+    fmt = normalize_format(meta.get("format"))
+    if fmt == FORMAT_SHORT_STORY:
         from app.fanqie_rules import as_int
 
         ch_n = len(novel.get("chapters") or [])
@@ -490,6 +743,89 @@ def get_novel(novel_id: str) -> dict:
             except Exception:
                 pass
     return novel
+
+
+@app.get("/api/novels/{novel_id}/story-bible")
+def get_story_bible(novel_id: str) -> dict:
+    """故事设定库（人物卡 + 场景卡）：统一真源。"""
+    try:
+        return video_pipe.story_bible_get(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+
+
+@app.put("/api/novels/{novel_id}/story-bible")
+def put_story_bible(novel_id: str, body: StoryBibleSaveIn) -> dict:
+    """保存卡片文本/英文锚点编辑；已有 face_id/scene_id/voice_id/ref_images 锁保持不变。"""
+    try:
+        return video_pipe.story_bible_save(
+            novel_id,
+            story_bible=body.story_bible,
+            characters=body.characters or None,
+            scenes=body.scenes or None,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/story-bible/sync")
+def sync_story_bible(novel_id: str, body: StoryBibleSyncIn = StoryBibleSyncIn()) -> dict:
+    """校验差异（apply=false）或兼容旧小说回填（apply=true）。
+
+    回填策略：已有核心设定与视觉资产优先、只补缺失字段、冲突不自动覆盖；
+    冲突必须在前端 Diff 弹窗里以 resolutions[key]="use_source" 显式确认。
+    已有定妆图/场景图的角色保留原 face_id / scene_id，绝不重新生成新 ID。
+    """
+    try:
+        return video_pipe.story_bible_sync(
+            novel_id, apply=body.apply, resolutions=body.resolutions
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/story-bible/state-version")
+def story_bible_state_version(novel_id: str, body: StoryBibleStateIn) -> dict:
+    """追加/切换动态状态版本（换装/受伤/毁坏），不覆盖基础母版图与 ID。"""
+    try:
+        extra = {
+            k: getattr(body, k)
+            for k in ("state_en", "outfit_en", "injury_en", "damage_en", "label_en", "note_en")
+            if getattr(body, k)
+        }
+        return video_pipe.story_bible_state_version(
+            novel_id,
+            kind=body.kind,
+            name=body.name,
+            action=body.action,
+            version_id=body.version_id,
+            at=body.at,
+            label=body.label,
+            state=body.state,
+            outfit=body.outfit,
+            injury=body.injury,
+            damage=body.damage,
+            note=body.note,
+            ref_images=body.ref_images,
+            activate=body.activate,
+            **extra,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
 
 
 @app.put("/api/novels/{novel_id}")
@@ -545,6 +881,7 @@ def architecture(novel_id: str) -> dict:
 def short_plan(novel_id: str) -> dict:
     """刷新短篇设定/分章规划（不写正文），并抬升目标章数 ≥4。"""
     try:
+        _reject_short_drama(novel_id, '短篇规划')
         return engine.plan_short_story(novel_id)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -554,9 +891,55 @@ def short_plan(novel_id: str) -> dict:
 def short_expand(novel_id: str) -> dict:
     """一键：把已有短篇目标抬到 ≥4 章并扩细纲、同步 run.goal（不强制调 LLM 重写设定）。"""
     try:
+        _reject_short_drama(novel_id, '短篇扩章规划')
         return engine.sync_short_story_scale(novel_id, expand_chapters=True)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/short-revise")
+def short_revise(novel_id: str) -> dict:
+    """按审校意见只返工有问题的章（block 级问题或字数不足），不动已经合格的章。"""
+    try:
+        _reject_short_drama(novel_id, '短篇返工')
+        novel = engine.store.load_novel(novel_id)
+        targets = engine.orch.agents.short_story.revision_targets(novel)
+        if not targets:
+            return novel
+        engine.orch.agents.short_story.revise_chapters(novel_id, targets)
+        return engine.store.load_novel(novel_id)
+    except (LLMError, RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/short-review")
+def short_review(novel_id: str) -> dict:
+    """整篇审校短篇（同步）。返回稿子与审校结论，便于只对问题章返工。"""
+    try:
+        _reject_short_drama(novel_id, '短篇审校')
+        engine.orch.agents.short_story.review(novel_id)
+        return engine.store.load_novel(novel_id)
+    except (LLMError, RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/short-fill")
+def short_fill(novel_id: str) -> dict:
+    """修补残章：把空章和只有几十字的残段按分章规划逐章补写。
+
+    这是「一键写短篇」被中断、或旧版本把章节覆盖成摘要后的修复入口。
+    """
+    try:
+        _reject_short_drama(novel_id, '短篇补章')
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+    def worker() -> None:
+        engine.fill_short_gaps(novel_id)
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
 
 
 @app.post("/api/novels/{novel_id}/volume")
@@ -586,6 +969,7 @@ def outlines(novel_id: str, body: OutlineIn) -> dict:
 @app.post("/api/novels/{novel_id}/chapters/{number}/draft")
 def draft(novel_id: str, number: int) -> dict:
     try:
+        _reject_short_drama(novel_id, '逐章正文写作')
         return engine.draft_chapter(novel_id, number)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -594,6 +978,7 @@ def draft(novel_id: str, number: int) -> dict:
 @app.post("/api/novels/{novel_id}/chapters/{number}/review")
 def review(novel_id: str, number: int) -> dict:
     try:
+        _reject_short_drama(novel_id, '逐章审校')
         return engine.review_chapter(novel_id, number)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -602,6 +987,7 @@ def review(novel_id: str, number: int) -> dict:
 @app.post("/api/novels/{novel_id}/chapters/{number}/revise")
 def revise(novel_id: str, number: int, body: NoteIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '逐章返工')
         return engine.revise_chapter(novel_id, number, body.note)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -610,6 +996,7 @@ def revise(novel_id: str, number: int, body: NoteIn) -> dict:
 @app.post("/api/novels/{novel_id}/chapters/{number}/commit")
 def commit(novel_id: str, number: int) -> dict:
     try:
+        _reject_short_drama(novel_id, '章节定稿')
         return engine.commit_chapter(novel_id, number)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -626,6 +1013,7 @@ def unlock(novel_id: str, number: int) -> dict:
 @app.post("/api/novels/{novel_id}/chapters/{number}/iterate")
 def iterate(novel_id: str, number: int, body: NoteIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '章节多轮返工')
         return engine.iterate_chapter(novel_id, number, body.note, body.rounds)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -634,6 +1022,7 @@ def iterate(novel_id: str, number: int, body: NoteIn) -> dict:
 @app.post("/api/novels/{novel_id}/auto-next")
 def auto_next(novel_id: str, body: AutoIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '连写下一章')
         return engine.auto_next_chapter(
             novel_id,
             note=body.note,
@@ -754,8 +1143,8 @@ def get_run(novel_id: str) -> dict:
     from app.fanqie_rules import as_int
 
     meta0 = novel.get("meta") or {}
-    fmt0 = str(meta0.get("format") or "").lower()
-    if fmt0 in {"short", "short_story", "短篇"}:
+    fmt0 = normalize_format(meta0.get("format"))
+    if fmt0 == FORMAT_SHORT_STORY:
         ch_n = len(novel.get("chapters") or [])
         g0 = as_int((novel.get("run") or {}).get("goal_chapters"), 0)
         tc0 = as_int(meta0.get("target_chapters"), 0) or as_int(meta0.get("book_chapters"), 0)
@@ -1043,6 +1432,7 @@ def job_control(novel_id: str, body: JobControlIn) -> dict:
 @app.post("/api/novels/{novel_id}/rewrite-range")
 def rewrite_range(novel_id: str, body: RewriteRangeIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '批量重写章节')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1065,6 +1455,7 @@ def rewrite_all(novel_id: str, body: RewriteAllIn = None) -> dict:  # type: igno
     if body is None:
         body = RewriteAllIn()
     try:
+        _reject_short_drama(novel_id, '全书重写')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1085,6 +1476,7 @@ def rewrite_all(novel_id: str, body: RewriteAllIn = None) -> dict:  # type: igno
 @app.post("/api/novels/{novel_id}/review-range")
 def review_range(novel_id: str, body: ReviewRangeIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '全章范围审校')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1106,6 +1498,7 @@ def review_range(novel_id: str, body: ReviewRangeIn) -> dict:
 @app.post("/api/novels/{novel_id}/short-story")
 def write_short_story(novel_id: str, body: ShortStoryIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '一键写短篇')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1120,6 +1513,7 @@ def write_short_story(novel_id: str, body: ShortStoryIn) -> dict:
 @app.get("/api/novels/{novel_id}/fanqie/checklist")
 def fanqie_checklist(novel_id: str) -> dict:
     try:
+        _reject_short_drama(novel_id, "番茄发布检查")
         return engine.fanqie_checklist(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1128,6 +1522,7 @@ def fanqie_checklist(novel_id: str) -> dict:
 @app.post("/api/novels/{novel_id}/fanqie/export")
 def fanqie_export(novel_id: str) -> dict:
     try:
+        _reject_short_drama(novel_id, '番茄发布包')
         return engine.export_fanqie(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1136,6 +1531,7 @@ def fanqie_export(novel_id: str) -> dict:
 @app.get("/api/novels/{novel_id}/fanqie/export.zip")
 def fanqie_export_zip(novel_id: str) -> FileResponse:
     try:
+        _reject_short_drama(novel_id, '番茄发布包下载')
         result = engine.export_fanqie(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1171,6 +1567,7 @@ def export_zip(novel_id: str) -> FileResponse:
 @app.post("/api/novels/{novel_id}/auto-run")
 def auto_run(novel_id: str, body: AutoRunIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '自动连写多章')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1192,6 +1589,7 @@ def auto_run(novel_id: str, body: AutoRunIn) -> dict:
 @app.post("/api/novels/{novel_id}/write-book")
 def write_book(novel_id: str, body: WriteBookIn) -> dict:
     try:
+        _reject_short_drama(novel_id, '一键写完全书')
         store.load_novel(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
@@ -1259,6 +1657,25 @@ def video_open(novel_id: str) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/novels/{novel_id}/video/adapt-drama")
+def video_adapt_drama(novel_id: str, body: AdaptDramaIn = AdaptDramaIn()) -> dict:
+    """显式改编：把短篇/长篇改编为新的 short_drama 项目（derived_project_type=short_drama），不覆盖原项目。
+
+    返回新项目 novel/project；原项目保持原类型与内容不变。
+    """
+    try:
+        return video_pipe.adapt_to_short_drama(
+            novel_id,
+            episode_count=body.episode_count,
+            episode_sec=body.episode_sec,
+            title=body.title or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/plan")
 def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
     """Save episode_count + per-episode minutes + polish (BGM/字幕); total = count × minutes."""
@@ -1283,6 +1700,7 @@ def video_plan(novel_id: str, body: VideoPlanIn = VideoPlanIn()) -> dict:
             episode_min=body.episode_min,
             episode_sec=body.episode_sec,
             polish=polish,
+            director_note=body.director_note,
         )
     except (RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
@@ -1306,11 +1724,16 @@ def video_analyze_novel(novel_id: str, force: bool = False) -> dict:
 
 
 @app.post("/api/novels/{novel_id}/video/scene-refs")
-def video_scene_refs(novel_id: str, force: bool = False) -> dict:
-    """模块二：场景参考图入库（视觉宪法）。人物定妆未完成则 409。"""
+def video_scene_refs(novel_id: str, body: VideoSceneRefsIn = VideoSceneRefsIn(), force: bool = False) -> dict:
+    """模块二：场景参考图入库（视觉宪法）。人物定妆未完成则 409。
+
+    body.names 非空时只重绘这些场景（场景卡「重绘」按钮）。
+    """
     try:
         store.load_novel(novel_id)
-        return video_pipe.generate_scene_refs(novel_id, force=force)
+        return video_pipe.generate_scene_refs(
+            novel_id, force=bool(body.force or force), only=body.names or None
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except Exception as exc:
@@ -1327,6 +1750,22 @@ def video_episode_parse(novel_id: str, force: bool = False) -> dict:
     try:
         store.load_novel(novel_id)
         return video_pipe.parse_episodes(novel_id, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        from app.video.workflow import WorkflowGateError
+
+        if isinstance(exc, WorkflowGateError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/source-split")
+def video_source_split(novel_id: str) -> dict:
+    """只重切原文（不调模型）：按当前集数把正文重分到各集，修脏边界。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.resplit_source_text(novel_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except Exception as exc:
@@ -1364,13 +1803,25 @@ def video_director(novel_id: str, body: VideoDirectorIn = VideoDirectorIn()) -> 
         ep_sec = body.episode_sec
         if body.episode_min is not None:
             ep_sec = int(body.episode_min) * 60
-        video_pipe.run_director(
-            novel_id,
-            episode_count=body.episode_count,
-            episode_sec=ep_sec,
-            clip_sec=body.clip_sec,
-            note=body.note or "",
-        )
+        try:
+            video_pipe.run_director(
+                novel_id,
+                episode_count=body.episode_count,
+                episode_sec=ep_sec,
+                clip_sec=body.clip_sec,
+                note=body.note or "",
+            )
+        except Exception as exc:
+            # 闸门等异常原先只写任务流，run 仍是上一次的 idle，前端会误报「导演提纯完成」
+            msg = str(exc) or exc.__class__.__name__
+            video_pipe._set_run(
+                novel_id,
+                status="error",
+                step="director",
+                error=msg,
+                message=f"导演提纯失败：{msg}",
+            )
+            raise
 
     _start_background(novel_id, worker)
     return _wait_run_started(novel_id)
@@ -1481,6 +1932,72 @@ def video_queue(novel_id: str, body: VideoQueueIn) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/novels/{novel_id}/video/storyboards")
+def video_enqueue_storyboards(novel_id: str, ep: int | None = None, force: bool = False) -> dict:
+    """批量排首帧（只跑 storyboard→image_review，后台 Flux 出图）。"""
+    try:
+        store.load_novel(novel_id)
+        res = video_pipe.enqueue_storyboards(novel_id, ep=ep, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+    if not res.get("queued"):
+        return res
+    if _job_alive(novel_id):
+        res["job_alive"] = True
+        return res
+
+    def worker() -> None:
+        try:
+            video_pipe.drain_queue(novel_id)
+        except StopJob:
+            runlog.log("首帧队列已停止", kind="system")
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/renders")
+def video_enqueue_renders(novel_id: str, ep: int | None = None, force: bool = False) -> dict:
+    """批量排「成片」（缺配音自动先补 TTS）。"""
+    try:
+        store.load_novel(novel_id)
+        res = video_pipe.enqueue_renders(novel_id, ep=ep, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+    if not res.get("queued"):
+        return res
+    if _job_alive(novel_id):
+        res["job_alive"] = True
+        return res
+
+    def worker() -> None:
+        try:
+            video_pipe.drain_queue(novel_id)
+        except StopJob:
+            runlog.log("成片队列已停止", kind="system")
+
+    _start_background(novel_id, worker)
+    return _wait_run_started(novel_id)
+
+
+@app.post("/api/novels/{novel_id}/video/queue/clear")
+def video_queue_clear(novel_id: str, ep: int | None = None) -> dict:
+    """清空待执行队列（可只清某一集）：卡死/重复任务一键复位。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.clear_queue(novel_id, ep=ep)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/retry")
 def video_retry(novel_id: str, body: VideoRetryIn) -> dict:
     """Enqueue clip rework from from_step and auto-drain (避免只入队 0% 卡住)."""
@@ -1564,6 +2081,87 @@ def video_episode_rewrite(novel_id: str, body: VideoEpisodeRewriteIn) -> dict:
         raise _fail(exc) from exc
 
 
+@app.post("/api/novels/{novel_id}/video/episode/script")
+def video_episode_script(novel_id: str, body: VideoEpisodeRewriteIn) -> dict:
+    """✨ 生成本集剧本并切片：本集原文 + 大纲 → 导演扩写台词动作 → 拆成 4–8 秒的片。
+
+    与 /episode/rewrite 同一条管线，但语义明确：0 片时点它就该长出切片。
+    """
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.rewrite_episode(novel_id, ep=body.ep, note=body.note or "")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.get("/api/novels/{novel_id}/short-drama")
+def get_short_drama(novel_id: str) -> dict:
+    """短剧项目分集底稿（书桌/提纯页可见可改）。"""
+    try:
+        novel = store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    if normalize_format((novel.get("meta") or {}).get("format")) != FORMAT_SHORT_DRAMA:
+        raise HTTPException(status_code=400, detail="仅短剧（short_drama）项目支持分集底稿；短篇/长篇请先显式改编为短剧")
+    proj = video_pipe.load_project_public(novel_id) if video_pipe._has_project(novel_id) else None
+    return {
+        "ok": True,
+        "novel": novel,
+        "short_drama": novel.get("short_drama") or {},
+        "story_bible": novel.get("story_bible") or {},
+        "project": proj,
+    }
+
+
+@app.put("/api/novels/{novel_id}/short-drama")
+def put_short_drama(novel_id: str, body: ShortDramaUpdateIn) -> dict:
+    """保存短剧分集底稿 / 角色场景清单 / 画幅风格集数时长的修改。
+
+    保留已锁定的 face_id / voice_id / scene_id / ref_images 与已有剪辑；
+    已有逐场剧本标记待重新确认（不自动清空）。
+    """
+    try:
+        return video_pipe.update_short_drama(novel_id, body.draft or {})
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/episode-script/generate")
+def video_episode_script_generate(novel_id: str, body: EpisodeScriptGenerateIn) -> dict:
+    """生成单集逐场剧本（集解析后、切片对镜前；120秒逐场稿，含台词/动作起势/倾听/站位/情绪/环境音）。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.generate_episode_script(
+            novel_id, ep=body.ep, note=body.note or "", force=body.force
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/episode-script/confirm")
+def video_episode_script_confirm(novel_id: str, body: EpisodeScriptConfirmIn) -> dict:
+    """保存/人工确认单集逐场剧本；确认后才能切片对镜，切片硬继承表演字段。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.confirm_episode_script(
+            novel_id,
+            ep=body.ep,
+            accepted=bool(body.accepted),
+            script=body.script,
+            note=body.note or "",
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
+
+
 @app.post("/api/novels/{novel_id}/video/episode/review")
 def video_episode_review(novel_id: str, body: VideoEpisodeReviewIn = VideoEpisodeReviewIn()) -> dict:
     """Review one episode (or all) screenplay quality."""
@@ -1604,6 +2202,43 @@ def video_add_character(novel_id: str, body: VideoCharacterAddIn) -> dict:
     except (RuntimeError, ValueError) as exc:
         raise _fail(exc) from exc
 
+
+
+class VideoPromptCharacterIn(BaseModel):
+    name: str
+    appearance: str = ""
+    description_en: str = ""
+    clothing: str = ""
+    prompt_en: str = ""
+
+
+class VideoPromptLocationIn(BaseModel):
+    name: str = ""
+    visual: str = ""
+    lighting: str = ""
+    time_of_day: str = ""
+    prompt_en: str = ""
+
+
+class VideoPromptsIn(BaseModel):
+    characters: list[VideoPromptCharacterIn] = []
+    locations: list[VideoPromptLocationIn] = []
+
+
+@app.post("/api/novels/{novel_id}/video/prompts")
+def video_update_prompts(novel_id: str, body: VideoPromptsIn) -> dict:
+    """保存确认闸 / 定妆页手改的英文生图 Prompt（定妆与场景 BG 生成时生效）。"""
+    try:
+        store.load_novel(novel_id)
+        return video_pipe.update_prompts(
+            novel_id,
+            characters=[c.model_dump() for c in body.characters],
+            locations=[l.model_dump() for l in body.locations],
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise _fail(exc) from exc
 
 
 @app.post("/api/novels/{novel_id}/video/cast-ref")

@@ -88,6 +88,9 @@ class Agent:
             nxt = min(16384, int(budgets[-1] * 1.75) + 512)
             if nxt > budgets[-1]:
                 budgets.append(nxt)
+            else:
+                # Budget is already at the cap, but a parse failure still deserves another try.
+                budgets.append(budgets[-1])
 
         last_text = ""
         last_exc: Exception | None = None
@@ -145,14 +148,19 @@ class Agent:
             )
             return data
 
+        if not (last_text or "").strip() and last_exc is not None:
+            snippet = _short_model_error(str(last_exc), limit=160)
+            raise RuntimeError(f"模型调用失败。摘要：{snippet}")
         snippet = _short_model_error(last_text or (str(last_exc) if last_exc else ""), limit=160)
         raise RuntimeError(f"模型没有返回可解析的 JSON（已自动重试）。摘要：{snippet}")
 
-    def ask_text(self, messages: list[dict], *, temperature: float | None = None) -> str:
+    def ask_text(
+        self, messages: list[dict], *, temperature: float | None = None, max_tokens: int | None = None
+    ) -> str:
         from app import runlog
 
         runlog.log(f"[{self.name}] 调用模型生成文本…", kind="agent")
-        text = self.llm().chat_messages(messages, temperature=temperature)
+        text = self.llm().chat_messages(messages, temperature=temperature, max_tokens=max_tokens)
         runlog.log(f"[{self.name}] 文本返回 {len(text or '')} 字", kind="agent")
         return text
 

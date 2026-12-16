@@ -1,0 +1,516 @@
+"""镜头表演分级（performance_type）—— 切片 / 首帧 / H3 提示词 / 步数 的唯一出处。
+
+为什么需要这一层
+----------------
+以前的切片只描述「静态画面 + 运镜」，没有「人物在时间轴上怎么动」的字段；
+H3 提示词清洗为了保住口型，又把姿态、手部、身体动作整类删掉，于是成片里
+人物「脸动身不动」，像静态人偶。
+
+这一版把镜头分成五类，按类型分级放开动作，而不是一刀切：
+
+    dialogue_closeup            特写/近景说话：只允许微表情/眨眼/点头/轻转头/呼吸
+    dialogue_small_action       中近景/中景说话 + 上半身小动作（前倾/抬手/指/摊手/拍桌/转身45°/起立一半）
+    multi_dialogue_small_action 多人同框中景/中全景：只有说话人做上半身小动作，听者闭嘴注视
+    reaction_silent             无台词反应镜头：眼神/眉毛/点头/肩部，不锁口型
+    action_no_dialogue          无台词动作镜头：起身/转身/走1-2步/递文件，不锁口型，不强制固定机位
+
+任何环节（crew.py 切片提示词、engine_schedule 强校验、Flux 首帧、h3_prompt 清洗、
+liveness 注入、h3_batch 步数与音频钉扎）都从这里读取规则，不得各自另发明一套。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+PERF_DIALOGUE_CLOSEUP = "dialogue_closeup"
+PERF_DIALOGUE_SMALL_ACTION = "dialogue_small_action"
+PERF_MULTI_DIALOGUE_SMALL_ACTION = "multi_dialogue_small_action"
+PERF_REACTION_SILENT = "reaction_silent"
+PERF_ACTION_NO_DIALOGUE = "action_no_dialogue"
+
+PERFORMANCE_TYPES: tuple[str, ...] = (
+    PERF_DIALOGUE_CLOSEUP,
+    PERF_DIALOGUE_SMALL_ACTION,
+    PERF_MULTI_DIALOGUE_SMALL_ACTION,
+    PERF_REACTION_SILENT,
+    PERF_ACTION_NO_DIALOGUE,
+)
+
+GESTURE_LEVELS: tuple[str, ...] = ("none", "micro", "medium", "full_body")
+
+# 各类型默认手势档位（也是硬上限）
+DEFAULT_GESTURE: dict[str, str] = {
+    PERF_DIALOGUE_CLOSEUP: "micro",
+    PERF_DIALOGUE_SMALL_ACTION: "medium",
+    PERF_MULTI_DIALOGUE_SMALL_ACTION: "medium",
+    PERF_REACTION_SILENT: "micro",
+    PERF_ACTION_NO_DIALOGUE: "full_body",
+}
+
+# 手势允许的范围：超出上限的降档（例如 closeup 写 medium 会被夹回 micro）
+GESTURE_ALLOWED: dict[str, tuple[str, ...]] = {
+    PERF_DIALOGUE_CLOSEUP: ("none", "micro"),
+    PERF_DIALOGUE_SMALL_ACTION: ("none", "micro", "medium"),
+    PERF_MULTI_DIALOGUE_SMALL_ACTION: ("none", "micro", "medium"),
+    PERF_REACTION_SILENT: ("none", "micro", "medium"),
+    PERF_ACTION_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
+}
+
+# 步数与音频钉扎：小动作先用 8 步（4 步 turbo 对大动作不稳）；无台词动作不钉口型
+DEFAULT_STEPS: dict[str, int] = {
+    PERF_DIALOGUE_CLOSEUP: 4,
+    PERF_DIALOGUE_SMALL_ACTION: 8,
+    PERF_MULTI_DIALOGUE_SMALL_ACTION: 8,
+    PERF_REACTION_SILENT: 4,
+    PERF_ACTION_NO_DIALOGUE: 8,
+}
+
+LIPSYNC_TYPES: tuple[str, ...] = (
+    PERF_DIALOGUE_CLOSEUP,
+    PERF_DIALOGUE_SMALL_ACTION,
+    PERF_MULTI_DIALOGUE_SMALL_ACTION,
+)
+
+MULTI_TYPES: tuple[str, ...] = (PERF_MULTI_DIALOGUE_SMALL_ACTION,)
+
+# 近景/特写类（只有这些继续强制近景/固定机位）
+CONSERVATIVE_TYPES: tuple[str, ...] = (PERF_DIALOGUE_CLOSEUP, PERF_REACTION_SILENT)
+
+_ACTION_CUES = re.compile(
+    r"(起身|站起|站起来|转身|扭头|走一?步|走向|递|接过|伸手|拿起|放下|推开门|开门|关门|拥抱|挥手|"
+    r"指向|抬手指|扶|拉住|推开|坐下|蹲下|弯腰|奔跑|冲过去|"
+    r"\b(stand\s+up|rise|turn|walk|step|hand\s+over|reach|pick\s+up|open\s+the\s+door|sit\s+down|run|point)\b)",
+    re.IGNORECASE,
+)
+_CLOSEUP_FRAMING = re.compile(
+    r"(大特写|极特写|超特写|特写|近景|中近景|extreme\s*close|close[\s-]*up|portrait\s*shot|head\s*and\s*shoulders)",
+    re.IGNORECASE,
+)
+_WIDE_FRAMING = re.compile(
+    r"(中远景|中全景|全景|远景|大远景|wide\s*shot|long\s*shot|full\s*shot|establishing\s*shot|medium\s*wide)",
+    re.IGNORECASE,
+)
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+# ───────────────────────── 基础读取 ─────────────────────────
+
+
+def _cast(shot: dict | None) -> list[str]:
+    sh = shot or {}
+    cast = sh.get("cast") or []
+    if isinstance(cast, str):
+        cast = [cast]
+    out: list[str] = []
+    for name in cast:
+        label = str(name or "").strip()
+        if not label or label in {"MISSING", "无", "旁白", "narrator", "-"}:
+            continue
+        if label not in out:
+            out.append(label)
+    return out
+
+
+def has_dialogue(shot: dict | None) -> bool:
+    sh = shot or {}
+    for k in ("dialogue", "line", "lines", "speech", "tts_text", "dialogue_beats"):
+        val = sh.get(k)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, list) and any(str(x).strip() for x in val):
+            return True
+    return False
+
+
+def _visual_blob(shot: dict | None) -> str:
+    sh = shot or {}
+    return " ".join(
+        str(sh.get(k) or "")
+        for k in ("visual", "prompt", "action_desc_en", "body_motion_en", "start_pose_en", "movement", "suggested_move")
+    )
+
+
+def _speaker_names(shot: dict | None) -> list[str]:
+    sh = shot or {}
+    cast = _cast(sh)
+    names: list[str] = []
+    explicit = sh.get("speakers")
+    if isinstance(explicit, str):
+        explicit = [explicit]
+    if isinstance(explicit, list):
+        for n in explicit:
+            s = str(n or "").strip()
+            if s and s not in names:
+                names.append(s)
+    if names:
+        return names
+    spk = str(sh.get("speaker") or sh.get("voice_character") or "").strip()
+    if not spk:
+        try:
+            from app.video.multi_person import pick_speaker
+
+            spk = str(pick_speaker(sh) or "").strip()
+        except Exception:
+            spk = ""
+    if spk:
+        names.append(spk)
+    elif has_dialogue(sh) and cast:
+        names.append(cast[0])
+    return names
+
+
+def _ascii_ok(text: str) -> bool:
+    s = str(text or "").strip()
+    return bool(s) and not _CJK.search(s) and bool(re.search(r"[A-Za-z]", s))
+
+
+# ───────────────────────── 类型推断 ─────────────────────────
+
+
+def infer_performance_type(shot: dict | None) -> str:
+    sh = shot or {}
+    cast = _cast(sh)
+    dialogue = has_dialogue(sh)
+    framing = " ".join(str(sh.get(k) or "") for k in ("framing", "shot_size", "shot_type"))
+    blob = _visual_blob(sh)
+    gesture = str(sh.get("gesture_level") or "").strip()
+    n = len(cast)
+
+    if dialogue:
+        if n > 1 or str(sh.get("composition") or "") in ("ots", "wide_group") or bool(sh.get("is_multi_person")):
+            return PERF_MULTI_DIALOGUE_SMALL_ACTION
+        if _CLOSEUP_FRAMING.search(framing) and gesture not in ("medium", "full_body"):
+            return PERF_DIALOGUE_CLOSEUP
+        return PERF_DIALOGUE_SMALL_ACTION
+
+    # 无台词
+    if gesture in ("medium", "full_body") or _ACTION_CUES.search(blob):
+        return PERF_ACTION_NO_DIALOGUE
+    if str(sh.get("shot_kind") or sh.get("kind") or "").lower() in {"reaction", "empty", "transition"}:
+        return PERF_REACTION_SILENT
+    return PERF_REACTION_SILENT
+
+
+def _default_composition_layout(cast: list[str]) -> str:
+    n = len(cast)
+    if n <= 0:
+        return ""
+    if n == 1:
+        return f"center:{cast[0]}"
+    if n == 2:
+        return f"left:{cast[0]}, right:{cast[1]}"
+    if n == 3:
+        return f"left:{cast[0]}, center:{cast[1]}, right:{cast[2]}"
+    slots = ("left", "center-left", "center-right", "right")
+    return ", ".join(f"{slots[i] if i < len(slots) else f'extra-{i + 1}'}:{c}" for i, c in enumerate(cast))
+
+
+def _default_start_pose(ptype: str, cast: list[str], layout: str) -> str:
+    if ptype == PERF_DIALOGUE_CLOSEUP:
+        return (
+            "upper body visible, shoulders relaxed, head turned slightly toward camera, "
+            "relaxed natural posture, one hand resting low out of frame"
+        )
+    if ptype == PERF_DIALOGUE_SMALL_ACTION:
+        return (
+            "medium shot, upper body visible, body subtly leaning forward, one hand half raised "
+            "as if about to make a small gesture, the other hand relaxed, gesture space around the arm"
+        )
+    if ptype == PERF_MULTI_DIALOGUE_SMALL_ACTION:
+        who = layout or "people arranged left and right"
+        return (
+            "medium shot group framing, people arranged with clear spacing "
+            f"({who}), the speaker leans slightly forward with one hand half raised, "
+            "listeners turned toward the speaker, arms relaxed with gesture space, "
+            "all faces clearly visible and distinct"
+        )
+    if ptype == PERF_REACTION_SILENT:
+        return "head and shoulders, listener facing toward the speaker, attentive posture, lips gently closed"
+    return (
+        "medium shot, body caught mid-action at the start of the move, weight shifted, "
+        "one arm half raised, clear space around the body for the follow-through motion"
+    )
+
+
+def _default_body_motion(ptype: str) -> str:
+    if ptype == PERF_DIALOGUE_CLOSEUP:
+        return (
+            "subtle breathing, natural blinking and small eye movement, slight head micro-turns, "
+            "lips moving naturally in sync with speech"
+        )
+    if ptype == PERF_DIALOGUE_SMALL_ACTION:
+        return (
+            "0-1.5s the speaker leans slightly forward and raises one hand in a small gesture; "
+            "1.5-3s lowers the hand slowly; natural blinking throughout, lips moving in sync with speech"
+        )
+    if ptype == PERF_MULTI_DIALOGUE_SMALL_ACTION:
+        return (
+            "0-1.5s the speaker leans forward and gestures with one raised hand toward the listener; "
+            "1.5-3s settles back; listeners stay still with closed mouths, blink naturally, "
+            "nod slightly, eyes on the speaker"
+        )
+    if ptype == PERF_REACTION_SILENT:
+        return (
+            "listener holds eye line on the speaker, blinks naturally, a slight nod, "
+            "subtle brow shift and small shoulder movement"
+        )
+    return (
+        "0-2s the character rises and turns 45 degrees, takes one step; the upper body follows smoothly, "
+        "one clear continuous motion from start to finish"
+    )
+
+
+def _default_camera_motion(ptype: str, shot: dict) -> str:
+    if ptype == PERF_DIALOGUE_CLOSEUP:
+        return "static locked-off camera, no zoom, no pull back"
+    if ptype in (PERF_DIALOGUE_SMALL_ACTION, PERF_MULTI_DIALOGUE_SMALL_ACTION):
+        move = str(shot.get("suggested_move") or "") + " " + str(shot.get("movement") or "")
+        if re.search(r"(推|push[\s_-]*in|zoom[\s_-]*in|dolly[\s_-]*in)", move, re.IGNORECASE):
+            return "steady camera, very slow subtle push-in, no sudden movement"
+        return "steady camera, fixed or very slow drift, no sudden movement"
+    if ptype == PERF_REACTION_SILENT:
+        return "static locked-off camera, minimal movement"
+    return "smooth camera following the body action, slight pan, no abrupt zoom"
+
+
+# ───────────────────────── 归一化（写入 shot） ─────────────────────────
+
+
+def normalize_performance(shot: dict | None) -> dict:
+    """按 performance_type 补齐/约束全部表演字段（原地修改并返回同一个 dict）。"""
+    if not isinstance(shot, dict):
+        return {}
+    sh = shot
+    explicit = str(sh.get("performance_type") or "").strip()
+    sh["performance_type_explicit"] = explicit in PERFORMANCE_TYPES
+    ptype = explicit if explicit in PERFORMANCE_TYPES else infer_performance_type(sh)
+    sh["performance_type"] = ptype
+
+    cast = _cast(sh)
+    speakers = _speaker_names(sh)
+    # 多人镜头：只有一个说话人（切片阶段已按说话人拆镜）；无台词则没有说话人
+    if ptype in (PERF_REACTION_SILENT, PERF_ACTION_NO_DIALOGUE):
+        speakers = speakers if str(sh.get("speaker") or "").strip() else []
+    sh["speakers"] = speakers
+    listeners = sh.get("listeners")
+    if isinstance(listeners, str):
+        listeners = [listeners]
+    clean_listeners: list[str] = []
+    if isinstance(listeners, list):
+        clean_listeners = [str(x).strip() for x in listeners if str(x).strip()]
+    if not clean_listeners:
+        clean_listeners = [c for c in cast if c not in speakers]
+        if not has_dialogue(sh):
+            clean_listeners = []
+    sh["listeners"] = clean_listeners
+
+    needs_lipsync = bool(ptype in LIPSYNC_TYPES and has_dialogue(sh) and speakers)
+    sh["needs_lipsync"] = needs_lipsync
+    target: str | None = None
+    if needs_lipsync:
+        target = speakers[0] if len(speakers) == 1 else None
+        if target is None and len(speakers) > 1:
+            # 不允许同镜多人同时动嘴：以显式 speaker 为准
+            explicit_spk = str(sh.get("speaker") or "").strip()
+            target = explicit_spk or speakers[0]
+    sh["lipsync_target"] = target
+    # 同时记录可追溯的 face_id（若已绑定）
+    fid = ""
+    if target:
+        cast_all = cast
+        face_ids = sh.get("face_ids") if isinstance(sh.get("face_ids"), list) else []
+        if target in cast_all:
+            i = cast_all.index(target)
+            if i < len(face_ids) and face_ids[i] and face_ids[i] != "MISSING":
+                fid = str(face_ids[i])
+        if not fid:
+            fid = str(sh.get("face_id") or "")
+    sh["lipsync_target_face_id"] = fid or None
+
+    # gesture_level 按类型夹档
+    allowed = GESTURE_ALLOWED.get(ptype, GESTURE_LEVELS)
+    g = str(sh.get("gesture_level") or "").strip()
+    if g not in GESTURE_LEVELS:
+        g = DEFAULT_GESTURE.get(ptype, "micro")
+    if g not in allowed:
+        # 取允许档位里最接近且不超过的
+        order = {x: i for i, x in enumerate(GESTURE_LEVELS)}
+        allowed_sorted = sorted(allowed, key=lambda x: order.get(x, 0))
+        g = allowed_sorted[-1] if order.get(g, 0) >= order.get(allowed_sorted[-1], 0) else allowed_sorted[0]
+    sh["gesture_level"] = g
+
+    # 多人/单人构图站位
+    layout = str(sh.get("composition_layout") or "").strip()
+    if not layout:
+        layout = _default_composition_layout(cast)
+    sh["composition_layout"] = layout
+
+    # 英文动作字段（Flux 首帧起势 / H3 时间轴动作 / 独立运镜）
+    if not _ascii_ok(sh.get("start_pose_en") or ""):
+        sh["start_pose_en"] = _default_start_pose(ptype, cast, layout)
+    if not _ascii_ok(sh.get("body_motion_en") or ""):
+        sh["body_motion_en"] = _default_body_motion(ptype)
+    if not _ascii_ok(sh.get("camera_motion_en") or ""):
+        sh["camera_motion_en"] = _default_camera_motion(ptype, sh)
+    if "ambient_sfx" not in sh:
+        sh["ambient_sfx"] = str(sh.get("ambient_sound") or "")
+    return sh
+
+
+def steps_for_shot(shot: dict | None) -> int:
+    ptype = str((shot or {}).get("performance_type") or "").strip()
+    if ptype not in DEFAULT_STEPS:
+        ptype = infer_performance_type(shot)
+    return int(DEFAULT_STEPS[ptype])
+
+
+def pin_for_shot(shot: dict | None) -> bool:
+    """是否对 TTS 音频做口型钉扎。无台词动作/反应镜头不钉。"""
+    sh = normalize_performance(dict(shot or {})) if shot else {}
+    return bool(sh.get("needs_lipsync"))
+
+
+def force_closeup_for_shot(shot: dict | None) -> bool:
+    ptype = str((shot or {}).get("performance_type") or "").strip() or infer_performance_type(shot)
+    return ptype == PERF_DIALOGUE_CLOSEUP
+
+
+# ───────────────────────── 英文提示词片段 ─────────────────────────
+
+
+def composition_layout_en(layout: str) -> str:
+    """把 `left:老年男, center:青年男, right:女` 这类站位翻成 Flux 可吃的英文。
+
+    Flux prompt 禁止中文，只保留位置关系：左/中/右各一个人、彼此分开、脸清晰不粘连。
+    """
+    raw = str(layout or "").strip()
+    if not raw:
+        return ""
+    slots: list[str] = []
+    for part in re.split(r"[,;，；]", raw):
+        part = part.strip()
+        if not part:
+            continue
+        key = re.split(r"[:：]", part, 1)[0].strip().lower()
+        if key in {"left", "center", "centre", "right", "front", "back", "mid"}:
+            slots.append(key)
+    # 去重保序
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for s in slots:
+        if s not in seen:
+            seen.add(s)
+            ordered.append(s)
+    if not ordered:
+        return ""
+    pos_map = {"left": "on the left", "center": "in the center", "centre": "in the center",
+               "right": "on the right", "front": "in the foreground", "back": "in the background",
+               "mid": "in the middle"}
+    phrases = [f"one person {pos_map.get(s, s)}" for s in ordered]
+    n = len(phrases)
+    return (
+        f"{n} people in the same frame, clearly separated positions: "
+        + ", ".join(phrases)
+        + ", each person with a distinct face, no merged faces, same lighting and same room"
+    )
+
+
+def start_pose_clause(shot: dict | None) -> str:
+    sh = normalize_performance(dict(shot or {})) if shot else {}
+    bits: list[str] = []
+    pose = str(sh.get("start_pose_en") or "").strip()
+    if _ascii_ok(pose):
+        bits.append(pose)
+    if sh.get("performance_type") in MULTI_TYPES or len(_cast(sh)) > 1:
+        layout_en = composition_layout_en(str(sh.get("composition_layout") or ""))
+        if layout_en:
+            bits.append(layout_en)
+        spk = str((sh.get("speakers") or [""])[0] if sh.get("speakers") else "").strip()
+        if spk:
+            bits.append(
+                f"the speaker ({spk}) leans slightly forward and starts to gesture, "
+                "listeners turn their heads and look at the speaker, mouths closed"
+            )
+    return ", ".join(b for b in bits if b)
+
+
+def listeners_clause_en(shot: dict | None, labels: dict[str, str] | None = None) -> str:
+    sh = shot or {}
+    listeners = sh.get("listeners") or []
+    if isinstance(listeners, str):
+        listeners = [listeners]
+    if not listeners:
+        return ""
+    lab = labels or {}
+    names = ", ".join(str(lab.get(x) or x) for x in listeners if str(x).strip())
+    who = names or "the listeners"
+    return (
+        f"{who}: closed mouth, silent, looking at the speaker, blinking naturally, "
+        "subtle nod, small eye movement, slight shoulder movement, no lip movement"
+    )
+
+
+def gesture_clause_en(shot: dict | None) -> str:
+    ptype = str((shot or {}).get("performance_type") or "").strip()
+    if ptype == PERF_DIALOGUE_SMALL_ACTION:
+        return (
+            "the speaker makes small natural upper-body gestures such as leaning slightly forward, "
+            "raising one hand, pointing at the screen, pushing up glasses, open palm or tapping the table"
+        )
+    if ptype == PERF_MULTI_DIALOGUE_SMALL_ACTION:
+        return (
+            "only the speaker makes small upper-body gestures such as leaning forward, raising one hand, "
+            "pointing or tapping the table; listeners stay still with closed mouths looking at the speaker"
+        )
+    if ptype == PERF_ACTION_NO_DIALOGUE:
+        return (
+            "one clear continuous body action such as standing up, turning around, taking one or two steps, "
+            "or handing over a document; anatomically correct hands and limbs"
+        )
+    if ptype == PERF_DIALOGUE_CLOSEUP:
+        return "only subtle micro-expressions, blinking, light nodding, slight head turn and breathing; no big body movement"
+    return "natural eye movement, subtle brow expression, slight nod and small shoulder movement, lips closed"
+
+
+PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止把人拍成静态人偶）】
+每个镜头必须输出以下字段：
+- performance_type：五选一
+  · dialogue_closeup：特写/近景说话，只允许微表情、眨眼、点头、轻微转头、呼吸；禁止起身、走远、大挥手、转身背对；口型优先，强固定机位。
+  · dialogue_small_action：中近景/中景说话 + 稍大上半身动作（前倾、抬手、指屏幕、推眼镜、摊手、拍桌、转身45°、起立一半、走一步）；脸占屏约 30%-50%，不要强锁满脸特写；固定或极慢推。
+  · multi_dialogue_small_action：多人同框中景/中全景；只允许一个人说话，说话人有上半身前倾/抬手/指/摊手/拍桌；听者闭嘴看向说话人，只做眨眼、轻点头、微皱眉、肩部微动；禁止多人同时大动作、起身走远、复杂手部操作；多人同时说话必须拆正反打或画外音。
+  · reaction_silent：无台词反应镜头，允许眼神、眉毛、点头、肩部，不锁口型。
+  · action_no_dialogue：无台词动作镜头，允许起身、转身、走1-2步、递文件；时长 2-4 秒，单一动作；可用画外音台词；不锁口型；取消强制近景和固定机位。
+- gesture_level：none / micro / medium / full_body
+- needs_lipsync：true/false（只有含说话人的镜头为 true；reaction_silent / action_no_dialogue 为 false）
+- lipsync_target：单人角色名或 null（多人镜头只填说话人；无口型镜头填 null）
+- speakers：说话人角色名列表；listeners：同框但闭嘴的角色名列表
+- composition_layout：多人左中右/前后站位，如 "left:老年男, center:青年男, right:女"
+- start_pose_en：纯英文，首帧动作起始姿态（手半抬、身体微前倾、侧身准备转等），不要双手插兜站桩；动作镜头给手臂/身体留空间
+- body_motion_en：纯英文，带时间轴的人物连续动作，如 "0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly"
+- camera_motion_en：纯英文，单独描述运镜，不要和人物动作混在 movement / suggested_move 里
+- action_desc_en：仍保留，纯英文，给 Flux 生成首帧静态画面（含构图/景别/服装/环境）
+- ambient_sfx：环境音
+
+硬规则：
+- 长台词 + 大动作必须拆镜：说话近景 + 无台词动作/反应镜头 + 画外音。
+- 禁止生成没有台词也无新动作推进的冗余过渡镜头。
+- body_motion_en / start_pose_en / action_desc_en 中严禁出现数字、百分比、时间/倒计时/时钟、文字/字幕、warning/error/alert 界面、UI/HUD/overlay、progress bar、代码/日志/数据流；这些由后期叠加。
+- 中景写 medium shot / upper body；多人镜头写清 composition_layout，每个角色站位分开、脸清晰不粘连；单人写 single person, one face only。
+- dialogue_closeup 连续用 4 步 turbo；dialogue_small_action / multi_dialogue_small_action / action_no_dialogue 走 8 步（后端自动决定，无需你填写）。"""
+
+
+def performance_summary(shot: dict | None) -> dict:
+    """压成可进 clip.meta 的短摘要。"""
+    sh = normalize_performance(dict(shot or {})) if shot else {}
+    return {
+        "performance_type": sh.get("performance_type"),
+        "gesture_level": sh.get("gesture_level"),
+        "needs_lipsync": sh.get("needs_lipsync"),
+        "lipsync_target": sh.get("lipsync_target"),
+        "speakers": list(sh.get("speakers") or []),
+        "listeners": list(sh.get("listeners") or []),
+        "composition_layout": sh.get("composition_layout") or "",
+        "steps": steps_for_shot(sh),
+        "pin_audio": pin_for_shot(sh),
+    }

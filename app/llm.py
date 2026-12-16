@@ -86,8 +86,11 @@ class LocalLLM:
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": token_budget,
             "messages": messages,
-            # Qwen3/Ollama: keep reply in content; avoid empty content + reasoning-only
+            # Qwen3 关思考：Ollama 认 think，llama.cpp/llama-server 只认
+            # chat_template_kwargs.enable_thinking。两个都发，否则思考模型会把
+            # 正文全写进 reasoning_content，content 为空 → JSON 解析失败。
             "think": False,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         url = f"{self.base_url}/chat/completions"
         req = urllib.request.Request(
@@ -155,6 +158,7 @@ class LocalLLM:
             "messages": messages,
             "stream": True,
             "think": False,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         url = f"{self.base_url}/chat/completions"
         req = urllib.request.Request(
@@ -202,9 +206,10 @@ class LocalLLM:
                     if not choices:
                         continue
                     delta_obj = choices[0].get("delta") or {}
-                    delta = delta_obj.get("content") or delta_obj.get("reasoning") or delta_obj.get(
-                        "reasoning_content"
-                    )
+                    # 只取正文。Qwen3 若没关掉思考，思维链会进 reasoning_content；
+                    # 把它当正文吐给前端，用户看到的全是「好的，我现在需要处理…」
+                    # 这种模型自言自语。宁可少显示，也不能把思考当答案。
+                    delta = delta_obj.get("content") or ""
                     if delta:
                         yield str(delta)
             # Flush any trailing complete SSE line left without final \n
@@ -215,11 +220,7 @@ class LocalLLM:
                     try:
                         obj = json.loads(data)
                         delta_obj = ((obj.get("choices") or [{}])[0].get("delta") or {})
-                        delta = (
-                            delta_obj.get("content")
-                            or delta_obj.get("reasoning")
-                            or delta_obj.get("reasoning_content")
-                        )
+                        delta = delta_obj.get("content") or ""
                         if delta:
                             yield str(delta)
                     except json.JSONDecodeError:
@@ -227,15 +228,23 @@ class LocalLLM:
 
     @staticmethod
     def _message_text(message: dict | None) -> str:
-        """Ollama Qwen3 may fill reasoning and leave content empty — prefer content."""
+        """只认 content。
+
+        Qwen3 若没关掉思考，会把正文写进 reasoning_content 而 content 为空。
+        以前这里回落到 reasoning，结果把模型自言自语当成答复存进对话。
+        现在直接报错，让上层看到真实原因（并在 ask_json 里重试）。
+        """
         msg = message or {}
         content = str(msg.get("content") or "").strip()
         if content:
             return content
         for key in ("reasoning", "reasoning_content"):
-            alt = str(msg.get(key) or "").strip()
-            if alt:
-                return alt
+            if str(msg.get(key) or "").strip():
+                raise LLMError(
+                    "模型把回答写进了思考通道（reasoning_content），正文为空。"
+                    "请确认 llama-server 的 --jinja 已开启，且请求带了 "
+                    "chat_template_kwargs.enable_thinking=false。"
+                )
         raise LLMError(f"模型返回空内容：{msg}")
 
     @staticmethod

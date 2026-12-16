@@ -278,7 +278,7 @@ class ImageProvider:
                 for f in (face_refs or [])
             ],
             "ip_adapter_applied": applied,
-            "ip_adapter": ip or ({"enabled": True, "model": "ip-adapter-faceid", "weight": 0.85} if face_refs else {}),
+            "ip_adapter": ip or ({"enabled": True, "model": "ip-adapter-faceid", "weight": 0.60} if face_refs else {}),
             # placeholder has no vision scorer; mark perfect when refs bound
             "face_match": 1.0 if applied else 0.0,
         }
@@ -352,9 +352,10 @@ class PreferFluxImageProvider(ImageProvider):
         face_refs=None,
         ip_adapter=None,
         video_root=None,
+        negative: str = "",
     ) -> dict:
         has_face = bool(face_refs) and any((f.get("ref_images") or []) for f in (face_refs or []))
-        ip = ip_adapter if ip_adapter is not None else ({"enabled": True, "weight": 0.85} if has_face else None)
+        ip = ip_adapter if ip_adapter is not None else ({"enabled": True, "weight": 0.60} if has_face else None)
         ip_on = bool((ip or {}).get("enabled", True)) if ip else False
         errs: dict = {}
 
@@ -372,6 +373,7 @@ class PreferFluxImageProvider(ImageProvider):
                     face_refs=face_refs,
                     ip_adapter=ip,
                     video_root=video_root,
+                    negative=negative,
                 )
             except Exception as exc:
                 raise RuntimeError(f"锁脸分镜 Flux + IP-Adapter 失败（不回退 SDXL）：{str(exc)[:300]}") from exc
@@ -394,6 +396,7 @@ class PreferFluxImageProvider(ImageProvider):
                         face_refs=face_refs,
                         ip_adapter=ip_adapter,
                         video_root=video_root,
+                        negative=negative,
                     )
                     meta["route"] = "flux-direct"
                     if errs:
@@ -421,8 +424,9 @@ class PreferFluxImageProvider(ImageProvider):
                     subtitle=subtitle,
                     seed=seed,
                     face_refs=face_refs,
-                    ip_adapter=ip or {"enabled": bool(has_face), "weight": 0.85},
+                    ip_adapter=ip or {"enabled": bool(has_face), "weight": 0.60},
                     video_root=video_root,
+                    negative=negative,
                 )
                 meta["route"] = "sdxl-fallback"
                 meta["fallback_notes"] = errs
@@ -536,6 +540,22 @@ def get_providers(config: dict | None = None) -> tuple:
     tts: object
     if tts_name == "placeholder":
         tts = TTSProvider()
+    elif tts_name in {"cosyvoice", "cosyvoice2", "cosyvoice2-0.5b", "auto", ""}:
+        tts = None
+        try:
+            from app.video.cosyvoice_tts import CosyVoiceProvider, cosyvoice_available
+
+            if cosyvoice_available():
+                tts = CosyVoiceProvider()
+        except Exception:
+            tts = None
+        if tts is None:
+            try:
+                from app.video.local_tts import EdgeTTSProvider
+
+                tts = EdgeTTSProvider()
+            except Exception:
+                tts = TTSProvider()
     else:
         try:
             from app.video.local_tts import EdgeTTSProvider
@@ -607,10 +627,14 @@ def provider_status() -> dict:
         ]
         st["flux_weights"] = any((r / "model_index.json").exists() for r in flux_roots)
         try:
-            from app.video.flux_adapter import flux_status
+            from app.video.flux_adapter import flux_ready, flux_status, resolve_flux_root
 
             st["flux_adapter"] = flux_status()
-            st["flux"] = bool(st["flux_weights"])  # weights ready; Comfy workflow optional
+            st["flux"] = bool(flux_ready())  # resolve_flux_root 也认 /data5 等机器级路径
+            st["flux_root"] = str(resolve_flux_root() or "")
+            # 图像出图实际走哪条链路：ComfyUI Flux > diffusers Flux > SDXL > 占位
+            if st["flux"] or st["comfyui"]:
+                st["image"] = "comfyui-flux" if st["comfyui"] else "flux-schnell"
         except Exception:
             st["flux"] = bool(st.get("comfyui") and st["flux_weights"])
             st["flux_adapter"] = {"ready": False}
@@ -678,6 +702,18 @@ def provider_status() -> dict:
             st["tts"] = "edge-tts"
         except Exception:
             pass
+    try:
+        from app.video.cosyvoice_tts import cosyvoice_status
+
+        cs = cosyvoice_status()
+        st["cosyvoice"] = bool(cs.get("available"))
+        st["cosyvoice_status"] = cs
+        tts_pref = (os.environ.get("AI_VIDEO_TTS") or "auto").strip().lower()
+        if cs.get("available") and tts_pref in {"auto", "cosyvoice", "cosyvoice2", "cosyvoice2-0.5b"}:
+            st["tts"] = "cosyvoice2-0.5b"
+    except Exception as exc:
+        st["cosyvoice"] = False
+        st["cosyvoice_error"] = str(exc)[:200]
     if st["ffmpeg"]:
         if st.get("ltx"):
             st["video"] = "ltx-2.5-unsloth (no Diffusers/Wan/SVD/KenBurns fallback)"

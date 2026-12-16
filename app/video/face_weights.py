@@ -1,22 +1,24 @@
-"""短剧锁脸分层权重（用户确认目标链）。
+"""短剧锁脸分层权重。
 
-ReferenceOnly 0.30–0.45：轮廓/服饰/画风（弱）
-FaceID       0.50–0.60：五官（主锁）
+统一锁脸口径（最新修复要求）：
+- IP-Adapter 权重严格夹在 0.55–0.65（默认 0.60），避免过高产生双脸套娃/叠脸；
+- 首帧只保留一种锁脸方式：单人 IP-Adapter / 多人 ReActor，禁止叠加；
+- 参考图必须是干净裁切的正脸母版（见 vision_guard.prepare_clean_face_ref）。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-# ReferenceOnly / 全图 IP-Adapter（vit-h）
-REF_ONLY_WEIGHT_MIN = 0.30
-REF_ONLY_WEIGHT_MAX = 0.45
-REF_ONLY_WEIGHT_DEFAULT = 0.38
+# IP-Adapter 权重区间（Flux / SDXL 统一口径）
+REF_ONLY_WEIGHT_MIN = 0.55
+REF_ONLY_WEIGHT_MAX = 0.65
+REF_ONLY_WEIGHT_DEFAULT = 0.60
 
-# IP-Adapter FaceID（权重未就绪时 faceid_enabled=False）
-FACEID_WEIGHT_MIN = 0.50
-FACEID_WEIGHT_MAX = 0.60
-FACEID_WEIGHT_DEFAULT = 0.55
+# IP-Adapter FaceID（权重未就绪时 faceid_enabled=False；与主锁同一区间）
+FACEID_WEIGHT_MIN = 0.55
+FACEID_WEIGHT_MAX = 0.65
+FACEID_WEIGHT_DEFAULT = 0.60
 
 # 每镜质检：百分制；<70 重生
 QUALITY_RETRY_SCORE = 70
@@ -70,7 +72,9 @@ def bump_weights_on_retry(ip: dict | None, *, attempt: int = 1) -> dict:
 
 
 CAST_REF_PROMPT_SUFFIX = (
-    "front-facing head-and-shoulders portrait, flat even studio lighting, "
-    "neutral expression, plain seamless backdrop, identity reference sheet, "
-    "no dramatic shadows, no three-quarter glamour angle"
+    "front-facing head-and-shoulders portrait, centered symmetric frontal face, "
+    "single face only, clean face crop for identity reference, "
+    "flat even studio lighting, neutral expression, closed mouth, plain seamless backdrop, "
+    "no dramatic shadows, no three-quarter glamour angle, no multiple views, no collage, "
+    "no grid, no text, no watermark, no numbers"
 )

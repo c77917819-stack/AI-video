@@ -1,0 +1,1050 @@
+#!/usr/bin/env python3
+"""H3 常驻批处理：文本编码器/DiT/VAE 各只加载一次，循环处理一批镜头。
+
+三阶段（各自独立进程，避免 62G 文本编码器 + 72G DiT 互相挤爆内存）：
+  1) encode  : Qwen3-VL 62G 只加载一次；循环 clips 只替换首帧/音频/prompt，
+               把 prompt_embeds.pt 写到各自 out_dir（按 prompt+首帧内容去重缓存）。
+  2) denoise : DiT 72G + turbo LoRA 只加载一次；循环 clips 只换 prompt_embeds、
+               首帧/音频参考与音频钉扎；去噪后把 latent 存到 out_dir/latents.pt
+               （不在此进程做 VAE 解码，腾出显存与主机内存）。
+  3) decode  : VAE/audio_vae 只加载一次；循环 latents.pt → clip_h3.mp4（带音轨）。
+
+断点续跑：已存在 prompt_embeds.pt / latents.pt / clip_h3.mp4 的阶段自动跳过。
+单条失败：记录错误后继续下一条，不拖垮整批。
+逐片落盘：每条镜头 encode/denoise/decode 完成即写文件与 meta。
+
+用法（driver 用 torch python 运行）：
+  python scripts/h3_resident_batch.py --clips new_a_4,new_a_8 --spec-json artifacts/.../batch.json
+  python scripts/h3_resident_batch.py --from 1 --to 20 --out-root artifacts/h3-batch-E01
+  python scripts/h3_resident_batch.py --phase encode --work <resolved.json>
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+NOVEL = "d28b19f91097"
+EPISODE = 1
+MODEL_DEFAULT = "/data5/MiniMax-H3-ref2va-diffusers"
+TORCH_PY_DEFAULT = os.environ.get("AI_VIDEO_TORCH_PYTHON", "/data5/ai-video-torch26/bin/python")
+
+
+def json_log(phase: str, **kw) -> None:
+    print(json.dumps({"phase": phase, **kw}, ensure_ascii=False), flush=True)
+
+
+def _clip_log(out_dir: Path, text: str) -> None:
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with (out_dir / "run.log").open("a", encoding="utf-8") as fh:
+            fh.write(text.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+# ───────────────────────────── 驱动（prepare + 调度） ─────────────────────────────
+
+def _sha1_bytes(p: Path) -> str:
+    h = hashlib.sha1()
+    try:
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except Exception:
+        return "missing"
+    return h.hexdigest()
+
+
+def _decode_cache_key(job: dict) -> str:
+    sb = Path(job["storyboard"])
+    raw = "|".join(
+        [
+            str(job.get("prompt") or ""),
+            _sha1_bytes(sb),
+            str(int(job.get("width") or 1344)),
+            str(int(job.get("height") or 768)),
+        ]
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def prepare_jobs(args) -> tuple[list[dict], Path]:
+    """把 spec / 项目分镜解析成可执行 jobs；完成裁剪/帧数规划/音频适配。"""
+    from app.video.h3_frames import fit_audio
+
+    out_root = Path(args.out_root).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    jobs: list[dict] = []
+
+    spec_items: list[dict] = []
+    if args.spec_json:
+        data = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+        spec_items = data.get("clips") if isinstance(data, dict) else data
+        if args.out_root == "":
+            out_root = Path(args.spec_json).resolve().parent / "runs_persistent"
+        out_root.mkdir(parents=True, exist_ok=True)
+    else:
+        proj = json.loads((ROOT / "data" / "novels" / NOVEL / "video" / "project.json").read_text(encoding="utf-8"))
+        ep = next((e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == EPISODE), None)
+        if ep is None:
+            raise SystemExit("episode_missing")
+        clips_src = ep.get("clips") or []
+        if args.clips:
+            want = [c.strip() for c in args.clips.split(",") if c.strip()]
+            clips_src = [c for c in clips_src if str(c.get("id") or "") in want]
+        else:
+            picked = []
+            for c in clips_src:
+                cid = str(c.get("id") or "")
+                try:
+                    idx = int(cid.split("_")[-1])
+                except ValueError:
+                    continue
+                if args.lo <= idx <= args.hi:
+                    picked.append(c)
+            clips_src = picked
+        for cl in clips_src:
+            cid = str(cl.get("id") or "")
+            src = ROOT / "data" / "novels" / NOVEL / "video" / "episodes" / f"E{EPISODE:02d}" / "clips" / cid
+            spec_items.append(
+                {
+                    "id": cid,
+                    "storyboard": str(src / "storyboard.png"),
+                    "voice": str(src / "voice.wav"),
+                    "shot": dict(cl.get("shot") or {}),
+                }
+            )
+
+    for item in spec_items:
+        cid = str(item.get("id") or item.get("clip") or "").strip()
+        if not cid:
+            continue
+        sb = Path(item.get("storyboard") or (item.get("dir") and Path(item["dir"]) / "storyboard.png") or "")
+        voice = Path(item.get("voice") or (item.get("dir") and Path(item["dir"]) / "voice.wav") or "")
+        if not sb.is_absolute():
+            sb = (ROOT / sb).resolve()
+        if not voice.is_absolute():
+            voice = (ROOT / voice).resolve()
+        out_dir = Path(item.get("out_dir") or (out_root / cid))
+        if not out_dir.is_absolute():
+            out_dir = (ROOT / out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        mp4 = out_dir / "clip_h3.mp4"
+
+        shot = dict(item.get("shot") or {})
+        prompt = str(item.get("prompt") or "").strip()
+        if not prompt:
+            if shot:
+                from h3_batch import build_h3_prompt
+
+                prompt = build_h3_prompt(shot)
+            elif (Path(item.get("dir") or sb.parent) / "prompt.txt").is_file():
+                prompt = (Path(item.get("dir") or sb.parent) / "prompt.txt").read_text(encoding="utf-8").strip()
+        steps = item.get("steps")
+        pin = item.get("pin")
+        if shot:
+            from app.video.performance import normalize_performance, pin_for_shot, steps_for_shot
+
+            nshot = normalize_performance(dict(shot))
+            if steps is None:
+                steps = steps_for_shot(nshot)
+            if pin is None:
+                pin = pin_for_shot(nshot)
+            if item.get("shot") is not None:
+                shot = nshot
+        if steps is None:
+            steps = int(args.steps or 4)
+        if pin is None:
+            pin = not bool(args.no_pin)
+
+        out_mp4 = out_dir / "clip_h3.mp4"
+        done = out_mp4.is_file() and out_mp4.stat().st_size > 1000 and not args.retry_failed and not args.force
+        job = {
+            "id": cid,
+            "storyboard": str(sb),
+            "voice": str(voice),
+            "out_dir": str(out_dir),
+            "mp4": str(out_mp4),
+            "prompt": prompt,
+            "shot": shot,
+            "steps": int(steps),
+            "pin": bool(pin),
+            "seed": int(item.get("seed") or args.seed or 42),
+            "width": int(item.get("width") or args.width or 1344),
+            "height": int(item.get("height") or args.height or 768),
+            "gpu_blocks": int(item.get("gpu_blocks") or args.gpu_blocks or 24),
+            "fit_done": False,
+        }
+        # 16: 帧数规划 + 音频适配
+        if sb.is_file() and voice.is_file():
+            fitted = out_dir / "fitted.wav"
+            plan_path = out_dir / "plan.json"
+            if plan_path.is_file() and fitted.is_file():
+                plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            else:
+                try:
+                    from h3_batch import plan_for_clip
+
+                    plan = plan_for_clip(voice)
+                    fit_audio(voice, fitted, float(plan["seconds"]))
+                    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception as exc:
+                    plan = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+            job["fitted"] = str(fitted)
+            job["plan"] = plan
+            job["num_frames"] = int(item.get("num_frames") or plan.get("num_frames") or 124)
+            job["fit_done"] = fitted.is_file()
+        else:
+            job["fitted"] = ""
+            job["plan"] = {}
+            job["num_frames"] = int(item.get("num_frames") or 124)
+            job["fit_done"] = False
+        job["done"] = done
+        job["cache_key"] = _decode_cache_key(job) if sb.is_file() else ""
+        job["embeds"] = str(out_dir / "prompt_embeds.pt")
+        job["latents"] = str(out_dir / "latents.pt")
+        (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+        (out_dir / "clip_job.json").write_text(
+            json.dumps({k: v for k, v in job.items() if k != "shot"}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        jobs.append(job)
+    return jobs, out_root
+
+
+def run_driver(args) -> int:
+    from h3_batch import log as batch_log, wait_for_memory
+
+    batch_log("persistent_prepare", spec_path=args.spec_json or "", out_root=str(args.out_root or ""))
+    jobs, out_root = prepare_jobs(args)
+    if args.clips and args.spec_json:
+        want = [c.strip() for c in args.clips.split(",") if c.strip()]
+        jobs = [j for j in jobs if j["id"] in want] if any(j["id"] in want for j in jobs) else jobs
+    work = out_root / "_persistent_work"
+    work.mkdir(parents=True, exist_ok=True)
+    work_json = work / "resolved_jobs.json"
+    work_json.write_text(json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    active = [j for j in jobs if not j.get("done")]
+    batch_log(
+        "persistent_plan",
+        total=len(jobs),
+        done=sum(1 for j in jobs if j.get("done")),
+        active=len(active),
+        clips=[{"id": j["id"], "steps": j["steps"], "pin": j["pin"], "frames": j["num_frames"]} for j in active],
+    )
+    if not active:
+        batch_log("persistent_nothing_to_do")
+        return 0
+
+    phases = ["encode"] + (["denoise", "decode"] if not args.encode_only else [])
+    phase_rc: dict[str, int] = {}
+    for phase in phases:
+        pending = []
+        for j in active:
+            if phase == "encode" and Path(j["embeds"]).is_file() and not args.force_encode:
+                continue
+            if phase == "denoise" and (
+                (Path(j["latents"]).is_file() and not args.force_denoise)
+                or (Path(j["mp4"]).is_file() and not args.force_denoise)
+            ):
+                continue
+            if phase == "decode" and Path(j["mp4"]).is_file() and not args.force_decode:
+                continue
+            pending.append(j["id"])
+        if not pending:
+            batch_log("persistent_phase_skip", stage=phase, reason="no_pending")
+            continue
+        if args.no_mem_gate:
+            gate = {"skipped": True}
+        else:
+            gate = wait_for_memory(min_avail_mb=32000.0, min_swap_free_mb=10000.0)
+        if phase == "encode":
+            try:
+                from h3_batch import _drop_page_cache
+
+                _drop_page_cache()
+            except Exception:
+                pass
+        batch_log("persistent_phase_start", stage=phase, pending=pending, mem_gate=gate)
+        phase_log = work / f"phase_{phase}.log"
+        cmd = [
+            str(args.python or TORCH_PY_DEFAULT),
+            str(Path(__file__).resolve()),
+            "--phase", phase,
+            "--work", str(work_json),
+            "--phase-log", str(phase_log),
+            "--model", str(args.model),
+            "--gpu-blocks", str(args.gpu_blocks or 0),
+        ]
+        if args.force_encode:
+            cmd.append("--force")
+        t0 = time.time()
+        rc = 99
+        attempts = 2 if phase == "encode" else 1
+        for attempt in range(attempts):
+            with phase_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n===== phase {phase} attempt {attempt + 1} @ {time.strftime('%F %T')} =====\n")
+                fh.flush()
+                try:
+                    p = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT))
+                    rc = p.returncode
+                except Exception as exc:
+                    fh.write(f"phase spawn failed: {type(exc).__name__}: {exc}\n")
+                    rc = 99
+            if rc == 0:
+                break
+            # 阶段进程被 OOM 杀掉（rc=-9/137）且还没产出：等内存回落后重试一次
+            if attempt + 1 < attempts:
+                wait_for_memory(min_avail_mb=44000.0, min_swap_free_mb=12000.0, timeout_s=600.0)
+                batch_log("persistent_phase_retry", stage=phase, rc=rc, attempt=attempt + 1)
+        phase_rc[phase] = rc
+        batch_log("persistent_phase_done", stage=phase, rc=rc, sec=round(time.time() - t0, 1))
+        try:
+            os.sync()
+        except Exception:
+            pass
+
+    # 汇总
+    results = []
+    for j in jobs:
+        mp4 = Path(j["mp4"])
+        ok = mp4.is_file() and mp4.stat().st_size > 1000
+        results.append(
+            {
+                "clip": j["id"],
+                "ok": ok,
+                "skipped_before": bool(j.get("done")),
+                "path": str(mp4) if ok else "",
+                "embeds": Path(j["embeds"]).is_file(),
+                "latents": Path(j["latents"]).is_file(),
+                "steps": j["steps"],
+            }
+        )
+    summary = {
+        "ok": all(r["ok"] for r in results),
+        "total": len(results),
+        "done": sum(1 for r in results if r["ok"]),
+        "failed": [r for r in results if not r["ok"]],
+        "phase_rc": phase_rc,
+        "results": results,
+    }
+    (out_root / "summary_persistent.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    batch_log("persistent_done", done=summary["done"], total=summary["total"], phase_rc=phase_rc)
+    return 0 if summary["ok"] else 1
+
+
+# ───────────────────────────── Phase 1: encode ─────────────────────────────
+
+def phase_encode(work: dict, args) -> int:
+    import gc
+
+    import torch
+    from diffusers import ModularPipeline
+    from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference, MiniMaxH3ImageReference
+
+    jobs = work["jobs"]
+    pending = []
+    for j in jobs:
+        emb = Path(j["embeds"])
+        if emb.is_file() and emb.stat().st_size > 1000 and not args.force:
+            continue
+        if Path(j["mp4"]).is_file() and not args.force:
+            continue
+        pending.append(j)
+    if not pending:
+        json_log("encode_nothing_to_do")
+        return 0
+
+    cache_dir = Path(args.work).parent / "_embeds_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # 同批同 prompt+首帧 直接复用（4 步 vs 8 步对比只编码一次）
+    pre_ok = set()
+    for j in pending:
+        ck = cache_dir / f"{j['cache_key']}.pt"
+        if ck.is_file() and ck.stat().st_size > 1000 and not args.force:
+            shutil.copyfile(ck, j["embeds"])
+            pre_ok.add(j["id"])
+            json_log("encode_cache_hit", clip=j["id"], key=j["cache_key"])
+    pending = [j for j in pending if j["id"] not in pre_ok]
+    if not pending:
+        json_log("encode_all_cached")
+        return 0
+
+    t0 = time.time()
+
+    def log(phase, **kw):
+        kw.setdefault("sec", round(time.time() - t0, 1))
+        json_log(phase, **kw)
+
+    # 不挂 ComponentsManager：它会在每轮结束后把组件搬回 CPU，导致循环第二条时
+    # 文本编码器/embed 设备不一致（index_select cpu vs cuda）。这里手动编排设备。
+    pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
+    pipe.load_components(names=["text_encoder", "tokenizer", "processor"], dtype=torch.bfloat16)
+    from diffusers.hooks.group_offloading import apply_group_offloading
+
+    for name in ("transformer_ref", "transformer", "vae", "audio_vae"):
+        mod = getattr(pipe, name, None)
+        if mod is not None and hasattr(mod, "to"):
+            try:
+                mod.to("cpu")
+            except Exception:
+                pass
+    te = getattr(pipe, "text_encoder", None)
+    if te is None:
+        raise RuntimeError("text_encoder missing")
+    te.to("cpu")
+    apply_group_offloading(
+        te.model,
+        onload_device=torch.device("cuda"),
+        offload_device=torch.device("cpu"),
+        offload_type="block_level",
+        num_blocks_per_group=1,
+        block_modules=["language_model", "visual"],
+        use_stream=False,
+    )
+    pinned = []
+    for mod_name in (
+        "model.language_model.embed_tokens",
+        "model.language_model.norm",
+        "model.visual.patch_embed",
+        "model.visual.pos_embed",
+        "model.visual.merger",
+        "model.visual.deepstack_merger_list",
+        "lm_head",
+    ):
+        mod = te
+        ok = True
+        for part in mod_name.split("."):
+            if not hasattr(mod, part):
+                ok = False
+                break
+            mod = getattr(mod, part)
+        if not ok:
+            continue
+        mod.to("cuda")
+        pinned.append(mod_name)
+    # 文本编码器权重在 CPU（分块 offload 到卡），强制执行设备为 CUDA，避免输入张量落在 CPU
+    from diffusers.modular_pipelines.modular_pipeline import ModularPipeline as _MP
+
+    _MP._execution_device = property(lambda self: torch.device("cuda"))
+    log("encode_model_ready", pinned=len(pinned), pending=len(pending))
+
+    import diffusers.modular_pipelines.minimax_h3.encoders as enc
+
+    # 兜底：无论 pipeline 的 _execution_device 推断成什么，文本编码总在 cuda 上跑
+    # （首条成功后第二条曾把 device 回落成 cpu，导致 embed_tokens cuda vs input_ids cpu）
+    _orig_gq = enc.get_qwen3vl_prompt_embeds
+
+    def _gq_cuda(text_encoder, processor, token_ids, vision_inputs=None, text_encoder_layer=50, device=None, dtype=None):
+        return _orig_gq(
+            text_encoder,
+            processor,
+            token_ids,
+            vision_inputs,
+            text_encoder_layer=text_encoder_layer,
+            device=torch.device("cuda"),
+            dtype=dtype,
+        )
+
+    enc.get_qwen3vl_prompt_embeds = _gq_cuda
+
+    orig_call = enc.MiniMaxH3Ref2VATextEncoderStep.__call__
+    holder: dict = {"out": None}
+
+    class _Encoded(Exception):
+        pass
+
+    def save_call(self, components, state):
+        components, state = orig_call(self, components, state)
+        emb = state.get("prompt_embeds").detach().cpu()
+        tags = state.get("text_token_tags").detach().cpu()
+        torch.save({"prompt_embeds": emb, "text_token_tags": tags}, holder["out"])
+        holder["shape"] = list(emb.shape)
+        raise _Encoded()
+
+    enc.MiniMaxH3Ref2VATextEncoderStep.__call__ = save_call
+
+    ok_ids = []
+    fail_ids = []
+    for idx, j in enumerate(pending, 1):
+        out_dir = Path(j["out_dir"])
+        emb_path = Path(j["embeds"])
+        tmp_path = emb_path.with_name("prompt_embeds.tmp.pt")
+        ts = time.time()
+        try:
+            holder["out"] = str(tmp_path)
+            if not Path(j["storyboard"]).is_file() or not Path(j["fitted"]).is_file():
+                raise RuntimeError("missing_storyboard_or_fitted_audio")
+            # 确保 pinned 子模块每轮都在卡上（防止上一条异常退出把状态留在 CPU）
+            for mod_name in (
+                "model.language_model.embed_tokens",
+                "model.language_model.norm",
+                "model.visual.patch_embed",
+                "model.visual.pos_embed",
+                "model.visual.merger",
+                "model.visual.deepstack_merger_list",
+                "lm_head",
+            ):
+                mod = te
+                ok = True
+                for part in mod_name.split("."):
+                    if not hasattr(mod, part):
+                        ok = False
+                        break
+                    mod = getattr(mod, part)
+                if ok and next(mod.parameters()).device.type != "cuda":
+                    mod.to("cuda")
+            refs = [
+                MiniMaxH3ImageReference.from_file(j["storyboard"]),
+                MiniMaxH3AudioReference.from_file(j["fitted"]),
+            ]
+            gen = torch.Generator(device="cpu").manual_seed(int(j["seed"]))
+            log("clip_encode_start", clip=j["id"], n=f"{idx}/{len(pending)}")
+            try:
+                pipe(
+                    prompt=j["prompt"],
+                    references=refs,
+                    height=int(j["height"]),
+                    width=int(j["width"]),
+                    num_frames=int(j["num_frames"]),
+                    num_inference_steps=int(j["steps"]),
+                    generator=gen,
+                    output_type="np",
+                    output=["videos", "audio", "sampling_rate"],
+                )
+                if not tmp_path.is_file():
+                    raise RuntimeError("text_encoder_step_not_reached")
+            except _Encoded:
+                pass
+            if not tmp_path.is_file() or tmp_path.stat().st_size < 1000:
+                raise RuntimeError("prompt_embeds_not_saved")
+            os.replace(tmp_path, emb_path)
+            ck = cache_dir / f"{j['cache_key']}.pt"
+            try:
+                shutil.copyfile(emb_path, ck)
+            except Exception:
+                pass
+            meta = {
+                "clip": j["id"],
+                "ok": True,
+                "shape": holder.get("shape"),
+                "sec": round(time.time() - ts, 1),
+                "prompt_key": j["cache_key"],
+            }
+            (out_dir / "encode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            log("clip_encode_done", **meta)
+            ok_ids.append(j["id"])
+            _clip_log(out_dir, f"[persistent encode] ok sec={meta['sec']} shape={meta['shape']}")
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            err = f"{type(exc).__name__}: {exc}"[:400]
+            fail_ids.append(j["id"])
+            log("clip_encode_failed", clip=j["id"], err=err)
+            (out_dir / "encode_error.json").write_text(
+                json.dumps({"clip": j["id"], "ok": False, "error": err}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            _clip_log(out_dir, f"[persistent encode] FAILED {err}")
+        finally:
+            try:
+                refs = None
+                gen = None
+                gc.collect()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    del pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+    log("encode_phase_done", ok=len(ok_ids), failed=len(fail_ids), ok_ids=ok_ids, fail_ids=fail_ids)
+    return 0 if not fail_ids else 1
+
+
+# ───────────────────────────── Phase 2: denoise ─────────────────────────────
+
+def phase_denoise(work: dict, args) -> int:
+    import gc
+
+    import torch
+    from diffusers import ModularPipeline
+    from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference, MiniMaxH3ImageReference
+    from diffusers.modular_pipelines.modular_pipeline import ModularPipeline as _MP
+    from diffusers.modular_pipelines.minimax_h3 import decoders as dec
+    from diffusers.modular_pipelines.minimax_h3 import denoise as dn
+    from diffusers.modular_pipelines.minimax_h3 import encoders as enc
+
+    from app.video.h3_pin import AudioPinner
+    from app.video.h3_turbo_lora import LORA_SOURCE, merge_turbo_lora
+
+    jobs = work["jobs"]
+    pending = []
+    for j in jobs:
+        if Path(j["mp4"]).is_file() and not args.force:
+            continue
+        if Path(j["latents"]).is_file() and Path(j["latents"]).stat().st_size > 1000 and not args.force:
+            continue
+        if not Path(j["embeds"]).is_file():
+            continue
+        pending.append(j)
+    if not pending:
+        json_log("denoise_nothing_to_do")
+        return 0
+
+    t0 = time.time()
+    step_times: list[float] = []
+
+    def log(phase, **kw):
+        kw.setdefault("sec", round(time.time() - t0, 1))
+        json_log(phase, **kw)
+
+    gpu_blocks = int(args.gpu_blocks or pending[0].get("gpu_blocks") or 24)
+
+    from h3_batch import wait_for_memory
+
+    gate = wait_for_memory() if not args.no_mem_gate else {"skipped": True}
+    log("denoise_start", jobs=[j["id"] for j in pending], gpu_blocks=gpu_blocks, mem_gate=gate)
+
+    pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
+    pipe.load_components(names=["vae", "audio_vae", "transformer_ref", "scheduler", "audio_scheduler"], dtype=torch.bfloat16)
+    log("components_loaded")
+
+    tr = pipe.transformer_ref
+    if not args.no_lora:
+        lora_path = str(args.lora or LORA_SOURCE)
+        try:
+            stats = merge_turbo_lora(tr, lora_path, strength=float(args.lora_strength), log=log)
+            log("lora_summary", **{k: v for k, v in stats.items() if k != "skipped"})
+        except Exception as exc:
+            log("lora_error", err=f"{type(exc).__name__}: {exc}"[:300])
+
+    for name in ("vae", "audio_vae"):
+        getattr(pipe, name).to("cpu")
+        log("moved_cpu", name=name)
+
+    tr.to("cpu")
+    n_blocks = len(tr.transformer_blocks)
+    n_gpu = max(0, min(gpu_blocks, n_blocks))
+    log("transformer_layout", n_blocks=n_blocks, n_gpu=n_gpu, n_cpu=n_blocks - n_gpu)
+    for name, child in tr.named_children():
+        if name == "transformer_blocks":
+            continue
+        child.to("cuda")
+    if hasattr(tr, "rope") and hasattr(tr.rope, "inv_freq"):
+        tr.rope.inv_freq.data = tr.rope.inv_freq.data.to("cuda")
+    for i, block in enumerate(tr.transformer_blocks):
+        block.to("cuda" if i < n_gpu else "cpu")
+    log("blocks_placed", gpu=n_gpu, cpu=n_blocks - n_gpu)
+
+    def pre_hook(module, inputs):
+        module._h3_was_cpu = next(module.parameters()).device.type == "cpu"
+        if module._h3_was_cpu:
+            module.to("cuda", non_blocking=False)
+
+    def post_hook(module, inputs, output):
+        if getattr(module, "_h3_was_cpu", False):
+            module.to("cpu", non_blocking=False)
+
+    for i in range(n_gpu, n_blocks):
+        tr.transformer_blocks[i].register_forward_pre_hook(pre_hook)
+        tr.transformer_blocks[i].register_forward_hook(post_hook)
+
+    _MP._execution_device = property(lambda self: torch.device("cuda"))
+    log("forced_execution_device")
+
+    def _to_cuda(x):
+        if torch.is_tensor(x) and x.device.type != "cuda":
+            return x.to("cuda")
+        return x
+
+    def tr_pre_hook(module, args_kw, kwargs):
+        args_kw = tuple(_to_cuda(x) for x in args_kw)
+        kwargs = {k: _to_cuda(v) for k, v in kwargs.items()}
+        return args_kw, kwargs
+
+    tr.register_forward_pre_hook(tr_pre_hook, with_kwargs=True)
+
+    # VAE 编码参考图/参考音频时临时上卡（与单条脚本同一套 spill 逻辑）；不装 decode 钩子
+    def with_vae_on_cuda(vae_mod, fn, *a, **k):
+        was_cpu = next(vae_mod.parameters()).device.type == "cpu"
+        if was_cpu:
+            free_gi = (torch.cuda.get_device_properties(0).total_memory - torch.cuda.memory_reserved()) / 1024**3
+            log("vae_onload_attempt", free_gi=round(float(free_gi), 2), name=type(vae_mod).__name__)
+            spilled = []
+            if free_gi < 12:
+                spill = min(8, n_gpu)
+                for i in range(n_gpu - spill, n_gpu):
+                    dev_before = next(tr.transformer_blocks[i].parameters()).device.type
+                    if dev_before == "cpu":
+                        continue
+                    tr.transformer_blocks[i].to("cpu")
+                    spilled.append(i)
+                torch.cuda.empty_cache()
+                log("spilled_blocks_for_vae", spill=len(spilled))
+            vae_mod.to("cuda")
+            log("vae_temp_cuda", name=type(vae_mod).__name__)
+        else:
+            spilled = []
+        try:
+            return fn(*a, **k)
+        finally:
+            if was_cpu:
+                vae_mod.to("cpu")
+                torch.cuda.empty_cache()
+                for i in spilled:
+                    if next(tr.transformer_blocks[i].parameters()).device.type == "cpu":
+                        tr.transformer_blocks[i].to("cuda")
+                log("vae_back_cpu", name=type(vae_mod).__name__)
+
+    for attr in ("encode",):
+        if hasattr(pipe.vae, attr):
+            orig = getattr(pipe.vae, attr)
+            setattr(pipe.vae, attr, lambda *a, _o=orig, **k: with_vae_on_cuda(pipe.vae, _o, *a, **k))
+        if hasattr(pipe.audio_vae, attr):
+            orig = getattr(pipe.audio_vae, attr)
+            setattr(pipe.audio_vae, attr, lambda *a, _o=orig, **k: with_vae_on_cuda(pipe.audio_vae, _o, *a, **k))
+
+    holder: dict = {"embeds": None, "pinner": None, "latents": None, "audio_latents": None, "step_t": None}
+
+    def reuse_call(self, components, state):
+        saved = torch.load(holder["embeds"], map_location="cpu", weights_only=False)
+        state.set("prompt_embeds", saved["prompt_embeds"])
+        state.set("text_token_tags", saved["text_token_tags"])
+        return components, state
+
+    enc.MiniMaxH3Ref2VATextEncoderStep.__call__ = reuse_call
+
+    def save_video_decode(self, components, state):
+        bs = self.get_block_state(state)
+        holder["latents"] = bs.latents.detach().to("cpu", copy=True)
+        bs.videos = None
+        self.set_block_state(state, bs)
+        return components, state
+
+    def save_audio_decode(self, components, state):
+        bs = self.get_block_state(state)
+        holder["audio_latents"] = bs.audio_latents.detach().to("cpu", copy=True)
+        bs.audio = None
+        bs.sampling_rate = 32000
+        self.set_block_state(state, bs)
+        return components, state
+
+    dec.MiniMaxH3VideoDecodeStep.__call__ = save_video_decode
+    dec.MiniMaxH3AudioDecodeStep.__call__ = save_audio_decode
+
+    orig_loop = dn.MiniMaxH3Ref2VALoopDenoiser.__call__
+
+    def patched_loop(self, components, block_state, i, t):
+        pinner = holder.get("pinner")
+        if pinner is not None:
+            pinner(components, block_state)
+        ts = time.time()
+        out = orig_loop(self, components, block_state, i, t)
+        step_times.append(time.time() - ts)
+        return out
+
+    dn.MiniMaxH3Ref2VALoopDenoiser.__call__ = patched_loop
+    log("hooks_installed", lora=not args.no_lora)
+
+    ok_ids: list[str] = []
+    fail_ids: list[str] = []
+    for idx, j in enumerate(pending, 1):
+        out_dir = Path(j["out_dir"])
+        lat_path = Path(j["latents"])
+        tmp_path = lat_path.with_name("latents.tmp.pt")
+        step_times.clear()
+        holder.update({"embeds": j["embeds"], "latents": None, "audio_latents": None, "step_t": None})
+        pinner = None
+        ts = time.time()
+        try:
+            if not Path(j["storyboard"]).is_file() or not Path(j["fitted"]).is_file():
+                raise RuntimeError("missing_storyboard_or_fitted_audio")
+            if j.get("pin"):
+                pinner = AudioPinner(j["fitted"], log=log)
+                holder["pinner"] = pinner
+            else:
+                holder["pinner"] = None
+            log("clip_denoise_start", clip=j["id"], n=f"{idx}/{len(pending)}", steps=j["steps"], pin=bool(j.get("pin")))
+            refs = [
+                MiniMaxH3ImageReference.from_file(j["storyboard"]),
+                MiniMaxH3AudioReference.from_file(j["fitted"]),
+            ]
+            gen = torch.Generator(device="cpu").manual_seed(int(j["seed"]))
+            result = pipe(
+                prompt=j["prompt"],
+                references=refs,
+                height=int(j["height"]),
+                width=int(j["width"]),
+                num_frames=int(j["num_frames"]),
+                num_inference_steps=int(j["steps"]),
+                generator=gen,
+                output_type="np",
+                output=["videos", "audio", "sampling_rate"],
+            )
+            if holder.get("latents") is None or holder.get("audio_latents") is None:
+                raise RuntimeError("no_latents_captured")
+            torch.save(
+                {
+                    "latents": holder["latents"],
+                    "audio_latents": holder["audio_latents"],
+                    "steps": int(j["steps"]),
+                    "num_frames": int(j["num_frames"]),
+                    "width": int(j["width"]),
+                    "height": int(j["height"]),
+                },
+                tmp_path,
+            )
+            os.replace(tmp_path, lat_path)
+            step_sec = round(sum(step_times) / len(step_times), 2) if step_times else None
+            meta = {
+                "clip": j["id"],
+                "ok": True,
+                "sec": round(time.time() - ts, 1),
+                "steps": int(j["steps"]),
+                "gpu_blocks": n_gpu,
+                "step_times": [round(x, 2) for x in step_times],
+                "step_sec_mean": step_sec,
+                "pin_applied": getattr(pinner, "applied", None) if pinner else None,
+                "pin_error": getattr(pinner, "error", None) if pinner else None,
+                "out": str(lat_path),
+            }
+            (out_dir / "denoise_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            log("clip_denoise_done", **meta)
+            _clip_log(out_dir, f"[persistent denoise] ok sec={meta['sec']} step_mean={step_sec} pin={meta['pin_applied']}")
+            ok_ids.append(j["id"])
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            err = f"{type(exc).__name__}: {exc}"[:500]
+            fail_ids.append(j["id"])
+            log("clip_denoise_failed", clip=j["id"], err=err)
+            traceback.print_exc()
+            (out_dir / "denoise_error.json").write_text(
+                json.dumps({"clip": j["id"], "ok": False, "error": err}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            _clip_log(out_dir, f"[persistent denoise] FAILED {err}")
+        finally:
+            holder["pinner"] = None
+            try:
+                refs = None
+                gen = None
+                result = None
+                # OOM 恢复：确保 CPU 尾部的块没有被留在 GPU 上
+                for k in range(n_gpu, n_blocks):
+                    blk = tr.transformer_blocks[k]
+                    if next(blk.parameters()).device.type != "cpu":
+                        blk.to("cpu")
+                for name in ("vae", "audio_vae"):
+                    mod = getattr(pipe, name)
+                    if next(mod.parameters()).device.type != "cpu":
+                        mod.to("cpu")
+                gc.collect()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    del pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+    log("denoise_phase_done", ok=len(ok_ids), failed=len(fail_ids), ok_ids=ok_ids, fail_ids=fail_ids)
+    return 0 if not fail_ids else 1
+
+
+# ───────────────────────────── Phase 3: decode ─────────────────────────────
+
+def phase_decode(work: dict, args) -> int:
+    import gc
+
+    import numpy as np
+    import torch
+    from diffusers import ModularPipeline
+    from diffusers.utils.export_utils import encode_video
+    from diffusers.video_processor import VideoProcessor
+
+    from h3_batch import wait_for_memory
+
+    jobs = work["jobs"]
+    pending = []
+    for j in jobs:
+        if Path(j["mp4"]).is_file() and not args.force:
+            continue
+        if not Path(j["latents"]).is_file():
+            continue
+        pending.append(j)
+    if not pending:
+        json_log("decode_nothing_to_do")
+        return 0
+
+    t0 = time.time()
+
+    def log(phase, **kw):
+        kw.setdefault("sec", round(time.time() - t0, 1))
+        json_log(phase, **kw)
+
+    gate = wait_for_memory() if not args.no_mem_gate else {"skipped": True}
+    log("decode_start", jobs=[j["id"] for j in pending], mem_gate=gate)
+    pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
+    pipe.load_components(names=["vae", "audio_vae"], dtype=torch.bfloat16)
+    vae = pipe.vae
+    audio_vae = pipe.audio_vae
+    vae.to("cuda")
+    audio_vae.to("cuda")
+    vp = VideoProcessor(vae_scale_factor=16, do_normalize=False)
+    pixel_mean = torch.tensor((0.485, 0.456, 0.406), device="cuda").view(1, -1, 1, 1, 1)
+    pixel_std = torch.tensor((0.229, 0.224, 0.225), device="cuda").view(1, -1, 1, 1, 1)
+    log("decode_model_ready")
+
+    ok_ids, fail_ids = [], []
+    for idx, j in enumerate(pending, 1):
+        out_dir = Path(j["out_dir"])
+        out_mp4 = Path(j["mp4"])
+        ts = time.time()
+        try:
+            log("clip_decode_start", clip=j["id"], n=f"{idx}/{len(pending)}")
+            saved = torch.load(j["latents"], map_location="cpu", weights_only=False)
+            latents = saved["latents"].to("cuda", dtype=vae.dtype)
+            audio_latents = saved["audio_latents"].to("cuda", dtype=audio_vae.dtype)
+            with torch.no_grad():
+                lmean = torch.tensor(vae.config.latents_mean, device="cuda").view(1, -1, 1, 1, 1)
+                lstd = torch.tensor(vae.config.latents_std, device="cuda").view(1, -1, 1, 1, 1)
+                video = vae.decode(latents * lstd + lmean, return_dict=False)[0]
+                video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
+                videos = vp.postprocess_video(video, output_type="np")
+                video_out = videos[0]
+
+                amean = torch.tensor(audio_vae.config.latents_mean, device="cuda").view(1, -1, 1)
+                astd = torch.tensor(audio_vae.config.latents_std, device="cuda").view(1, -1, 1)
+                audio = audio_vae.decode(audio_latents * astd + amean, return_dict=False)[0]
+                audio = audio.float().permute(1, 0, 2)[0].cpu()
+            sr = int(pipe.audio_sampling_rate)
+            tmp_mp4 = out_mp4.with_name(out_mp4.stem + ".tmp.mp4")
+            try:
+                encode_video(video_out, fps=24, output_path=str(tmp_mp4), audio=audio, audio_sample_rate=sr)
+            except TypeError:
+                from diffusers.utils import export_to_video
+
+                export_to_video(video_out, str(tmp_mp4), fps=24)
+                import subprocess as _sp
+                import wave
+
+                wav = out_mp4.with_suffix(".tmp.wav")
+                a = np.asarray(audio)
+                if a.ndim == 2 and a.shape[0] <= 8:
+                    a = a.T
+                pcm = (np.clip(a, -1, 1) * 32767.0).astype(np.int16)
+                if pcm.ndim == 1:
+                    pcm = pcm[:, None]
+                with wave.open(str(wav), "wb") as w:
+                    w.setnchannels(pcm.shape[1])
+                    w.setsampwidth(2)
+                    w.setframerate(sr)
+                    w.writeframes(pcm.tobytes())
+                mux = out_mp4.with_name(out_mp4.stem + ".mux.mp4")
+                _sp.check_call(
+                    [
+                        "ffmpeg", "-y", "-i", str(tmp_mp4), "-i", str(wav),
+                        "-c:v", "copy", "-c:a", "aac", "-shortest", str(mux),
+                    ]
+                )
+                os.replace(mux, tmp_mp4)
+                try:
+                    wav.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            os.replace(tmp_mp4, out_mp4)
+            meta = {
+                "clip": j["id"],
+                "ok": True,
+                "path": str(out_mp4),
+                "sec": round(time.time() - ts, 1),
+                "steps": int(j.get("steps") or saved.get("steps") or 4),
+                "num_frames": int(saved.get("num_frames") or j.get("num_frames") or 124),
+                "height": int(saved.get("height") or j.get("height") or 768),
+                "width": int(saved.get("width") or j.get("width") or 1344),
+                "has_audio": True,
+                "sample_rate": sr,
+            }
+            (out_dir / "decode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            (out_dir / "clip_h3.mp4.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            log("clip_decode_done", **meta)
+            _clip_log(out_dir, f"[persistent decode] ok sec={meta['sec']} -> {out_mp4}")
+            ok_ids.append(j["id"])
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:400]
+            fail_ids.append(j["id"])
+            log("clip_decode_failed", clip=j["id"], err=err)
+            traceback.print_exc()
+            (out_dir / "decode_error.json").write_text(
+                json.dumps({"clip": j["id"], "ok": False, "error": err}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            _clip_log(out_dir, f"[persistent decode] FAILED {err}")
+        finally:
+            try:
+                del saved, latents, audio_latents, video, videos, video_out, audio
+            except Exception:
+                pass
+            gc.collect()
+            torch.cuda.empty_cache()
+    del pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+    log("decode_phase_done", ok=len(ok_ids), failed=len(fail_ids), ok_ids=ok_ids, fail_ids=fail_ids)
+    return 0 if not fail_ids else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="H3 常驻批处理（encode/denoise/decode 各加载一次）")
+    ap.add_argument("--phase", choices=["encode", "denoise", "decode"], default=None, help="内部阶段入口")
+    ap.add_argument("--work", default="", help="phase 内部入参 resolved_jobs.json")
+
+    ap.add_argument("--spec-json", default="")
+    ap.add_argument("--clips", default="")
+    ap.add_argument("--from", dest="lo", type=int, default=1)
+    ap.add_argument("--to", dest="hi", type=int, default=20)
+    ap.add_argument("--out-root", default=str(ROOT / "artifacts" / "h3-batch-E01"))
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--gpu-blocks", type=int, default=24)
+    ap.add_argument("--width", type=int, default=1344)
+    ap.add_argument("--height", type=int, default=768)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--no-pin", action="store_true")
+    ap.add_argument("--retry-failed", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--force-encode", action="store_true")
+    ap.add_argument("--force-denoise", action="store_true")
+    ap.add_argument("--force-decode", action="store_true")
+    ap.add_argument("--encode-only", action="store_true")
+    ap.add_argument("--no-mem-gate", action="store_true")
+    ap.add_argument("--model", default=MODEL_DEFAULT)
+    ap.add_argument("--lora", default=None)
+    ap.add_argument("--lora-strength", type=float, default=1.0)
+    ap.add_argument("--no-lora", action="store_true")
+    ap.add_argument("--python", default=TORCH_PY_DEFAULT)
+    ap.add_argument("--phase-log", default="")
+    args = ap.parse_args()
+
+    if args.phase:
+        work = json.loads(Path(args.work).read_text(encoding="utf-8"))
+        if args.phase == "encode":
+            return phase_encode(work, args)
+        if args.phase == "denoise":
+            return phase_denoise(work, args)
+        return phase_decode(work, args)
+
+    return run_driver(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

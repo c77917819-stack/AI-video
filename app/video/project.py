@@ -31,6 +31,7 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
     return {
         "novel_id": novel_id,
         "title": title,
+        "type": "",  # short_drama（短剧编剧底稿）| 旧项目留空/原值
         "aspect": "16:9",
         "status": "new",  # new|purifying|awaiting_script_review|crew|queued|done|error
         "phase": "analyze_novel",
@@ -100,7 +101,7 @@ def empty_project(novel_id: str, title: str = "") -> dict[str, Any]:
         "providers": {
             # image: Comfy/Flux if :8188 起来，否则 SDXL-turbo + IP-Adapter
             "image": "auto",
-            "tts": "edge",  # edge-tts · 一人一声（locks.voice_map）
+            "tts": "cosyvoice2",  # CosyVoice2-0.5B · 一人一声（locks.voice_map）克隆音色；不可用时自动回退 edge-tts
             "video": "ltx",  # LTX-2.5 only（失败硬报错，禁止回落 Wan/SVD/KenBurns）
             "render": {},
         },
@@ -121,6 +122,7 @@ def load_project(store_root: Path, novel_id: str) -> dict[str, Any]:
     data.setdefault("render", empty_project(novel_id)["render"])
     data.setdefault("episode_count", 1)
     data.setdefault("aspect", "16:9")
+    data.setdefault("type", "")
     data.setdefault("workflow", empty_project(novel_id)["workflow"])
     data.setdefault("novel_analysis", {})
     data.setdefault("asset_library", empty_project(novel_id).get("asset_library") or {"clothing": [], "characters": [], "scenes": [], "voices": []})

@@ -13,33 +13,67 @@ ASPECT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 # --- visual style (真人 / 3D / 动漫 …) ---
-STYLE_PRESETS: dict[str, dict[str, str]] = {
+# 注意：Flux.1-schnell 没有 CFG，反向词不起作用，所以「不要让模型画成二次元」
+# 只能靠正向词把画风钉死；live 的正向锚点必须足够具体（皮肤、镜头、光比）。
+# human=False 用于场景空镜（不能出现“真人”字样，否则会和 empty scene 打架）。
+STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "live": {
         "label": "真人",
-        "prompt": "photorealistic live-action cinema still, natural skin, real human, shallow depth of field, film grain",
-        "negative": "anime, cartoon, 3d render, cgi, illustration, plastic skin",
+        "prompt": (
+            "photorealistic photograph of a real human, RAW photo, shot on 35mm DSLR lens, "
+            "natural skin texture with visible pores, subsurface scattering, "
+            "cinematic film lighting, soft shadows, true-to-life color grade, "
+            "live-action film still, documentary realism"
+        ),
+        "prompt_scene": (
+            "photorealistic cinematic film still, RAW photo, shot on 35mm anamorphic lens, "
+            "cinematic film lighting, true-to-life color grade, "
+            "live-action production still, high detail, no illustration"
+        ),
+        "negative": (
+            "anime, 2d, illustration, painting, drawing, cartoon, manga, comic, sketch, "
+            "cel shading, flat shading, 3d render, cgi, plastic skin, doll, figurine, "
+            "oversaturated, airbrushed, watermark, text"
+        ),
+        "anchors": ("photorealistic photograph of a real human", "photorealistic cinematic film still"),
     },
     "3d": {
         "label": "3D",
         "prompt": "high-end 3D CGI cinematic still, octane render, subsurface scattering, detailed materials",
+        "prompt_scene": "high-end 3D CGI cinematic environment, octane render, detailed materials",
         "negative": "photoreal live-action, flat 2d anime, sketch",
+        "anchors": ("high-end 3D CGI cinematic",),
     },
     "anime": {
         "label": "动漫",
         "prompt": "anime illustration, clean lineart, vibrant cel shading, key visual, anime keyframe",
+        "prompt_scene": "anime background art, clean lineart, vibrant cel shading, anime keyframe",
         "negative": "photorealistic, live-action, 3d render, western comic",
+        "anchors": ("anime illustration", "anime background art"),
     },
     "comic": {
         "label": "漫画",
         "prompt": "graphic novel comic panel, bold ink, halftone, dynamic composition",
+        "prompt_scene": "graphic novel comic environment, bold ink, halftone",
         "negative": "photorealistic, 3d cgi, soft anime pastel",
+        "anchors": ("graphic novel comic",),
     },
     "ink": {
         "label": "水墨",
         "prompt": "Chinese ink wash painting cinematic still, expressive brush, mist atmosphere",
+        "prompt_scene": "Chinese ink wash painting landscape, expressive brush, mist atmosphere",
         "negative": "photorealistic photo, western comic, plastic 3d",
+        "anchors": ("Chinese ink wash painting",),
     },
 }
+
+_NO_HUMAN_HINTS = ("no humans", "no human", "empty scene", "empty establishing", "background plate")
+
+
+def _is_scene_prompt(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(h in low for h in _NO_HUMAN_HINTS)
+
 
 # --- what kind of video ---
 VIDEO_KINDS: dict[str, dict[str, str]] = {
@@ -89,9 +123,36 @@ def resolve_size(aspect: str | None = None, resolution: str | None = None) -> tu
     return sizes.get(r) or sizes["720p"]
 
 
-def style_prompt_bits(style: str | None = None) -> tuple[str, str]:
+def style_prompt_bits(style: str | None = None, *, human: bool = True) -> tuple[str, str]:
+    """(positive, negative) style bits. human=False → 空镜画风（不提真人）。"""
     preset = STYLE_PRESETS[normalize_style(style)]
-    return preset["prompt"], preset["negative"]
+    pos = preset["prompt"] if human else (preset.get("prompt_scene") or preset["prompt"])
+    return pos, preset["negative"]
+
+
+def style_anchors(style: str | None = None) -> tuple[str, ...]:
+    preset = STYLE_PRESETS[normalize_style(style)]
+    return tuple(preset.get("anchors") or ((preset.get("prompt") or "").split(",")[0].strip(),))
+
+
+def style_anchor(style: str | None = None, *, human: bool = True) -> str:
+    """Short marker a prompt must contain to prove it was built for this style."""
+    preset = STYLE_PRESETS[normalize_style(style)]
+    if human:
+        return (preset.get("anchors") or ("",))[0]
+    return (preset.get("anchors") or ("",))[-1]
+
+
+def prompt_matches_style(prompt: Any, style: str | None = None) -> bool:
+    """True when an existing image's prompt carries any anchor of this style.
+
+    Used to stop the self-IP feedback loop: if the old reference image was drawn
+    in another style (e.g. anime), feeding it back would drag the new one back.
+    """
+    text = str(prompt or "").lower()
+    if not text:
+        return False
+    return any(a.lower() in text for a in style_anchors(style) if a)
 
 
 def aspect_prompt_bit(aspect: str | None = None) -> str:
@@ -111,17 +172,45 @@ def compose_image_prompt(
     aspect: str | None = None,
     video_kind: str | None = None,
 ) -> str:
-    style_bit, _ = style_prompt_bits(style)
+    """Flux/SDXL prompt: style anchor FIRST, then subject, then framing.
+
+    Flux.1-schnell has no CFG (no negative prompt), so画风 can only be enforced by
+    leading with explicit style words. Putting them last let the model fall back to
+    its default 2.5D/anime look.
+    """
+    scene = _is_scene_prompt(base)
+    style_bit, _ = style_prompt_bits(style, human=not scene)
     aspect_bit = aspect_prompt_bit(aspect)
     # English mood words: this string is sent to the image model (was the Chinese UI label)
     kind = VIDEO_KIND_PROMPT_EN[normalize_video_kind(video_kind)]
     core = (base or "").strip() or "cinematic still"
-    return f"{core}, {style_bit}, {aspect_bit}, {kind} mood, highly detailed"
+    # Flux 只吃英文：中文描述会稀释画风锚点（Face_ID= / Scene_ID= 令牌保留）
+    from app.video.prompt_en import english_only_preserve_ids
+
+    core = english_only_preserve_ids(core).strip() or "cinematic still"
+    # 过滤数字/百分比/时间/中文 UI/预警界面/文字概念，只保留纯视觉描述；
+    # 这些数字和界面由后期字幕/合成叠加，不能让 Flux 去画字。
+    from app.video.prompt_guard import sanitize_visual_prompt
+
+    core = sanitize_visual_prompt(core).strip() or "cinematic scene"
+    low = core.lower()
+    # 已经自带画风词 / 画幅词时不要重复堆叠
+    already = any(a.lower() in low for a in style_anchors(style) if a)
+    head = "" if already else f"{style_bit}, "
+    ratio = normalize_aspect(aspect)
+    tail_bits = []
+    if ratio not in low:
+        tail_bits.append(aspect_bit)
+    tail_bits += [f"{kind} mood", "highly detailed"]
+    return f"{head}{core}, " + ", ".join(tail_bits)
 
 
 def compose_negative(style: str | None = None, extra: str = "") -> str:
     _, neg = style_prompt_bits(style)
-    bits = [neg, "blurry, lowres, deformed, watermark, text overlay"]
+    # 强制负面词（双脸套娃/叠脸/重影/文字数字/UI 叠层/水印）永远置顶保留
+    from app.video.prompt_guard import compose_negative_guard
+
+    bits = [compose_negative_guard(""), neg, "blurry, lowres, deformed, watermark, text overlay"]
     if extra:
         bits.append(extra)
     return ", ".join(b for b in bits if b)

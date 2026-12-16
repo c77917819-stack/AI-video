@@ -30,7 +30,8 @@ def ensure_character_face_lock(ch: dict) -> dict:
     # never allow shared placeholders like face_xxx (causes gender/hair bleed)
     if ("xxx" in face_id.lower()) or face_id in {"face_", "face"} or not face_id.startswith("face_"):
         face_id = f"face_{name}"
-    elif face_id != f"face_{name}" and not face_id.endswith(name):
+    elif not ch.get("face_id_locked") and face_id != f"face_{name}" and not face_id.endswith(name):
+        # 故事设定库锁定的原 face_id（已有定妆图）不再改名
         face_id = f"face_{name}"
     refs = list(ch.get("ref_images") or [])
     do_not = list(ch.get("do_not") or [])
@@ -172,8 +173,10 @@ def ensure_all_cast_locked(locks: dict, cast_names: list[str]) -> dict:
                 "name": name,
                 "face_id": f"face_{name}",
                 "ref_prompt": (
-                    f"solo character face reference sheet of {name}, "
-                    "distinct unique face, do not reuse another character, consistent identity"
+                    f"clean front-facing head-and-shoulders face reference portrait of {name}, "
+                    "one face only, centered symmetric frontal face, "
+                    "distinct unique face, do not reuse another character, consistent identity, "
+                    "no multiple views, no collage, no text"
                 ),
                 "do_not": ["随意改脸", "换脸", "换发型串人", "复用他人参考图"],
                 "ip_adapter": default_ip_adapter(),

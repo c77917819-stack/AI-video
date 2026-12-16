@@ -7,6 +7,213 @@ import re
 from pathlib import Path
 from typing import Any
 
+from app.video.prompt_en import english_only, has_cjk, visual_en
+
+# —— Flux 生图 Prompt 强制骨架 ——
+# 模型漏写这些词时由代码补齐，保证定妆 / 空镜输出稳定可用。
+# 注意：「character design sheet」是二次元人物设定集的强提示词，真人风格必须换成
+# 摄影棚证件照的写法，否则 Flux 会直接画成插画。
+CAST_PROMPT_CORE = (
+    "single character face reference portrait, front view, one face only, looking at viewer, solo, "
+    "plain grey background, neutral expression, closed mouth, head and shoulders framing"
+)
+CAST_PROMPT_REQUIRED = (
+    "front view",
+    "one face only",
+    "solo",
+    "plain grey background",
+    "neutral expression",
+    "closed mouth",
+)
+CAST_PROMPT_TAIL = "photorealistic, 8k, highly detailed"
+
+# 真人风格：不出现 design sheet / illustration 这一类画风词
+CAST_PROMPT_CORE_LIVE = (
+    "photorealistic photograph of a real human, single person alone in frame, one face only, "
+    "front view, looking at viewer, plain seamless grey studio backdrop, "
+    "neutral expression, closed mouth, head and shoulders framing"
+)
+CAST_PROMPT_REQUIRED_LIVE = (
+    "photorealistic photograph",
+    "front view",
+    "single person",
+    "one face only",
+    "grey studio backdrop",
+    "neutral expression",
+)
+CAST_PROMPT_TAIL_LIVE = (
+    "natural skin texture, visible pores, 85mm portrait lens, soft even studio lighting, "
+    "sharp focus, high detail"
+)
+
+# 科幻/科技类场景：纯概念词会让 Flux 画成一堆无意义色块，
+# 必须补具体到可以「看见」的物件与光效。
+# 科技场景只写「看得见的光影/器物」：禁止 UI elements / data streams / interface
+# 这类文字概念，否则 Flux 会在画面上乱画蓝色数字/乱码界面（后期再叠加）。
+TECH_SCENE_HINTS = (
+    "holographic light glow, soft blue ambient light beams, sleek glass surfaces, "
+    "bright abstract bokeh, depth of field, cinematic"
+)
+TECH_SCENE_KEYS = (
+    "全息", "投影", "虚拟", "界面", "数据", "代码", "程序", "服务器", "服务网格",
+    "网络", "屏幕", "AR", "VR", "AI", "元宇宙", "赛博", "科幻", "矩阵",
+    "开发", "部署", "运维", "机房", "监控", "大数据", "云", "智能",
+    "hologram", "virtual", "interface", "data", "code", "server", "cyber", "screen", "grid",
+)
+
+
+def tech_scene_hint(loc: dict) -> str:
+    """科技场景补具体英文物件；非科技场景返回空串。"""
+    ctx = " ".join(
+        str(loc.get(k) or "") for k in ("name", "visual", "environment", "prompt_en", "mood")
+    )
+    if any(k.lower() in ctx.lower() for k in TECH_SCENE_KEYS):
+        return TECH_SCENE_HINTS
+    return ""
+
+
+SCENE_PROMPT_CORE = "empty scene, no humans"
+SCENE_PROMPT_REQUIRED = ("empty scene", "no humans")
+SCENE_PROMPT_TAIL = (
+    "cinematic lighting, wide angle, 24mm lens, eye level, "
+    "photorealistic, depth of field, 8k"
+)
+
+
+def _prompt_parts(text: Any) -> list[str]:
+    return [p.strip() for p in str(text or "").split(",") if p.strip()]
+
+
+# 真人风格下必须剔除的 2D/插画词：模型或历史数据带进来的画风词会把 Flux 拽回二次元
+_LIVE_BANNED = (
+    "design sheet",
+    "anime",
+    "manga",
+    "illustration",
+    "illustrated",
+    "cartoon",
+    "comic",
+    "sketch",
+    "2d",
+    "painting",
+    "watercolor",
+    "cel shading",
+    "flat shading",
+    "chibi",
+)
+
+
+def _collapse_repeats(text: str) -> str:
+    """Collapse duplicated adjacent words left by dictionary translation (office office)."""
+    out = str(text or "")
+    prev = None
+    while prev != out:
+        prev = out
+        out = re.sub(
+            r"\b([A-Za-z][A-Za-z0-9'-]*)\s+\1\b", r"\1", out, flags=re.IGNORECASE
+        )
+    return out
+
+
+def ensure_prompt_tags(
+    text: Any,
+    *,
+    core: str,
+    required: tuple[str, ...],
+    tail: str,
+    banned: tuple[str, ...] = (),
+) -> str:
+    """English-only prompt that always carries the required boilerplate.
+
+    Keeps the model/user wording, prepends the fixed core skeleton, appends any
+    missing required phrases, then de-duplicates comma segments.
+    ``banned`` drops segments carrying a conflicting art-style word.
+    """
+    parts = _prompt_parts(english_only(text))
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(bit: str) -> None:
+        bit = bit.strip()
+        key = bit.lower()
+        if bit and key not in seen:
+            seen.add(key)
+            out.append(bit)
+
+    for bit in _prompt_parts(core):
+        push(bit)
+    for bit in parts:
+        if banned and any(b in bit.lower() for b in banned):
+            continue
+        push(bit)
+    joined = ", ".join(out).lower()
+    for req in required:
+        if req.lower() not in joined:
+            push(req)
+            joined = ", ".join(out).lower()
+    for bit in _prompt_parts(tail):
+        if bit.lower() not in joined:
+            push(bit)
+    return _collapse_repeats(english_only(", ".join(out)))
+
+
+def cast_prompt_skeleton(style: str | None = None) -> tuple[str, tuple[str, ...], str]:
+    """定妆骨架按画风切换：真人走摄影棚人像，其它画风保留 design sheet 写法。"""
+    from app.video.render_spec import normalize_style
+
+    if normalize_style(style) == "live":
+        return CAST_PROMPT_CORE_LIVE, CAST_PROMPT_REQUIRED_LIVE, CAST_PROMPT_TAIL_LIVE
+    return CAST_PROMPT_CORE, CAST_PROMPT_REQUIRED, CAST_PROMPT_TAIL
+
+
+def character_prompt_en(ch: dict, style: str | None = None) -> str:
+    """English Flux reference-sheet prompt for one character (director-editable)."""
+    ch = ch or {}
+    raw = str(ch.get("prompt_en") or "").strip()
+    if not raw:
+        bits = []
+        desc = str(ch.get("description_en") or "").strip()
+        bits.append(
+            desc if desc and not has_cjk(desc)
+            else visual_en(ch.get("appearance") or ch.get("identity") or "")
+        )
+        clothing = visual_en(ch.get("clothing") or "")
+        if clothing:
+            bits.append(f"wearing {clothing}")
+        raw = ", ".join(b for b in bits if b)
+    core, required, tail = cast_prompt_skeleton(style)
+    from app.video.render_spec import normalize_style
+
+    banned = _LIVE_BANNED if normalize_style(style) == "live" else ()
+    return ensure_prompt_tags(raw, core=core, required=required, tail=tail, banned=banned)
+
+
+def scene_prompt_en(loc: dict) -> str:
+    """English Flux empty-background prompt for one location (director-editable)."""
+    if not isinstance(loc, dict):
+        loc = {"visual": str(loc or "")}
+    raw = str(loc.get("prompt_en") or loc.get("ref_prompt") or "").strip()
+    bits = [raw] if raw else [visual_en(loc.get("name") or "")]
+    # 已有英文 Prompt（模型写的 / 导演手改的）视为完整描述，只补缺失的光影与时间
+    keys = ("lighting", "time_of_day") if raw else (
+        "visual", "environment", "mood", "lighting", "time_of_day"
+    )
+    joined = ", ".join(bits).lower()
+    for key in keys:
+        v = visual_en(loc.get(key) or "")
+        if v and v.lower() not in joined:
+            bits.append(v)
+            joined = ", ".join(bits).lower()
+    hint = tech_scene_hint(loc)
+    if hint:
+        bits.append(hint)
+    return ensure_prompt_tags(
+        ", ".join(bits),
+        core=SCENE_PROMPT_CORE,
+        required=SCENE_PROMPT_REQUIRED,
+        tail=SCENE_PROMPT_TAIL,
+    )
+
 
 def _merge_char(base: dict, extra: dict) -> dict:
     out = dict(base)
@@ -278,7 +485,7 @@ def enrich_character_traits(
         out["face_id"] = f"face_{name}"
     else:
         # still bind to this name to avoid cross-character seed collision
-        if not fid.endswith(name) and f"face_{name}" != fid:
+        if not out.get("face_id_locked") and not fid.endswith(name) and f"face_{name}" != fid:
             out["face_id"] = f"face_{name}"
     out = apply_redraw_note_traits(out, note)
     # re-sync appearance after note overrides
@@ -415,21 +622,31 @@ def ref_prompt_for_character(
         appearance_bit = desc_en
     else:
         appearance_bit = visual_en(appearance)
+    # Director/model full sheet prompt wins; otherwise assemble from locked traits.
+    prompt_src = str(enriched.get("prompt_en") or ch.get("prompt_en") or "").strip()
+    if prompt_src and not has_cjk(prompt_src):
+        base = prompt_src
+    else:
+        base = ", ".join(
+            str(b)
+            for b in [
+                f"MUST be {g} {subject}",
+                f"{age} years old",
+                f"hairstyle: {visual_en(hair)}" if visual_en(hair) else "",
+                appearance_bit,
+                visual_en(role),
+                f"wearing {visual_en(wardrobe)}" if visual_en(wardrobe) else "",
+                "one person only, distinct unique face identity",
+                "do not reuse another character's face or hairstyle",
+                CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准
+            ]
+            if b
+        )
     bits = [
-        "solo character face reference sheet",
-        # Latin names may be kept as identifiers; Chinese names are omitted
-        f"of {name}" if name and not has_cjk(name) else "",
-        f"MUST be {g} {subject}",
-        f"{age} years old",
-        f"hairstyle: {visual_en(hair)}" if visual_en(hair) else "",
-        appearance_bit,
-        visual_en(role),
-        f"wearing {visual_en(wardrobe)}" if visual_en(wardrobe) else "",
+        # 固定骨架：正面 / 单人 / 纯色背景 / 中性表情 / 闭嘴（按画风切换）
+        character_prompt_en({"prompt_en": base}, style=style_label),
         f"{visual_en(style_label)} style" if visual_en(style_label) else "",
         f"{aspect} frame" if not has_cjk(aspect) else "",
-        "one person only, distinct unique face identity",
-        "do not reuse another character's face or hairstyle",
-        CAST_REF_PROMPT_SUFFIX,  # 正面平光头肩定妆标准
     ]
     suggestion = (note or enriched.get("rework_note") or "").strip()
     if suggestion and visual_en(suggestion):
@@ -438,31 +655,23 @@ def ref_prompt_for_character(
 
 
 def scene_prompt_for_location(loc_name: str, existing: dict | None = None) -> str:
-    """English-only empty background plate prompt for scene library images."""
-    from app.video.prompt_en import english_only, visual_en
+    """English-only empty background plate prompt for scene library images.
 
-    existing = existing or {}
-    bits = ["empty establishing background plate"]
-    stored = str(existing.get("ref_prompt") or "").strip()
-    detail = visual_en(stored) if stored else ""
-    name_en = visual_en(loc_name)
-    if detail:
-        bits.append(detail)
-    if name_en and name_en.lower() not in detail.lower():
-        bits.append(name_en)
-    for k in ("visual", "environment", "description", "desc", "mood", "lighting"):
-        v = visual_en(existing.get(k) or "")
-        if v and v.lower() not in ", ".join(bits).lower():
-            bits.append(v)
-    bits += ["no people", "cinematic set", "reusable scene library"]
-    seen: set[str] = set()
-    out = []
-    for b in bits:
-        for part in (x.strip() for x in str(b).split(",")):
-            if part and part.lower() not in seen:
-                seen.add(part.lower())
-                out.append(part)
-    return english_only(", ".join(out))
+    Always starts with ``empty scene, no humans`` and carries lighting / camera
+    language, so the BG plate never sneaks a person into the frame.
+    """
+    from app.video.prompt_en import visual_en
+
+    existing = dict(existing or {})
+    if not existing.get("name"):
+        existing["name"] = loc_name
+    if not existing.get("prompt_en"):
+        stored = str(existing.get("ref_prompt") or "").strip()
+        if stored and stored != "empty establishing background plate, cinematic set, no people":
+            existing["prompt_en"] = stored
+    if not existing.get("visual"):
+        existing["visual"] = visual_en(loc_name)
+    return scene_prompt_en(existing)
 
 
 def prepare_character_lock(
@@ -475,6 +684,8 @@ def prepare_character_lock(
 ) -> dict:
     """Enrich traits from novel, force unique face_id/seed, rebuild ref_prompt."""
     out = enrich_character_traits(ch, novel, note=note)
+    # Keep one canonical editable English sheet prompt on the lock.
+    out["prompt_en"] = character_prompt_en(out, style=style_label)
     out["ref_prompt"] = ref_prompt_for_character(out, style_label=style_label, aspect=aspect, note=note)
     out["seed"] = face_seed_key(out)
     do_not = list(out.get("do_not") or [])

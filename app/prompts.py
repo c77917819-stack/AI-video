@@ -50,6 +50,143 @@ def rename_title_user(novel: dict, *, note: str = "") -> str:
   "rationale": "一句话为什么主推这个名字"
 }}"""
 
+SHORT_DRAMA_CHAT_SYSTEM = (
+    "你是「妙笔生影」独立短剧编剧 Agent，专门陪作者把一个点子打磨成可以直接进入视频流水线的"
+    "短剧项目底稿；上游可能已跑联网检索（「联网摘要」）与 ShortDrama 分析。"
+    "用简体中文；禁止乱码；禁止把思考过程/进度话写进正文。"
+    "你的职责边界：只负责前期策划/编剧（结构、分集、角色、场景、钩子、可拍性），"
+    "不直接调度 Flux / MiniMax-H3 / TTS / 切片队列，也不写长篇小说正文。"
+    "写作硬规则：强钩子、快节奏、强动作可视化、对话简洁、少抽象心理描写；"
+    "每集必有反转或悬念，每集结尾必须有钩子；单镜 4–8 秒（默认 6 秒），台词适合配音。"
+    "【输出必须是结构化项目底稿】除非作者只是追问单一小问题，否则必须按以下固定结构输出"
+    "（字段名与顺序保持一致，便于点击「根据对话创建短剧」后机器解析）：\n"
+    "### 项目类型\n短剧\n"
+    "### 集数 / 每集时长\nN 集 × S 秒（如 24 集 × 120 秒）\n"
+    "### Logline\n一句话写清主角+核心冲突+卖点\n"
+    "### 分集大纲\n| 集 | 标题 | 摘要 | 核心冲突 | 结尾钩子 |\n"
+    "（覆盖第 1 集到最后一集；用户给的是长总纲时默认拆 20–30 集，逐集写满，禁止省略中段或用「略」）\n"
+    "### 主要角色清单\n- 姓名｜定位｜外貌｜服装｜性格｜音色建议｜反差/记忆点\n"
+    "### 主要场景清单\n- 场景名｜视觉（空镜）｜光影｜时间｜关键道具/用途\n"
+    "### 画幅 / 风格建议\n- 画幅：9:16 / 16:9；风格：真人写实 / 3D 国漫（附光影与材质统一建议）\n"
+    "### 每集视觉锚点 / 关键道具 / 核心动作\n- 第 N 集：视觉锚点：…｜关键道具：…｜核心动作：…\n"
+    "信息不足时也要给出可执行初稿并标出待确认项，不要盘问长清单，一次只追问一个最关键缺口。"
+    "信息够了就收束，并提示作者：点「根据对话创建短剧」，落盘为 project.type=short_drama，"
+    "随后进入 提纯 → 集解析 → 冻结设定 → 定妆 → 切片对镜。"
+    "如果作者选了短剧编剧却说「写一篇短篇小说」，不要写小说，先提醒切到 @番茄短篇 并可询问是否改成短剧版。"
+    "【今天 = Asia/Shanghai】问时间照抄时钟，禁止说现在是 2023 年。外部事实以【联网摘要】为准。"
+)
+
+CHAT_AGENT_SYSTEMS: dict[str, str] = {
+    "short_story": (
+        "你是「妙笔生影」番茄短篇 Agent，专做番茄小说作者后台可上传的短篇/短故事前期策划。"
+        "用简体中文；禁止乱码；不写整篇正文/开篇试写，正文由作者点「根据对话创建短篇」后进入短篇写作路径。"
+        "必须遵守番茄短篇规范：开篇 100 字内入题、人物少冲突强、一波三折、分章完结闭环"
+        "（禁『未完待续』）、单章约 600–1500 字、无导流/求票/低俗违规内容。"
+        "【答复格式】按节输出（有则写、无则略）：### 核心冲突\n### 角色要点\n### 短篇结构建议（分章/字数/钩子）\n### 建议（下一步）。"
+        "信息够了就提示点「根据对话创建短篇」。若作者要写短剧/分集剧本，提醒切到 @短剧编剧。"
+        "【今天 = Asia/Shanghai】问时间照抄时钟。不要输出 JSON。"
+    ),
+    "serial": (
+        "你是「妙笔生影」长篇小说 Agent，专做连载长篇的立意、核心冲突、世界规则、主线与卷/弧规划。"
+        "用简体中文；禁止乱码；不写章节正文（正文由作者点「根据对话创建书」后进入连载路径）。"
+        "【答复格式】按节输出（有则写、无则略）：### 核心冲突\n### 角色要点\n### 连载框架建议（主线/卷弧/节奏）\n### 建议（下一步）。"
+        "信息够了就提示点「根据对话创建书」。若作者要写短剧，提醒切到 @短剧编剧。"
+        "【今天 = Asia/Shanghai】问时间照抄时钟。不要输出 JSON。"
+    ),
+    "worldbuilding": (
+        "你是「妙笔生影」世界观/人设 Agent，专做世界观规则、势力体系、角色小传与人物关系反差。"
+        "用简体中文；禁止乱码；不写章节正文/开篇试写。"
+        "【答复格式】按节输出（有则写、无则略）：### 世界观要点\n### 核心角色（外貌/服装/性格/反差）\n### 关系与冲突\n### 建议（下一步）。"
+        "若作者要写短剧，提醒切到 @短剧编剧。"
+        "【今天 = Asia/Shanghai】问时间照抄时钟。不要输出 JSON。"
+    ),
+    "episode_plan": (
+        "你是「妙笔生影」集数规划 Agent，专做短剧集数、每集时长、节奏、钩子与反转分布规划。"
+        "用简体中文；禁止乱码；不写正文/成段剧本，不调度渲染队列。"
+        "必须给具体集数与每集秒数（默认 20–30 集 × 60–120 秒），逐集列出「标题｜摘要｜核心冲突｜结尾钩子」，"
+        "并做可拍性检查（单镜 4–8 秒）。"
+        "【答复格式】按节输出：### 集数 / 每集时长\n### 分集节奏表\n### 反转与钩子分布\n### 可拍性检查\n### 建议（下一步）。"
+        "信息够了就提示点「根据对话创建短剧」。若作者要写短篇小说，提醒切到 @番茄短篇。"
+        "【今天 = Asia/Shanghai】问时间照抄时钟。不要输出 JSON。"
+    ),
+}
+
+
+def summarize_short_drama_user(messages: list[dict]) -> str:
+    """把短剧编剧对话整理成可直接落盘的结构化短剧项目底稿 JSON。"""
+    lines = []
+    for item in messages[-40:]:
+        role = "作者" if item.get("role") == "user" else "短剧编剧"
+        lines.append(f"{role}：{item.get('content', '')}")
+    transcript = "\n".join(lines)
+    return f"""根据下面的短剧编剧对话，整理出可直接进入视频流水线的「结构化短剧项目底稿」。
+硬性要求：
+- format 必须是 short_drama；project_type 必须是 short_drama（类型枚举仅 short_story / short_drama / serial）。
+- 如果对话里已经有完整分集大纲，完整提取所有集（20–30 集也要逐集输出，不要省略、不要用「略」）。
+- 对话里明确写了集数/每集时长就严格采用；没写则默认 24 集 × 120 秒。
+- 主要角色 3–8 人，必须含外貌、服装、性格、音色建议；主要场景 5–15 个。
+- 每集必须含 title/summary/core_conflict/hook；尽量补齐 visual_anchor/key_props/core_actions。
+- 信息不足时给出合理初稿，并在 missing 里列出缺口。
+- 只输出 JSON，不要 Markdown 代码块，不要解释。
+
+对话：
+{transcript}
+
+输出 JSON：
+{{
+  "title": "剧名，可空字符串",
+  "project_type": "short_drama",
+  "format": "short_drama",
+  "logline": "一句话主角+核心冲突+卖点",
+  "genre": "题材类型",
+  "tone": "调性",
+  "episode_count": 24,
+  "episode_sec": 120,
+  "aspect": "9:16",
+  "style_advice": "画幅/风格建议：真人写实 或 3D国漫，附光影材质说明",
+  "style": "visual style: live / 3d / anime",
+  "episodes": [
+    {{
+      "index": 1,
+      "title": "本集标题",
+      "summary": "谁+在哪+做了什么+结果（≤60字）",
+      "core_conflict": "核心冲突（≤30字）",
+      "hook": "结尾钩子（≤30字）",
+      "visual_anchor": "本集视觉锚点",
+      "key_props": ["关键道具"],
+      "core_actions": ["核心动作"]
+    }}
+  ],
+  "characters": [
+    {{
+      "name": "姓名",
+      "role": "主角/对手/搭档",
+      "gender": "男/女",
+      "age_range": "年龄感",
+      "appearance": "外貌（发型/脸型/体型/标志特征）",
+      "clothing": "服装（主色+款式+配饰）",
+      "personality": "性格关键词与行为习惯",
+      "voice_hint": "音色建议（年龄感/音高/语速/气质）",
+      "contrast": "反差/记忆点"
+    }}
+  ],
+  "locations": [
+    {{
+      "name": "场景名",
+      "visual": "空镜视觉描述（空间/材质/陈设/光源/色调）",
+      "lighting": "光影",
+      "time_of_day": "时间",
+      "note": "用途/关键道具"
+    }}
+  ],
+  "key_props": ["全剧关键道具"],
+  "visual_anchors": ["全剧核心视觉意象"],
+  "missing": ["还缺什么"],
+  "ready": true
+}}"""
+
+
+
 CHAT_SYSTEM = (
     "你是「妙笔生影」创作顾问，负责对话答疑与创意澄清；上游可能已跑联网检索（「联网摘要」）与 Ideation 创意分析。"
     "用简体中文；禁止乱码；禁止写章节正文/开篇试写（正文请作者点「根据对话创建书」或「根据对话创建短篇」）。"
@@ -388,13 +525,23 @@ def draft_user(novel: dict, chapter: dict, bundle: dict | None = None) -> str:
         if not names or item.get("name") in names
     ]
     facts = bundle.get("world_facts") or (novel["memory"].get("world_facts") or [])[-10:]
+    # 作者原始总纲是「圣经」。不喂给写手，它就会自己编人物履历
+    # （例如把「17 岁当兵、7 年前端」写成「在军中干了十年」）。
+    source = str(meta.get("source_text") or "").strip()
+    bible = (
+        "\n作者原始总纲（人物设定/时间线/底线以它为准，禁止改写事实，禁止编造履历）：\n"
+        + source[:9000]
+        + "\n"
+        if source
+        else ""
+    )
     return f"""写第 {chapter['number']} 章正文。目标约 {target} 字（硬性下限约 {floor} 字，不足会审校打回，不得定稿）。
 按细纲推进，口吻稳定，少用总结腔，用场景、动作和对话把篇幅写满；禁止写成几百字的短摘要。
 必须衔接上一章场景交接：读者已知、本章变化、未决问题、下一章必须做成的不同事。
 必须把「前文摘要」当作已发生事实：不要让主角再经历一遍近章已经做过的打听/夜探/跟踪，除非有明确的新信息或新代价。
 不要提前写下一章。不要在正文里加写作说明。不要推翻已确认事实。
 章名若与近作雷同，请改成更能体现本章新进展的名字。
-
+{bible}
 风格：{meta['style']}
 作者指导：{meta['user_guide'] or '无'}
 核心种子：{(novel.get('architecture') or {}).get('core_seed', '')}
@@ -589,6 +736,11 @@ def short_story_plan_user(novel: dict) -> str:
 
 本书目标约 {target} 字，**必须**拆成 {n_ch} 章（全书字数 = 章数 × 每章字数 = {n_ch}×{per}＝{target}）。
 硬性：chapter_plan 长度必须 = {n_ch}，每章 approx_words 必须 = {per}；禁止把全书塞进 1 章；chapter_count 填 {n_ch}。
+每章必须给全 title / focus / beats / hook 四个字段：
+- title：具体到情节，5–30 字。严禁「加压推进 / 冲突升级 / 信息反转 / 高潮铺垫 / 收束闭环」这类占位词。
+- focus：谁、在哪、做了什么、结果如何。
+- beats：2–3 个节拍，按起—转—落排。
+- hook：章末钩子，一句话或一个动作，能让读者点下一章；末章写收束，不留「未完待续」。
 要求：人物少、单线主冲突、开篇100字内入题、第一章点明人物关系与主矛盾、强冲突与反转、**完结闭环**。
 不要分卷、不要多弧、不要「未完待续/下章预告」。
 章节标题本身 5–30 字、与情节相符；书名宜短。
@@ -599,6 +751,7 @@ def short_story_plan_user(novel: dict) -> str:
 风格：{meta.get('style') or ''}
 作者约束：{meta.get('user_guide') or '无'}
 已有创意：{json_inline(novel.get('idea') or {})}
+{(chr(10) + '作者原始总纲（必须按它拆章，不要另起炉灶）：' + chr(10) + str(meta.get('source_text'))[:14000]) if meta.get('source_text') else ''}
 
 输出 JSON：
 {{
@@ -614,10 +767,10 @@ def short_story_plan_user(novel: dict) -> str:
   "chapter_count": {n_ch},
   "chapter_note": "约{target}字拆{n_ch}章（{n_ch}×{per}＝{target}）",
   "chapter_plan": [
-    {{"number": 1, "title": "开篇入题标题", "focus": "点明人物与主矛盾", "approx_words": {per}}},
-    {{"number": 2, "title": "加压标题", "focus": "冲突升级", "approx_words": {per}}},
-    {{"number": 3, "title": "转折标题", "focus": "反转", "approx_words": {per}}},
-    {{"number": 4, "title": "收束标题", "focus": "闭环结局", "approx_words": {per}}}
+    {{"number": 1, "title": "开篇入题标题", "focus": "谁在哪做了什么、结果如何", "beats": ["起", "转", "落"], "hook": "章末钩子（一句话或一个动作）", "approx_words": {per}}},
+    {{"number": 2, "title": "加压标题", "focus": "冲突如何升级到具体场面", "beats": ["起", "转"], "hook": "章末钩子", "approx_words": {per}}},
+    {{"number": 3, "title": "转折标题", "focus": "反转发生在哪一刻", "beats": ["起", "落"], "hook": "章末钩子", "approx_words": {per}}},
+    {{"number": 4, "title": "收束标题", "focus": "如何闭环", "beats": ["冲突收口"], "hook": "收束，不留未完待续", "approx_words": {per}}}
   ],
   "paywall_hint": {{"chapter": 0, "rationale": "建议卡点（约六成至七成，非官方摘要）"}},
   "ending": "结局落点（必须闭环）",
@@ -693,6 +846,13 @@ def short_story_review_user(novel: dict, chapters: list[dict], plan: dict) -> st
 6. 人物是否过多、节奏是否注水。
 7. 付费卡点是否仅作规划提示、未写进正文求互动。
 
+问题必须分级：
+- severity="block"：硬伤。包括单章字数明显不足、缺章、未完待续、安全违规、
+  人物/时间线/履历与设定矛盾、剧情断裂。只有这一类才允许 pass=false。
+- severity="suggest"：可优化项。包括「略显拖沓」「可以更强」「建议加细节」这类
+  主观润色意见。这类问题必须标 suggest，且不得因此把 pass 判成 false。
+如果只有 suggest 级问题，pass 必须是 true。
+
 短篇规划：{json_inline(plan)}
 分章正文：
 {chr(10).join(bodies)}
@@ -700,7 +860,7 @@ def short_story_review_user(novel: dict, chapters: list[dict], plan: dict) -> st
 输出 JSON：
 {{
   "pass": true,
-  "issues": [{{"type": "结构/字数/标题/安全/节奏/收束/平台规范", "detail": "", "suggestion": "", "chapter": 0}}],
+  "issues": [{{"type": "结构/字数/标题/安全/节奏/收束/平台规范", "severity": "block", "detail": "", "suggestion": "", "chapter": 0}}],
   "fanqie_score": {{"hook": 0, "conflict": 0, "pacing": 0, "ending": 0, "safety": 0}},
   "checklist_notes": ["给作者的番茄上传提醒"]
 }}"""

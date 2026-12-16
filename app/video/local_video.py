@@ -16,7 +16,6 @@ from app.video.providers import _find_ffmpeg, assemble_episode, write_placeholde
 CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-
 def resolve_svd_root() -> Path | None:
     try:
         from app.video.svd_worker import resolve_svd_root as _r
@@ -211,7 +210,12 @@ def render_still_motion_clip(
 ) -> dict:
     """H3 for dialogue/lip-sync; LTX only for empty/transition drafts. No Wan/SVD fallback."""
     from app.video.camera import normalize_camera
-    from app.video.engine_schedule import ENGINE_H3, ENGINE_LTX, choose_engine
+    from app.video.engine_schedule import (
+        ENGINE_H3,
+        ENGINE_LTX,
+        choose_engine,
+        h3_runnable_now,
+    )
     from app.video.ltx_worker import clamp_motion_scale, generate_i2v as ltx_generate_i2v, serial_unload
 
     path = Path(path)
@@ -227,8 +231,9 @@ def render_still_motion_clip(
         "cast": (camera or {}).get("cast") or [],
         "shot_kind": (camera or {}).get("shot_kind") or "",
         "high_risk_closeup": (camera or {}).get("high_risk_closeup"),
+        "performance_type": (camera or {}).get("performance_type") or "",
     }
-    sched = choose_engine(hint_shot)
+    sched = choose_engine(hint_shot, h3_runnable=h3_runnable_now())
     use_h3 = sched["engine"] == ENGINE_H3
     engine_id = sched["engine"] if use_h3 else "ltx-2.5-distilled-Q5_K_M"
     meta: dict = {
@@ -246,6 +251,11 @@ def render_still_motion_clip(
         "camera": cam,
         "default_engine": ENGINE_H3,
         "fallback_disabled": True,
+        # 多人同框：谁说话 / 谁闭嘴（H3 拼 prompt 与审片都用得到）
+        "multi_person": bool((camera or {}).get("multi_person")),
+        "speaker": (camera or {}).get("speaker") or "",
+        "silent_cast": list((camera or {}).get("silent_cast") or []),
+        "mouth_constraint": (camera or {}).get("mouth_constraint") or "",
     }
     # --- H3 path: clear fail if Ref2VA incomplete; never LTX-loop fallback ---
     if use_h3:
@@ -277,6 +287,21 @@ def render_still_motion_clip(
             prompt=str((camera or {}).get("note") or title or ""),
             seconds=h3_sec,
             seed=seed_i,
+            # 有没有台词决定景别必须锁近景：脸小了就做不出口型
+            has_dialogue=bool(
+                str((camera or {}).get("dialogue") or "").strip()
+                or cam.get("speaker")
+                or cam.get("mouth_constraint")
+            ),
+            framing=str((camera or {}).get("framing") or ""),
+            # 情绪决定眼睛怎么演：焦虑要收、愤怒要硬、恐惧要睁——不传就只能出蜡像脸
+            emotion=str((camera or {}).get("emotion") or ""),
+            dialogue=str((camera or {}).get("dialogue") or ""),
+            performance_type=str((camera or {}).get("performance_type") or ""),
+            body_motion_en=str((camera or {}).get("body_motion_en") or ""),
+            camera_motion_en=str((camera or {}).get("camera_motion_en") or ""),
+            listeners_clause=str((camera or {}).get("listeners_clause_en") or ""),
+            gesture_level=str((camera or {}).get("gesture_level") or ""),
         )
         meta.update(h3_meta)
         meta["video_engine"] = ENGINE_H3
@@ -287,6 +312,22 @@ def render_still_motion_clip(
                 meta.get("error_message")
                 or "H3 Ref2VA 失败（已禁止回落 LTX 2 秒循环拉长）"
             )
+        # ---- LivePortrait 精修：H3 出片之后、最终封装之前 ----
+        # H3 的口型是数学级对齐的，但眼睛几乎不动（成片常见「不眨眼、眼神呆滞」）。
+        # 这里用一段真人眨眼素材驱动眼部区域，嘴部系数锁死为 H3 原样，见
+        # app/video/liveportrait.py 的说明。精修失败不影响成片：任何异常都保留 H3 原片。
+        if meta.get("ok") and path.is_file():
+            try:
+                from app.video.liveportrait import apply_liveportrait
+
+                lp = apply_liveportrait(path, log=lambda m: print(m, flush=True))
+                meta["liveportrait"] = lp
+                meta["liveportrait_applied"] = bool(lp.get("ok"))
+                if not lp.get("ok"):
+                    meta["liveportrait_skip"] = lp.get("reason")
+            except Exception as exc:  # 精修是增强项，绝不让它把成片搞挂
+                meta["liveportrait"] = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+                meta["liveportrait_applied"] = False
         path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
 
@@ -325,9 +366,10 @@ def render_still_motion_clip(
         return _hard_fail("ffmpeg 不可用", code="ltx_ffmpeg_missing")
     if not image or not Path(image).exists():
         return _hard_fail("成片缺少分镜图", code="ltx_image_missing")
-    if not ltx_ready():
+    if not ltx_ready() or not ltx_runnable():
+        # 视频模型不可用就明确报错 —— 绝不用静态图推拉冒充成片。
         return _hard_fail(
-            {"error": "ltx_weights_missing", "hint": "LTX GGUF/companions 未就绪"},
+            {"error": "ltx_not_runnable", "hint": "LTX GGUF/companions 或 Unsloth 未就绪"},
             code="ltx_not_ready",
         )
 

@@ -51,7 +51,7 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir="/tmp/aivideo-nofb")
         self.store = Store(Path(self.tmp.name))
-        novel = self.store.create_novel({"title": "测试短篇", "format": "short_story"})
+        novel = self.store.create_novel({"title": "测试短剧", "format": "short_drama"})
         self.nid = novel["id"] if "id" in novel else novel["meta"]["id"]
         novel = self.store.load_novel(self.nid)
         novel["chapters"] = [

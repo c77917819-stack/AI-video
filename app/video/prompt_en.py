@@ -158,6 +158,16 @@ LEXICON: dict[str, str] = {
     "紧张": "tense", "压抑": "oppressive", "温馨": "warm cozy", "浪漫": "romantic", "神秘": "mysterious",
     "恐怖": "eerie", "孤独": "lonely", "荒凉": "desolate", "潮湿": "damp", "干净": "clean", "整洁": "tidy",
     
+    # sci-fi / tech scenes（概念词不翻出来，Flux 只会画一团色块）
+    "全息投影": "holographic projection", "全息屏": "holographic display screen",
+    "全息": "holographic", "虚拟DOM界面": "virtual DOM visualization interface",
+    "虚拟DOM": "virtual DOM", "虚拟界面": "virtual interface overlay",
+    "数据流": "glowing data streams", "数据可视化": "data visualization",
+    "服务网格": "service mesh network diagram", "代码裂缝": "glowing code rift",
+    "虚拟会议": "virtual meeting", "投影": "projection", "界面": "UI interface overlay",
+    "屏幕": "screen", "电脑": "computer", "键盘": "keyboard", "服务器": "server rack",
+    "矩阵": "matrix grid", "赛博": "cyberpunk", "霓虹灯": "neon lights",
+    "科技感": "high-tech atmosphere", "未来感": "futuristic",
     # style labels
     "真人": "photorealistic live-action", "写实": "realistic", "动漫": "anime", "二次元": "anime",
     "漫画": "comic", "水墨": "ink wash", "三维": "3D",

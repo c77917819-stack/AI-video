@@ -43,7 +43,29 @@ def resolve_sd_model() -> str:
     return "stabilityai/sdxl-turbo"
 
 
-CONDA_PY = Path.home() / "miniconda3" / "bin" / "python"
+def _resolve_conda_py() -> Path | None:
+    """找可用的 conda python。
+
+    以前写死 Path.home()/"miniconda3"，但面板以 root 运行时会解析成
+    /root/miniconda3（不存在），于是图片生成永远报「不可用」，
+    哪怕依赖装好了也没用。这里显式列出候选路径。
+    """
+    env_py = (os.environ.get("AI_VIDEO_IMAGE_PYTHON") or "").strip()
+    candidates = [
+        Path(env_py) if env_py else None,
+        Path.home() / "miniconda3" / "bin" / "python",
+        Path("/home/vipuser/miniconda3/bin/python"),
+        Path("/root/miniconda3/bin/python"),
+        Path("/opt/conda/bin/python"),
+        Path(sys.executable),
+    ]
+    for cand in candidates:
+        if cand and cand.exists():
+            return cand
+    return None
+
+
+CONDA_PY = _resolve_conda_py() or (Path.home() / "miniconda3" / "bin" / "python")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 IP_ADAPTER_DIR = Path.home() / "Models" / "ip-adapter"
 # resolved at call time so ModelScope downloads are picked up without restart
@@ -84,7 +106,8 @@ def _conda_python() -> Path | None:
             return cand
     if CONDA_PY.exists():
         return CONDA_PY
-    return None
+    # 环境变量没设、写死路径也不对时，再按候选表找一次
+    return _resolve_conda_py()
 
 
 def available() -> bool:
@@ -124,7 +147,7 @@ def generate_sdxl_inline(
     path: Path,
     *,
     prompt: str,
-    negative: str = "blurry, low quality, watermark, text, deformed face, different person",
+    negative: str = "",
     title: str = "",
     seed: str = "",
     face_refs: list[dict] | None = None,
@@ -143,10 +166,15 @@ def generate_sdxl_inline(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     face_ids = [f.get("face_id") or "" for f in (face_refs or []) if f.get("face_id")]
-    from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, default_ip_adapter
+    from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only, default_ip_adapter
+    from app.video.prompt_guard import compose_negative_guard, sanitize_visual_prompt
 
     ip_cfg = ip_adapter or default_ip_adapter()
     ip_cfg.setdefault("weight", REF_ONLY_WEIGHT_DEFAULT)
+    ip_cfg["weight"] = clamp_ref_only(ip_cfg.get("weight"))
+    negative = compose_negative_guard(
+        negative
+    ) + ", blurry, low quality, watermark, text, deformed face, different person"
     want_ip = bool(ip_cfg.get("enabled", True)) and bool(face_refs)
 
     # singleton on this process
@@ -239,7 +267,7 @@ def generate_sdxl_inline(
                     weight_name=_IP_WEIGHT_NAME,
                 )
                 src = "h94/IP-Adapter"
-            pipe_local.set_ip_adapter_scale(0.75)
+            pipe_local.set_ip_adapter_scale(0.60)
             _IP_READY = True  # type: ignore
             _PIPE_META = {  # type: ignore
                 **dict(_PIPE_META),  # type: ignore
@@ -265,6 +293,16 @@ def generate_sdxl_inline(
                 if not p.is_absolute() and video_root is not None:
                     p = Path(video_root) / rel
                 if p.exists() and p.stat().st_size > 800:  # skip tiny placeholders
+                    # 参考图必须是干净裁切的正脸母版（多脸时只保留最大正脸）
+                    try:
+                        from app.video.vision_guard import prepare_clean_face_ref
+
+                        ci = prepare_clean_face_ref(p)
+                        ip_ref = Path(str(ci.get("path") or p))
+                        if ip_ref.is_file():
+                            p = ip_ref
+                    except Exception:
+                        pass
                     ref_img = Image.open(p).convert("RGB")
                     break
             if ref_img is not None:
@@ -274,7 +312,11 @@ def generate_sdxl_inline(
     # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
     gen_w, gen_h = min(w, 1024), min(h, 576)
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
-    full_prompt = f"{prompt or title or 'cinematic still'}, 16:9 widescreen, film still, highly detailed"
+    clean_prompt = sanitize_visual_prompt(prompt or title or "cinematic still") or "cinematic still"
+    full_prompt = f"{clean_prompt}, 16:9 widescreen, film still, highly detailed"
+    from app.video.prompt_guard import flux_avoid_suffix
+
+    full_prompt = full_prompt + " " + flux_avoid_suffix()
     seed_int = abs(hash(seed or "|".join(face_ids) or title)) % (2**31 - 1)
     device = _PIPE_META.get("device") or "cpu"  # type: ignore
     generator = torch.Generator(device=device).manual_seed(seed_int)
@@ -296,7 +338,8 @@ def generate_sdxl_inline(
         }
         applied = False
         if with_ip and ref_img is not None and _IP_READY:  # type: ignore
-            pipe.set_ip_adapter_scale(float(ip_cfg.get("weight") or 0.75))
+            w = max(0.55, min(0.65, float(ip_cfg.get("weight") or 0.60)))
+            pipe.set_ip_adapter_scale(w)
             kwargs["ip_adapter_image"] = ref_img
             applied = True
         result = pipe(**kwargs)
@@ -420,6 +463,10 @@ class LocalSDXLImageProvider:
                 if p.exists():
                     refs.append(str(p.resolve()))
         meta_out = path.with_suffix(".meta.json")
+        from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only
+        from app.video.prompt_guard import compose_negative_guard, sanitize_visual_prompt
+
+        clean_prompt = sanitize_visual_prompt(subtitle or title or "cinematic still") or "cinematic still"
         cmd = [
             str(py),
             "-m",
@@ -427,7 +474,7 @@ class LocalSDXLImageProvider:
             "--out",
             str(path),
             "--prompt",
-            subtitle or title or "cinematic still",
+            clean_prompt,
             "--title",
             title,
             "--seed",
@@ -435,12 +482,14 @@ class LocalSDXLImageProvider:
             "--face-ids",
             "|".join(face_ids),
             "--ip-weight",
-            str(float((ip_adapter or {}).get("weight") or 0.75)),
+            str(clamp_ref_only((ip_adapter or {}).get("weight") or REF_ONLY_WEIGHT_DEFAULT)),
             "--meta-out",
             str(meta_out),
+            "--negative",
+            compose_negative_guard(negative)[:1200],
         ]
         if negative:
-            cmd += ["--negative", str(negative)[:800]]
+            pass
         if (ip_adapter or {}).get("required"):
             cmd.append("--ip-required")
         for r in refs:
@@ -480,7 +529,15 @@ class LocalSDXLImageProvider:
                 timeout=600,
             )
             if meta_out.exists():
-                return json.loads(meta_out.read_text(encoding="utf-8"))
+                meta = json.loads(meta_out.read_text(encoding="utf-8"))
+                # 多人同框走 SDXL 只有一路 IP-Adapter：明确标记「没换脸」，
+                # 别让上游把「只锁了一张脸」当成功（正解是 Flux + ReActor）。
+                if len(face_ids) > 1:
+                    meta["multi_person"] = True
+                    meta["multi_person_faces"] = len(face_ids)
+                    meta["multi_person_degraded"] = True
+                    meta["face_swap_error"] = "sdxl_single_ipadapter"
+                return meta
         except subprocess.TimeoutExpired as exc:
             err = "sdxl worker timeout"
             stderr = ""

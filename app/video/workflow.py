@@ -85,7 +85,9 @@ PAGE_REQUIRES: dict[str, str] = {
     "export": "generate_images",
     "assets": "cast_characters",
     "library": "cast_characters",
-    "detail": "analyze_episodes",
+    # 切片详情 = 模块三「切片对镜」工作台；门槛与 scenes 之后一致，
+    # 不能要求 analyze_episodes 已完成（否则 0 片时永远进不去）。
+    "detail": "scene_refs",
 }
 
 
@@ -388,7 +390,10 @@ def page_allowed(proj: dict[str, Any], page: str) -> tuple[bool, str | None]:
             return False, "episode_parse"
         return True, None
     if page in {"images", "detail"}:
-        miss = previous_incomplete(proj, "generate_images" if page == "images" else "analyze_episodes")
+        # detail 是切片对镜工作台本身，只要求前一步（场景入库）完成；
+        # images 才要求切片对镜完成。
+        want = "generate_images" if page == "images" else "scene_refs"
+        miss = previous_incomplete(proj, want)
         return (False, miss) if miss else (True, None)
     if page == "export":
         miss = previous_incomplete(proj, "generate_images")

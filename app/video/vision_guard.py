@@ -1,0 +1,711 @@
+"""首帧/参考图画面硬闸：双脸/叠脸重影/乱码文字检测 + 正脸母版裁切。
+
+为什么用子进程：
+- 面板运行在 .venv（只有纯 Python + fastapi），没有 PIL / numpy / cv2 / insightface；
+- 画面检测与裁切依赖 /data5/ai-video-torch26 里的 PIL / OpenCV / insightface；
+- 所以本模块在 .venv 里只做调度，把实际检测交给 vision python 子进程。
+
+检测项：
+1. 人脸数量 > 预期（默认 1 人）→ duplicate_face（双脸套娃）
+2. 多张脸 bbox 大面积重叠，或 meta 标记过 alpha 合成 → ghosting（半透明叠脸/重影）
+3. 高频小连通域 + 蓝色发光 UI 像素/文字行状矩形 → garbled_text（数字 UI 乱码）
+4. 参考图准备：取最大正脸 bbox 裁成干净单人正脸母版（768x768），源母版不改。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+VISION_PYTHON_CANDIDATES = (
+    os.environ.get("AI_VIDEO_VISION_PYTHON") or "",
+    "/data5/ai-video-torch26/bin/python",
+    "/data4/data2_backup/ai-video-torch26/bin/python",
+)
+
+PROBE_SENTINEL = "VISION_GUARD_JSON:"
+
+
+def guard_enabled() -> bool:
+    return str(os.environ.get("AI_VIDEO_VISION_GUARD", "1")).strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _has_vision_deps(py: str | Path) -> bool:
+    try:
+        r = subprocess.run(
+            [
+                str(py),
+                "-c",
+                "import PIL, numpy, cv2; print('ok')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return r.returncode == 0 and "ok" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def _vision_python() -> str | None:
+    for cand in (sys.executable, *VISION_PYTHON_CANDIDATES):
+        if not cand:
+            continue
+        p = Path(cand)
+        if not p.is_file():
+            continue
+        if _has_vision_deps(p):
+            return str(p)
+    return None
+
+
+def _call_vision(mode: str, payload: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
+    py = _vision_python()
+    if not py:
+        return {"checked": False, "ok": True, "note": "vision_python_unavailable", "reasons": []}
+    cmd = [py, str(Path(__file__).resolve()), "--mode", mode, "--payload", json.dumps(payload)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or "").strip().splitlines()
+        for line in reversed(out):
+            if line.startswith(PROBE_SENTINEL):
+                return json.loads(line[len(PROBE_SENTINEL) :])
+        return {
+            "checked": False,
+            "ok": True,
+            "note": f"vision_no_output:rc={r.returncode}:{(r.stderr or '')[-200:]}",
+            "reasons": [],
+        }
+    except Exception as exc:
+        return {
+            "checked": False,
+            "ok": True,
+            "note": f"vision_call_failed:{type(exc).__name__}:{str(exc)[:160]}",
+            "reasons": [],
+        }
+
+
+# ───────────────────────── 本地执行（vision python 内） ─────────────────────────
+
+def _detect_faces_local(img, *, use_insight: bool = True):
+    """返回 [{'bbox': (x1,y1,x2,y2), 'score': float, 'frontal': float}]。"""
+    h, w = img.shape[:2]
+    faces: list[dict[str, Any]] = []
+    if use_insight:
+        try:
+            from insightface.app import FaceAnalysis  # type: ignore
+
+            app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+            for f in app.get(img) or []:
+                bbox = [float(x) for x in f.bbox[:4]]
+                frontal = 0.5
+                try:
+                    pose = getattr(f, "pose", None)
+                    if pose is not None and len(pose) >= 3:
+                        yaw = abs(float(pose[1]))
+                        frontal = max(0.0, 1.0 - yaw / 70.0)
+                except Exception:
+                    pass
+                faces.append(
+                    {
+                        "bbox": bbox,
+                        "score": float(getattr(f, "det_score", 0.0) or 0.0),
+                        "frontal": float(frontal),
+                        "detector": "insightface",
+                    }
+                )
+            return faces
+        except Exception:
+            pass
+    # fallback: OpenCV Haar
+    try:
+        import cv2  # type: ignore
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        cascade = cv2.CascadeClassifier(str(cascade_path))
+        found = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+        for (x, y, fw, fh) in found or []:
+            faces.append(
+                {
+                    "bbox": [float(x), float(y), float(x + fw), float(y + fh)],
+                    "score": 0.5,
+                    "frontal": 0.5,
+                    "detector": "haar",
+                }
+            )
+    except Exception:
+        pass
+    return faces
+
+
+def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    image_path = str(payload.get("image") or "")
+    expected = int(payload.get("expected_faces") or 1)
+    alpha_composited = bool(payload.get("alpha_composited"))
+    try:
+        img = cv2.imread(image_path)
+    except Exception as exc:
+        img = None
+        read_err = str(exc)[:120]
+    else:
+        read_err = ""
+    if img is None:
+        return {
+            "checked": False,
+            "ok": True,
+            "reasons": [],
+            "note": f"image_unreadable:{read_err}",
+        }
+    h, w = img.shape[:2]
+    faces = _detect_faces_local(img)
+    boxes = [f["bbox"] for f in faces]
+    n_faces = len(faces)
+
+    # 重叠/重影：两张脸 bbox 大量重叠（套娃/半透明叠脸）
+    max_overlap = 0.0
+    for i in range(n_faces):
+        for j in range(i + 1, n_faces):
+            a, b = boxes[i], boxes[j]
+            ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+            ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+            area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+            max_overlap = max(max_overlap, inter / min(area_a, area_b))
+
+    # 文字/UI 乱码启发式
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 100, 180)
+    ker = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
+    closed = cv2.dilate(edges, ker)
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    text_lines = 0
+    line_px = 0
+    for c in cnts:
+        x, y, ww, hh = cv2.boundingRect(c)
+        if 8 <= hh <= max(12, int(h * 0.09)) and 2.2 <= ww / max(1, hh) <= 30 and ww >= 20:
+            sub = edges[y : y + hh, x : x + ww]
+            if sub.size and float((sub > 0).mean()) > 0.12:
+                text_lines += 1
+                line_px += ww * hh
+    line_ratio = float(line_px) / float(w * h)
+    n, _labels, stats, _cent = cv2.connectedComponentsWithStats(edges, 8)
+    small = 0
+    for i in range(1, n):
+        area = int(stats[i, 4])
+        width_i = int(stats[i, 2])
+        height_i = int(stats[i, 3])
+        if (
+            4 <= area <= 300
+            and height_i <= max(8, int(h * 0.03))
+            and width_i <= max(40, int(w * 0.25))
+            and height_i >= 2
+            and width_i >= 2
+        ):
+            small += 1
+    small_density = float(small) / max(0.01, (w * h) / 1e6)
+    b = img[:, :, 0].astype(np.float32)
+    g = img[:, :, 1].astype(np.float32)
+    r = img[:, :, 2].astype(np.float32)
+    blue = (b > 150) & ((b - r) > 60) & ((b - g) > 25)
+    blue_ui_ratio = float(blue.mean())
+    # 蓝色数字/UI 碎字形：在蓝色掩码里找大量细碎高亮连通域（时钟/百分比/界面常见）
+    blue_glyphs = 0
+    try:
+        bmask = (blue.astype(np.uint8)) * 255
+        bn, _bl, bstats, _bc = cv2.connectedComponentsWithStats(bmask, 8)
+        for i in range(1, bn):
+            area = int(bstats[i, 4])
+            wi = int(bstats[i, 2])
+            hi = int(bstats[i, 3])
+            if (
+                3 <= area <= 260
+                and 2 <= hi <= max(10, int(h * 0.08))
+                and 2 <= wi <= max(48, int(w * 0.22))
+            ):
+                blue_glyphs += 1
+    except Exception:
+        pass
+
+    reasons: list[str] = []
+    notes: list[str] = []
+    if n_faces > max(1, expected):
+        reasons.append("duplicate_face")
+        notes.append(f"检测到 {n_faces} 张脸（预期 {max(1, expected)}）")
+    if max_overlap > 0.15 and n_faces >= 2:
+        reasons.append("ghosting")
+        notes.append(f"两张脸重叠度 {max_overlap:.2f}")
+    if alpha_composited:
+        reasons.append("ghosting")
+        notes.append("检测到 alpha 背景合成标记（会造成半透明叠脸重影）")
+    garbled = (
+        (blue_ui_ratio > 0.06 and small_density > 220)
+        or (blue_ui_ratio > 0.12)
+        or (blue_ui_ratio > 0.0025 and blue_glyphs >= 40)
+        or (blue_ui_ratio > 0.004 and blue_glyphs >= 24)
+        or text_lines >= 5
+        or line_ratio > 0.02
+        or small_density > 900
+    )
+    if garbled:
+        reasons.append("garbled_text")
+        notes.append(
+            f"文字/UI 疑似乱码（文字行 {text_lines}、行占比 {line_ratio:.3f}、"
+            f"蓝色 UI {blue_ui_ratio:.3f}、蓝色碎字形 {blue_glyphs}、细碎连通域 {small_density:.0f}）"
+        )
+    # 去重原因保序
+    reasons = list(dict.fromkeys(reasons))
+    return {
+        "checked": True,
+        "ok": not reasons,
+        "reasons": reasons,
+        "notes": "；".join(notes),
+        "faces": n_faces,
+        "expected_faces": max(1, expected),
+        "face_boxes": [[round(v, 1) for v in bx] for bx in boxes],
+        "max_face_overlap": round(max_overlap, 3),
+        "metrics": {
+            "text_lines": text_lines,
+            "text_line_ratio": round(line_ratio, 4),
+            "small_component_density": round(small_density, 1),
+            "blue_ui_ratio": round(blue_ui_ratio, 4),
+            "blue_glyphs": int(blue_glyphs),
+        },
+        "method": "insightface+cv2" if any(f.get("detector") == "insightface" for f in faces) else "haar+cv2",
+        "size": [w, h],
+    }
+
+
+def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
+    """InsightFace 身份闸：首帧人脸 vs 定妆参考图，cosine 阈值默认 0.55。"""
+    import itertools
+
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    image_path = str(payload.get("image") or "")
+    refs = [r for r in (payload.get("refs") or []) if isinstance(r, dict) and r.get("path")]
+    threshold = float(payload.get("threshold") or 0.55)
+    try:
+        img = cv2.imread(image_path)
+    except Exception:
+        img = None
+    if img is None:
+        return {"checked": False, "ok": True, "reasons": [], "note": "image_unreadable"}
+    try:
+        from insightface.app import FaceAnalysis  # type: ignore
+
+        app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+        app.prepare(ctx_id=-1, det_size=(640, 640))
+    except Exception as exc:
+        return {"checked": False, "ok": True, "reasons": [], "note": f"insightface_unavailable:{type(exc).__name__}"}
+
+    def _emb(im):
+        try:
+            found = app.get(im) or []
+        except Exception:
+            return None, []
+        if not found:
+            return None, []
+        best = max(found, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))
+        e = getattr(best, "normed_embedding", None)
+        if e is None:
+            e = getattr(best, "embedding", None)
+        if e is None:
+            return None, found
+        e = np.asarray(e, dtype=np.float32)
+        return e / (float(np.linalg.norm(e)) + 1e-8), found
+
+    ref_embs: list[tuple[str, np.ndarray]] = []
+    for r in refs:
+        rim = cv2.imread(str(r.get("path")))
+        if rim is None:
+            continue
+        re_, _rf = _emb(rim)
+        if re_ is not None:
+            ref_embs.append((str(r.get("name") or Path(str(r.get("path"))).stem), re_))
+    if not ref_embs:
+        return {"checked": False, "ok": True, "reasons": [], "note": "no_ref_embedding"}
+
+    faces = []
+    try:
+        raw_faces = app.get(img) or []
+    except Exception:
+        raw_faces = []
+    for f in sorted(raw_faces, key=lambda x: float(x.bbox[0])):
+        e = getattr(f, "normed_embedding", None)
+        if e is None:
+            e = getattr(f, "embedding", None)
+        if e is None:
+            continue
+        e = np.asarray(e, dtype=np.float32)
+        e = e / (float(np.linalg.norm(e)) + 1e-8)
+        sims = {name: round(float(e @ re_), 4) for name, re_ in ref_embs}
+        faces.append({"bbox": [round(float(v), 1) for v in f.bbox[:4]], "sims": sims})
+    if not faces:
+        return {
+            "checked": True,
+            "ok": False,
+            "reasons": ["identity_no_face"],
+            "faces": 0,
+            "threshold": threshold,
+            "min_score": 0.0,
+            "mean_score": 0.0,
+            "note": "首帧未检出人脸，无法确认身份",
+        }
+
+    names = [n for n, _ in ref_embs]
+    h, w = img.shape[:2]
+    if len(faces) == len(names):
+        # 左到右一一对应：用排列取「最差一张脸相似度最高」的分配，避免把两人配到同一参考
+        best_perm = None
+        best_key = None
+        for perm in itertools.permutations(range(len(names))):
+            scores = [float(faces[i]["sims"][names[perm[i]]]) for i in range(len(faces))]
+            key = (min(scores), sum(scores))
+            if best_key is None or key > best_key:
+                best_key = key
+                best_perm = perm
+        assigned = []
+        for i, fi in enumerate(faces):
+            nm = names[best_perm[i]]
+            assigned.append(
+                {
+                    "face_index": i,
+                    "bbox": fi["bbox"],
+                    "face_height_ratio": round((fi["bbox"][3] - fi["bbox"][1]) / max(1, h), 4),
+                    "ref": nm,
+                    "sim": round(float(fi["sims"][nm]), 4),
+                    "sims": fi["sims"],
+                }
+            )
+        scores = [a["sim"] for a in assigned]
+        unmatched = 0
+        reasons = []
+    else:
+        # 数量不一致：每张脸取最佳参考，并检查是否两张脸都命中同一参考（双胞胎）
+        assigned = []
+        for i, fi in enumerate(faces):
+            nm = max(fi["sims"], key=lambda k: fi["sims"][k])
+            assigned.append(
+                {
+                    "face_index": i,
+                    "bbox": fi["bbox"],
+                    "face_height_ratio": round((fi["bbox"][3] - fi["bbox"][1]) / max(1, h), 4),
+                    "ref": nm,
+                    "sim": round(float(fi["sims"][nm]), 4),
+                    "sims": fi["sims"],
+                }
+            )
+        scores = [a["sim"] for a in assigned]
+        unmatched = abs(len(faces) - len(names))
+        reasons = ["face_count_mismatch"]
+        if len(faces) > len(names) and len({a["ref"] for a in assigned}) <= len(names):
+            reasons.append("twin_faces")
+
+    min_score = float(min(scores)) if scores else 0.0
+    mean_score = float(sum(scores) / len(scores)) if scores else 0.0
+    if min_score < threshold:
+        reasons.append("identity_low")
+    reasons = list(dict.fromkeys(reasons))
+    return {
+        "checked": True,
+        "ok": not reasons,
+        "reasons": reasons,
+        "faces": len(faces),
+        "expected_faces": len(names),
+        "unmatched_faces": unmatched,
+        "threshold": threshold,
+        "min_score": round(min_score, 4),
+        "mean_score": round(mean_score, 4),
+        "assigned": assigned,
+    }
+
+
+def _clean_face_local(payload: dict[str, Any]) -> dict[str, Any]:
+    import cv2  # type: ignore
+
+    src = Path(str(payload.get("image") or ""))
+    out = Path(str(payload.get("out") or ""))
+    if not src.is_file():
+        return {"ok": False, "path": str(src), "error": "source_missing", "method": "none"}
+    img = cv2.imread(str(src))
+    if img is None:
+        return {"ok": False, "path": str(src), "error": "unreadable", "method": "none"}
+    h, w = img.shape[:2]
+    faces = _detect_faces_local(img)
+    if not faces:
+        return {"ok": False, "path": str(src), "error": "no_face_detected", "method": "none", "faces": 0}
+    # 优先「正脸分 * 面积」；多脸时只取这一张，cut 掉其他脸避免套娃
+    best = max(
+        faces,
+        key=lambda f: (
+            max(0.0, f["bbox"][2] - f["bbox"][0])
+            * max(0.0, f["bbox"][3] - f["bbox"][1])
+            * (0.5 + f.get("frontal", 0.5))
+        ),
+    )
+    x1, y1, x2, y2 = best["bbox"]
+    fw, fh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0 + fh * 0.10
+    side = max(fw, fh) * 1.9  # 头肩/正脸母版：留出干净肩线与少量背景
+    x0 = int(round(cx - side / 2))
+    yy0 = int(round(cy - side / 2))
+    x1c = int(round(cx + side / 2))
+    y2c = int(round(cy + side / 2))
+    # 越界则平移裁剪窗，而不是缩到整图
+    x0 = max(0, min(x0, w - 1))
+    yy0 = max(0, min(yy0, h - 1))
+    x1c = min(w, max(x1c, x0 + 1))
+    y2c = min(h, max(y2c, yy0 + 1))
+    crop = img[yy0:y2c, x0:x1c]
+    if crop.size == 0:
+        return {"ok": False, "path": str(src), "error": "empty_crop", "method": "none"}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # 统一 768x768（Flux IP-Adapter 对正脸母版友好）
+    resized = cv2.resize(crop, (768, 768), interpolation=cv2.INTER_AREA)
+    cv2.imwrite(str(out), resized)
+    return {
+        "ok": True,
+        "path": str(out),
+        "source": str(src),
+        "method": "face_bbox_clean_crop",
+        "detector": best.get("detector"),
+        "faces_detected": len(faces),
+        "bbox": [round(v, 1) for v in best["bbox"]],
+        "crop": [x0, yy0, x1c, y2c],
+        "size": [768, 768],
+    }
+
+
+def _main_cli() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", required=True, choices=("probe", "clean-face", "identity"))
+    ap.add_argument("--payload", required=True)
+    args = ap.parse_args()
+    payload = json.loads(args.payload)
+    try:
+        if args.mode == "probe":
+            res = _probe_local(payload)
+        elif args.mode == "identity":
+            res = _identity_local(payload)
+        else:
+            res = _clean_face_local(payload)
+    except Exception as exc:
+        res = {
+            "checked": False,
+            "ok": True,
+            "reasons": [],
+            "note": f"vision_exception:{type(exc).__name__}:{str(exc)[:180]}",
+        }
+    print(PROBE_SENTINEL + json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+# ───────────────────────── 对外 API（.venv 内可调用） ─────────────────────────
+
+def inspect_image(
+    image_path: str | Path,
+    *,
+    expected_faces: int = 1,
+    alpha_composited: bool = False,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """检测首帧是否出现双脸/叠脸重影/乱码文字。异常时 fail-open 并标记 checked=False。"""
+    if not guard_enabled():
+        return {"checked": False, "ok": True, "reasons": [], "note": "guard_disabled_by_env"}
+    p = Path(image_path)
+    if not p.is_file():
+        return {"checked": False, "ok": True, "reasons": [], "note": "image_missing"}
+    res = _call_vision(
+        "probe",
+        {
+            "image": str(p),
+            "expected_faces": int(expected_faces or 1),
+            "alpha_composited": bool(alpha_composited),
+        },
+        timeout=timeout,
+    )
+    res.setdefault("reasons", [])
+    if not res.get("checked"):
+        res.setdefault("ok", True)
+    return res
+
+
+def prepare_clean_face_ref(
+    ref_path: str | Path,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """把定妆参考图处理成「干净裁切的正脸母版」，返回 {path, cropped, ...}。
+
+    源母版（ref_images / face_id 对应图）绝不覆盖；干净裁切图缓存到独立目录。
+    """
+    src = Path(ref_path)
+    if not src.is_file():
+        return {"ok": False, "path": str(src), "cropped": False, "error": "source_missing"}
+    cdir = Path(cache_dir) if cache_dir else src.parent / "_clean_faces"
+    out = cdir / f"{src.stem}_front.png"
+    try:
+        if out.is_file() and out.stat().st_size > 1000 and out.stat().st_mtime >= src.stat().st_mtime:
+            return {
+                "ok": True,
+                "path": str(out),
+                "source": str(src),
+                "cropped": str(out.resolve()) != str(src.resolve()),
+                "cached": True,
+                "method": "cached",
+            }
+    except OSError:
+        pass
+    res = _call_vision(
+        "clean-face",
+        {"image": str(src), "out": str(out)},
+        timeout=120.0,
+    )
+    if res.get("ok") and Path(str(res.get("path") or "")).is_file():
+        res["cropped"] = Path(res["path"]).resolve() != src.resolve()
+        res.setdefault("cached", False)
+        return res
+    # 无法检测人脸时退回原图（不阻塞出图），但明确标注未裁切
+    return {
+        "ok": True,
+        "path": str(src),
+        "source": str(src),
+        "cropped": False,
+        "fallback": True,
+        "note": res.get("error") or res.get("note") or "clean_face_failed",
+        "faces_detected": res.get("faces_detected", 0),
+    }
+
+
+FIRST_FRAME_IDENTITY_MIN = float(os.environ.get("AI_VIDEO_FIRST_FRAME_IDENTITY_MIN", "0.55"))
+
+
+def identity_gate(
+    image_path: str | Path,
+    refs: list[dict[str, Any]],
+    *,
+    threshold: float | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """首帧身份硬闸：InsightFace cosine vs 定妆参考，低于阈值（默认 0.55）拦截。"""
+    thr = FIRST_FRAME_IDENTITY_MIN if threshold is None else float(threshold)
+    p = Path(image_path)
+    if not p.is_file():
+        return {"checked": False, "ok": False, "reasons": ["image_missing"], "threshold": thr}
+    clean_refs = []
+    for r in refs or []:
+        if not isinstance(r, dict):
+            continue
+        rp = r.get("path") or r.get("ref_path")
+        if rp and Path(str(rp)).is_file():
+            clean_refs.append({"name": r.get("name") or Path(str(rp)).stem, "path": str(rp)})
+    if not clean_refs:
+        return {"checked": False, "ok": True, "reasons": [], "threshold": thr, "note": "no_face_refs"}
+    res = _call_vision(
+        "identity",
+        {"image": str(p), "refs": clean_refs, "threshold": thr},
+        timeout=timeout,
+    )
+    res.setdefault("reasons", [])
+    res["threshold"] = thr
+    if not res.get("checked"):
+        res.setdefault("ok", True)
+    return res
+
+
+def repair_first_frame_identity(
+    image_path: str | Path,
+    refs: list[dict[str, Any]],
+    *,
+    threshold: float | None = None,
+    single_face_only: bool = True,
+) -> dict[str, Any]:
+    """首帧身份修复：先测，低于阈值时用 ReActor 换脸后再测；仍不过返回 ok=False 供上层拦截。"""
+    thr = FIRST_FRAME_IDENTITY_MIN if threshold is None else float(threshold)
+    path = Path(image_path)
+    gate = identity_gate(path, refs, threshold=thr)
+    gate["repaired"] = False
+    if not gate.get("checked") or gate.get("ok"):
+        return gate
+    reasons = list(gate.get("reasons") or [])
+    if "identity_no_face" in reasons or "face_count_mismatch" in reasons or "twin_faces" in reasons:
+        return gate
+    if single_face_only and int(gate.get("faces") or 0) != 1:
+        return gate
+    clean_refs = [
+        {"name": r.get("name") or Path(str(r.get("path"))).stem, "path": str(r.get("path"))}
+        for r in (refs or [])
+        if isinstance(r, dict) and r.get("path") and Path(str(r.get("path"))).is_file()
+    ]
+    if not clean_refs:
+        return gate
+    try:
+        from app.video.face_swap import swap_faces_in_image
+
+        tmp = path.with_name(path.stem + "_identityfix" + (path.suffix or ".png"))
+        tmp.write_bytes(path.read_bytes())
+        swaps = []
+        if len(gate.get("assigned") or []) == len(clean_refs):
+            # 按检测到的人脸位置写入对应参考
+            by_name = {r["name"]: r for r in clean_refs}
+            for i, a in enumerate(gate.get("assigned") or []):
+                rr = by_name.get(a.get("ref")) or clean_refs[min(i, len(clean_refs) - 1)]
+                swaps.append(
+                    {
+                        "ref_path": rr["path"],
+                        "input_faces_index": int(a.get("face_index", i)),
+                        "name": rr["name"],
+                        "face_id": f"face_{rr['name']}",
+                    }
+                )
+        else:
+            swaps = [
+                {
+                    "ref_path": clean_refs[0]["path"],
+                    "input_faces_index": 0,
+                    "name": clean_refs[0]["name"],
+                    "face_id": f"face_{clean_refs[0]['name']}",
+                }
+            ]
+        sw = swap_faces_in_image(tmp, swaps=swaps, tag=f"identityfix_{path.stem}")
+        if not sw.get("ok"):
+            tmp.unlink(missing_ok=True)
+            gate["repair_error"] = sw.get("error") or "reactor_failed"
+            return gate
+        gate2 = identity_gate(tmp, refs, threshold=thr)
+        gate2["repaired"] = True
+        gate2["before"] = gate
+        gate2["swap"] = sw
+        if gate2.get("checked") and gate2.get("ok"):
+            os.replace(tmp, path)
+            gate2["path"] = str(path)
+            return gate2
+        tmp.unlink(missing_ok=True)
+        gate2["path"] = str(path)
+        return gate2
+    except Exception as exc:
+        gate["repair_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return gate
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main_cli())

@@ -162,19 +162,56 @@ def i2v_prompt_for_shot(
 ) -> tuple[dict, str]:
     """返回 (normalized_camera, i2v_prompt)。camera.note 写入完整 I2V 约束。"""
     sh = stamp_look_on_shot(dict(shot or {}), proj=proj, force=True)
+    from app.video.performance import listeners_clause_en, normalize_performance
+
+    normalize_performance(sh)
     cam = normalize_camera(sh.get("camera") if isinstance(sh.get("camera"), dict) else {})
+    # 表演分级字段随 camera 一起下传（H3 生成需要：类型/动作时间轴/独立运镜/听者）
+    for k in (
+        "performance_type",
+        "gesture_level",
+        "needs_lipsync",
+        "lipsync_target",
+        "speakers",
+        "listeners",
+        "composition_layout",
+        "start_pose_en",
+        "body_motion_en",
+        "camera_motion_en",
+    ):
+        if k in sh:
+            cam[k] = sh.get(k)
+    cam["listeners_clause_en"] = listeners_clause_en(sh)
     aes_bits = aesthetic_prompt_bits(sh.get("aesthetic") or aesthetic_pack(proj, sh))
     loc = location or sh.get("location") or sh.get("bg_key") or ""
+    from app.video.multi_person import h3_mouth_constraint
+
+    mouth = h3_mouth_constraint(sh)
     bits = [
         str(sh.get("prompt") or sh.get("visual") or sh.get("framing") or "").strip(),
+        # 多人同框：H3 必须知道「谁说话、谁闭嘴」，否则两个人会一起动嘴
+        mouth,
+        str(sh.get("body_motion_en") or "").strip(),
+        str(sh.get("camera_motion_en") or "").strip(),
+        str(cam.get("listeners_clause_en") or "").strip(),
         camera_prompt_bits(cam, framing=str(sh.get("framing") or "")),
         aes_bits,
         str(cam.get("note") or "").strip() if len(str(cam.get("note") or "")) <= 80 else "",
         str(feedback or "").strip(),
-        "keep cast face identity from locked refs",
+        "",
+        # 视频阶段只吃审核通过的首帧 + 音频，不再注入/提及额外人物参考图
         f"keep scene BG {loc}".strip() if loc else "keep locked scene background",
         f"camera move {cam.get('move')} intensity {cam.get('intensity')}",
     ]
+    # 故事设定库文本卡：动态状态 / 换装 / 受伤 / 场景语义（与图片资产双轨）
+    try:
+        from app.video.story_bible import shot_bible_overlay
+
+        _bible_overlay = shot_bible_overlay((proj or {}).get("story_bible") or {}, sh)
+        if _bible_overlay:
+            bits.insert(max(0, len(bits) - 5), _bible_overlay)
+    except Exception:
+        pass
     # de-dupe rough
     seen: set[str] = set()
     clean: list[str] = []
@@ -189,6 +226,11 @@ def i2v_prompt_for_shot(
         clean.append(b)
     prompt = "。".join(clean)
     cam["note"] = prompt
+    cam["multi_person"] = bool(sh.get("is_multi_person"))
+    cam["speaker"] = sh.get("speaker") or ""
+    cam["silent_cast"] = list(sh.get("silent_cast") or [])
+    if mouth:
+        cam["mouth_constraint"] = mouth
     sh["camera"] = cam
     return cam, prompt
 

@@ -58,7 +58,7 @@ class Orchestrator:
             "aspect": "configurable",
             "clip_sec_default": 6,
             "clip_sec_range": [4, 8],
-            "eligible": "short_story",
+            "eligible": "short_story | short_drama",
             "agents": [
                 "script_extractor",
                 "vision_translator",
@@ -117,14 +117,24 @@ class Orchestrator:
         }
 
     # --- chat / ideation ---
-    def chat_reply(self, chat_id: str, user_text: str) -> dict:
-        return self.agents.ideation.reply(chat_id, user_text)
+    def chat_agents(self) -> list[dict]:
+        from app.agents.chat_agents import list_chat_agents
 
-    def chat_reply_stream(self, chat_id: str, user_text: str):
-        return self.agents.ideation.reply_stream(chat_id, user_text)
+        return list_chat_agents()
+
+    def chat_reply(self, chat_id: str, user_text: str, agent: str = "") -> dict:
+        return self.agents.ideation.reply(chat_id, user_text, agent=agent)
+
+    def chat_reply_stream(self, chat_id: str, user_text: str, agent: str = ""):
+        return self.agents.ideation.reply_stream(chat_id, user_text, agent=agent)
 
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
-        return self.agents.ideation.create_novel_from_chat(chat_id, format=format)
+        from app.formats import FORMAT_SHORT_DRAMA, normalize_format
+
+        fmt = normalize_format(format)
+        if fmt == FORMAT_SHORT_DRAMA:
+            return self.agents.short_drama.create_novel_from_chat(chat_id, format=FORMAT_SHORT_DRAMA)
+        return self.agents.ideation.create_novel_from_chat(chat_id, format=fmt)
 
     def analyze_idea(self, novel_id: str, note: str = "") -> dict:
         return self.agents.ideation.analyze_idea(novel_id, note=note or "")
@@ -598,6 +608,11 @@ class Orchestrator:
             "review_start": "开始批量审查",
             "review_done": "批量审查完成",
             "short_start": "开始写短篇",
+            "short_plan": "规划短篇分章",
+            "short_draft": "分章写正文",
+            "short_review": "整篇审校",
+            "short_revise": "按审校意见重写",
+            "short_commit": "逐章定稿",
             "short_done": "短篇完成",
         }
         if step.startswith("write_"):
@@ -608,9 +623,11 @@ class Orchestrator:
             msg = f"已完成检查点 {step.split('_', 1)[1]}"
         else:
             msg = labels.get(step, step or "待命")
-        if chapter is not None and "第" not in msg:
+        # 短篇的审校/定稿是整篇一起处理的，还印「第1章」会让人以为卡在第 1 章。
+        whole_book_step = step in {"short_review", "short_revise", "short_commit"}
+        if chapter is not None and "第" not in msg and not whole_book_step:
             msg = f"{msg} · 第{chapter}章"
-        if done is not None and goal is not None:
+        if done is not None and goal is not None and not whole_book_step:
             msg = f"{msg} · 进度 {done}/{goal}"
         if task == "write_book" and status == "running" and "全书" not in msg:
             msg = f"全书任务 · {msg}"
@@ -2189,6 +2206,68 @@ class Orchestrator:
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 
+    def fill_short_gaps(self, novel_id: str) -> dict:
+        """补齐短篇的空章/残段，不改动已写好的章。"""
+        from app.jobctl import CONTROL, StopJob
+        from app import runlog
+
+        CONTROL.reset(novel_id)
+        novel = self.tools.call("get_novel", novel_id=novel_id)
+        goal = self.agents.short_story._short_chapter_goal(novel)
+        missing = self.agents.short_story._missing_short_chapters(novel)
+        self._set_run(
+            novel_id,
+            status="running",
+            task="short_story",
+            step="short_draft",
+            goal_chapters=goal,
+            done=goal - len(missing),
+            current_chapter=missing[0] if missing else 1,
+            error="",
+            event=f"修补残章：需要补写第 {'、'.join(str(n) for n in missing)} 章" if missing else "没有需要补写的章节",
+            live={"phase": "short_draft", "detail": f"补写 {len(missing)} 章"},
+        )
+        if not missing:
+            return self._set_run(
+                novel_id,
+                status="idle",
+                step="short_done",
+                message=f"没有空章或残段，{goal} 章均已写成",
+            )
+        try:
+            self.agents.short_story._fill_missing_short_chapters(novel_id)
+            self.agents.short_story._ensure_short_chapters_length(novel_id, missing)
+            novel = self.tools.call("get_novel", novel_id=novel_id)
+            still = self.agents.short_story._missing_short_chapters(novel)
+            done = sum(
+                1
+                for c in novel.get("chapters") or []
+                if len(str(c.get("text") or c.get("draft") or "").strip()) >= 300
+            )
+            if still:
+                raise RuntimeError(
+                    "仍有章节未补全：第 " + "、".join(str(n) for n in still) + " 章"
+                )
+            runlog.log(f"■ 残章修补完成，{done}/{goal} 章有正文", kind="system")
+            return self._set_run(
+                novel_id,
+                status="idle",
+                task="short_story",
+                step="short_done",
+                done=done,
+                goal_chapters=goal,
+                error="",
+                message=f"残章修补完成 · {done}/{goal} 章有正文",
+                event="残章修补完成",
+            )
+        except StopJob as exc:
+            return self._set_run(novel_id, status="idle", step="stopped", message=str(exc))
+        except Exception as exc:
+            self._set_run(
+                novel_id, status="error", task="short_story", error=str(exc), event=f"修补失败：{exc}"
+            )
+            raise
+
     def write_short_story(self, novel_id: str, *, note: str = "", auto_commit: bool = True) -> dict:
         """One-shot Fanqie short story: plan → multi-chapter draft → review → revise → commit."""
         from app.fanqie_rules import (
@@ -2204,11 +2283,13 @@ class Orchestrator:
         novel0 = self.tools.call("get_novel", novel_id=novel_id)
         meta0 = dict(novel0.get("meta") or {})
         target0 = coerce_book_target(meta0.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-        goal0 = max(
-            4,
-            as_int(meta0.get("target_chapters"), 0) or suggested_chapter_count(target0),
-            suggested_chapter_count(target0),
+        # 作者/设置里已明确写了章数（如 20），就严格照办。
+        # 旧逻辑无条件 max(…, suggested_chapter_count(target0))，
+        # 会把 20 章硬抬成 30 章，和「必须按 20 章拆」的总纲直接冲突。
+        explicit_goal = as_int(meta0.get("target_chapters"), 0) or as_int(
+            meta0.get("book_chapters"), 0
         )
+        goal0 = max(4, explicit_goal or suggested_chapter_count(target0))
         CONTROL.reset(novel_id)
         self._set_run(
             novel_id,
@@ -2232,11 +2313,10 @@ class Orchestrator:
             meta["target_words"] = coerce_book_target(
                 meta.get("target_words"), fallback=DEFAULT_SHORT_TARGET
             )
-            meta["target_chapters"] = max(
-                4,
-                as_int(meta.get("target_chapters"), 0) or suggested_chapter_count(meta["target_words"]),
-                suggested_chapter_count(meta["target_words"]),
+            explicit = as_int(meta.get("target_chapters"), 0) or as_int(
+                meta.get("book_chapters"), 0
             )
+            meta["target_chapters"] = max(4, explicit or suggested_chapter_count(meta["target_words"]))
             novel["meta"] = meta
             self.tools.call("save_novel", novel=novel)
             runlog.log(
@@ -2257,13 +2337,18 @@ class Orchestrator:
             self._set_run(novel_id, step="short_plan", event="按番茄规范规划短篇分章")
             self.agents.short_story.plan(novel_id)
             novel = self.tools.call("get_novel", novel_id=novel_id)
+            meta_now = novel.get("meta") or {}
+            explicit_now = as_int(meta_now.get("target_chapters"), 0) or as_int(
+                meta_now.get("book_chapters"), 0
+            )
             goal = max(
                 4,
                 len(novel.get("chapters") or []),
-                as_int((novel.get("meta") or {}).get("target_chapters"), 0),
-                suggested_chapter_count(
-                    coerce_book_target((novel.get("meta") or {}).get("target_words"), fallback=DEFAULT_SHORT_TARGET)
-                ),
+                explicit_now or 0,
+                # 只有作者没指定章数时，才用字数推算兜底
+                (0 if explicit_now else suggested_chapter_count(
+                    coerce_book_target(meta_now.get("target_words"), fallback=DEFAULT_SHORT_TARGET)
+                )),
             )
             if len(novel.get("chapters") or []) < goal:
                 # 规划章数不足时再扩一次
@@ -2282,15 +2367,26 @@ class Orchestrator:
             novel = self.tools.call("get_novel", novel_id=novel_id)
             story_review = novel.get("short_story_review") or {}
             passed = bool(story_review.get("pass"))
-            if not passed:
+            missing_before_review = self.agents.short_story._missing_short_chapters(novel)
+            if not passed and not missing_before_review:
                 # per-chapter fallback if aggregate missing
                 chs = [c for c in novel.get("chapters") or [] if c.get("text")]
                 if chs and all((c.get("review") or {}).get("pass") for c in chs):
                     passed = True
             if not passed:
                 CONTROL.checkpoint(novel_id)
-                self._set_run(novel_id, step="short_revise", event="按番茄审校意见整篇重写")
-                # rewrite all chapters via short_story draft again with note baked into guide
+                # 只在真正有问题的章上返工。以前不管问题出在哪一章，都会把 20 章
+                # 全部重写一遍（约 20 次大模型调用），既慢又容易把已经写好的章改坏。
+                targets = self.agents.short_story.revision_targets(novel)
+                self._set_run(
+                    novel_id,
+                    step="short_revise",
+                    event=(
+                        f"按番茄审校意见返工第 {'、'.join(str(n) for n in targets)} 章"
+                        if targets
+                        else "按番茄审校意见整篇重写"
+                    ),
+                )
                 novel = self.tools.call("get_novel", novel_id=novel_id)
                 meta = dict(novel.get("meta") or {})
                 issues = (story_review.get("issues") or [])[:8]
@@ -2305,13 +2401,17 @@ class Orchestrator:
                 )
                 novel["meta"] = meta
                 self.tools.call("save_novel", novel=novel)
-                self.agents.short_story.draft(novel_id)
+                if targets:
+                    self.agents.short_story.revise_chapters(novel_id, targets)
+                else:
+                    self.agents.short_story.draft(novel_id)
                 self.agents.short_story.review(novel_id)
 
             novel = self.tools.call("get_novel", novel_id=novel_id)
             text_chapters = [
                 c for c in novel.get("chapters") or [] if (c.get("text") or "").strip()
             ]
+            skip: list[str] = []
             if auto_commit:
                 CONTROL.checkpoint(novel_id)
                 self._set_run(
@@ -2320,28 +2420,65 @@ class Orchestrator:
                     event=f"定稿短篇共{len(text_chapters)}章",
                     goal_chapters=len(text_chapters) or 1,
                 )
+                skip = []
                 for ch in text_chapters:
                     try:
                         self.commit_chapter(novel_id, int(ch["number"]))
                     except Exception as exc:
+                        # 以前这里只写日志，前端看到的永远是「定稿 0」却不知道为什么。
+                        skip.append(f"第{ch.get('number')}章：{exc}")
                         runlog.log(f"第{ch.get('number')}章定稿跳过：{exc}", kind="system")
+                if skip:
+                    runlog.log(
+                        f"■ 有 {len(skip)} 章未能定稿（审校未过或字数不足），已保留正文，可逐章处理后重试定稿。",
+                        kind="error",
+                    )
 
             novel = self.tools.call("get_novel", novel_id=novel_id)
             chars = sum(chapter_body_chars(c) for c in novel.get("chapters") or [])
             n = sum(1 for c in novel.get("chapters") or [] if (c.get("text") or "").strip())
             title = (novel.get("meta") or {}).get("title") or ""
+            planned = max(
+                goal,
+                as_int((novel.get("meta") or {}).get("target_chapters"), 0),
+                len(novel.get("chapters") or []),
+            )
+            missing = []
+            by_num = {int(c.get("number") or 0): c for c in novel.get("chapters") or []}
+            for num in range(1, planned + 1):
+                chapter = by_num.get(num) or {}
+                if not (chapter.get("text") or chapter.get("draft") or "").strip():
+                    missing.append(num)
+            if missing:
+                detail = "短篇未写满规划的 %s 章，缺少第 %s 章，不能报完成。" % (
+                    planned,
+                    "、".join(str(n) for n in missing),
+                )
+                runlog.log("■ " + detail, kind="system")
+                raise RuntimeError(detail)
             runlog.log(f"■ 番茄短篇完成：《{title}》{n}章约 {chars} 字", kind="system")
+            committed_now = sum(
+                1 for c in novel.get("chapters") or [] if c.get("status") == "committed"
+            )
+            tail = (
+                f" · 已定稿 {committed_now} 章"
+                if auto_commit
+                else ""
+            )
+            if auto_commit and skip:
+                tail = f" · 已定稿 {committed_now} 章（{len(skip)} 章未过审校，正文已保留）"
             return self._set_run(
                 novel_id,
                 status="idle",
                 task="short_story",
                 step="short_done",
                 done=n,
-                goal_chapters=n or 1,
+                goal_chapters=planned or n or 1,
                 current_chapter=n or 1,
                 error="",
-                message=f"短篇完成 · {n}章 · 约{chars}字",
-                event=f"短篇完成 · 《{title}》",
+                message=f"短篇完成 · {n}章 · 约{chars}字{tail}",
+                event=f"短篇完成 · 《{title}》{tail}",
+                commit_skipped=skip[:20],
             )
         except StopJob as exc:
             return self._set_run(

@@ -19,11 +19,14 @@ class NovelEngine:
     def system_catalog(self) -> dict:
         return self.orch.system_catalog()
 
-    def chat_reply(self, chat_id: str, user_text: str) -> dict:
-        return self.orch.chat_reply(chat_id, user_text)
+    def chat_reply(self, chat_id: str, user_text: str, agent: str = "") -> dict:
+        return self.orch.chat_reply(chat_id, user_text, agent=agent)
 
-    def chat_reply_stream(self, chat_id: str, user_text: str):
-        return self.orch.chat_reply_stream(chat_id, user_text)
+    def chat_reply_stream(self, chat_id: str, user_text: str, agent: str = ""):
+        return self.orch.chat_reply_stream(chat_id, user_text, agent=agent)
+
+    def chat_agents(self) -> list[dict]:
+        return self.orch.chat_agents()
 
     def create_novel_from_chat(self, chat_id: str, **kwargs) -> dict:
         return self.orch.create_novel_from_chat(chat_id, **kwargs)
@@ -93,6 +96,9 @@ class NovelEngine:
 
     def write_short_story(self, novel_id: str, **kwargs) -> dict:
         return self.orch.write_short_story(novel_id, **kwargs)
+
+    def fill_short_gaps(self, novel_id: str) -> dict:
+        return self.orch.fill_short_gaps(novel_id)
 
     def export_fanqie(self, novel_id: str) -> dict:
         from app.fanqie import export_fanqie_package

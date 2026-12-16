@@ -17,6 +17,39 @@ ENGINE_LTX_LABEL = "LTX·空镜提速"
 MISSING = "MISSING"
 AGENT_SLICE_FAIL = "Agent 切片失败，请重试"
 
+_RUNNABLE_CACHE: dict[str, Any] = {"at": 0.0, "ok": None}
+
+
+def h3_runnable_now(*, ttl: float = 30.0) -> bool | None:
+    """H3 这台机器跑不跑得动（内存够 + 权重齐）。结果缓存 30 秒。
+
+    注意：这只用于**提前告知/劝阻**，绝不用于「降级成假动效」。
+    跑不动就必须报错，不能让静态图推拉冒充成片。
+    """
+    import time as _time
+
+    now = _time.time()
+    if _RUNNABLE_CACHE["ok"] is not None and now - float(_RUNNABLE_CACHE["at"]) < ttl:
+        return bool(_RUNNABLE_CACHE["ok"])
+    ok: bool | None = None
+    try:
+        from app.video import memguard
+        from app.video import h3_worker
+
+        st = h3_worker.ref2va_status()
+        if not st.get("ready"):
+            ok = False
+        else:
+            need = h3_worker.estimate_ref2va_ram_gib(st)
+            ok = memguard.available_gib() >= need
+    except Exception:
+        ok = None
+    _RUNNABLE_CACHE.update({"at": now, "ok": ok})
+    return ok
+
+MISSING = "MISSING"
+AGENT_SLICE_FAIL = "Agent 切片失败，请重试"
+
 _PUNCT_SPLIT = re.compile(r"(?<=[。！？!?；;，,、])")
 
 
@@ -123,7 +156,7 @@ def _is_empty_or_transition(shot: dict) -> bool:
     return False
 
 
-def choose_engine(shot: dict | None) -> dict[str, Any]:
+def choose_engine(shot: dict | None, *, h3_runnable: bool | None = None) -> dict[str, Any]:
     """Return engine scheduling fields for a shot.
 
     Model-provided engine / video_engine / engine_hint are ignored.
@@ -132,20 +165,50 @@ def choose_engine(shot: dict | None) -> dict[str, Any]:
       otherwise → LTX
     Reaction shots do NOT get a special LTX override: a 近景/特写 reaction
     plate must stay on H3 for micro-expression quality.
+
+    h3_runnable 只影响标注（engine_blocked / engine_blocked_reason），
+    **绝不**把镜头改派到「静态图推拉」之类的假动效：
+    视频模型跑不动就要报错，不许拿假视频糊弄。
     """
     sh = dict(shot or {})
-    if _has_dialogue(sh) or _is_closeup(sh):
+    if h3_runnable is None:
+        h3_runnable = h3_runnable_now()
+    ptype = str(sh.get("performance_type") or "").strip()
+    perf_explicit = bool(sh.get("performance_type_explicit")) or ptype in (
+        "dialogue_small_action",
+        "multi_dialogue_small_action",
+        "action_no_dialogue",
+    )
+    if perf_explicit and ptype == "action_no_dialogue":
+        engine = ENGINE_H3
+        reason = f"performance:{ptype}"
+    elif perf_explicit and ptype in ("dialogue_closeup", "dialogue_small_action", "multi_dialogue_small_action"):
+        engine = ENGINE_H3
+        reason = f"performance:{ptype}"
+    elif ptype == "reaction_silent" and (
+        sh.get("is_reaction_shot")
+        or str(sh.get("shot_kind") or "").lower() == "reaction"
+        or _is_closeup(sh)
+    ):
+        engine = ENGINE_H3
+        reason = "performance:reaction_silent"
+    elif _has_dialogue(sh) or _is_closeup(sh):
         engine = ENGINE_H3
         reason = "dialogue_or_closeup"
     else:
         engine = ENGINE_LTX
         reason = "ltx_default"
-    return {
+    out: dict[str, Any] = {
         "engine": engine,
         "engine_label": ENGINE_H3_LABEL if engine == ENGINE_H3 else ENGINE_LTX_LABEL,
         "engine_reason": reason,
         "lip_sync": engine == ENGINE_H3,
     }
+    if engine == ENGINE_H3 and h3_runnable is False:
+        # 仅告警：调度照旧派 H3，失败就明确报错（不静默降级）
+        out["engine_blocked"] = True
+        out["engine_blocked_reason"] = "h3_memory_or_weights"
+    return out
 
 
 def _char_index(locks: dict | None) -> dict[str, dict]:
@@ -227,6 +290,10 @@ def stamp_shot_assets(
     """
     sh = dict(shot or {})
     locks = locks or {}
+    # 台词里出现两个角色、cast 却只写一个 → 补成多人同框（否则永远只锁一张脸）
+    from app.video import multi_person as _mp
+
+    _mp.expand_cast_from_dialogue(sh, locks)
     chars = _char_index(locks)
     valid_faces = _valid_face_ids(locks)
     valid_scenes = _valid_scene_ids(locks, bg_library)
@@ -313,6 +380,40 @@ def stamp_shot_assets(
     if voice_ids:
         sh["voice_ids"] = voice_ids
 
+    # —— 多人同框：构图归一 + 声音只给说话的人（规则唯一出处 multi_person） ——
+    from app.video import multi_person as mp
+
+    name_en = {}
+    for c in cast_out:
+        ch = chars.get(c)
+        if isinstance(ch, dict):
+            val = str(ch.get("name_en") or ch.get("english_name") or "").strip()
+            if val:
+                name_en[c] = val
+    mp.enforce_multi_person_composition(
+        sh,
+        cast=[c for c in cast_out if c != MISSING],
+        face_ids=[f for f in (sh.get("face_ids") or []) if f and f != MISSING],
+        name_en=name_en,
+    )
+    if sh.get("is_multi_person"):
+        spk = str(sh.get("speaker") or "").strip()
+        ch_spk = chars.get(spk) if spk else None
+        if ch_spk:
+            spk_voice = str(ch_spk.get("voice_id") or ch_spk.get("tts_voice") or "").strip()
+            sh["voice_ids"] = [spk_voice] if spk_voice else []
+            if spk_voice:
+                sh["voice_id"] = spk_voice
+            sh["silent_voice_ids"] = [
+                str((chars.get(n) or {}).get("voice_id") or (chars.get(n) or {}).get("tts_voice") or "")
+                for n in (sh.get("silent_cast") or [])
+                if (chars.get(n) or {}).get("voice_id") or (chars.get(n) or {}).get("tts_voice")
+            ]
+        elif spk == "":
+            # 多人同框但没人说话（空镜/对峙）：不分配任何声音
+            sh.pop("voice_id", None)
+            sh["voice_ids"] = []
+
     # Scene asset ID: only library IDs; never invent scene_<地点>.
     # Episode-local ids like E01_S01 stay on beat_id and are not treated as assets.
     from app.video import crew as crew_mod
@@ -375,12 +476,19 @@ def stamp_shot_assets(
         sh["scene_id"] = MISSING
         sh["scene_asset_id"] = MISSING
 
+    # —— 表演分级字段（performance_type / gesture_level / needs_lipsync / lipsync_target /
+    # speakers / listeners / composition_layout / start_pose_en / body_motion_en /
+    # camera_motion_en / ambient_sfx）：单人与多人镜头统一补齐 ——
+    from app.video.performance import normalize_performance
+
+    normalize_performance(sh)
+
     # Strip any model-invented engine before override
     for k in ("engine", "video_engine", "engine_hint", "engine_label", "engine_reason"):
         sh.pop(k, None)
-    eng = choose_engine(sh)
+    eng = choose_engine(sh, h3_runnable=True)  # 只记「本该用哪个」，运行时再按机器能力降级
     sh.update(eng)
-    if _is_closeup(sh):
+    if _is_closeup(sh) and str(sh.get("performance_type") or "") == "dialogue_closeup":
         sh["high_risk_closeup"] = True
     return sh
 
@@ -503,8 +611,25 @@ def split_overlong_shot(shot: dict) -> list[dict]:
         elif "特写" not in str(b.get("framing")) and "近景" not in str(b.get("framing")):
             b["framing"] = "近景"
         b["shot_kind"] = "reaction"
+        b["performance_type"] = "reaction_silent"
+        b["gesture_level"] = "micro"
+        b["needs_lipsync"] = False
+        b["lipsync_target"] = None
+        b["speakers"] = []
+        b["listeners"] = []
         b["movement"] = b.get("movement") or "static"
         b["suggested_move"] = b.get("suggested_move") or "static"
+        # B 镜只拍听的人：多人同框不能出现「两个特写都张嘴 / 两张脸同框」的回切
+        from app.video.multi_person import pick_speaker, real_cast
+
+        spk = pick_speaker(sh)
+        listeners = [c for c in real_cast(sh) if c != spk]
+        if listeners:
+            b["cast"] = listeners
+            b["silent_cast"] = listeners
+            b["speaker"] = ""
+        b.pop("is_multi_person", None)
+        b.pop("face_swap_required", None)
         # Reaction visual: strip speaking verbs from copied speak-shot English
         ade = str(b.get("action_desc_en") or "").strip()
         subject_hint = ""
@@ -568,10 +693,16 @@ def enforce_shot_list(
     if not shots:
         raise RuntimeError(AGENT_SLICE_FAIL)
     expanded: list[dict] = []
+    from app.video.multi_person import expand_cast_from_dialogue, split_multi_speaker_shot
+
     for sh in shots:
         if not isinstance(sh, dict):
             continue
-        expanded.extend(split_overlong_shot(sh))
+        # cast 只写了一个人但台词有两个人在说 → 先补成多人同框
+        expand_cast_from_dialogue(sh, locks)
+        # 多人对话先按说话人拆镜，再按 8 秒拆（否则 H3 会让两人一起动嘴）
+        for piece in split_multi_speaker_shot(sh):
+            expanded.extend(split_overlong_shot(piece))
     if not expanded:
         raise RuntimeError(AGENT_SLICE_FAIL)
     return [

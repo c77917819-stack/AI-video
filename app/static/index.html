@@ -7,7 +7,21 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261129-ltxhard1" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261216-routing" />
+  <script>
+    // 首帧前定主题，避免亮色闪一下
+    (function () {
+      try {
+        var saved = localStorage.getItem("mb-theme");
+        var prefersDark =
+          window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "dark" || saved === "light" ? saved : prefersDark ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+      } catch (e) {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -18,8 +32,12 @@
         <span class="tag" id="view-tag">对话开书</span>
       </div>
     </div>
+    <nav class="top-nav" aria-label="主导航">
+      <button id="open-shelf" class="ghost" type="button" aria-label="打开书架">书架</button>
+    </nav>
     <div class="top-actions">
       <span class="model-chip" id="model-chip">模型未连接</span>
+      <button id="theme-toggle" class="ghost" type="button" aria-pressed="false" title="切换暗黑模式">暗色</button>
       <button id="open-settings" class="ghost">模型设置</button>
       <div id="status">加载中</div>
     </div>
@@ -50,9 +68,22 @@
           </div>
         </div>
         <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
-        <div class="chat-input">
-          <textarea id="chat-text" placeholder="先说你的想法，例如：废土里一个邮差要送不能拆的信……"></textarea>
-          <button id="chat-send">发送</button>
+        <div id="chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent">
+          <span class="chat-agent-bar__label">@ 选择 Agent</span>
+          <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧策划/编剧：结构化项目底稿">@短剧编剧</button>
+          <button type="button" class="chat-agent-chip" data-agent="short_story" title="番茄短篇：开篇入题 / 冲突强 / 分章完结">@番茄短篇</button>
+          <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇小说：立意 / 主冲突 / 卷弧框架">@长篇小说</button>
+          <button type="button" class="chat-agent-chip" data-agent="worldbuilding" title="世界观/人设：规则 / 角色小传 / 关系反差">@世界观人设</button>
+          <button type="button" class="chat-agent-chip" data-agent="episode_plan" title="集数规划：集数 / 每集时长 / 钩子反转">@集数规划</button>
+          <button type="button" class="chat-agent-chip" data-agent="advisor" title="默认路由：创意澄清与方向建议">@顾问</button>
+          <span id="chat-agent-current" class="chat-agent-current"></span>
+        </div>
+        <div id="chat-input-wrap" class="chat-input-wrap">
+          <div id="chat-mention-menu" class="chat-mention-menu" role="listbox" aria-label="Agent 候选" hidden></div>
+          <div class="chat-input">
+            <textarea id="chat-text" placeholder="先说你的想法；输入 @ 选择 Agent（如 @短剧编剧 / @番茄短篇），↑↓ + 回车选择，回车发送……"></textarea>
+            <button id="chat-send">发送</button>
+          </div>
         </div>
       </section>
 
@@ -60,6 +91,31 @@
         <div class="panel-title">书架</div>
         <div id="book-grid" class="stack"></div>
       </aside>
+    </div>
+
+    <div id="shelf" class="shelf" hidden>
+      <header class="shelf-head">
+        <div>
+          <p class="eyebrow">书架 · 全部作品</p>
+          <h2 class="shelf-title">我的书架</h2>
+          <p class="muted" id="shelf-sub">加载中…</p>
+        </div>
+        <div class="shelf-head-actions">
+          <button type="button" id="shelf-back" class="ghost">← 回对话</button>
+          <button type="button" id="shelf-new-chat" class="primary">新开对话</button>
+        </div>
+      </header>
+      <div class="shelf-toolbar">
+        <input id="shelf-search" type="search" placeholder="搜书名 / 题材 / 主题…" aria-label="搜索书架" />
+        <div class="shelf-filters" role="tablist" aria-label="筛选作品">
+          <button type="button" class="shelf-filter is-on" data-shelf-filter="all" role="tab" aria-selected="true">全部</button>
+          <button type="button" class="shelf-filter" data-shelf-filter="short_story" role="tab" aria-selected="false">短篇</button>
+          <button type="button" class="shelf-filter" data-shelf-filter="short_drama" role="tab" aria-selected="false">短剧</button>
+          <button type="button" class="shelf-filter" data-shelf-filter="serial" role="tab" aria-selected="false">长篇</button>
+          <button type="button" class="shelf-filter" data-shelf-filter="video" role="tab" aria-selected="false">有视频</button>
+        </div>
+      </div>
+      <div id="shelf-grid" class="shelf-grid"></div>
     </div>
 
     <div id="desk">
@@ -71,6 +127,7 @@
             <img id="book-cover" alt="封面" />
           </div>
           <strong id="book-title">未命名</strong>
+          <div class="book-format-row"><span id="book-format-badge" class="format-badge" hidden></span></div>
           <div class="book-title-edit" id="book-title-edit">
             <input id="book-title-input" type="text" maxlength="40" placeholder="书名" autocomplete="off" aria-label="书名" />
             <div class="row book-title-actions">
@@ -92,6 +149,7 @@
             <button class="on" data-tab="status">书况</button>
             <button data-tab="idea">创意</button>
             <button data-tab="arch">设定/框架</button>
+            <button data-tab="bible">故事设定</button>
             <button data-tab="plan">大纲</button>
             <button data-tab="text">写作</button>
             <button data-tab="memory">记忆</button>
@@ -163,10 +221,11 @@
 
     <div id="video-studio" class="video-studio" hidden>
       <aside class="video-side">
-        <button id="video-back" class="ghost back-btn">← 回书桌</button>
+        <button id="video-back" class="ghost back-btn">← 返回书架</button>
         <div class="panel-title">视频工作室</div>
         <strong id="video-title">—</strong>
-        <p class="muted" id="video-meta">16:9 · 短篇</p>
+        <div id="video-source-side" class="video-source-side"></div>
+        <p class="muted" id="video-meta">16:9 · 短剧</p>
         <div class="video-cover-box" id="video-cover-box" hidden>
           <img id="video-cover-img" alt="视频封面" />
         </div>
@@ -177,8 +236,16 @@
       </aside>
       <section class="video-main">
         <div class="workspace-chrome">
+          <div class="video-source-top" id="video-source-top" hidden>
+            <span id="video-type-badge" class="format-badge format-short_drama">短剧</span>
+            <span id="video-source-badge" class="format-badge format-short_drama">原生短剧</span>
+            <span id="video-source-note" class="muted"></span>
+          </div>
           <nav id="video-top-nav" class="video-top-nav" aria-label="视频工作室顶栏分页">
+            <button type="button" class="ghost" data-vpage="draft">短剧底稿</button>
             <button type="button" class="ghost" data-vpage="purify">提纯</button>
+            <button type="button" class="ghost" data-vpage="episode_parse">集解析</button>
+            <button type="button" class="ghost" data-vpage="scripts">逐场剧本</button>
             <button type="button" class="ghost" data-vpage="cast">定妆</button>
             <button type="button" class="ghost" data-vpage="assets">素材库</button>
             <button type="button" class="ghost" data-vpage="episodes">集列表</button>
@@ -209,6 +276,33 @@
         </div>
         <div id="video-panel" class="panel-scroll"></div>
       </section>
+    </div>
+  </div>
+
+  <!-- 显式改编闸门：短篇/长篇 → short_drama（保留原项目不覆盖） -->
+  <div class="desk-modal" id="modal-adapt-drama" hidden>
+    <div class="desk-modal-panel" role="dialog" aria-modal="true" aria-labelledby="adapt-drama-title">
+      <header class="desk-modal-head">
+        <strong id="adapt-drama-title">将短篇改编为短剧</strong>
+        <button type="button" class="ghost" data-close-modal>关闭</button>
+      </header>
+      <div class="rewrite-box">
+        <p id="adapt-drama-desc" class="muted"></p>
+        <p class="muted">改编会创建新项目（format=short_drama · derived_project_type=short_drama）并标记来源，<strong>原作品完整保留不覆盖</strong>。改编从「集解析 → 逐场剧本人工确认 → 定妆 → 切片对镜」开始，不写小说正文。</p>
+        <div class="row" style="gap:12px;flex-wrap:wrap;margin:10px 0">
+          <label class="pref-item">短剧集数
+            <input id="adapt-ep-count" type="number" min="1" max="200" value="12" />
+          </label>
+          <label class="pref-item">每集时长（秒）
+            <input id="adapt-ep-sec" type="number" min="30" max="600" value="120" />
+          </label>
+        </div>
+        <p id="adapt-drama-err" class="err" hidden></p>
+        <div class="row" style="gap:8px;margin-top:10px">
+          <button type="button" class="primary" id="adapt-confirm">确认改编为短剧 →</button>
+          <button type="button" class="ghost" data-close-modal>取消</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -303,6 +397,18 @@
     </div>
   </div>
 
+  <div class="desk-modal" id="modal-bible-diff" hidden>
+    <div class="desk-modal-panel bible-diff-panel" role="dialog" aria-modal="true" aria-labelledby="modal-bible-diff-title">
+      <header class="desk-modal-head">
+        <strong id="modal-bible-diff-title">故事设定库 · 校验差异 / 兼容回填</strong>
+        <button type="button" class="ghost" data-close-modal>关闭</button>
+      </header>
+      <p class="muted" id="bible-diff-hint" style="margin:4px 0 8px;font-size:12px"></p>
+      <div id="bible-diff-body"></div>
+      <div class="row" id="bible-diff-actions" style="gap:8px;margin-top:12px;flex-wrap:wrap"></div>
+    </div>
+  </div>
+
   <div class="drawer" id="settings-drawer">
     <div class="drawer-panel">
       <div class="row between">
@@ -332,6 +438,6 @@
     </div>
   </div>
 
-  <script src="/static/js/app.js?v=20261129-ltxhard1"></script>
+  <script src="/static/js/app.js?v=20261216-routing"></script>
 </body>
 </html>

@@ -28,7 +28,33 @@ def resolve_h3_root() -> Path | None:
     return None
 
 
+# diffusers ≥0.43 用「modular」格式（modular_model_index.json + transformer_ref/）；
+# /data4/MiniMax-H3 是 0.32 的老格式（model_index.json 里 _class_name=MiniMaxH3Pipeline），
+# 新版 diffusers 里已经没有那个类，直接加载会报
+# `module diffusers has no attribute MiniMaxH3Pipeline`。
+REF2VA_MODULAR_CANDIDATES = [
+    Path(os.environ.get("AI_VIDEO_H3_MODULAR") or ""),
+    Path("/data5/MiniMax-H3-ref2va-diffusers"),
+    Path.home() / "Models" / "MiniMax-H3-ref2va-diffusers",
+]
+
+
+def resolve_ref2va_modular() -> Path | None:
+    for p in REF2VA_MODULAR_CANDIDATES:
+        if not p or not str(p):
+            continue
+        try:
+            if (p / "modular_model_index.json").is_file() and (p / "transformer_ref").is_dir():
+                return p.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def ref2va_dir(root: Path | None = None) -> Path | None:
+    mod = resolve_ref2va_modular()
+    if mod is not None:
+        return mod
     root = root or resolve_h3_root()
     if not root:
         return None
@@ -37,7 +63,62 @@ def ref2va_dir(root: Path | None = None) -> Path | None:
 
 
 def ref2va_status() -> dict:
-    """Report whether Ref2VA weights are complete enough to run."""
+    """Report whether Ref2VA weights are complete enough to run.
+
+    优先看量化权重（ComfyUI 路径）：它能在本机跑起来。全精度 diffusers 权重
+    需要约 87G 主机内存，本机 47G，即使齐全也只会被看门狗杀掉——所以这里
+    把量化路径放在最前面，让调用方拿到「可运行」的真实结论。
+    """
+    try:
+        from app.video import h3_comfy
+
+        q = h3_comfy.quant_status()
+        if q.get("ready"):
+            return {
+                "ok": True,
+                "ready": True,
+                "error": None,
+                "root": q.get("root"),
+                "ref2va": q.get("root"),
+                "modular": True,
+                "quant": True,
+                "quant_files": q.get("files"),
+                "shards_present": len(q.get("files") or {}),
+                "shards_total": len(q.get("files") or {}),
+                "incomplete": [],
+                "missing": [],
+                "bytes_present": int(float(q.get("have_gib") or 0) * 1024**3),
+                "hint": None,
+                "engine": h3_comfy.ENGINE_ID,
+            }
+    except Exception:
+        pass
+
+    mod = resolve_ref2va_modular()
+    if mod is not None:
+        shards = sorted((mod / "transformer_ref").glob("diffusion_pytorch_model-*.safetensors"))
+        total = 0
+        for p in shards:
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+        ready = bool(shards) and total > 1_000_000_000
+        return {
+            "ok": ready,
+            "ready": ready,
+            "error": None if ready else "ref2va_weights_incomplete",
+            "root": str(mod.parent),
+            "ref2va": str(mod),
+            "modular": True,
+            "shards_present": len(shards),
+            "shards_total": len(shards) or REF2VA_SHARDS,
+            "incomplete": [],
+            "missing": [],
+            "bytes_present": total,
+            "hint": None if ready else "modular Ref2VA 权重不全",
+            "engine": ENGINE_ID,
+        }
     root = resolve_h3_root()
     if not root:
         return {
@@ -107,6 +188,48 @@ def h3_ready() -> bool:
     return bool(ref2va_status().get("ready"))
 
 
+# 推理时除权重外还要放激活/中间张量，按权重的 1.15 倍估，再留 4G 系统余量
+_ACTIVATION_FACTOR = 1.15
+_SYSTEM_RESERVE_GIB = 4.0
+
+
+def estimate_ref2va_ram_gib(st: dict | None = None) -> float:
+    """估算跑一次 H3 Ref2VA 需要的**主机内存**（GiB）。
+
+    两条路径的内存账完全不一样：
+
+    * 全精度 diffusers（modular）：transformer_ref(62G)+vae(9.8G)+audio_vae(0.6G)
+      全部读进进程内存，约 87G，本机跑不了。
+    * 量化 + ComfyUI：权重由 ComfyUI 按需 mmap / 分阶段搬进显存，进程里
+      不需要同时持有 62G transformer，实测只需十几 G 余量。
+      这里按「最大单文件 + 激活余量」估，不能沿用全精度公式，否则会永远判
+      「内存不足」而挡住本来能跑的路径。
+    """
+    info = st or ref2va_status()
+    if info.get("quant"):
+        files = info.get("quant_files") or {}
+        biggest = 0.0
+        for meta in files.values():
+            try:
+                biggest = max(biggest, float(meta.get("bytes") or 0) / 1024**3)
+            except (TypeError, ValueError):
+                continue
+        # 最大的单件（text encoder 25.3G）不一定整块驻留，留 0.5 倍 + 系统余量
+        return biggest * 0.5 + _SYSTEM_RESERVE_GIB
+
+    base = Path(str(info.get("ref2va") or ""))
+    total = 0.0
+    if base.is_dir():
+        from app.video import memguard
+
+        for sub in ("transformer_ref", "vae", "audio_vae"):
+            total += memguard.dir_size_gib(base / sub)
+    if total <= 0:
+        # 拿不到目录就先按已知的最坏情况算
+        total = 72.0
+    return total * _ACTIVATION_FACTOR + _SYSTEM_RESERVE_GIB
+
+
 def generate_ref2va(
     image: Path,
     audio: Path,
@@ -115,8 +238,25 @@ def generate_ref2va(
     prompt: str = "",
     seconds: float = 6.0,
     seed: int = 0,
+    width: int | None = None,
+    height: int | None = None,
+    has_dialogue: bool | None = None,
+    framing: str = "",
+    emotion: str = "",
+    dialogue: str = "",
+    performance_type: str = "",
+    body_motion_en: str = "",
+    camera_motion_en: str = "",
+    listeners_clause: str = "",
+    gesture_level: str = "",
+    steps: int | None = None,
 ) -> dict:
-    """Run Ref2VA (image + audio → lip-synced video). Clear error if weights incomplete."""
+    """Run Ref2VA (image + audio → lip-synced video). Clear error if weights incomplete.
+
+    ``prompt`` 通常是 look_bind 拼出来的 camera.note，里面会同时出现「缓缓拉远」
+    和「camera 固定」这类互相矛盾的要求。H3 会照「拉远」执行，人脸随之缩小到
+    几十像素、口型无从表现。所以这里先过一遍 h3_prompt.sanitize_h3_prompt。
+    """
     st = ref2va_status()
     meta = {
         "ok": False,
@@ -146,17 +286,168 @@ def generate_ref2va(
         meta["error"] = "h3_audio_missing"
         meta["error_message"] = "H3 Ref2VA 需要 edge-tts 音频（对口型由 TTS 控声）"
         return meta
+    # 静音配音直接拒：出片只会得到「对着空气说话」，还白烧一次完整去噪
+    try:
+        from app.video.h3_frames import is_silent
+
+        if is_silent(audio):
+            meta["error"] = "h3_audio_silent"
+            meta["error_message"] = (
+                "配音整段静音（edge-tts 回落占位），无法对口型；请先重录 TTS 再出片"
+            )
+            return meta
+    except Exception:
+        pass
+
+    # —— 提示词卫生：删掉「拉远/远景」，对白镜头锁近景 ——
+    from app.video.h3_prompt import sanitize_h3_prompt, sanitize_meta
+
+    if has_dialogue is None:
+        # 没显式传就按内容判断：note 里带 Dialogue/台词 说明这条有人说话
+        has_dialogue = bool(__import__("re").search(r"(dialogue|台词|：)", prompt or "", __import__("re").IGNORECASE))
+    clean = sanitize_h3_prompt(
+        prompt,
+        has_dialogue=bool(has_dialogue),
+        framing=framing,
+        emotion=emotion,
+        dialogue=dialogue,
+        performance_type=performance_type or None,
+        body_motion_en=body_motion_en,
+        camera_motion_en=camera_motion_en,
+        listeners_clause=listeners_clause,
+        gesture_level=gesture_level,
+    )
+    prompt = clean["prompt"]
+    meta.update(sanitize_meta(clean))
+    meta["h3_prompt_chars"] = len(prompt)
+
+    # —— 画布：按首帧图定，别把横屏项目塞进竖画幅 ——
+    if width is None or height is None:
+        from app.video.h3_comfy import canvas_for_image
+
+        width, height = canvas_for_image(image)
+    meta["canvas"] = {"width": int(width), "height": int(height)}
+
+    # —— 帧数：按「有效语音结尾」规划，并把配音对齐到选定帧数 ——
+    # 6 秒配音 = 144 帧，而 VAE 只接受 %17==5 的帧数；不显式规划就会被静默补到
+    # 158 帧，整片崩成无人脸（详见 app/video/h3_frames.py）。
+    from app.video.h3_frames import fit_audio, plan_frames, speech_end_seconds
+
+    audio_fitted: Path | None = None
+    plan = plan_frames(float(seconds or 6.0))
+    try:
+        speech_end = speech_end_seconds(audio)
+        if speech_end:
+            plan = plan_frames(float(seconds or 6.0), speech_end=speech_end)
+    except Exception:
+        speech_end = None
+    meta["frames"] = plan
+    if plan.get("overflow"):
+        meta["frames_warning"] = (
+            f"台词约 {plan['need_frames']} 帧，超过单条镜头上限 {plan['num_frames']} 帧；"
+            "已按上限截断，建议把这条台词拆成两条镜头"
+        )
+    if plan.get("trim_audio") or plan.get("pad_audio"):
+        try:
+            import atexit
+            import shutil
+            import tempfile
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix="h3_audio_"))
+            # 中途任何 return 都不该把临时配音留在 /tmp 里堆着
+            atexit.register(lambda d=str(tmp_dir): shutil.rmtree(d, ignore_errors=True))
+            fitted = tmp_dir / "fitted.wav"
+            if fit_audio(audio, fitted, float(plan["seconds"])):
+                audio_fitted = fitted
+                meta["audio_fitted"] = {
+                    "path": str(fitted),
+                    "seconds": plan["seconds"],
+                    "trimmed": bool(plan.get("trim_audio")),
+                    "padded": bool(plan.get("pad_audio")),
+                }
+        except Exception as exc:
+            meta["audio_fit_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    audio_in = audio_fitted or audio
+
+    # —— 步数与口型钉扎按表演分级—— ——
+    # closeup 用 4 步 turbo；small_action/multi 用 8 步（4 步对大动作不稳）；
+    # action_no_dialogue 不钉口型（画外音不对口型）。
+    from app.video.performance import DEFAULT_STEPS, LIPSYNC_TYPES
+
+    ptype = str(performance_type or "").strip()
+    eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 4))
+    pin_audio = bool(ptype in LIPSYNC_TYPES) if ptype else bool(has_dialogue)
+    meta["performance_steps"] = eff_steps
+    meta["pin_audio"] = pin_audio
+
+    # —— 优先走 ComfyUI 量化路径 ——
+    # 全精度 diffusers 要 87G 主机内存，本机 47G 必死；量化路径由 ComfyUI
+    # 把权重分阶段搬进显存，是这台机器上唯一可行的 H3 实现。
+    if st.get("quant"):
+        from app.video import h3_comfy
+
+        try:
+            done = h3_comfy.generate(
+                image,
+                audio_in,
+                out_mp4,
+                prompt=prompt,
+                seconds=float(plan["seconds"]),
+                seed=seed,
+                width=width,
+                height=height,
+                steps=eff_steps,
+                pin_audio=pin_audio,
+            )
+        except Exception as exc:
+            meta["error"] = "h3_comfy_failed"
+            meta["error_message"] = f"H3 量化（ComfyUI）成片失败：{str(exc)[:600]}"
+            meta["engine_used"] = h3_comfy.ENGINE_ID
+            return meta
+        meta.update(done)
+        meta["ok"] = True
+        meta["path"] = str(out_mp4)
+        meta["engine_used"] = h3_comfy.ENGINE_ID
+        return meta
 
     # Real call path: subprocess into torch env when available; still explicit on failure.
-    py = Path(os.environ.get("AI_VIDEO_H3_PYTHON") or "/data4/data2_backup/ai-video-torch26/bin/python")
+    from pathlib import Path as _Path
+
+    py_env = os.environ.get("AI_VIDEO_H3_PYTHON")
+    candidates = [Path(py_env)] if py_env else []
+    candidates += [
+        _Path("/data5/ai-video-torch26/bin/python"),
+        _Path("/data4/data2_backup/ai-video-torch26/bin/python"),
+        _Path.home() / "miniconda3/envs/ai-video-torch26/bin/python",
+    ]
+    py = next((p for p in candidates if p.is_file()), candidates[0])
     if not py.is_file():
         meta["error"] = "h3_python_missing"
-        meta["error_message"] = f"找不到 H3 Python 环境：{py}"
+        meta["error_message"] = (
+            f"找不到 H3 Python 环境：{py}"
+            "（可设 AI_VIDEO_H3_PYTHON 指向含 torch/diffusers 的解释器）"
+        )
         return meta
 
     runner = Path(__file__).resolve().parent / "h3_runner.py"
     import subprocess
     import sys
+
+    # —— 内存 preflight：H3 权重约 72G，本机 47G 物理内存，硬加载必卡死 ——
+    from app.video import memguard
+
+    need_gib = estimate_ref2va_ram_gib(st)
+    try:
+        guard_info = memguard.check(need_gib, "H3 Ref2VA 成片", allow_override=True)
+    except memguard.MemoryGuardError as exc:
+        meta["error"] = "h3_memory_insufficient"
+        meta["error_message"] = str(exc)
+        meta["memory"] = memguard.snapshot()
+        meta["need_gib"] = round(need_gib, 1)
+        return meta
+
+    # 释放 ComfyUI 占的显存，避免和 Flux/VAE 抢卡后再 OOM
+    freed = memguard.free_comfy_vram()
 
     cmd = [
         str(py if py.is_file() else sys.executable),
@@ -164,25 +455,77 @@ def generate_ref2va(
         "--image",
         str(image),
         "--audio",
-        str(audio),
+        str(audio_in),
         "--out",
         str(out_mp4),
         "--prompt",
         prompt or "cinematic talking shot, natural lip sync",
         "--seconds",
-        str(max(5.0, min(8.0, float(seconds or 6)))),
+        str(max(5.0, min(8.0, float(plan["seconds"] or 6)))),
+        "--num-frames",
+        str(int(plan["num_frames"])),
         "--seed",
         str(int(seed or 0)),
+        "--width",
+        str(int(width)),
+        "--height",
+        str(int(height)),
         "--ref2va",
         str(st.get("ref2va") or ""),
     ]
+    env = dict(os.environ)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # 给子进程一个「软上限」：留 3G 余量给系统，剩余可用内存就是它的天花板
+    rss_limit = max(4.0, memguard.available_gib() - 3.0)
+    if guard_info.get("override"):
+        # 用户强开时也至少留 2G，避免把系统彻底打死
+        rss_limit = max(4.0, memguard.available_gib() - 2.0)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, cwd=str(Path(__file__).resolve().parents[2]))
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(Path(__file__).resolve().parents[2]),
+            env=env,
+        )
     except Exception as exc:
         meta["error"] = "h3_runner_exception"
         meta["error_message"] = f"H3 runner 启动失败：{exc}"
         return meta
-    line = (proc.stdout or "").strip().splitlines()
+
+    watchdog = memguard.RssWatchdog(proc.pid, rss_limit, label="h3_runner")
+    try:
+        with watchdog:
+            try:
+                stdout, stderr = proc.communicate(timeout=1800)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+                meta["error"] = "h3_timeout"
+                meta["error_message"] = "H3 成片超时（30 分钟），已终止，避免继续占内存"
+                meta["memory"] = memguard.snapshot()
+                return meta
+    except Exception as exc:
+        meta["error"] = "h3_runner_exception"
+        meta["error_message"] = f"H3 runner 执行异常：{exc}"
+        return meta
+
+    if watchdog.killed:
+        meta["error"] = "h3_memory_killed"
+        meta["error_message"] = (
+            f"H3 子进程内存涨到 {watchdog.peak_gib:.0f}G，超过安全上限 {rss_limit:.0f}G，"
+            "已被看门狗终止以保护整机（否则会卡死/OOM 重启）。"
+            "该模型需要约 72G 内存，本机不满足。"
+        )
+        meta["memory"] = memguard.snapshot()
+        meta["watchdog"] = watchdog.summary()
+        return meta
+
+    proc.stdout_text = stdout or ""
+    proc.stderr_text = stderr or ""
+    proc.returncode_local = proc.returncode
+    line = (stdout or "").strip().splitlines()
     parsed: dict = {}
     if line:
         try:
@@ -194,9 +537,10 @@ def generate_ref2va(
         meta["error_message"] = str(
             parsed.get("error_message")
             or parsed.get("error")
-            or (proc.stderr or "")[-600]
+            or (stderr or "")[-600]
             or "H3 Ref2VA 失败"
         )[:500]
+
         meta["stderr"] = (proc.stderr or "")[-800:]
         meta["returncode"] = proc.returncode
         meta["runner"] = parsed

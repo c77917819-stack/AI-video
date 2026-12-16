@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.fanqie_rules import as_int
+from app.formats import normalize_format
 
 
 def _now() -> str:
@@ -61,11 +62,35 @@ def empty_memory() -> dict:
 def normalize_novel(novel: dict) -> dict:
     """Upgrade older novel.json shapes in memory."""
     meta = novel.setdefault("meta", {})
-    meta.setdefault("format", "serial")
+    fmt = normalize_format(meta.get("format"))
+    meta["format"] = fmt
+    meta["project_type"] = fmt
+    novel["project_type"] = fmt
     meta.setdefault("target_words", 0)
     meta.setdefault("target_chapters", 0)
     novel.setdefault("compass", {"ending": "", "active_threads": [], "scale": ""})
     novel.setdefault("architecture", {})
+    # 故事设定库（Story Bible）：人物卡 + 场景卡；旧项目无此字段时给空壳，由「从小说同步/兼容回填」填充
+    sb = novel.get("story_bible")
+    if not isinstance(sb, dict):
+        novel["story_bible"] = {
+            "version": 1,
+            "updated_at": "",
+            "source": "",
+            "characters": [],
+            "scenes": [],
+            "sync_meta": {},
+        }
+    else:
+        sb.setdefault("version", 1)
+        sb.setdefault("updated_at", "")
+        sb.setdefault("source", "")
+        if not isinstance(sb.get("characters"), list):
+            sb["characters"] = []
+        if not isinstance(sb.get("scenes"), list):
+            sb["scenes"] = []
+        if not isinstance(sb.get("sync_meta"), dict):
+            sb["sync_meta"] = {}
     novel.setdefault("volumes", [])
     novel.setdefault("arcs", [])
     novel.setdefault("chapters", [])
@@ -177,6 +202,27 @@ class Store:
                 committed = sum(1 for ch in chapters if ch.get("status") == "committed")
             chars = novel["memory"].get("characters") or []
             video = novel["meta"].get("video") or {}
+            # 只上报真实存在的封面文件。以前不管文件在不在都回 cover.png，
+            # 书架就会拿到一个 404 的 <img>，显示成裂图。
+            cover_rel = str(video.get("cover") or "")
+            cover_ok = bool(cover_rel) and (path.parent / "video" / cover_rel).is_file()
+
+            def _has_text(ch: dict) -> bool:
+                return bool(str(ch.get("text") or ch.get("draft") or "").strip())
+
+            # 「已写」与「定稿」是两件事。以前书架上只显示 committed，
+            # 一部 20 章都写完了但没点定稿的短篇会显示「定稿 0/20」，
+            # 看起来像一章都没生成。两个数都要给。
+            if chapter_dir.exists():
+                written = 0
+                for fp in chapter_dir.glob("*.json"):
+                    try:
+                        if _has_text(json.loads(fp.read_text(encoding="utf-8"))):
+                            written += 1
+                    except Exception:
+                        pass
+            else:
+                written = sum(1 for ch in (novel.get("chapters") or []) if _has_text(ch))
             items.append(
                 {
                     "id": novel["id"],
@@ -184,14 +230,18 @@ class Store:
                     "genre": novel["meta"].get("genre", ""),
                     "topic": novel["meta"].get("topic", ""),
                     "format": novel["meta"].get("format") or "serial",
+                    "project_type": novel["meta"].get("project_type") or novel["meta"].get("format") or "serial",
+                    "derived_from": novel["meta"].get("adapted_from") or novel["meta"].get("source_novel_id") or "",
+                    "source_format": novel["meta"].get("source_format") or "",
                     "updated_at": novel.get("updated_at", ""),
                     "chapters": chapters_n,
                     "committed": committed,
+                    "written": written,
                     "characters": len(chars),
                     "has_architecture": bool(novel.get("architecture")),
                     "video": {
                         "has_project": bool(video.get("has_project")),
-                        "cover": video.get("cover") or "",
+                        "cover": cover_rel if cover_ok else "",
                         "status": video.get("status") or "",
                     },
                 }
@@ -220,9 +270,11 @@ class Store:
                 "book_chapters": as_int(
                     meta.get("book_chapters") or meta.get("target_chapters"), 0
                 ),
-                "format": (meta.get("format") or "serial").strip() or "serial",
+                "format": normalize_format(meta.get("format")),
+                "project_type": normalize_format(meta.get("format")),
                 "user_guide": meta.get("user_guide", "").strip(),
             },
+            "project_type": normalize_format(meta.get("format")),
             "idea": meta.get("idea") if isinstance(meta.get("idea"), dict) else {},
             "chat_id": meta.get("chat_id") or "",
             "compass": {"ending": "", "active_threads": [], "scale": ""},

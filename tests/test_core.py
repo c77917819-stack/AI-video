@@ -576,6 +576,7 @@ class StoreEngineTests(unittest.TestCase):
                 names,
                 {
                     "ideation",
+                    "short_drama",
                     "architect",
                     "planner",
                     "writer",
@@ -998,7 +999,8 @@ class VideoPipelineTests(unittest.TestCase):
             root = Path(tmp)
             store = Store(root)
             serial = store.create_novel({"topic": "长篇", "genre": "玄幻", "format": "serial"})
-            short = store.create_novel({"topic": "短冲突", "genre": "都市", "format": "short_story", "title": "雨夜"})
+            # 类型分离后视频流水线仅接受 short_drama；短篇需显式改编（见 test_format_separation）
+            short = store.create_novel({"topic": "短冲突", "genre": "都市", "format": "short_drama", "title": "雨夜"})
             short["chapters"] = [
                 {
                     "number": 1,

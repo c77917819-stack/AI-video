@@ -25,7 +25,7 @@ def main() -> int:
     ap.add_argument("--seed", default="")
     ap.add_argument("--ref", action="append", default=[])
     ap.add_argument("--face-ids", default="")
-    ap.add_argument("--ip-weight", type=float, default=0.75)
+    ap.add_argument("--ip-weight", type=float, default=0.60)
     ap.add_argument("--ip-required", action="store_true", default=False)
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
@@ -49,8 +49,11 @@ def main() -> int:
             for i in range(n)
         ]
 
-    neg = (args.negative or "").strip() or (
-        "blurry, low quality, watermark, text, deformed face, different person"
+    from app.video.prompt_guard import compose_negative_guard
+
+    neg = compose_negative_guard(
+        (args.negative or "").strip()
+        or "blurry, low quality, watermark, text, deformed face, different person"
     )
     meta = generate_sdxl_inline(
         Path(args.out),

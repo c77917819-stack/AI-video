@@ -403,8 +403,14 @@ class ToolKit:
     def save_draft(self, novel_id: str, number: int, data: dict) -> dict:
         packed = self.get_chapter(novel_id, number)
         novel, chapter = packed["novel"], packed["chapter"]
+        new_text = data.get("text", "")
+        old_text = str(chapter.get("text") or chapter.get("draft") or "").strip()
+        # 最后一道护栏：模型偶尔只回摘要（甚至空串），绝不能用它覆盖已成型的正文。
+        # 上层（ShortStoryAgent）还有一层同类判断，这里是兜底，防止别的调用方绕过。
+        if old_text and len(str(new_text or "").strip()) < max(400, int(len(old_text) * 0.5)):
+            return self.store.save_novel(novel)
         chapter["title"] = data.get("title") or chapter["title"]
-        chapter["draft"] = data.get("text", "")
+        chapter["draft"] = new_text
         chapter["text"] = chapter["draft"]
         chapter["plan_next"] = data.get("plan_next", "")
         chapter["status"] = "drafted"

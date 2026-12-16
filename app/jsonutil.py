@@ -9,14 +9,20 @@ from typing import Any
 
 def _strip_fences(text: str) -> str:
     raw = text.strip()
-    # Complete ```json ... ``` or ``` ... ```
-    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
+    # Only unwrap a fence that wraps the whole reply. Triple backticks inside
+    # a JSON string (for example a code sample in chapter text) must stay.
+    if not raw.startswith("```"):
+        return raw
+    fenced = re.match(r"```(?:json)?\s*([\s\S]*?)```\s*$", raw, re.IGNORECASE)
     if fenced:
         return fenced.group(1).strip()
     # Truncated opening fence: ```json\n{...
     open_fence = re.match(r"```(?:json)?\s*\n?([\s\S]*)", raw, re.IGNORECASE)
     if open_fence and "{" in open_fence.group(1):
-        return open_fence.group(1).strip()
+        body = open_fence.group(1).strip()
+        if body.endswith("```"):
+            body = body[: -3].strip()
+        return body
     return raw
 
 
@@ -134,15 +140,10 @@ def _regex_chapter_fields(blob: str) -> dict[str, Any] | None:
     return data if data else None
 
 
-def extract_json(text: str) -> dict:
-    if not text or not str(text).strip():
-        raise ValueError("模型返回为空")
-    raw = _strip_fences(str(text))
-    start = raw.find("{")
-    if start < 0:
-        raise ValueError("未找到 JSON 对象")
-    blob = raw[start:]
+_INVISIBLE = str.maketrans("", "", "\ufeff\u200b\u200c\u200d\u2060\u00a0")
 
+
+def _parse_object_blob(blob: str) -> tuple[dict | None, Exception | None]:
     candidates: list[str] = []
     end = blob.rfind("}")
     if end > 0:
@@ -162,10 +163,29 @@ def extract_json(text: str) -> dict:
             last_err = exc
             continue
         if isinstance(data, dict):
-            return data
+            return data, None
         last_err = ValueError("模型返回的不是 JSON 对象")
+    return None, last_err
 
-    fallback = _regex_chapter_fields(blob)
+
+def extract_json(text: str) -> dict:
+    if not text or not str(text).strip():
+        raise ValueError("模型返回为空")
+    raw = _strip_fences(str(text)).translate(_INVISIBLE)
+    starts = [i for i, ch in enumerate(raw) if ch == "{"]
+    if not starts:
+        raise ValueError("未找到 JSON 对象")
+
+    last_err: Exception | None = None
+    # The first brace may belong to prose or a broken fragment. Try later objects too.
+    for start in starts[:12]:
+        data, err = _parse_object_blob(raw[start:])
+        if data is not None:
+            return data
+        if err is not None:
+            last_err = err
+
+    fallback = _regex_chapter_fields(raw[starts[0]:])
     if fallback:
         return fallback
 

@@ -36,6 +36,7 @@ def resolve_ltx_gguf() -> Path | None:
     cands = [
         Path(os.environ.get("AI_VIDEO_LTX_GGUF") or ""),
         Path.home() / "Models" / "ltx-2.5" / "distilled" / LTX_NAME,
+        Path("/data5/ltx-2.5/distilled") / LTX_NAME,
         Path("/mnt/models-extra/ltx-2.5/distilled") / LTX_NAME,
     ]
     for p in cands:
