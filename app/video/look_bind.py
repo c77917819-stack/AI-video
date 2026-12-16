@@ -176,8 +176,14 @@ def i2v_prompt_for_shot(
         "listeners",
         "composition_layout",
         "start_pose_en",
+        "end_pose_en",
         "body_motion_en",
         "camera_motion_en",
+        "shot_size",
+        "scene_need",
+        "dialogue_mode",
+        "audio_policy",
+        "continuity",
     ):
         if k in sh:
             cam[k] = sh.get(k)

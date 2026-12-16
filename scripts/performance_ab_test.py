@@ -87,7 +87,7 @@ def _shot_new_a() -> dict:
             "0-1.5s the man leans slightly forward and raises his right hand to make a small pointing gesture; "
             "1.5-3s lowers the hand slowly; natural blinking throughout, lips moving in sync with speech"
         ),
-        "camera_motion_en": "steady camera, fixed with a very slow subtle push-in, no sudden movement",
+        "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
         "action_desc_en": ade,
         "visual": (
             "林修站在昏暗的办公室中央，穿深灰色西装，身体微微前倾，右手半抬准备做手势，神情紧绷，冷色吊灯。"
@@ -190,7 +190,7 @@ def _shot_multi3() -> dict:
             "1.5-3s lowers the hand slowly; the older man on the left and the woman on the right stay still with "
             "closed mouths, look at the speaker, blink naturally and nod slightly"
         ),
-        "camera_motion_en": "steady camera, fixed with a very slow subtle push-in, no sudden movement",
+        "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
         "action_desc_en": ade,
         "visual": (
             "三人围坐在会议桌旁的中景：左边是穿灰色西装的年长男人，中间是戴眼镜的年轻男人正说话并抬起右手，"

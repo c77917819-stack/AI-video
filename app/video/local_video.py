@@ -273,6 +273,62 @@ def render_still_motion_clip(
             meta["error_message"] = "H3 成片缺少 Flux 首帧"
             path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             return meta
+        _ptype0 = str((camera or {}).get("performance_type") or "")
+        _no_lip_ptypes = (
+            "action_no_dialogue",
+            "action_walk_no_dialogue",
+            "action_turn_no_dialogue",
+            "action_stand_sit_no_dialogue",
+        )
+        if _ptype0 in _no_lip_ptypes and (not audio or not Path(audio).exists() or Path(audio).stat().st_size <= 44):
+            # 无口型动作/走位镜头：无画外音也允许出片，用等长静音占位喂 H3；
+            # decode 后按 audio_policy 丢弃 H3 自生成音轨（混静音/环境/画外音）。
+            import subprocess as _sp
+            import tempfile as _tf
+
+            _sil = Path(_tf.mkdtemp(prefix="h3_nolipsync_")) / "silence.wav"
+            try:
+                _sp.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "anullsrc=r=32000:cl=stereo", "-t", f"{float(sec):.3f}", str(_sil),
+                    ],
+                    check=True, capture_output=True, timeout=60,
+                )
+                audio = _sil
+            except Exception as exc:
+                meta["error"] = "h3_audio_missing"
+                meta["error_message"] = f"无口型动作镜头缺少音频且静音占位失败：{type(exc).__name__}: {exc}"[:300]
+                path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                return meta
+        _ptype0 = str((camera or {}).get("performance_type") or "")
+        _no_lip_ptypes = (
+            "action_no_dialogue",
+            "action_walk_no_dialogue",
+            "action_turn_no_dialogue",
+            "action_stand_sit_no_dialogue",
+        )
+        if _ptype0 in _no_lip_ptypes and (not audio or not Path(audio).exists() or Path(audio).stat().st_size <= 44):
+            # 无口型动作/走位镜头：无画外音也允许出片，用等长静音占位喂 H3；
+            # decode 后按 audio_policy 丢弃 H3 自生成音轨（混静音/环境/画外音）。
+            import subprocess as _sp
+            import tempfile as _tf
+
+            _sil = Path(_tf.mkdtemp(prefix="h3_nolipsync_")) / "silence.wav"
+            try:
+                _sp.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "anullsrc=r=32000:cl=stereo", "-t", f"{float(sec):.3f}", str(_sil),
+                    ],
+                    check=True, capture_output=True, timeout=60,
+                )
+                audio = _sil
+            except Exception as exc:
+                meta["error"] = "h3_audio_missing"
+                meta["error_message"] = f"无口型动作镜头缺少音频且静音占位失败：{type(exc).__name__}: {exc}"[:300]
+                path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                return meta
         if not audio or not Path(audio).exists():
             meta["error"] = "h3_audio_missing"
             meta["error_message"] = "H3 对口型需要 edge-tts 音频；已禁止改走 LTX 循环"
@@ -302,6 +358,8 @@ def render_still_motion_clip(
             camera_motion_en=str((camera or {}).get("camera_motion_en") or ""),
             listeners_clause=str((camera or {}).get("listeners_clause_en") or ""),
             gesture_level=str((camera or {}).get("gesture_level") or ""),
+            shot_size=str((camera or {}).get("shot_size") or ""),
+            end_pose_en=str((camera or {}).get("end_pose_en") or ""),
         )
         meta.update(h3_meta)
         meta["video_engine"] = ENGINE_H3

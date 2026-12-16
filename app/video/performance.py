@@ -28,6 +28,18 @@ PERF_DIALOGUE_SMALL_ACTION = "dialogue_small_action"
 PERF_MULTI_DIALOGUE_SMALL_ACTION = "multi_dialogue_small_action"
 PERF_REACTION_SILENT = "reaction_silent"
 PERF_ACTION_NO_DIALOGUE = "action_no_dialogue"
+# 走位类型（短剧必须有全身走路/走位场景，不能只做坐着说话）
+PERF_ACTION_WALK_NO_DIALOGUE = "action_walk_no_dialogue"
+PERF_ACTION_TURN_NO_DIALOGUE = "action_turn_no_dialogue"
+PERF_ACTION_STAND_SIT_NO_DIALOGUE = "action_stand_sit_no_dialogue"
+
+WALK_TYPES: tuple[str, ...] = (
+    PERF_ACTION_WALK_NO_DIALOGUE,
+    PERF_ACTION_TURN_NO_DIALOGUE,
+    PERF_ACTION_STAND_SIT_NO_DIALOGUE,
+)
+
+ACTION_TYPES: tuple[str, ...] = (PERF_ACTION_NO_DIALOGUE,) + WALK_TYPES
 
 PERFORMANCE_TYPES: tuple[str, ...] = (
     PERF_DIALOGUE_CLOSEUP,
@@ -35,6 +47,25 @@ PERFORMANCE_TYPES: tuple[str, ...] = (
     PERF_MULTI_DIALOGUE_SMALL_ACTION,
     PERF_REACTION_SILENT,
     PERF_ACTION_NO_DIALOGUE,
+) + WALK_TYPES
+
+# 走位相关枚举
+SCENE_NEEDS: tuple[str, ...] = (
+    "walk_in",
+    "walk_out",
+    "cross_screen",
+    "stand_up_sit_down",
+    "turn_around",
+    "multi_blocking",
+)
+SHOT_SIZES: tuple[str, ...] = ("full_body", "medium_full")
+DIALOGUE_MODES: tuple[str, ...] = ("none", "offscreen_voiceover")
+AUDIO_POLICY_PINNED = "pinned_fitted"
+AUDIO_POLICIES: tuple[str, ...] = (
+    AUDIO_POLICY_PINNED,
+    "discard_h3_mux_fitted_voiceover",
+    "discard_h3_mux_ambient_bgm",
+    "discard_h3_mux_silence",
 )
 
 GESTURE_LEVELS: tuple[str, ...] = ("none", "micro", "medium", "full_body")
@@ -46,6 +77,9 @@ DEFAULT_GESTURE: dict[str, str] = {
     PERF_MULTI_DIALOGUE_SMALL_ACTION: "medium",
     PERF_REACTION_SILENT: "micro",
     PERF_ACTION_NO_DIALOGUE: "full_body",
+    PERF_ACTION_WALK_NO_DIALOGUE: "full_body",
+    PERF_ACTION_TURN_NO_DIALOGUE: "full_body",
+    PERF_ACTION_STAND_SIT_NO_DIALOGUE: "full_body",
 }
 
 # 手势允许的范围：超出上限的降档（例如 closeup 写 medium 会被夹回 micro）
@@ -55,15 +89,21 @@ GESTURE_ALLOWED: dict[str, tuple[str, ...]] = {
     PERF_MULTI_DIALOGUE_SMALL_ACTION: ("none", "micro", "medium"),
     PERF_REACTION_SILENT: ("none", "micro", "medium"),
     PERF_ACTION_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
+    PERF_ACTION_WALK_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
+    PERF_ACTION_TURN_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
+    PERF_ACTION_STAND_SIT_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
 }
 
-# 步数与音频钉扎：小动作先用 8 步（4 步 turbo 对大动作不稳）；无台词动作不钉口型
+# 步数与音频钉扎：小动作先用 8 步（4 步 turbo 对大动作不稳）；无台词动作/走位不钉口型
 DEFAULT_STEPS: dict[str, int] = {
     PERF_DIALOGUE_CLOSEUP: 4,
     PERF_DIALOGUE_SMALL_ACTION: 8,
     PERF_MULTI_DIALOGUE_SMALL_ACTION: 8,
     PERF_REACTION_SILENT: 4,
     PERF_ACTION_NO_DIALOGUE: 8,
+    PERF_ACTION_WALK_NO_DIALOGUE: 8,
+    PERF_ACTION_TURN_NO_DIALOGUE: 8,
+    PERF_ACTION_STAND_SIT_NO_DIALOGUE: 8,
 }
 
 LIPSYNC_TYPES: tuple[str, ...] = (
@@ -177,6 +217,16 @@ def infer_performance_type(shot: dict | None) -> str:
     gesture = str(sh.get("gesture_level") or "").strip()
     n = len(cast)
 
+    # 显式走位 scene_need 优先：即便带了台词也走无口型走位（台词降级为画外音，
+    # 见 normalize_performance —— dialogue_walk 默认拆镜/转画外音，不做长台词+全身走）。
+    sn = str(sh.get("scene_need") or "").strip()
+    if sn in ("walk_in", "walk_out", "cross_screen", "multi_blocking"):
+        return PERF_ACTION_WALK_NO_DIALOGUE
+    if sn == "turn_around":
+        return PERF_ACTION_TURN_NO_DIALOGUE
+    if sn == "stand_up_sit_down":
+        return PERF_ACTION_STAND_SIT_NO_DIALOGUE
+
     if dialogue:
         if n > 1 or str(sh.get("composition") or "") in ("ots", "wide_group") or bool(sh.get("is_multi_person")):
             return PERF_MULTI_DIALOGUE_SMALL_ACTION
@@ -225,12 +275,63 @@ def _default_start_pose(ptype: str, cast: list[str], layout: str) -> str:
             "listeners turned toward the speaker, arms relaxed with gesture space, "
             "all faces clearly visible and distinct"
         )
+    if ptype == PERF_ACTION_WALK_NO_DIALOGUE:
+        return (
+            "medium full shot, knees-up framing matching the first frame, face about fifteen to twenty percent of frame height, "
+            "subject size unchanged, the character stands at the mid-ground mark facing the camera, "
+            "weight balanced, one foot slightly lifted ready to take a short step in place, arms relaxed at the sides, "
+            "clear space around the body for stepping on the spot, single person, one face only"
+        )
+    if ptype == PERF_ACTION_TURN_NO_DIALOGUE:
+        return (
+            "medium full shot, knees-up framing, the character stands in place with the body angled half away, "
+            "head starting to turn, arms relaxed at the sides, clear space around the body for the pivot, "
+            "single person, one face only"
+        )
+    if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
+        return (
+            "medium full shot, knees-up framing with feet visible, face about fifteen to twenty percent of frame height, "
+            "the character seated on a chair with hands resting on the thighs, "
+            "torso starting to lean forward ready to rise, feet planted on the floor, "
+            "clear space above the head for standing up, single person, one face only"
+        )
     if ptype == PERF_REACTION_SILENT:
         return "head and shoulders, listener facing toward the speaker, attentive posture, lips gently closed"
     return (
         "medium shot, body caught mid-action at the start of the move, weight shifted, "
         "one arm half raised, clear space around the body for the follow-through motion"
     )
+
+
+def _default_end_pose(ptype: str, layout: str = "") -> str:
+    if ptype == PERF_ACTION_WALK_NO_DIALOGUE:
+        return (
+            "from 1.5s to 3.0s the character stands completely still after two short steps in place, both feet planted flat at the same mark, "
+            "no more stepping, body and face still facing the camera at the same distance from the camera, "
+            "arms relaxed, face about fifteen to twenty-five percent of frame height, "
+            "framing and subject scale match the first frame, knees-up framing, subject size unchanged"
+        )
+    if ptype == PERF_ACTION_TURN_NO_DIALOGUE:
+        return (
+            "the character has completed the turn and now faces the new direction, body squared, arms relaxed, "
+            "staying at the same position in frame"
+        )
+    if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
+        return (
+            "the character has completed the rise or sit motion, body upright or fully seated, arms relaxed, "
+            "staying at the same position in frame"
+        )
+    return ""
+
+
+def _default_scene_need(ptype: str) -> str:
+    if ptype == PERF_ACTION_WALK_NO_DIALOGUE:
+        return "walk_in"
+    if ptype == PERF_ACTION_TURN_NO_DIALOGUE:
+        return "turn_around"
+    if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
+        return "stand_up_sit_down"
+    return ""
 
 
 def _default_body_motion(ptype: str) -> str:
@@ -250,6 +351,25 @@ def _default_body_motion(ptype: str) -> str:
             "1.5-3s settles back; listeners stay still with closed mouths, blink naturally, "
             "nod slightly, eyes on the speaker"
         )
+    if ptype == PERF_ACTION_WALK_NO_DIALOGUE:
+        return (
+            "0-1.5s the character faces the camera and takes exactly two short steps in place on the spot, lifting each foot slightly in turn; "
+            "1.5-3.0s both feet planted flat and the body stands completely still, not stepping any more, "
+            "no sway, arms relaxed at the sides until the end, staying at the same mark and the same distance from the camera, "
+            "framing and subject scale match the first frame, knees-up framing, subject size unchanged, "
+            "face stays facing the camera, anatomically correct legs and hands; no lip movement"
+        )
+    if ptype == PERF_ACTION_TURN_NO_DIALOGUE:
+        return (
+            "0-2s the character turns around in place with a natural pivot of shoulders, hips and feet, "
+            "arms relaxed, ending facing the new direction, anatomically correct limbs; no lip movement"
+        )
+    if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
+        return (
+            "0-1s the character leans forward, hands pressing on the knees; "
+            "1-2.5s pushes up smoothly and rises to standing upright (or lowers back into the seat), "
+            "anatomically correct hands and limbs; no lip movement"
+        )
     if ptype == PERF_REACTION_SILENT:
         return (
             "listener holds eye line on the speaker, blinks naturally, a slight nod, "
@@ -262,16 +382,10 @@ def _default_body_motion(ptype: str) -> str:
 
 
 def _default_camera_motion(ptype: str, shot: dict) -> str:
-    if ptype == PERF_DIALOGUE_CLOSEUP:
-        return "static locked-off camera, no zoom, no pull back"
-    if ptype in (PERF_DIALOGUE_SMALL_ACTION, PERF_MULTI_DIALOGUE_SMALL_ACTION):
-        move = str(shot.get("suggested_move") or "") + " " + str(shot.get("movement") or "")
-        if re.search(r"(推|push[\s_-]*in|zoom[\s_-]*in|dolly[\s_-]*in)", move, re.IGNORECASE):
-            return "steady camera, very slow subtle push-in, no sudden movement"
-        return "steady camera, fixed or very slow drift, no sudden movement"
-    if ptype == PERF_REACTION_SILENT:
-        return "static locked-off camera, minimal movement"
-    return "smooth camera following the body action, slight pan, no abrupt zoom"
+    # H3 会把任何 "push-in / zoom / pan / dolly / camera move" 措辞执行成强运镜
+    # （实测 5 秒内人脸放大 2~2.5 倍，多人镜头两侧听者被推出画面）。
+    # 全表演类型统一只用这一句固定机位词，不再生成任何推拉摇移描述。
+    return "static locked-off camera, fixed shot, no camera movement"
 
 
 # ───────────────────────── 归一化（写入 shot） ─────────────────────────
@@ -287,11 +401,26 @@ def normalize_performance(shot: dict | None) -> dict:
     ptype = explicit if explicit in PERFORMANCE_TYPES else infer_performance_type(sh)
     sh["performance_type"] = ptype
 
+    # 走位镜头（walk/turn/stand_sit）：不锁口型、不带同屏对白。
+    # dialogue_walk 默认拆镜：若模型同时写了台词，降级为画外音（dialogue_mode=offscreen_voiceover），
+    # 不做「长台词 + 全身走远」的同镜口型。
+    if ptype in WALK_TYPES:
+        spoken = str(sh.get("dialogue") or "").strip()
+        if spoken:
+            if not str(sh.get("voiceover_text") or "").strip():
+                sh["voiceover_text"] = spoken
+            sh["dialogue_walk_demoted_to_voiceover"] = True
+            sh["dialogue"] = ""
+        sh["speakers"] = []
+        sh["listeners"] = []
+
     cast = _cast(sh)
     speakers = _speaker_names(sh)
     # 多人镜头：只有一个说话人（切片阶段已按说话人拆镜）；无台词则没有说话人
-    if ptype in (PERF_REACTION_SILENT, PERF_ACTION_NO_DIALOGUE):
-        speakers = speakers if str(sh.get("speaker") or "").strip() else []
+    if ptype in (PERF_REACTION_SILENT,) + ACTION_TYPES:
+        speakers = speakers if str(sh.get("speaker") or "").strip() and ptype not in WALK_TYPES else []
+    if ptype in WALK_TYPES:
+        speakers = []
     sh["speakers"] = speakers
     listeners = sh.get("listeners")
     if isinstance(listeners, str):
@@ -303,6 +432,9 @@ def normalize_performance(shot: dict | None) -> dict:
         clean_listeners = [c for c in cast if c not in speakers]
         if not has_dialogue(sh):
             clean_listeners = []
+    # 无口型动作/走位镜头说话人/听者一律为空（画外音不对口型，不存在同屏听者约束）
+    if ptype in ACTION_TYPES:
+        clean_listeners = []
     sh["listeners"] = clean_listeners
 
     needs_lipsync = bool(ptype in LIPSYNC_TYPES and has_dialogue(sh) and speakers)
@@ -346,6 +478,29 @@ def normalize_performance(shot: dict | None) -> dict:
         layout = _default_composition_layout(cast)
     sh["composition_layout"] = layout
 
+    # —— 走位字段：scene_need / shot_size / dialogue_mode / end_pose_en / continuity / audio_policy ——
+    scene_need = str(sh.get("scene_need") or "").strip()
+    if scene_need not in SCENE_NEEDS:
+        scene_need = _default_scene_need(ptype)
+    sh["scene_need"] = scene_need
+
+    shot_size = str(sh.get("shot_size") or "").strip()
+    if shot_size not in SHOT_SIZES:
+        if ptype in WALK_TYPES:
+            # 默认中全景（脸占屏 15-25%），不再默认全景小脸一路走到特写
+            shot_size = "medium_full"
+        else:
+            # 非走位镜头沿用旧口径：由 framing 推断，无则留空
+            shot_size = ""
+    if ptype in WALK_TYPES:
+        # 走路/转身/起坐镜头固定中全景或全景，避免全身被裁
+        if str(sh.get("framing") or "").strip() in ("", "近景", "中近景", "特写", "中景"):
+            sh["framing"] = "全景" if shot_size == "full_body" else "中全景"
+    elif shot_size:
+        sh["shot_size"] = shot_size
+    if shot_size:
+        sh["shot_size"] = shot_size
+
     # 英文动作字段（Flux 首帧起势 / H3 时间轴动作 / 独立运镜）
     if not _ascii_ok(sh.get("start_pose_en") or ""):
         sh["start_pose_en"] = _default_start_pose(ptype, cast, layout)
@@ -353,6 +508,75 @@ def normalize_performance(shot: dict | None) -> dict:
         sh["body_motion_en"] = _default_body_motion(ptype)
     if not _ascii_ok(sh.get("camera_motion_en") or ""):
         sh["camera_motion_en"] = _default_camera_motion(ptype, sh)
+    if ptype in WALK_TYPES:
+        # 走路镜头禁 push-in/pan/zoom，固定机位；时长压到 2-4 秒，只做单一动作
+        sh["camera_motion_en"] = _default_camera_motion(ptype, sh)
+        try:
+            _sec = float(sh.get("target_sec") or 0)
+        except (TypeError, ValueError):
+            _sec = 0.0
+        if _sec <= 0 or _sec > 4.0:
+            sh["target_sec"] = 4.0 if _sec > 4.0 else 3.0
+        elif _sec < 2.0:
+            sh["target_sec"] = 2.0
+        if not _ascii_ok(sh.get("end_pose_en") or ""):
+            sh["end_pose_en"] = _default_end_pose(ptype, layout)
+    elif not _ascii_ok(sh.get("end_pose_en") or ""):
+        sh["end_pose_en"] = _default_end_pose(ptype, layout)
+
+    # dialogue_mode：有钉扎口型=on_screen；无口型带画外音=offscreen_voiceover；否则 none
+    dm = str(sh.get("dialogue_mode") or "").strip()
+    if needs_lipsync:
+        dm = "on_screen"
+    elif ptype in (WALK_TYPES + (PERF_ACTION_NO_DIALOGUE, PERF_REACTION_SILENT)):
+        vo = bool(str(sh.get("voiceover_text") or sh.get("dialogue") or "").strip())
+        if dm not in DIALOGUE_MODES:
+            dm = "offscreen_voiceover" if vo else "none"
+        if dm == "offscreen_voiceover" and not vo:
+            dm = "none"
+    else:
+        dm = dm if dm in DIALOGUE_MODES else ("on_screen" if has_dialogue(sh) else "none")
+    sh["dialogue_mode"] = dm
+
+    # audio_policy：有钉扎保留 fitted.wav；无钉扎一律丢弃 H3 自生成音轨
+    if needs_lipsync:
+        ap = AUDIO_POLICY_PINNED
+    else:
+        ap = str(sh.get("audio_policy") or "").strip()
+        if ap not in AUDIO_POLICIES or ap == AUDIO_POLICY_PINNED:
+            has_vo = bool(str(sh.get("voiceover_text") or sh.get("dialogue") or "").strip())
+            has_amb = bool(str(sh.get("ambient_sfx") or sh.get("ambient_sound") or "").strip())
+            if has_vo:
+                ap = "discard_h3_mux_fitted_voiceover"
+            elif has_amb:
+                ap = "discard_h3_mux_ambient_bgm"
+            else:
+                ap = "discard_h3_mux_silence"
+    sh["audio_policy"] = ap
+
+    # continuity：同场景方向/上下镜衔接/站位匹配，保证走位跨镜不跳变
+    cont = sh.get("continuity")
+    cont = dict(cont) if isinstance(cont, dict) else {}
+    sd = str(cont.get("screen_direction") or "").strip()
+    if not sd:
+        sd = {
+            "walk_in": "toward_center",
+            "walk_out": "away_from_center",
+            "cross_screen": "left_to_right",
+            "turn_around": "in_place",
+            "stand_up_sit_down": "in_place",
+            "multi_blocking": "left_to_right",
+        }.get(scene_need, "in_place")
+    for k, dv in (
+        ("screen_direction", sd),
+        ("from_shot", ""),
+        ("to_shot", ""),
+        ("position_match", ""),
+    ):
+        v = str(cont.get(k) or "").strip()
+        cont[k] = v or dv
+    sh["continuity"] = cont
+
     if "ambient_sfx" not in sh:
         sh["ambient_sfx"] = str(sh.get("ambient_sound") or "")
     return sh
@@ -468,36 +692,234 @@ def gesture_clause_en(shot: dict | None) -> str:
             "one clear continuous body action such as standing up, turning around, taking one or two steps, "
             "or handing over a document; anatomically correct hands and limbs"
         )
+    if ptype == PERF_ACTION_WALK_NO_DIALOGUE:
+        return (
+            "one clear continuous walking action along a floor path, one to two natural steps, "
+            "arms swinging gently, anatomically correct legs, feet and hands, no lip movement"
+        )
+    if ptype == PERF_ACTION_TURN_NO_DIALOGUE:
+        return (
+            "one clear continuous turn in place, natural pivot of shoulders and hips, "
+            "anatomically correct limbs and hands, no lip movement"
+        )
+    if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
+        return (
+            "one clear continuous stand-up or sit-down motion, natural weight shift from seat to feet, "
+            "anatomically correct hands and limbs, no lip movement"
+        )
     if ptype == PERF_DIALOGUE_CLOSEUP:
         return "only subtle micro-expressions, blinking, light nodding, slight head turn and breathing; no big body movement"
     return "natural eye movement, subtle brow expression, slight nod and small shoulder movement, lips closed"
 
 
 PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止把人拍成静态人偶）】
+短剧必须有全身走路/走位场景，不能只做坐着说话；但走位必须拆成独立无口型动作镜头。
 每个镜头必须输出以下字段：
-- performance_type：五选一
+- performance_type：八选一
   · dialogue_closeup：特写/近景说话，只允许微表情、眨眼、点头、轻微转头、呼吸；禁止起身、走远、大挥手、转身背对；口型优先，强固定机位。
-  · dialogue_small_action：中近景/中景说话 + 稍大上半身动作（前倾、抬手、指屏幕、推眼镜、摊手、拍桌、转身45°、起立一半、走一步）；脸占屏约 30%-50%，不要强锁满脸特写；固定或极慢推。
+  · dialogue_small_action：中近景/中景说话 + 稍大上半身动作（前倾、抬手、指屏幕、推眼镜、摊手、拍桌、转身45°、起立一半）；脸占屏约 30%-50%，不要强锁满脸特写；固定机位。
   · multi_dialogue_small_action：多人同框中景/中全景；只允许一个人说话，说话人有上半身前倾/抬手/指/摊手/拍桌；听者闭嘴看向说话人，只做眨眼、轻点头、微皱眉、肩部微动；禁止多人同时大动作、起身走远、复杂手部操作；多人同时说话必须拆正反打或画外音。
   · reaction_silent：无台词反应镜头，允许眼神、眉毛、点头、肩部，不锁口型。
-  · action_no_dialogue：无台词动作镜头，允许起身、转身、走1-2步、递文件；时长 2-4 秒，单一动作；可用画外音台词；不锁口型；取消强制近景和固定机位。
+  · action_no_dialogue：无台词动作镜头，允许起身、转身、递文件等；时长 2-4 秒，单一动作；可用画外音台词；不锁口型。
+  · action_walk_no_dialogue：无台词走路/走位镜头（walk_in / walk_out / cross_screen / multi_blocking）；全身入画，只走 1-2 步，2-4 秒，固定机位。
+  · action_turn_no_dialogue：无台词转身镜头（turn_around）；原地转身，2-4 秒，固定机位。
+  · action_stand_sit_no_dialogue：无台词起身/坐下镜头（stand_up_sit_down）；2-4 秒，固定机位。
+- scene_need：walk_in / walk_out / cross_screen / stand_up_sit_down / turn_around / multi_blocking（走位镜头必填，其余留空）
+- shot_size：full_body / medium_full（走路镜头固定中全景或全景：full_body=全景全身，medium_full=中全景膝上）
 - gesture_level：none / micro / medium / full_body
-- needs_lipsync：true/false（只有含说话人的镜头为 true；reaction_silent / action_no_dialogue 为 false）
+- needs_lipsync：true/false（只有含说话人的镜头为 true；reaction_silent / 所有 action_* 走位镜头为 false）
+- dialogue_mode：none / offscreen_voiceover（走位镜头只允许画外音，禁止同屏对白口型）
 - lipsync_target：单人角色名或 null（多人镜头只填说话人；无口型镜头填 null）
 - speakers：说话人角色名列表；listeners：同框但闭嘴的角色名列表
 - composition_layout：多人左中右/前后站位，如 "left:老年男, center:青年男, right:女"
-- start_pose_en：纯英文，首帧动作起始姿态（手半抬、身体微前倾、侧身准备转等），不要双手插兜站桩；动作镜头给手臂/身体留空间
+- start_pose_en：纯英文，首帧起始姿态（走位镜头画起步姿态：准备迈步/侧身准备转/坐姿准备起身）
+- end_pose_en：纯英文，尾帧到达姿态（走位镜头必填：迈出两步后的站定姿态/转完身朝向/已站起或已坐下）
 - body_motion_en：纯英文，带时间轴的人物连续动作，如 "0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly"
-- camera_motion_en：纯英文，单独描述运镜，不要和人物动作混在 movement / suggested_move 里
+- camera_motion_en：纯英文，全镜头统一写 "static locked-off camera, fixed shot, no camera movement"；禁止 push-in / slow push-in / zoom / pan / dolly / camera move
+- continuity：走位镜头必填对象 {{"screen_direction":"left_to_right|right_to_left|toward_center|away_from_center|in_place","from_shot":"上一镜 id 或空","to_shot":"下一镜 id 或空","position_match":"与上/下镜的站位衔接说明"}}
+- audio_policy：走位/无口型镜头写 discard_h3_mux_fitted_voiceover 或 discard_h3_mux_ambient_bgm 或 discard_h3_mux_silence（丢弃 H3 自生成音轨）；说话镜头由后端写 pinned_fitted
 - action_desc_en：仍保留，纯英文，给 Flux 生成首帧静态画面（含构图/景别/服装/环境）
 - ambient_sfx：环境音
 
 硬规则：
-- 长台词 + 大动作必须拆镜：说话近景 + 无台词动作/反应镜头 + 画外音。
+- dialogue_walk 默认拆镜：禁止「长台词 + 全身走远」同镜；台词另拆说话近景/中景，走位镜头用画外音或环境音。
+- 走位默认拆镜：中全景走 1-2 步停住（脸占屏 15-25%）→ 中景到达/停住 → 特写说话/反应（有台词才 4 步 + 钉扎）。禁止一条长镜头从全景一路走到大特写。
+- 走路/转身/起坐镜头固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow，也禁 walk toward camera / continuous approach；时长 2-4 秒，只走 1-2 步或转身/起身。
+- 走位 prompt 必须写清：takes two short steps sideways toward screen-left while keeping the same distance from the camera, stops at mid-ground, full body remains in frame, static locked-off medium-wide camera, no camera movement, no zoom；并给出 start_pose_en / end_pose_en 约束起终点。禁止写 takes two steps forward / 向前走（会被 H3 理解成朝镜头推近）。
+- Flux 首帧按起步姿态画：脸占屏 ≥15-20%，全身/中全景留步行动空间；同场景固定 BG/光位，face_id/服装锁定。
 - 禁止生成没有台词也无新动作推进的冗余过渡镜头。
-- body_motion_en / start_pose_en / action_desc_en 中严禁出现数字、百分比、时间/倒计时/时钟、文字/字幕、warning/error/alert 界面、UI/HUD/overlay、progress bar、代码/日志/数据流；这些由后期叠加。
+- body_motion_en / start_pose_en / end_pose_en / action_desc_en 中严禁出现数字、百分比、时间/倒计时/时钟、文字/字幕、warning/error/alert 界面、UI/HUD/overlay、progress bar、代码/日志/数据流；这些由后期叠加。
 - 中景写 medium shot / upper body；多人镜头写清 composition_layout，每个角色站位分开、脸清晰不粘连；单人写 single person, one face only。
-- dialogue_closeup 连续用 4 步 turbo；dialogue_small_action / multi_dialogue_small_action / action_no_dialogue 走 8 步（后端自动决定，无需你填写）。"""
+- dialogue_closeup 连续用 4 步 turbo；dialogue_small_action / multi_dialogue_small_action / action_no_dialogue / 走位镜头走 8 步（后端自动决定，无需你填写）。"""
+
+
+def split_walk_progression(shot: dict | None) -> list[dict]:
+    """走位镜头默认拆镜：中全景走 1-2 步停住 → 中景到达/停住 → 特写说话/反应。
+
+    规则（硬约束）：
+    - 不允许一条长镜头从全景一路走到特写；
+    - 走位镜头本身固定中全景/全景、2-4 秒、只做单一动作、不锁口型；
+    - 台词另拆 dialogue_closeup（4 步 + 钉扎），不在走位镜头上做同屏口型；
+    - 无台词时只拆「走位 + 到达中景」两镜。
+    """
+    sh = dict(shot or {})
+    if sh.get("walk_progression_split"):
+        return [sh]
+    ptype = str(sh.get("performance_type") or "").strip()
+    scene_need = str(sh.get("scene_need") or "").strip()
+    if ptype not in WALK_TYPES and scene_need not in ("walk_in", "walk_out", "cross_screen", "turn_around", "stand_up_sit_down", "multi_blocking"):
+        return [sh]
+    if ptype and ptype not in WALK_TYPES:
+        # 显式非走位类型（如对话镜）不强行拆
+        return [sh]
+    if ptype not in WALK_TYPES:
+        ptype = {
+            "walk_in": PERF_ACTION_WALK_NO_DIALOGUE,
+            "walk_out": PERF_ACTION_WALK_NO_DIALOGUE,
+            "cross_screen": PERF_ACTION_WALK_NO_DIALOGUE,
+            "multi_blocking": PERF_ACTION_WALK_NO_DIALOGUE,
+            "turn_around": PERF_ACTION_TURN_NO_DIALOGUE,
+            "stand_up_sit_down": PERF_ACTION_STAND_SIT_NO_DIALOGUE,
+        }.get(scene_need, PERF_ACTION_WALK_NO_DIALOGUE)
+
+    cast = _cast(sh)
+    layout = str(sh.get("composition_layout") or "").strip() or _default_composition_layout(cast)
+    sid = str(sh.get("shot_id") or "").strip()
+    base_id = sid or "WALK"
+    dialogue = str(sh.get("dialogue") or "").strip()
+    voiceover = str(sh.get("voiceover_text") or "").strip()
+    # 一律用同一距离的原地/小步动作：朝镜头「向前走」会被 H3 放大成推近（头部出画+掉身份），
+    # 「sideways 横走」会让 H3 把人物转成侧面并左右摆动（实测 0/72 帧检出人脸）。
+    direction = {
+        "walk_in": "in place on the spot facing the camera",
+        "walk_out": "in place on the spot facing the camera",
+        "cross_screen": "in place on the spot facing the camera",
+        "multi_blocking": "in place on the spot facing the camera",
+        "turn_around": "turning in place",
+        "stand_up_sit_down": "rising or sitting in place",
+    }.get(scene_need, "in place")
+    try:
+        sec = float(sh.get("target_sec") or 3.0)
+    except (TypeError, ValueError):
+        sec = 3.0
+    sec = max(2.0, min(4.0, sec))
+
+    # —— 镜 1：中全景走 1-2 步停住（不锁口型，2-4 秒） ——
+    walk = dict(sh)
+    walk["performance_type"] = ptype
+    walk["scene_need"] = scene_need or _default_scene_need(ptype)
+    # 默认中全景（脸 15-25%）；全景小脸一路走会掉身份，除非显式要求保留 full_body
+    walk["shot_size"] = "full_body" if (str(sh.get("shot_size") or "").strip() == "full_body" and sh.get("keep_full_body")) else "medium_full"
+    walk["framing"] = "全景" if walk["shot_size"] == "full_body" else "中全景"
+    walk["target_sec"] = round(sec, 2)
+    walk["dialogue"] = ""
+    walk["speakers"] = []
+    walk["listeners"] = []
+    walk["needs_lipsync"] = False
+    walk["lipsync_target"] = None
+    walk["voiceover_text"] = voiceover
+    walk["dialogue_mode"] = "offscreen_voiceover" if voiceover else "none"
+    if not _ascii_ok(walk.get("start_pose_en") or ""):
+        walk["start_pose_en"] = _default_start_pose(ptype, cast, layout)
+    walk["body_motion_en"] = (
+        f"0-1.5s the character faces the camera and takes exactly two short steps {direction}, lifting each foot slightly in turn; "
+        "1.5-3.0s both feet planted flat and the body stands completely still, not stepping any more, no sway, "
+        "staying at the same mark and the same distance from the camera, face stays facing the camera, "
+        "framing and subject scale match the first frame, knees-up framing, subject size unchanged, "
+        "arms relaxed at the sides, anatomically correct legs and hands; no lip movement"
+    )
+    walk["end_pose_en"] = (
+        "from 1.5s to 3.0s the character stands completely still after two short steps in place, both feet planted flat at the same mark, "
+        "no more stepping, body and face still facing the camera at the same distance from the camera, "
+        "arms relaxed, face about fifteen to twenty-five percent of frame height, "
+        "framing and subject scale match the first frame, knees-up framing, subject size unchanged"
+    )
+    walk["camera_motion_en"] = _default_camera_motion(ptype, walk)
+    walk["shot_id"] = f"{base_id}_walk" if sid else f"{base_id}_walk"
+    walk["walk_stage"] = "walk"
+    walk["walk_progression_split"] = True
+    cont0 = dict(walk.get("continuity") or {}) if isinstance(walk.get("continuity"), dict) else {}
+    # screen_direction 留给 normalize_performance 按 scene_need 自动补（walk_in=toward_center 等）
+    cont0.pop("screen_direction", None) if not str(cont0.get("screen_direction") or "").strip() else None
+    walk["continuity"] = cont0
+    pieces = [walk]
+
+    # —— 镜 2：中景到达/停住（无口型反应） ——
+    arr = dict(sh)
+    arr["performance_type"] = PERF_REACTION_SILENT
+    arr["scene_need"] = ""
+    arr["shot_size"] = ""
+    arr["framing"] = "中景"
+    arr["target_sec"] = 3.0
+    arr["dialogue"] = ""
+    arr["speakers"] = []
+    arr["listeners"] = []
+    arr["needs_lipsync"] = False
+    arr["lipsync_target"] = None
+    arr["gesture_level"] = "micro"
+    arr["start_pose_en"] = (
+        f"medium shot, waist-up framing, the character has arrived at mid-ground and stands still facing the camera, "
+        "same distance from the camera as the walk shot, relaxed posture, face clearly visible, single person, one face only"
+    )
+    arr["end_pose_en"] = ""
+    arr["body_motion_en"] = (
+        "the character holds position at the arrival mark, natural breathing, blinks naturally, "
+        "small eye movement and a slight nod; lips stay closed, no lip movement"
+    )
+    arr["camera_motion_en"] = _default_camera_motion(PERF_REACTION_SILENT, arr)
+    arr["action_desc_en"] = (
+        "medium shot, waist-up framing, the character pauses at the arrival mark in the same room with the same lighting, "
+        "relaxed standing posture, face clearly visible, single person, one face only"
+    )
+    arr["shot_id"] = f"{base_id}_arrive"
+    arr["walk_stage"] = "arrive"
+    arr["walk_progression_split"] = True
+    arr["dialogue_mode"] = "none"
+    arr["audio_policy"] = "discard_h3_mux_ambient_bgm"
+    cont1 = dict(cont0)
+    cont1["from_shot"] = walk["shot_id"]
+    cont1["position_match"] = "same floor mark reached at the end of the walk shot, same framing direction"
+    arr["continuity"] = cont1
+    pieces.append(arr)
+
+    # —— 镜 3：特写说话/反应（仅原始镜头有台词时） ——
+    if dialogue:
+        talk = dict(sh)
+        talk["performance_type"] = PERF_DIALOGUE_CLOSEUP
+        talk["scene_need"] = ""
+        talk["shot_size"] = ""
+        talk["framing"] = "特写"
+        talk["dialogue"] = dialogue
+        talk["voiceover_text"] = ""
+        talk["speakers"] = list(sh.get("speakers") or ([str(sh.get("speaker") or cast[0])] if (sh.get("speaker") or cast) else []))
+        talk["listeners"] = []
+        talk["needs_lipsync"] = True
+        talk["lipsync_target"] = talk["speakers"][0] if talk["speakers"] else None
+        talk["gesture_level"] = "micro"
+        talk["target_sec"] = 5.0
+        talk["start_pose_en"] = _default_start_pose(PERF_DIALOGUE_CLOSEUP, cast, layout)
+        talk["end_pose_en"] = ""
+        talk["body_motion_en"] = _default_body_motion(PERF_DIALOGUE_CLOSEUP)
+        talk["camera_motion_en"] = _default_camera_motion(PERF_DIALOGUE_CLOSEUP, talk)
+        talk["shot_id"] = f"{base_id}_talk"
+        talk["walk_stage"] = "talk"
+        talk["walk_progression_split"] = True
+        talk["dialogue_mode"] = "on_screen"
+        talk["audio_policy"] = AUDIO_POLICY_PINNED
+        talk["action_desc_en"] = (
+            f"close-up, head and shoulders framing, {', '.join(cast) or 'the character'} speaks in the same room "
+            "with the same lighting, face clearly visible, single person, one face only"
+        )
+        cont2 = dict(cont0)
+        cont2["from_shot"] = arr["shot_id"]
+        cont2["position_match"] = "same character at the arrival mark, closer framing for dialogue"
+        talk["continuity"] = cont2
+        arr["continuity"] = {**cont1, "to_shot": talk["shot_id"]}
+        walk["continuity"] = {**cont0, "to_shot": arr["shot_id"]}
+        pieces.append(talk)
+    else:
+        walk["continuity"] = {**cont0, "to_shot": arr["shot_id"]}
+    return pieces
 
 
 def performance_summary(shot: dict | None) -> dict:
@@ -513,4 +935,9 @@ def performance_summary(shot: dict | None) -> dict:
         "composition_layout": sh.get("composition_layout") or "",
         "steps": steps_for_shot(sh),
         "pin_audio": pin_for_shot(sh),
+        "scene_need": sh.get("scene_need") or "",
+        "shot_size": sh.get("shot_size") or "",
+        "dialogue_mode": sh.get("dialogue_mode") or "",
+        "audio_policy": sh.get("audio_policy") or "",
+        "continuity": sh.get("continuity") or {},
     }

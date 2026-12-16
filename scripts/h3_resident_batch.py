@@ -181,10 +181,15 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             "shot": shot,
             "steps": int(steps),
             "pin": bool(pin),
+            "audio_policy": str((shot or {}).get("audio_policy") or ""),
+            "target_sec": float(item.get("target_sec") or (shot or {}).get("target_sec") or 0),
+            "ambient_audio": str(item.get("ambient_audio") or (shot or {}).get("ambient_audio") or ""),
+            "bgm_audio": str(item.get("bgm_audio") or (shot or {}).get("bgm_audio") or ""),
+            "sfx_audio": str(item.get("sfx_audio") or (shot or {}).get("sfx_audio") or ""),
             "seed": int(item.get("seed") or args.seed or 42),
             "width": int(item.get("width") or args.width or 1344),
             "height": int(item.get("height") or args.height or 768),
-            "gpu_blocks": int(item.get("gpu_blocks") or args.gpu_blocks or 24),
+            "gpu_blocks": min(26, int(item.get("gpu_blocks") or args.gpu_blocks or 24)),
             "fit_done": False,
         }
         # 16: 帧数规划 + 音频适配
@@ -610,7 +615,7 @@ def phase_denoise(work: dict, args) -> int:
         kw.setdefault("sec", round(time.time() - t0, 1))
         json_log(phase, **kw)
 
-    gpu_blocks = int(args.gpu_blocks or pending[0].get("gpu_blocks") or 24)
+    gpu_blocks = min(26, int(args.gpu_blocks or pending[0].get("gpu_blocks") or 24))
 
     from h3_batch import wait_for_memory
 
@@ -863,6 +868,60 @@ def phase_denoise(work: dict, args) -> int:
 
 # ───────────────────────────── Phase 3: decode ─────────────────────────────
 
+def _env_series_from_file(path: Path, sr: int = 16000, hop_s: float = 0.05) -> "np.ndarray":
+    """用 ffmpeg 把任意音频/视频音轨解成单声道 16k，返回 50ms 窗 RMS 包络。"""
+    import subprocess as _sp
+
+    import numpy as np
+
+    raw = _sp.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    x = np.frombuffer(raw, dtype=np.float32)
+    hop = max(1, int(sr * hop_s))
+    n = len(x) // hop
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
+    x = x[: n * hop].reshape(n, hop)
+    return np.sqrt((x.astype(np.float64) ** 2).mean(axis=1))
+
+
+def _env_corr(a, b) -> float:
+    import numpy as np
+
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    n = min(len(a), len(b))
+    if n < 4:
+        return float("nan")
+    a, b = a[:n], b[:n]
+    if a.std() < 1e-9 or b.std() < 1e-9:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def _wav_rms(path: Path) -> float:
+    import numpy as np
+
+    env = _env_series_from_file(path)
+    return float(env.mean()) if len(env) else 0.0
+
+
+def _mux_audio(video_mp4: Path, audio_path: Path, out_mp4: Path) -> None:
+    import subprocess as _sp
+
+    _sp.check_call(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(video_mp4), "-i", str(audio_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", str(out_mp4),
+        ]
+    )
+
+
 def phase_decode(work: dict, args) -> int:
     import gc
 
@@ -928,41 +987,123 @@ def phase_decode(work: dict, args) -> int:
                 audio = audio_vae.decode(audio_latents * astd + amean, return_dict=False)[0]
                 audio = audio.float().permute(1, 0, 2)[0].cpu()
             sr = int(pipe.audio_sampling_rate)
-            tmp_mp4 = out_mp4.with_name(out_mp4.stem + ".tmp.mp4")
-            try:
-                encode_video(video_out, fps=24, output_path=str(tmp_mp4), audio=audio, audio_sample_rate=sr)
-            except TypeError:
-                from diffusers.utils import export_to_video
 
-                export_to_video(video_out, str(tmp_mp4), fps=24)
-                import subprocess as _sp
-                import wave
+            # —— 音轨硬规则 ——
+            # 1) 有钉扎（pin=true）：成片使用 fitted.wav，并核对 H3 解码音轨与 fitted
+            #    的包络相关性（验证钉扎确实咬合）。
+            # 2) 无钉扎（pin=false / needs_lipsync=false，如 new_b）：H3 自生成音轨是
+            #    幻觉输出，绝不进成片；丢弃后用 fitted.wav（画外音/环境音）或无音频时
+            #    用等长静音轨。
+            import wave as _wave
+            import subprocess as _sp
 
-                wav = out_mp4.with_suffix(".tmp.wav")
+            pin_flag = bool(j.get("pin"))
+            fitted = Path(j.get("fitted") or (out_dir / "fitted.wav"))
+            tmp_video = out_mp4.with_name(out_mp4.stem + ".video.tmp.mp4")
+            # 只编码纯视频（audio=None），从根上保证 H3 音频不进入临时文件
+            encode_video(video_out, fps=24, output_path=str(tmp_video), audio=None)
+
+            h3_audio_env = None
+            fitted_env = _env_series_from_file(fitted) if fitted.is_file() and fitted.stat().st_size > 44 else None
+            if fitted_env is not None and len(fitted_env):
+                # 把解码出的 H3 音轨瞬时写临时 wav 只为算包络（随后删除，绝不入片）
+                h3_tmp_wav = out_dir / "_h3_audio_probe.wav"
                 a = np.asarray(audio)
                 if a.ndim == 2 and a.shape[0] <= 8:
                     a = a.T
                 pcm = (np.clip(a, -1, 1) * 32767.0).astype(np.int16)
                 if pcm.ndim == 1:
                     pcm = pcm[:, None]
-                with wave.open(str(wav), "wb") as w:
+                with _wave.open(str(h3_tmp_wav), "wb") as w:
                     w.setnchannels(pcm.shape[1])
                     w.setsampwidth(2)
                     w.setframerate(sr)
                     w.writeframes(pcm.tobytes())
-                mux = out_mp4.with_name(out_mp4.stem + ".mux.mp4")
-                _sp.check_call(
-                    [
-                        "ffmpeg", "-y", "-i", str(tmp_mp4), "-i", str(wav),
-                        "-c:v", "copy", "-c:a", "aac", "-shortest", str(mux),
-                    ]
-                )
-                os.replace(mux, tmp_mp4)
                 try:
-                    wav.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            os.replace(tmp_mp4, out_mp4)
+                    h3_audio_env = _env_series_from_file(h3_tmp_wav)
+                finally:
+                    h3_tmp_wav.unlink(missing_ok=True)
+            env_corr_h3 = _env_corr(h3_audio_env, fitted_env) if (h3_audio_env is not None and fitted_env is not None) else float("nan")
+
+            if pin_flag:
+                if not (fitted.is_file() and fitted.stat().st_size > 44):
+                    raise RuntimeError("pinned_clip_missing_fitted_wav")
+                final_audio = fitted
+                audio_policy = "pinned_keep_fitted"
+            else:
+                if fitted.is_file() and fitted.stat().st_size > 44 and _wav_rms(fitted) > 1e-4:
+                    final_audio = fitted
+                    audio_policy = "unpinned_discard_h3_mux_fitted_voiceover"
+                else:
+                    final_audio = out_dir / "_silence_tmp.wav"
+                    dur = max(0.1, len(video_out) / 24.0)
+                    import subprocess as _sp
+
+                    _sp.check_call(
+                        [
+                            "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                            "-i", f"anullsrc=r={sr}:cl=mono", "-t", f"{dur:.3f}", str(final_audio),
+                        ]
+                    )
+                    audio_policy = "unpinned_discard_h3_mux_silence"
+
+            # 无钉扎走位镜头可选混入环境音/BGM/音效（仍丢弃 H3 自生成音轨）
+            extras = []
+            if not pin_flag:
+                for ex_key in ("ambient_audio", "bgm_audio", "sfx_audio"):
+                    ex = str(j.get(ex_key) or "").strip()
+                    if ex and Path(ex).is_file() and Path(ex) != fitted:
+                        extras.append(Path(ex))
+            if (not pin_flag) and extras and final_audio.is_file():
+                mix_out = out_dir / "_mix_tmp.wav"
+                dur_mix = max(0.1, len(video_out) / 24.0)
+                cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(final_audio)]
+                for ex in extras:
+                    cmd += ["-i", str(ex)]
+                n = 1 + len(extras)
+                flt = f"[0:a]volume=1.0[a0];" + "".join(
+                    f"[{i}:a]volume=0.35,apad[a{i}];" for i in range(1, n)
+                ) + "".join(f"[a{i}]" for i in range(n)) + f"amix=inputs={n}:duration=first:normalize=0[out]"
+                cmd += ["-filter_complex", flt, "-map", "[out]", "-t", f"{dur_mix:.3f}",
+                        "-ar", str(sr), "-ac", "2", str(mix_out)]
+                _sp.check_call(cmd)
+                final_audio = mix_out
+                audio_policy = audio_policy + "+extras_mixed"
+
+            mux = out_mp4.with_name(out_mp4.stem + ".mux.tmp.mp4")
+            _mux_audio(tmp_video, final_audio, mux)
+            os.replace(mux, out_mp4)
+            trimmed_to = None
+            target_sec = float(j.get("target_sec") or 0)
+            if (not pin_flag) and 2.0 <= target_sec <= 4.0:
+                actual_dur = len(video_out) / 24.0
+                if target_sec + 0.05 < actual_dur:
+                    trim_tmp = out_mp4.with_name(out_mp4.stem + ".trim.tmp.mp4")
+                    _sp.check_call(
+                        [
+                            "ffmpeg", "-y", "-v", "error", "-i", str(out_mp4),
+                            "-t", f"{target_sec:.3f}",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                            "-movflags", "+faststart", str(trim_tmp),
+                        ]
+                    )
+                    os.replace(trim_tmp, out_mp4)
+                    trimmed_to = target_sec
+            try:
+                tmp_video.unlink(missing_ok=True)
+                if not pin_flag and final_audio.name.startswith("_silence_tmp"):
+                    final_audio.unlink(missing_ok=True)
+                if not pin_flag and final_audio.name == "_mix_tmp.wav":
+                    final_audio.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+            mux_env = _env_series_from_file(out_mp4)
+            env_corr_mux = _env_corr(mux_env, fitted_env) if fitted_env is not None else float("nan")
+            if pin_flag and not (isinstance(env_corr_h3, float) and env_corr_h3 != env_corr_h3) and env_corr_h3 < 0.85:
+                log("pin_env_warning", clip=j["id"], env_corr_h3_vs_fitted=round(env_corr_h3, 4))
+
             meta = {
                 "clip": j["id"],
                 "ok": True,
@@ -974,6 +1115,16 @@ def phase_decode(work: dict, args) -> int:
                 "width": int(saved.get("width") or j.get("width") or 1344),
                 "has_audio": True,
                 "sample_rate": sr,
+                "pin": pin_flag,
+                "audio_policy": audio_policy,
+                "configured_audio_policy": str(j.get("audio_policy") or ""),
+                "audio_source": str(fitted) if pin_flag else (str(final_audio) if "voiceover" in audio_policy else "silence"),
+                "h3_audio_discarded": True,
+                "env_corr_h3_vs_fitted": None if env_corr_h3 != env_corr_h3 else round(env_corr_h3, 4),
+                "env_corr_mux_vs_fitted": None if env_corr_mux != env_corr_mux else round(env_corr_mux, 4),
+                "target_sec": float(j.get("target_sec") or 0),
+                "trimmed_to_sec": trimmed_to,
+                "audio_extras": [str(x) for x in extras],
             }
             (out_dir / "decode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             (out_dir / "clip_h3.mp4.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1015,7 +1166,7 @@ def main() -> int:
     ap.add_argument("--to", dest="hi", type=int, default=20)
     ap.add_argument("--out-root", default=str(ROOT / "artifacts" / "h3-batch-E01"))
     ap.add_argument("--steps", type=int, default=None)
-    ap.add_argument("--gpu-blocks", type=int, default=24)
+    ap.add_argument("--gpu-blocks", type=int, default=26)
     ap.add_argument("--width", type=int, default=1344)
     ap.add_argument("--height", type=int, default=768)
     ap.add_argument("--seed", type=int, default=42)
@@ -1034,6 +1185,8 @@ def main() -> int:
     ap.add_argument("--python", default=TORCH_PY_DEFAULT)
     ap.add_argument("--phase-log", default="")
     args = ap.parse_args()
+    if int(args.gpu_blocks or 0) > 26:
+        raise SystemExit(f"gpu_blocks 封顶 26，收到 {args.gpu_blocks}")
 
     if args.phase:
         work = json.loads(Path(args.work).read_text(encoding="utf-8"))

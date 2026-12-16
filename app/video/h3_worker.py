@@ -249,6 +249,8 @@ def generate_ref2va(
     camera_motion_en: str = "",
     listeners_clause: str = "",
     gesture_level: str = "",
+    shot_size: str = "",
+    end_pose_en: str = "",
     steps: int | None = None,
 ) -> dict:
     """Run Ref2VA (image + audio → lip-synced video). Clear error if weights incomplete.
@@ -286,11 +288,18 @@ def generate_ref2va(
         meta["error"] = "h3_audio_missing"
         meta["error_message"] = "H3 Ref2VA 需要 edge-tts 音频（对口型由 TTS 控声）"
         return meta
-    # 静音配音直接拒：出片只会得到「对着空气说话」，还白烧一次完整去噪
+    # 静音配音直接拒：出片只会得到「对着空气说话」，还白烧一次完整去噪。
+    # 无口型动作/走位镜头音轨不钉口型（decode 后丢弃 H3 音轨），允许静音占位。
+    _no_lip_ptype = str(performance_type or "") in (
+        "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+    )
     try:
         from app.video.h3_frames import is_silent
 
-        if is_silent(audio):
+        if not _no_lip_ptype and is_silent(audio):
             meta["error"] = "h3_audio_silent"
             meta["error_message"] = (
                 "配音整段静音（edge-tts 回落占位），无法对口型；请先重录 TTS 再出片"
@@ -316,6 +325,8 @@ def generate_ref2va(
         camera_motion_en=camera_motion_en,
         listeners_clause=listeners_clause,
         gesture_level=gesture_level,
+        shot_size=shot_size,
+        end_pose_en=end_pose_en,
     )
     prompt = clean["prompt"]
     meta.update(sanitize_meta(clean))
@@ -376,7 +387,15 @@ def generate_ref2va(
 
     ptype = str(performance_type or "").strip()
     eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 4))
+    # 走位/无台词动作镜头一律不钉口型：decode 后由 h3_audio_policy 丢弃 H3 自生成音轨
     pin_audio = bool(ptype in LIPSYNC_TYPES) if ptype else bool(has_dialogue)
+    if ptype in (
+        "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+    ):
+        pin_audio = False
     meta["performance_steps"] = eff_steps
     meta["pin_audio"] = pin_audio
 
@@ -408,6 +427,14 @@ def generate_ref2va(
         meta["ok"] = True
         meta["path"] = str(out_mp4)
         meta["engine_used"] = h3_comfy.ENGINE_ID
+        try:
+            from app.video.h3_audio_policy import finalize_mp4_audio
+
+            meta["audio_policy"] = finalize_mp4_audio(
+                out_mp4, audio_in, pin=bool(pin_audio), sr=int(plan.get("sample_rate") or 32000)
+            )
+        except Exception as exc:
+            meta["audio_policy_error"] = f"{type(exc).__name__}: {exc}"[:200]
         return meta
 
     # Real call path: subprocess into torch env when available; still explicit on failure.
@@ -548,4 +575,12 @@ def generate_ref2va(
     meta.update(parsed)
     meta["ok"] = True
     meta["path"] = str(out_mp4)
+    try:
+        from app.video.h3_audio_policy import finalize_mp4_audio
+
+        meta["audio_policy"] = finalize_mp4_audio(
+            out_mp4, audio_in, pin=bool(pin_audio), sr=int(plan.get("sample_rate") or 32000)
+        )
+    except Exception as exc:
+        meta["audio_policy_error"] = f"{type(exc).__name__}: {exc}"[:200]
     return meta

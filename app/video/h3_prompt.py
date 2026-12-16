@@ -152,36 +152,132 @@ FRAMING_PREFIX: dict[str, str] = {
         "中景镜头，腰部以上入画，人物居中。"
         "| medium shot, waist-up framing, the subject centered in frame"
     ),
+    "medium_full": (
+        "中全景镜头，膝上入画，人物居中，构图和脸占画面比例与首帧完全一致，人物大小不变，脸占画面约百分之十五到二十五。"
+        "| medium full shot, knees-up framing matching the first frame, the subject centered in frame, "
+        "same framing and subject scale as the first frame, subject size unchanged, "
+        "face about fifteen to twenty percent of frame height"
+    ),
     "wide": (
         "远景镜头，人物全身与环境同框。"
         "| wide shot, full figure with the surrounding environment visible"
     ),
 }
 
+# 全镜头统一固定机位锁定。实测 H3 会把任何 "push-in / zoom / pan / dolly /
+# camera move" 措辞执行成强运镜：5 秒内人脸放大 2~2.5 倍，单人镜头嘴部 ROI
+# 漂出画面、多人镜头两侧听者被推出画外。所有镜头一律只用这一句机位词。
+CAMERA_STATIC_LOCK = (
+    "固定机位，不运镜。"
+    "| static locked-off camera, fixed shot, no camera movement"
+)
+
+# 多人镜头构图锁定：三人左中右站位，全程完整入画、不裁切。
+MULTI_COMPOSITION_LOCK = (
+    "左中右构图，三人全程完整入画，不裁切，所有人物始终留在画面内。"
+    "| left-center-right composition, three characters fully visible entire shot, "
+    "no cropping, all characters remain in frame"
+)
+
+# 多人镜头（人数未知时的兜底）
+MULTI_COMPOSITION_LOCK_GENERIC = (
+    "左中右构图，所有人物全程完整入画，不裁切，所有人物始终留在画面内。"
+    "| left-center-right composition, all characters fully visible entire shot, "
+    "no cropping, all characters remain in frame"
+)
+
 # 句尾锁定：只管「机位不动 + 口型跟声音」，构图交给句首，不重复。
 DIALOGUE_LOCK = (
-    "固定机位，无运镜。说话时嘴唇自然开合，口型跟着这句台词走。"
-    "| static locked-off camera, no camera movement, no zoom, no pull back, "
-    "lips moving naturally in sync with the speech"
+    "说话时嘴唇自然开合，口型跟着这句台词走，机位固定不动。"
+    "| lips moving naturally in sync with the speech; "
+    "static locked-off camera, fixed shot, no camera movement"
 )
 
-# 小动作/多人对话：保留上半身动作，不强制固定机位（允许极慢推），口型只锁说话人。
+# 小动作/多人对话：保留上半身动作；机位同样锁死。
 DIALOGUE_LOCK_SMALL_ACTION = (
-    "说话时嘴唇自然开合，口型跟着这句台词走；听者闭嘴沉默，目光注视说话人；机位稳定，允许极慢推。"
+    "说话时嘴唇自然开合，口型跟着这句台词走；听者闭嘴沉默，目光注视说话人；"
+    "机位固定不动，画面构图保持不变，所有人物始终留在画面内。"
     "| lips moving naturally in sync with the speech; listeners keep mouths closed and silent, "
-    "eyes on the speaker; camera steady, at most a very slow push-in"
+    "eyes on the speaker; static locked-off camera, fixed shot, no camera movement, "
+    "all characters remain in frame"
 )
 
-# 无台词动作：不锁口型、不强制固定机位（保留起身/转身/走位）。
+# 无台词动作：不锁口型，但机位仍统一固定（禁止 pan/zoom/follow 等运镜词）。
 ACTION_NO_DIALOGUE_LOCK = (
-    "一个清晰连贯的肢体动作，手部与肢体比例正常；如有画外音，不对口型。"
+    "一个清晰连贯的肢体动作，手部与肢体比例正常；如有画外音，不对口型；机位固定不动。"
     "| one clear continuous natural body action, anatomically correct hands and limbs; "
-    "offscreen voice-over if any, no lip sync required, no lip movement for narration"
+    "offscreen voice-over if any, no lip sync required, no lip movement for narration; "
+    "static locked-off camera, fixed shot, no camera movement"
 )
 
-CAMERA_SMALL_ACTION = (
-    "固定机位或极慢推，无突然运镜。"
-    "| steady camera, fixed or a very slow push-in, no sudden camera movement"
+# 走位镜头（walk / turn / stand_sit）：原地轻迈两步后站定，1.5s 起完全静止直到结束，膝上构图与首帧一致，固定机位。
+WALK_LOCK = (
+    "一个清晰连贯的原地走步动作：面向镜头，0到1.5秒原地轻迈两步，左右脚依次微微抬脚再落地；"
+    "1.5到3秒双脚平踩地面，完全静止站定直到结束，不再迈步、不再晃动，手臂自然垂放；"
+    "全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十五；"
+    "构图与首帧完全相同，保持膝上中全景和相同的人物大小，人物比例全程不变；"
+    "姿态与步态自然，手部与肢体比例正常不畸形；画面人物不对口型；固定中全景机位，不运镜，不变焦，从头到尾同一机位。"
+    "| faces the camera, 0-1.5s takes exactly two short steps in place, lifting each foot slightly in turn; "
+    "1.5-3.0s both feet planted flat and the body stands completely still until the end, not stepping any more, no sway; "
+    "staying at the same spot and the same distance from the camera, face stays clearly facing the camera throughout, "
+    "framing matches the first frame exactly, same knees-up medium-full framing and same subject size as the first frame throughout, "
+    "face about fifteen to twenty percent of frame height, anatomically correct legs, feet and hands, no lip movement for narration; "
+    "static locked-off medium-wide camera, no camera movement, no zoom"
+)
+
+# 起坐镜头：原地坐下/起身，不能用 WALK_LOCK（否则模型会“原地踏步”而不是坐下/起身）。
+SIT_STAND_LOCK = (
+    "一个清晰连贯的小幅原地起坐动作：面向镜头，从已靠近椅子的半蹲或已坐好的姿势开始，"
+    "双手与膝腿配合，小幅平稳地完成坐下或起身，动作幅度小、不要大幅上下移动，头顶全程留在画面内不出画；"
+    "全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十；"
+    "构图与首帧完全相同，保持膝上中全景和相同的人物大小，人物比例全程不变；"
+    "手部与肢体比例正常不畸形；画面人物不对口型；固定中全景机位，不运镜，不变焦，从头到尾同一机位。"
+    "| faces the camera, starts already half crouched close to the chair or already seated and completes only the last "
+    "small controlled sit-down or stand-up movement, hands and knees working together, small smooth weight shift, "
+    "head stays inside the frame below the top edge the whole time, no large vertical motion; "
+    "staying at the same spot and the same distance from the camera, face stays clearly facing the camera throughout, "
+    "framing matches the first frame exactly, same knees-up medium-full framing and same subject size as the first frame throughout, "
+    "face about fifteen to twenty percent of frame height, anatomically correct limbs and hands, no lip movement for narration; "
+    "static locked-off medium-wide camera, no camera movement, no zoom"
+)
+
+CAMERA_SMALL_ACTION = CAMERA_STATIC_LOCK
+
+# 硬禁运镜词（中英文）：任何子句命中即整条删除并替换成 CAMERA_STATIC_LOCK。
+# 注意 _STATIC 检查在它之前，所以「固定机位，不运镜」这类肯定句不会被误删。
+_CAMERA_MOVE_RE = re.compile(
+    r"("
+    r"推镜|推近|推进|缓缓推|极慢推|慢推|缓推|拉远|拉近|拉镜|后拉|前推|后撤|前移|后移|"
+    r"摇镜|摇摄|横摇|移镜|横移|跟拍|跟镜|跟移|运镜|环绕|手持|"
+    r"走向镜头|朝镜头走|向镜头走|走向前景|持续靠近|不断靠近|连续靠近|越来越近|"
+    r"push[\s_-]*in|pull[\s_-]*(?:out|back)|zoom(?:[\s_-]*(?:in|out))?|"
+    r"dolly|camera\s+push|pan(?:ning|s)?\b|camera\s+tilt|tilt\s+(?:up|down)|tracking\s+shot|"
+    r"camera\s+(?:move|movement|motion|follow\w*)|smooth\s+camera|steady\s+camera|"
+    r"handheld|crane|orbit|creep(?:ing)?\s*(?:in|out)|slow\s+drift|drift(?:ing)?\b|"
+    r"very\s+slow\s+subtle|"
+    r"walk(?:s|ing)?\s+(?:toward|towards|to)\s+(?:the\s+)?camera|"
+    r"continuous(?:ly)?\s+approach(?:ing|es)?|approach(?:ing|es)?\s+(?:the\s+)?camera|"
+    r"walk(?:s|ing)?\s+closer|moving?\s+closer\s+to\s+(?:the\s+)?camera|"
+    r"camera\s+follow(?:s|ing)?|follow(?:s|ing)?\s+(?:the\s+)?(?:character|subject|body)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+# 走位镜头里的「走到大特写 / 走向镜头 / 持续靠近」：walk_in 不能一条从全景走到大特写，
+# 命中即删除该子句，由 WALK_LOCK 统一改成「走两步停在中景位，全身留在画面内」。
+_WALK_APPROACH_OR_CLOSEUP_RE = re.compile(
+    r"("
+    r"大特写|极特写|超特写|脸部特写|面部特写|特写|近景|"
+    r"走到(?:镜头|画面)?(?:前|近|边|大特写)?|走到大特写|持续靠近|不断靠近|连续靠近|走向镜头|朝镜头走|向镜头走|"
+    r"close[\s-]*up|extreme\s*close|face\s*close|"
+    r"walk(?:s|ing)?\s+(?:toward|towards|to)\s+(?:the\s+)?camera|"
+    r"walk(?:s|ing)?\s+closer|moving?\s+closer|"
+    r"continuous(?:ly)?\s+approach|approach(?:es|ing)?\s+(?:the\s+)?camera|"
+    r"ends?\s+(?:very\s+)?close\s+to\s+(?:the\s+)?camera|"
+    r"big\s+close|fills\s+the\s+frame"
+    r")",
+    re.IGNORECASE,
 )
 
 # 小动作/多人对话：删除会把人物带出画面的大走位/背对/大幅挥手，保留上半身手势。
@@ -268,6 +364,7 @@ def framing_prefix(
     *,
     has_dialogue: bool = True,
     performance_type: str | None = None,
+    shot_size: str = "",
 ) -> dict:
     """决定这条镜头该用哪个构图宣示，并说明是否被强制改过。
 
@@ -296,6 +393,16 @@ def framing_prefix(
     elif ptype == "multi_dialogue_small_action":
         kind = "wide" if guessed == "wide" else "medium"
         forced = guessed not in ("medium", "wide")
+    elif ptype in ("action_walk_no_dialogue", "action_turn_no_dialogue", "action_stand_sit_no_dialogue"):
+        # 走位镜头固定中全景/全景，全身完整入画（徒步/转身/起坐不被裁掉腿脚）
+        ss = str(shot_size or "").strip()
+        if ss == "medium_full":
+            kind = "medium_full"
+        elif ss == "full_body":
+            kind = "wide"
+        else:
+            kind = "wide" if guessed in ("wide", None) else ("medium_full" if guessed == "medium" else guessed)
+        forced = kind not in (guessed, "wide") or guessed in ("close", "extreme") or ss in ("full_body", "medium_full")
     elif ptype in ("reaction_silent", "action_no_dialogue"):
         kind = guessed or "medium"
         forced = False
@@ -325,6 +432,9 @@ def sanitize_h3_prompt(
     camera_motion_en: str = "",
     listeners_clause: str = "",
     gesture_level: str = "",
+    cast: list[str] | None = None,
+    shot_size: str = "",
+    end_pose_en: str = "",
 ) -> dict:
     """清洗 H3 提示词（按 performance_type 分级），并把构图宣示放到最开头。
 
@@ -344,18 +454,21 @@ def sanitize_h3_prompt(
         ``framing_out``（最终景别档位）、``forced_closeup``（是否强制收到近景）、
         ``anchored``（是否加了句尾锁定）。
     """
-    from app.video.performance import PERFORMANCE_TYPES
+    from app.video.performance import PERFORMANCE_TYPES, WALK_TYPES
 
     original = str(prompt or "").strip()
     ptype = str(performance_type or "").strip()
     if ptype not in PERFORMANCE_TYPES:
         ptype = ""
     profile = ptype or ("dialogue_closeup" if has_dialogue else "legacy_silent")
-    fp = framing_prefix(framing, original, has_dialogue=has_dialogue, performance_type=ptype or None)
+    fp = framing_prefix(
+        framing, original, has_dialogue=has_dialogue, performance_type=ptype or None, shot_size=shot_size
+    )
     tight = fp["kind"] in ("close", "extreme")
     conservative = profile in ("dialogue_closeup", "reaction_silent")
     small = profile in ("dialogue_small_action", "multi_dialogue_small_action")
-    action_only = profile == "action_no_dialogue"
+    walk_shot = profile in WALK_TYPES
+    action_only = profile == "action_no_dialogue" or walk_shot
     legacy_silent = profile == "legacy_silent"
 
     kept: list[str] = []
@@ -388,7 +501,21 @@ def sanitize_h3_prompt(
 
         if _STATIC.search(clause):
             saw_static = True
-            kept.append("固定机位，不运镜")
+            kept.append(CAMERA_STATIC_LOCK)
+            continue
+
+        # 硬禁运镜：任何 push-in / zoom / pan / dolly / camera move / 推拉摇移
+        # 措辞整条删除，统一替换成全镜头唯一的固定机位句。
+        if _CAMERA_MOVE_RE.search(clause):
+            saw_static = True
+            dropped.append(clause)
+            kept.append(CAMERA_STATIC_LOCK)
+            continue
+
+        # 走位镜头禁止「从全景走到大特写/走向镜头/持续靠近」：
+        # 删除该类子句，改由 WALK_LOCK 固定「走两步停在中景位，全身留在画面内」。
+        if walk_shot and _WALK_APPROACH_OR_CLOSEUP_RE.search(clause):
+            dropped.append(clause)
             continue
 
         if profile in ("dialogue_closeup", "legacy_silent"):
@@ -434,16 +561,12 @@ def sanitize_h3_prompt(
         if small:
             # 小动作 / 多人对话：保留上半身手势/前倾/指/摊手/拍桌/转身45°，
             # 删除起身走远、背对、大幅挥手；景别词归一成中景，避免和句首中景冲突。
+            # 运镜词已在上面硬禁分支统一处理。
             if _BIG_MOVE_DROP.search(clause):
                 dropped.append(clause)
                 continue
             if _REMOTE_OUT.search(clause):
-                if _PUSH_IN.search(clause):
-                    m = _PUSH_IN.search(clause)
-                    kept.append(clause[max(0, m.start() - 4): m.end() + 4])
-                    dropped.append(clause)
-                else:
-                    dropped.append(clause)
+                dropped.append(clause)
                 continue
             if _CLOSEUP_WORD_RE.search(clause):
                 clause = _CLOSEUP_WORD_RE.sub("中景", clause)
@@ -452,7 +575,8 @@ def sanitize_h3_prompt(
             kept.append(clause)
             continue
 
-        # action_no_dialogue：保留起身/转身/走位/递物与运镜，不强制近景/固定机位/口型
+        # action_no_dialogue / 走位：保留起身/转身/走位/递物，不强制近景/口型；
+        # 运镜/走向镜头/持续靠近类子句已在上方全局硬禁分支删除。
         kept.append(clause)
 
     body = _join(kept)
@@ -464,28 +588,60 @@ def sanitize_h3_prompt(
         # 原文没提机位时也要显式锁死，否则模型会自己编一个运镜
         body = "固定机位，不运镜，" + body if body else "固定机位，不运镜"
 
+    lock_cn = "固定机位，不运镜"
+    lock_en = "static locked-off camera, fixed shot, no camera movement"
+    if lock_en not in (body or "").lower() and lock_cn not in (body or ""):
+        # 所有 profile（含 action_no_dialogue / reaction_silent / 无台词）一律显式
+        # 写出固定机位，保证正文 + 句尾锁定各出现一次且全文无任何推拉摇移措辞。
+        body = f"{body}，{CAMERA_STATIC_LOCK}" if body else CAMERA_STATIC_LOCK
+
     prefix = fp["prefix"]
     if profile == "dialogue_closeup":
         lock = DIALOGUE_LOCK if has_dialogue else SILENT_LOCK
     elif small:
         lock = DIALOGUE_LOCK_SMALL_ACTION if has_dialogue else SILENT_LOCK
+    elif walk_shot:
+        lock = SIT_STAND_LOCK if ptype == "action_stand_sit_no_dialogue" else WALK_LOCK
     elif action_only:
         lock = ACTION_NO_DIALOGUE_LOCK
     else:
         lock = SILENT_LOCK
 
-    # 独立运镜（小动作/多人允许极慢推；动作镜头跟拍；反应镜头轻稳）
-    cam_clause = ""
-    cam_raw = str(camera_motion_en or "").strip()
-    if small and has_dialogue and not saw_static:
-        cam_clause = cam_raw or CAMERA_SMALL_ACTION
-    elif ptype in ("reaction_silent", "action_no_dialogue") and cam_raw and not saw_static:
-        cam_clause = cam_raw
-    if cam_clause and cam_clause.lower() in (body or "").lower():
+    # 独立运镜：全镜头统一固定机位，不再采用 shot.camera_motion_en 的任何运镜措辞。
+    cam_clause = CAMERA_STATIC_LOCK
+    if cam_clause.lower() in (body or "").lower() or "static locked-off camera" in (body or "").lower():
         cam_clause = ""
+
+    # 多人构图锁定：左中右站位 + 全程完整入画不裁切。
+    multi_clause = ""
+    if ptype == "multi_dialogue_small_action" or bool(listeners_clause and str(listeners_clause).strip()):
+        n_cast = len(cast) if isinstance(cast, (list, tuple)) else 0
+        if n_cast == 3:
+            multi_clause = MULTI_COMPOSITION_LOCK
+        else:
+            multi_clause = MULTI_COMPOSITION_LOCK_GENERIC
+        if multi_clause.lower() in (body or "").lower():
+            multi_clause = ""
 
     # 活人感 / 动作时间轴：按 performance_type 注入具体动作（见 liveness.py）
     from app.video.liveness import video_liveness
+
+    def _scrub_motion(text: str) -> str:
+        """动作/到达姿态里也不能残留运镜或走向镜头/持续靠近措辞（它们在 liveness 之后才注入）。"""
+        s = str(text or "").strip()
+        if not s:
+            return ""
+        parts = [p.strip() for p in re.split(r"[，,；;。\n]+", s) if p.strip()]
+        keep = [
+            p
+            for p in parts
+            if not _CAMERA_MOVE_RE.search(p)
+            and not (walk_shot and _WALK_APPROACH_OR_CLOSEUP_RE.search(p))
+        ]
+        return "，".join(keep)
+
+    body_motion_en = _scrub_motion(body_motion_en)
+    end_pose_en = _scrub_motion(end_pose_en)
 
     alive = video_liveness(
         framing=framing,
@@ -496,6 +652,7 @@ def sanitize_h3_prompt(
         performance_type=ptype or None,
         body_motion_en=str(body_motion_en or "").strip() if ptype else "",
         listeners_clause=str(listeners_clause or "").strip() if profile == "multi_dialogue_small_action" else "",
+        end_pose_en=str(end_pose_en or "").strip() if walk_shot else "",
     )
 
     sections = [prefix]
@@ -503,6 +660,8 @@ def sanitize_h3_prompt(
         sections.append(body)
     if cam_clause:
         sections.append(cam_clause)
+    if multi_clause:
+        sections.append(multi_clause)
     sections.append(lock)
     sections.append(alive)
     fixed = sum(len(s) for s in sections if s != body) + len(sections) * 2
@@ -526,6 +685,7 @@ def sanitize_h3_prompt(
         "background_demoted": props[:3],
         "liveness": alive,
         "camera_clause": cam_clause,
+        "composition_clause": multi_clause,
         "len_in": len(original),
         "len_out": len(cleaned),
     }

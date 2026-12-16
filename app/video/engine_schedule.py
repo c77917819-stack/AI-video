@@ -178,8 +178,17 @@ def choose_engine(shot: dict | None, *, h3_runnable: bool | None = None) -> dict
         "dialogue_small_action",
         "multi_dialogue_small_action",
         "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
     )
-    if perf_explicit and ptype == "action_no_dialogue":
+    if perf_explicit and ptype in (
+        "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+    ):
+        # 走位/动作镜头：先由 H3 8 步不钉口型出片验证全身动作；禁用静态图 Ken Burns 冒充走路
         engine = ENGINE_H3
         reason = f"performance:{ptype}"
     elif perf_explicit and ptype in ("dialogue_closeup", "dialogue_small_action", "multi_dialogue_small_action"):
@@ -202,7 +211,16 @@ def choose_engine(shot: dict | None, *, h3_runnable: bool | None = None) -> dict
         "engine": engine,
         "engine_label": ENGINE_H3_LABEL if engine == ENGINE_H3 else ENGINE_LTX_LABEL,
         "engine_reason": reason,
-        "lip_sync": engine == ENGINE_H3,
+        "lip_sync": bool(
+            engine == ENGINE_H3
+            and ptype
+            not in (
+                "action_no_dialogue",
+                "action_walk_no_dialogue",
+                "action_turn_no_dialogue",
+                "action_stand_sit_no_dialogue",
+            )
+        ),
     }
     if engine == ENGINE_H3 and h3_runnable is False:
         # 仅告警：调度照旧派 H3，失败就明确报错（不静默降级）

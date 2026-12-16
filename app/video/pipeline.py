@@ -5280,6 +5280,16 @@ class VideoPipeline:
                         break
             if feedback:
                 lines = f"{lines}（{feedback}）" if lines else feedback
+            # 走位/无台词动作镜头：不锁口型，台词（若有）只作为画外音 voiceover_text；
+            # 无台词的走位镜头生成等长静音占位（decode 丢弃 H3 音轨，按 audio_policy 混静音/环境）。
+            from app.video.performance import ACTION_TYPES, normalize_performance as _norm_perf
+
+            _norm_perf(shot)
+            _ptype = str(shot.get("performance_type") or "")
+            _is_action = _ptype in ACTION_TYPES
+            if _is_action:
+                # 走位/动作镜头的台词只认 shot 自己的画外音，不继承场次 beat 的同屏台词
+                lines = str(shot.get("voiceover_text") or shot.get("dialogue") or "").strip()
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
             # 配音时长要对齐「合法帧数」，不是原始秒数：
             # 6.0s = 144 帧非法 → 实际成片是 141 帧（5.875s）。若配音按 6.0s 录，
@@ -5287,23 +5297,42 @@ class VideoPipeline:
             from app.video.h3_frames import plan_frames
 
             sec_tts = float(plan_frames(sec)["seconds"])
-            vinfo = voice_for_shot(shot, locks)
-            # persist speaker binding on shot so redraw/TTS 重录仍同声
-            if vinfo.get("speaker"):
-                shot["speaker"] = vinfo["speaker"]
-            shot["tts_voice"] = vinfo["voice"]
-            cl["shot"] = shot
-            tts_meta = {}
-            emo = str(shot.get("emotion") or "")
-            try:
-                # EdgeTTSProvider.synthesize 只返回 Path；底层写 .tts.json
-                out = tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"], emotion=emo)
-                side = Path(out).with_suffix(".tts.json") if out else path.with_suffix(".tts.json")
-                if side.exists():
-                    tts_meta = json.loads(side.read_text(encoding="utf-8"))
-            except TypeError:
-                # 老 provider 没有 emotion 参数：退回原签名，别让整集配音卡住
-                tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"])
+            if _is_action and not lines:
+                # 纯动作/走位无画外音：等长静音占位（不进入 H3 成片音轨，decode 丢弃 H3 自生成音）
+                vinfo = {"speaker": None, "source": "silence", "voice": (locks.get("narrator_voice") or "")}
+                try:
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                            "-i", "anullsrc=r=32000:cl=stereo", "-t", f"{sec_tts:.3f}", str(path),
+                        ],
+                        check=True, capture_output=True, timeout=60,
+                    )
+                    tts_meta = {"provider": "silence", "seconds": sec_tts}
+                except Exception as exc:
+                    tts_meta = {"provider": "silence", "error": str(exc)[:120]}
+            else:
+                vshot = shot
+                if _is_action and not shot.get("speakers") and (shot.get("cast") or []):
+                    # 画外音优先用同框角色声线，保持全片同角色同声
+                    vshot = {**shot, "speaker": str((shot.get("cast") or [""])[0])}
+                vinfo = voice_for_shot(vshot, locks)
+                # persist speaker binding on shot so redraw/TTS 重录仍同声
+                if vinfo.get("speaker") and not _is_action:
+                    shot["speaker"] = vinfo["speaker"]
+                shot["tts_voice"] = vinfo["voice"]
+                cl["shot"] = shot
+                tts_meta = {}
+                emo = str(shot.get("emotion") or "")
+                try:
+                    # EdgeTTSProvider.synthesize 只返回 Path；底层写 .tts.json
+                    out = tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"], emotion=emo)
+                    side = Path(out).with_suffix(".tts.json") if out else path.with_suffix(".tts.json")
+                    if side.exists():
+                        tts_meta = json.loads(side.read_text(encoding="utf-8"))
+                except TypeError:
+                    # 老 provider 没有 emotion 参数：退回原签名，别让整集配音卡住
+                    tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"])
             cl.setdefault("assets", {})["tts"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["tts_meta"] = {
                 "voice": vinfo["voice"],

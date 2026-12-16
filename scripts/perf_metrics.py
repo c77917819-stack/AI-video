@@ -59,6 +59,69 @@ def _insight_app():
     return app
 
 
+def _lip_open_series(frames: list) -> np.ndarray:
+    """逐帧主脸嘴部张开度（insightface 3D68 内唇点距离 / 眼距）。
+
+    相比「嘴部框帧差」，这个量不随推镜/头动变化：推镜只改变眼距和唇距的
+    缩放比例，归一化后不变；闭口时上下内唇间距接近 0，能直接区分「说话
+    张口」和「静音闭嘴」。多人镜头如果最大脸不是说话人，需另用身份跟踪脚本。
+    """
+    try:
+        from insightface.app import FaceAnalysis
+
+        app = FaceAnalysis(
+            name="buffalo_l",
+            providers=["CPUExecutionProvider"],
+            allowed_modules=["detection", "landmark_3d_68"],
+        )
+        app.prepare(ctx_id=-1, det_size=(480, 480))
+        out = []
+        for fr in frames:
+            faces = app.get(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
+            if not faces:
+                out.append(np.nan)
+                continue
+            f = max(faces, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))
+            pts = getattr(f, "landmark_3d_68", None)
+            if pts is None:
+                out.append(np.nan)
+                continue
+            up = (pts[62, :2] + pts[63, :2]) / 2.0
+            lo = (pts[65, :2] + pts[66, :2]) / 2.0
+            iod = float(np.linalg.norm(pts[36, :2] - pts[45, :2]))
+            out.append(float(np.linalg.norm(up - lo)) / (iod + 1e-9))
+        return np.asarray(out, dtype=np.float64)
+    except Exception:
+        return np.asarray([], dtype=np.float64)
+
+
+def _fill_nan(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    good = ~np.isnan(x)
+    if not good.any():
+        return np.zeros_like(x)
+    idx = np.arange(x.size)
+    return np.interp(idx, idx[good], x[good])
+
+
+def _detrend(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    if x.size < 4:
+        return x - x.mean()
+    t = np.arange(x.size)
+    return x - np.polyval(np.polyfit(t, x, 2), t)
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float | None:
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    n = min(a.size, b.size)
+    a, b = a[:n], b[:n]
+    if n < 4 or a.std() < 1e-9 or b.std() < 1e-9:
+        return None
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def _embed_face(app, img_rgb: np.ndarray) -> np.ndarray | None:
     try:
         faces = app.get(img_rgb)
@@ -159,21 +222,40 @@ def analyze(video: Path, refs: list[Path], wav_path: Path | None, out_dir: Path 
     face_region_lip = None
     body_mask = None
     bg_mask = None
-    # 用首个采样里最大的脸 bbox 估算区域（固定区域便于对比跨帧能量）
+    # 用采样帧的主脸 bbox 线性插值逐帧跟踪，不能拿首帧 bbox 锁死：
+    # H3 很容易做推镜，首帧嘴框到后半段会漂到脖子/胸口，lip_diff 就量到身体动作了。
     first_face = next((s["main_bbox"] for s in face_samples if s.get("main_bbox")), None)
-    if first_face:
-        fx1, fy1, fx2, fy2 = first_face
+    valid_boxes = [(s["frame"], s["main_bbox"]) for s in face_samples if s.get("main_bbox")]
+
+    def _tracked_bbox(frame_idx: int):
+        if not valid_boxes:
+            return None
+        if frame_idx <= valid_boxes[0][0]:
+            return valid_boxes[0][1]
+        if frame_idx >= valid_boxes[-1][0]:
+            return valid_boxes[-1][1]
+        for (f0, b0), (f1, b1) in zip(valid_boxes, valid_boxes[1:]):
+            if f0 <= frame_idx <= f1:
+                t = (frame_idx - f0) / max(1, f1 - f0)
+                return [b0[k] * (1 - t) + b1[k] * t for k in range(4)]
+        return valid_boxes[-1][1]
+
+    def _lip_box_for(bbox):
+        fx1, fy1, fx2, fy2 = bbox
         fw_, fh_ = fx2 - fx1, fy2 - fy1
         mx1, mx2 = int(fx1 + 0.25 * fw_), int(fx2 - 0.25 * fw_)
         my1, my2 = int(fy1 + 0.62 * fh_), int(fy2 + 0.05 * fh_)
         mx1, mx2 = max(0, min(w - 1, mx1)), max(0, min(w, mx2))
         my1, my2 = max(0, min(h - 1, my1)), max(0, min(h, my2))
-        lip_region = (mx1, my1, mx2, my2)
+        return (mx1, my1, mx2, my2)
+
+    if first_face:
+        fx1, fy1, fx2, fy2 = first_face
+        fw_, fh_ = fx2 - fx1, fy2 - fy1
         bx1, by1, bx2, by2 = int(max(0, fx1 - 0.6 * fw_)), int(min(h, fy2)), int(min(w, fx2 + 0.6 * fw_)), h
         body_region = (bx1, by1, bx2, by2)
         bg_region = (0, 0, w, max(1, int(h * 0.12)))
     else:
-        lip_region = (int(w * 0.4), int(h * 0.35), int(w * 0.6), int(h * 0.5))
         body_region = (int(w * 0.2), int(h * 0.5), int(w * 0.8), h)
         bg_region = (0, 0, w, max(1, int(h * 0.12)))
 
@@ -187,12 +269,18 @@ def analyze(video: Path, refs: list[Path], wav_path: Path | None, out_dir: Path 
     bg_diff = []
     face_diff = []
     moving_px = []
-    face_region_reg = tuple(int(v) for v in first_face) if first_face else (0, 0, w, h)
     for i in range(1, n):
         g = cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY)
         diff = cv2.absdiff(g, gray_prev).astype(np.float32)
         flow = cv2.calcOpticalFlowFarneback(gray_prev, g, None, 0.5, 3, 15, 3, 5, 1.2, 0)
         mag = np.sqrt(flow[..., 0] ** 2 + flow[..., 1] ** 2)
+        bbox = _tracked_bbox(i)
+        if bbox is not None:
+            lip_region = _lip_box_for(bbox)
+            face_region_reg = tuple(int(v) for v in bbox)
+        else:
+            lip_region = (int(w * 0.4), int(h * 0.35), int(w * 0.6), int(h * 0.5))
+            face_region_reg = (0, 0, w, h)
         lip_diff.append(_roi_mean(diff, lip_region))
         face_diff.append(_roi_mean(diff, face_region_reg))
         body_flow.append(_roi_mean(mag, body_region))
@@ -203,11 +291,62 @@ def analyze(video: Path, refs: list[Path], wav_path: Path | None, out_dir: Path 
 
     env = _audio_envelope(wav_path, fps, n) if wav_path else None
     lip_corr = None
+    lip_open = None
     if env is not None and len(lip_diff) == n - 1:
         ld = np.asarray(lip_diff, dtype=np.float32)
-        ev = env[:-1]
-        if ld.std() > 1e-6 and ev.std() > 1e-6:
-            lip_corr = float(np.corrcoef(ld, ev)[0, 1])
+        ev = env[1:n]
+        c = _corr(ld, ev)
+        lip_corr = c
+
+    # 关键点嘴型张开度：不受推镜/头动干扰的同步指标
+    if env is not None:
+        open_series = _lip_open_series(frames)
+        if open_series.size == n:
+            tracked = np.isfinite(open_series)
+            si = _fill_nan(open_series)
+            raw = _corr(env, si)
+            det = _corr(_detrend(env), _detrend(si))
+            best_lag, best_corr = 0, raw or 0.0
+            for lag in range(-4, 5):
+                if lag > 0:
+                    a_, b_ = env[:-lag], si[lag:]
+                elif lag < 0:
+                    a_, b_ = env[-lag:], si[:lag]
+                else:
+                    a_, b_ = env, si
+                c_ = _corr(a_, b_)
+                if c_ is not None and abs(c_) > abs(best_corr):
+                    best_lag, best_corr = lag, c_
+            # 打乱音频时间的零假设显著性
+            z = None
+            if det is not None:
+                de, ds = _detrend(env), _detrend(si)
+                rng = np.random.default_rng(0)
+                null = []
+                for _ in range(200):
+                    k = int(rng.integers(8, max(9, n - 8)))
+                    c_ = _corr(np.roll(de, k), ds)
+                    if c_ is not None:
+                        null.append(c_)
+                if len(null) > 5:
+                    sd = float(np.std(null)) + 1e-9
+                    z = round((det - float(np.mean(null))) / sd, 2)
+            thr = max(1e-4, 0.15 * float(np.max(env)))
+            act = env > thr
+            active_mean = float(si[act].mean()) if act.any() else None
+            silent_mean = float(si[~act].mean()) if (~act).any() else None
+            lip_open = {
+                "frames_tracked": int(tracked.sum()),
+                "open_audio_corr": round(raw, 3) if raw is not None else None,
+                "open_audio_corr_detrended": round(det, 3) if det is not None else None,
+                "open_best_lag": int(best_lag),
+                "open_best_corr": round(float(best_corr), 3),
+                "open_z_vs_null": z,
+                "open_active_mean": round(active_mean, 4) if active_mean is not None else None,
+                "open_silence_mean": round(silent_mean, 4) if silent_mean is not None else None,
+                "open_active_silence_ratio": round(active_mean / (silent_mean + 1e-9), 2)
+                if active_mean is not None and silent_mean is not None else None,
+            }
 
     counts = [s["count"] for s in face_samples]
     cos_vals = [s["face_cos_ref"] for s in face_samples if s["face_cos_ref"] is not None]
@@ -247,6 +386,7 @@ def analyze(video: Path, refs: list[Path], wav_path: Path | None, out_dir: Path 
             ) if body_flow and face_diff else None,
             "background_diff_mean": round(float(np.mean(bg_diff)), 4) if bg_diff else None,
             "lip_audio_corr": round(lip_corr, 4) if lip_corr is not None else None,
+            "lip_landmark": lip_open,
         },
         "face_samples": face_samples,
     }

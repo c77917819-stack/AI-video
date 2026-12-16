@@ -2239,16 +2239,41 @@ SCREENPLAY_INHERIT_FIELDS = (
     "composition_layout",
     "needs_lipsync",
     "lipsync_target",
+    "start_pose_en",
+    "end_pose_en",
+    "scene_need",
+    "shot_size",
+    "dialogue_mode",
+    "camera_motion_en",
+    "continuity",
+    "audio_policy",
+    "walk_stage",
+    "walk_progression_split",
+    "voiceover_text",
+    "gesture_level",
 )
 
+# 走位镜头时长硬约束 2-4 秒（单一动作）；其余镜头 4-8 秒。
+WALK_SEC_MIN = 2.0
+WALK_SEC_MAX = 4.0
 
-def _script_sec(v: Any, default: float = 6.0) -> float:
+
+def _is_walk_shot(sh: dict | None) -> bool:
+    from app.video.performance import WALK_TYPES
+
+    return str((sh or {}).get("performance_type") or "").strip() in WALK_TYPES
+
+
+def _script_sec(v: Any, default: float = 6.0, *, walk: bool = False) -> float:
     try:
         s = float(v)
     except (TypeError, ValueError):
         s = float(default)
     if s <= 0:
         s = float(default)
+    if walk:
+        s = max(float(WALK_SEC_MIN), min(float(WALK_SEC_MAX), s))
+        return float(round(s, 1))
     s = max(float(CLIP_SEC_MIN), min(float(CLIP_SEC_MAX), s))
     return float(int(round(s)))
 
@@ -2267,22 +2292,30 @@ def _clean_names(v: Any) -> list[str]:
 
 
 def _fit_script_durations(shots: list[dict], target_sec: int) -> None:
-    """把逐场剧本总时长对齐到本集目标时长（每镜仍限制在 4–8 秒）。"""
+    """把逐场剧本总时长对齐到本集目标时长。
+
+    走位镜头固定 2–4 秒不参与拉伸；其余镜头在 4–8 秒内调整。
+    """
     if not shots:
         return
-    n = len(shots)
-    target = max(CLIP_SEC_MIN * n, min(CLIP_SEC_MAX * n, int(round(target_sec or 0)) or n * 6))
     for sh in shots:
-        sh["target_sec"] = _script_sec(sh.get("target_sec"))
+        sh["target_sec"] = _script_sec(sh.get("target_sec"), walk=_is_walk_shot(sh))
+    flex = [sh for sh in shots if not _is_walk_shot(sh)]
+    if not flex:
+        return
+    fixed_sum = float(sum(float(sh.get("target_sec") or 0) for sh in shots if _is_walk_shot(sh)))
+    lo = fixed_sum + CLIP_SEC_MIN * len(flex)
+    hi = fixed_sum + CLIP_SEC_MAX * len(flex)
+    target = max(lo, min(hi, int(round(target_sec or 0)) or len(shots) * 6))
     cur = float(sum(float(sh.get("target_sec") or 6) for sh in shots))
-    # 有界调整：每次从最接近 4/8 边界方向可动的镜头手里挪 1 秒
+    # 有界调整：只动非走位镜头，每次挪 1 秒
     for _ in range(10000):
         diff = target - cur
         if abs(diff) < 0.5:
             break
         step = 1.0 if diff > 0 else -1.0
         moved = False
-        for sh in shots:
+        for sh in flex:
             val = float(sh.get("target_sec") or 6)
             if step > 0 and val < CLIP_SEC_MAX:
                 sh["target_sec"] = val + 1.0
@@ -2308,7 +2341,7 @@ def normalize_episode_screenplay(
     title: str = "",
 ) -> dict[str, Any]:
     """把逐场剧本 LLM 输出归一化成稳定结构（含表演字段，供切片硬继承）。"""
-    from app.video.performance import normalize_performance
+    from app.video.performance import normalize_performance, split_walk_progression
 
     raw = data if isinstance(data, dict) else {}
     raw_scenes = raw.get("scenes") if isinstance(raw.get("scenes"), list) else []
@@ -2320,10 +2353,14 @@ def normalize_episode_screenplay(
             sc.get("beats") if isinstance(sc.get("beats"), list) else []
         )
         shots: list[dict[str, Any]] = []
-        for sh in raw_shots:
+        scene_i = len(scenes) + 1
+        for sh_i, sh in enumerate(raw_shots, start=1):
             if not isinstance(sh, dict):
                 continue
             shot = dict(sh)
+            # 走位拆镜需要稳定的唯一 shot_id 作为 continuity.from_shot / to_shot 锚点
+            if not str(shot.get("shot_id") or "").strip():
+                shot["shot_id"] = f"E{int(episode or 0):02d}_S{scene_i:02d}_{sh_i:02d}"
             dialogue = str(shot.get("dialogue") or "").strip()
             cast = _clean_names(shot.get("cast"))
             speakers = _clean_names(shot.get("speakers"))
@@ -2349,7 +2386,7 @@ def normalize_episode_screenplay(
             shot["speakers"] = speakers
             shot["listeners"] = listeners
             shot["lipsync_target"] = lipsync_target
-            shot["target_sec"] = _script_sec(shot.get("target_sec"))
+            shot["target_sec"] = _script_sec(shot.get("target_sec"), walk=_is_walk_shot(shot))
             shot["framing"] = str(shot.get("framing") or "中景").strip()
             shot["composition"] = str(shot.get("composition") or ("single" if len(cast) <= 1 else ("ots" if len(cast) == 2 else "wide_group"))).strip()
             shot["emotion"] = str(shot.get("emotion") or sc.get("emotion") or "").strip()
@@ -2361,13 +2398,15 @@ def normalize_episode_screenplay(
                 loc = str(sc.get("location") or "").strip()
                 shot["visual"] = " ".join(x for x in (loc, shot.get("action") or shot.get("action_desc_en") or "") if x)
             shot["action_desc_en"] = str(shot.get("action_desc_en") or "").strip()
-            normalize_performance(shot)
-            if shot.get("needs_lipsync"):
-                if not shot.get("lipsync_target") and shot.get("speakers"):
-                    shot["lipsync_target"] = shot["speakers"][0]
-            else:
-                shot["lipsync_target"] = None
-            shots.append(shot)
+            # 走位默认拆镜：中全景走1-2步停住 → 中景到达 → 特写说话/反应
+            for piece in split_walk_progression(dict(shot)):
+                normalize_performance(piece)
+                if piece.get("needs_lipsync"):
+                    if not piece.get("lipsync_target") and piece.get("speakers"):
+                        piece["lipsync_target"] = piece["speakers"][0]
+                else:
+                    piece["lipsync_target"] = None
+                shots.append(piece)
         if not shots:
             continue
         for i, shot in enumerate(shots, start=1):
@@ -2526,8 +2565,10 @@ def write_episode_screenplay(
   人物动作起势（start_pose_en）与连续动作时间轴（body_motion_en，按秒描述 0-1.5s / 1.5-3s…）、
   谁说话（speakers）谁倾听（listeners）、多人左中右站位（composition_layout，如 left:角色A, center:角色B, right:角色C；单人 center:角色A）、
   情绪（emotion，具体情绪词）、环境音（ambient_sfx，具体声源）。
-- performance_type 五选一：dialogue_closeup / dialogue_small_action / multi_dialogue_small_action / reaction_silent / action_no_dialogue。
-- needs_lipsync：只有说话镜头且 speakers 非空时为 true，此时 lipsync_target 写唯一说话人角色名；倾听/反应/动作镜头 false 且 lipsync_target=null。
+- performance_type 八选一：dialogue_closeup / dialogue_small_action / multi_dialogue_small_action / reaction_silent / action_no_dialogue / action_walk_no_dialogue / action_turn_no_dialogue / action_stand_sit_no_dialogue。
+- 走位镜头（action_walk_no_dialogue / action_turn_no_dialogue / action_stand_sit_no_dialogue）必须带 scene_need（walk_in / walk_out / cross_screen / stand_up_sit_down / turn_around / multi_blocking）、shot_size（full_body / medium_full，默认 medium_full）、start_pose_en（起步姿态）、end_pose_en（到达姿态：takes two short steps sideways toward screen-left/right while keeping the same distance from the camera and stops at mid-ground；禁止向前走/takes two steps forward）、continuity（screen_direction/from_shot/to_shot/position_match）、dialogue_mode=offscreen_voiceover 或 none、audio_policy；固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow 和 walk toward camera / continuous approach，时长 2-4 秒，只走 1-2 步或转身/起身。
+- 走位默认拆镜：中全景走 1-2 步停住（脸占屏 15-25%）→ 中景到达/停住 → 特写说话/反应（有台词才 4 步 + 钉扎）；禁止一条长镜头从全景一路走到大特写；dialogue_walk 默认拆镜，长台词另拆说话镜。
+- needs_lipsync：只有说话镜头且 speakers 非空时为 true，此时 lipsync_target 写唯一说话人角色名；倾听/反应/动作/走位镜头 false 且 lipsync_target=null。
 - 多人同框同镜只能有一个说话人；另一人闭嘴倾听；一句台词两人都说就拆成两个镜头。
 - action_desc_en 必须纯英文（Flux 首帧用），只写纯视觉画面：谁+在哪+穿什么+动作+环境光影+景别；严禁数字/时间/字幕/UI/文字概念。
 - 必须继承故事设定库：核心人设/场景/服装/face_id / scene_id / voice_id 不得改写；动态换装/受伤等引用 state_version。
@@ -2579,15 +2620,21 @@ def write_episode_screenplay(
           "listeners": ["同框但闭嘴的倾听者角色名"],
           "needs_lipsync": true,
           "lipsync_target": "说话人角色名或 null",
-          "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue",
+          "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue | action_walk_no_dialogue | action_turn_no_dialogue | action_stand_sit_no_dialogue",
           "gesture_level": "none | micro | medium | full_body",
+          "scene_need": "walk_in | walk_out | cross_screen | stand_up_sit_down | turn_around | multi_blocking（非走位留空）",
+          "shot_size": "full_body | medium_full（走路镜头固定中全景/全景）",
+          "dialogue_mode": "none | offscreen_voiceover",
+          "audio_policy": "discard_h3_mux_fitted_voiceover | discard_h3_mux_ambient_bgm | discard_h3_mux_silence（无口型镜头）；说话镜头由后端决定",
           "emotion": "具体情绪词",
           "composition_layout": "left:角色A, center:角色B, right:角色C（单人 center:角色A）",
-          "start_pose_en": "英文起势描述：景别+身体姿态+手的位置",
+          "start_pose_en": "英文起势描述：景别+身体姿态+手的位置（走位镜头画起步姿态）",
+          "end_pose_en": "英文到达姿态（走位镜头必填：走两步后站定/转身朝向/已站起或已坐下）",
           "body_motion_en": "0-1.5s 说话人前倾并抬手小幅度比划；1.5-3s 手放下；listeners blink and nod slightly",
-          "camera_motion_en": "steady camera, fixed or very slow push-in, no sudden movement",
+          "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
+          "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
           "action_desc_en": "纯英文画面：景别+谁+在哪+穿什么+动作+环境光影",
-          "dialogue": "本镜完整台词（无台词留空）",
+          "dialogue": "本镜完整台词（无台词留空；走位镜头默认不写同屏台词）",
           "visual": "中文画面描述（谁+在哪+动作+光影+景别）",
           "ambient_sfx": "本镜环境音"
         }}
@@ -2726,16 +2773,22 @@ def write_crew_pack_for_episode(
       "emotion": "紧张、决绝（必填：具体情绪词，禁止留空/禁止写『推进』；见 shot_splitting.md 情绪表）",
       "visual": "",
       "prompt": "",
-      "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue",
+      "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue | action_walk_no_dialogue | action_turn_no_dialogue | action_stand_sit_no_dialogue",
       "gesture_level": "none | micro | medium | full_body",
+      "scene_need": "walk_in | walk_out | cross_screen | stand_up_sit_down | turn_around | multi_blocking（非走位留空）",
+      "shot_size": "full_body | medium_full（走路镜头固定中全景/全景）",
+      "dialogue_mode": "none | offscreen_voiceover",
+      "audio_policy": "discard_h3_mux_fitted_voiceover | discard_h3_mux_ambient_bgm | discard_h3_mux_silence（无口型镜头）；说话镜头由后端决定",
       "needs_lipsync": true,
       "lipsync_target": "单人角色名或 null",
       "speakers": ["说话人角色名"],
       "listeners": ["同框但闭嘴的角色名"],
       "composition_layout": "left:角色A, center:角色B, right:角色C（单人写 center:角色A）",
       "start_pose_en": "medium shot, upper body, body subtly leaning forward, one hand half raised as if about to gesture, arm clear of the torso",
+      "end_pose_en": "走位镜头填英文到达姿态（如已走两步站定/已完成转身朝向/已站起），非走位留空",
       "body_motion_en": "0-1.5s the speaker leans slightly forward and raises one hand in a small gesture; 1.5-3s lowers the hand slowly; listeners blink and nod slightly",
-      "camera_motion_en": "steady camera, fixed or very slow push-in, no sudden movement",
+      "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
+      "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
       "action_desc_en": "medium two-shot, over-the-shoulder framing, two people in an office with environment visible, Li Ming is speaking, Su Na is listening silently with mouth closed",
       "dialogue": "",
       "target_sec": 6,
@@ -2762,8 +2815,11 @@ def write_crew_pack_for_episode(
         if not sh.get("shot_id"):
             sh["shot_id"] = f"E{ep_i:02d}_{len(fixed)+1:02d}"
         # >8s must split (or raise); never clamp with normalize_clip_sec here
+        from app.video.performance import split_walk_progression
+
         for piece in split_multi_speaker_shot(sh):
-            fixed.extend(split_overlong_shot(piece))
+            for ov in split_overlong_shot(piece):
+                fixed.extend(split_walk_progression(ov))
     shots = fixed
     from app.video.prompt_en import has_cjk
     from app.video.prompt_expand import expand_shot_inplace, prompt_too_short
@@ -2888,16 +2944,22 @@ def write_crew_pack(
       "emotion": "紧张（必填：具体情绪词，禁止留空/禁止写『推进』；见 shot_splitting.md 情绪表）",
       "visual": "中文画面描述（姿态/环境/光影）",
       "prompt": "完整可拍提示（含景别+运镜，≥80字）",
-      "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue",
+      "performance_type": "dialogue_closeup | dialogue_small_action | multi_dialogue_small_action | reaction_silent | action_no_dialogue | action_walk_no_dialogue | action_turn_no_dialogue | action_stand_sit_no_dialogue",
       "gesture_level": "none | micro | medium | full_body",
+      "scene_need": "walk_in | walk_out | cross_screen | stand_up_sit_down | turn_around | multi_blocking（非走位留空）",
+      "shot_size": "full_body | medium_full",
+      "dialogue_mode": "none | offscreen_voiceover",
+      "audio_policy": "discard_h3_mux_fitted_voiceover | discard_h3_mux_ambient_bgm | discard_h3_mux_silence（无口型镜头）；说话镜头由后端决定",
       "needs_lipsync": true,
       "lipsync_target": "单人角色名或 null",
       "speakers": [],
       "listeners": [],
       "composition_layout": "",
       "start_pose_en": "",
+      "end_pose_en": "",
       "body_motion_en": "",
       "camera_motion_en": "",
+      "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
       "action_desc_en": "medium shot, upper body framing, a young man in a suit leaning slightly forward, one hand half raised, studio lighting, single person, one face only",
       "target_sec": 6,
       "ambient_sfx": "环境音，如 雨声/叹气",
@@ -2938,11 +3000,14 @@ def write_crew_pack(
             sh["suggested_move"] = sh.get("movement") or sc.get("suggested_move") or "static"
         if not sh.get("emotion"):
             sh["emotion"] = sc.get("emotion") or ""
+        from app.video.performance import split_walk_progression
+
         for piece in split_multi_speaker_shot(sh):
             for sub in split_overlong_shot(piece):
-                if prompt_too_short(sub.get("prompt") or sub.get("visual")):
-                    expand_shot_inplace(sub, force=True)
-                fixed.append(sub)
+                for walk_piece in split_walk_progression(sub):
+                    if prompt_too_short(walk_piece.get("prompt") or walk_piece.get("visual")):
+                        expand_shot_inplace(walk_piece, force=True)
+                    fixed.append(walk_piece)
     data["shots"] = fixed
     data["scene_count"] = len(scenes)
     data["scenes"] = scenes

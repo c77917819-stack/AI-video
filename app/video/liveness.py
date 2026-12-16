@@ -71,6 +71,26 @@ VIDEO_LIVENESS_ACTION = (
     "realistic weight shift, natural posture transition, not stiff or frozen"
 )
 
+# 走位/转身/起坐镜头：全身完整入画，步伐/重心/手脚自然，固定机位不裁切。
+VIDEO_LIVENESS_WALK = (
+    "保持与首帧相同的膝上中全景构图和人物大小，只走一到两步或原地转身/起身，步伐、重心和手脚动作自然连贯，"
+    "不要滑步，停住后保持自然站定不晃动，不对口型。"
+    "| framing and subject scale match the first frame, knees-up medium-full framing, subject size unchanged, "
+    "one or two natural steps or an in-place turn or stand-up, "
+    "natural weight shift and footwork, anatomically correct legs, feet and hands, no sliding, "
+    "after stopping hold a natural still standing pose without sway, no lip movement"
+)
+
+# 起坐镜头：只做一次自然的原地坐下或起身，不是走路。
+VIDEO_LIVENESS_SIT_STAND = (
+    "保持与首帧相同的膝上中全景构图和人物大小，从准备起坐的姿势小幅完成坐下或起身动作，"
+    "头顶全程留在画面内，不要大幅上下移动，重心转移和手脚配合连贯自然，不要滑步，不对口型。"
+    "| framing and subject scale match the first frame, knees-up medium-full framing, subject size unchanged, "
+    "starts already close to the chair or already seated and completes only the last small controlled sit-down or stand-up movement, "
+    "head stays inside the frame below the top edge the whole time, no large vertical motion, "
+    "natural weight shift and limb movement, no sliding, no lip movement"
+)
+
 # —— 图像侧：静帧要「像活人」，不是「在眨眼」 ——
 IMAGE_LIVENESS = (
     "lifelike eyes with clean catchlights in both irises, visible pupil and iris detail, "
@@ -191,7 +211,14 @@ def is_closeup(
     performance_type: str | None = None,
 ) -> bool:
     """这条镜头眼睛够不够大、值得上全套眨眼/微表情指令。"""
-    if performance_type in ("dialogue_small_action", "multi_dialogue_small_action", "action_no_dialogue"):
+    if performance_type in (
+        "dialogue_small_action",
+        "multi_dialogue_small_action",
+        "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+    ):
         return False
     from app.video.h3_prompt import framing_prefix
 
@@ -209,6 +236,7 @@ def video_liveness(
     performance_type: str | None = None,
     body_motion_en: str = "",
     listeners_clause: str = "",
+    end_pose_en: str = "",
 ) -> str:
     """给 H3 视频提示词追加的「活人感」子句（按 performance_type 注入具体动作）。"""
     ptype = str(performance_type or "").strip()
@@ -231,6 +259,12 @@ def video_liveness(
         base = VIDEO_LIVENESS_ACTION
         if body_motion_en:
             extra.append(body_motion_en)
+    elif ptype in ("action_walk_no_dialogue", "action_turn_no_dialogue", "action_stand_sit_no_dialogue"):
+        base = VIDEO_LIVENESS_SIT_STAND if ptype == "action_stand_sit_no_dialogue" else VIDEO_LIVENESS_WALK
+        if body_motion_en:
+            extra.append(body_motion_en)
+        if end_pose_en:
+            extra.append(f"ends in: {end_pose_en.strip(' ,;')}")
     else:
         if is_closeup(framing, prompt, has_dialogue=has_dialogue, performance_type=performance_type):
             base = VIDEO_LIVENESS_CLOSE

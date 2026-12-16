@@ -14,32 +14,60 @@
 
 | 字段 | 说明 |
 |---|---|
-| `performance_type` | 五选一（见下表） |
+| `performance_type` | 八选一（见下表） |
+| `scene_need` | `walk_in` / `walk_out` / `cross_screen` / `stand_up_sit_down` / `turn_around` / `multi_blocking`（走位镜头必填） |
+| `shot_size` | `full_body` / `medium_full`（走路镜头固定中全景/全景） |
 | `gesture_level` | `none` / `micro` / `medium` / `full_body` |
-| `needs_lipsync` | 只有含说话人的镜头为 `true`；`reaction_silent` / `action_no_dialogue` 为 `false` |
+| `needs_lipsync` | 只有含说话人的镜头为 `true`；`reaction_silent` / `action_no_dialogue` / 走位镜头为 `false` |
+| `dialogue_mode` | `none` / `offscreen_voiceover`（走位镜头只允许画外音，禁止同屏口型） |
 | `lipsync_target` | 单人角色名或 `null`（多人镜头只填说话人；无口型镜头填 `null`） |
 | `speakers` | 说话人角色名列表 |
 | `listeners` | 同框但闭嘴的角色名列表 |
 | `composition_layout` | 多人左中右/前后站位，如 `left:老年男, center:青年男, right:女` |
-| `start_pose_en` | 纯英文，首帧动作起始姿态（手半抬、身体微前倾、侧身准备转），不要双手插兜站桩证件照；动作镜头给手臂/身体留空间 |
+| `start_pose_en` | 纯英文，首帧动作起始姿态（手半抬、身体微前倾、侧身准备转、走位镜头画起步姿态），不要双手插兜站桩证件照；动作镜头给手臂/身体留空间 |
+| `end_pose_en` | 纯英文，尾帧到达姿态（走位镜头必填：走两步后站定/转完身朝向/已站起或已坐下） |
 | `body_motion_en` | 纯英文，带时间轴的连续动作，如 `0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly` |
-| `camera_motion_en` | 纯英文，单独描述运镜，**不要和人物动作混在 `movement` / `suggested_move` 里** |
+| `camera_motion_en` | 纯英文，统一写 `static locked-off camera, fixed shot, no camera movement`；禁止 push-in / zoom / pan / dolly / camera move |
+| `continuity` | 走位镜头必填：`{"screen_direction":"left_to_right|right_to_left|toward_center|away_from_center|in_place","from_shot":"","to_shot":"","position_match":""}` |
+| `audio_policy` | 无口型镜头写 `discard_h3_mux_fitted_voiceover` / `discard_h3_mux_ambient_bgm` / `discard_h3_mux_silence`（丢弃 H3 自生成音轨）；说话镜头由后端写 `pinned_fitted` |
 | `action_desc_en` | 仍保留，给 Flux 生成首帧静态画面 |
 | `ambient_sfx` | 环境音 |
 
-### 五类表演规则
+### 八类表演规则
 1. **`dialogue_closeup`**：特写/近景说话，只允许微表情、眨眼、点头、轻微转头、呼吸；
    禁止起身、走远、大挥手、转身背对；口型优先，强固定机位。
 2. **`dialogue_small_action`**：中近景/中景说话 + 稍大上半身动作，允许前倾、抬手、
-   指屏幕、推眼镜、摊手、拍桌、转身45°、起立一半、走一步；脸占屏约 **30%–50%**，
-   不要强锁满脸特写；允许固定或极慢推。
-3. **`multi_dialogue_small_action`**：多人同框中景/中全景，固定或极慢推；只允许一个人
+   指屏幕、推眼镜、摊手、拍桌、转身45°、起立一半；脸占屏约 **30%–50%**，
+   不要强锁满脸特写；固定机位。
+3. **`multi_dialogue_small_action`**：多人同框中景/中全景，固定机位；只允许一个人
    说话，说话人有上半身前倾/抬手/指/摊手/拍桌；听者闭嘴看向说话人，只做眨眼、轻点头、
    微皱眉、肩部微动；禁止多人同时大动作、起身走远、复杂手部操作；多人同时说话必须
    拆正反打或画外音。
 4. **`reaction_silent`**：无台词反应镜头，允许眼神、眉毛、点头、肩部，不锁口型。
-5. **`action_no_dialogue`**：无台词动作镜头，允许起身、转身、走1–2步、递文件；
-   时长 **2–4 秒**，单一动作；可用画外音台词；不锁口型；取消强制近景和固定机位。
+5. **`action_no_dialogue`**：无台词动作镜头，允许起身、转身、递文件等；
+   时长 **2–4 秒**，单一动作；可用画外音台词；不锁口型。
+6. **`action_walk_no_dialogue`**：无台词走路/走位镜头（walk_in / walk_out / cross_screen / multi_blocking）；
+   固定中全景/全景（`shot_size=full_body|medium_full`）、static locked-off，禁 push-in/pan/zoom；
+   时长 **2–4 秒**，只走 **1–2 步**；Flux 首帧画起步姿态、尾帧画到达姿态，同场景固定 BG、face_id/服装锁定。
+7. **`action_turn_no_dialogue`**：无台词转身镜头（turn_around）；原地转身，2–4 秒，固定机位。
+8. **`action_stand_sit_no_dialogue`**：无台词起身/坐下镜头（stand_up_sit_down）；2–4 秒，固定机位。
+
+### 走位镜头规则（强制）
+- **`dialogue_walk` 默认拆镜**：禁止「长台词 + 全身走远」同镜；说话另拆说话近景/中景镜头，
+  走位镜头只做无口型动作，台词用画外音（`dialogue_mode=offscreen_voiceover`）或环境音。
+- **走位默认三段拆镜**：中全景走 1–2 步停住（全身/大半身，脸占屏 15–25%）→ 中景到达/停住 →
+  特写说话/反应（有台词才 4 步 + 钉扎）。禁止一条长镜头从全景一路走到大特写；
+  `walk_out` / `turn_around` / `stand_up_sit_down` 同理，2–4 秒单一动作。
+- 走路镜头固定中全景/全景，static locked-off，禁 push-in / zoom / pan / dolly / follow，
+  也禁 `walk toward camera` / `continuous approach`；prompt 必须写清：
+  `takes two steps forward and stops at mid-ground, full body remains in frame, static locked-off medium-wide camera, no camera movement, no zoom`。
+- 走位镜头必须给 `start_pose_en` / `end_pose_en` 约束起终点，时长压 2–4 秒。
+- Flux 首帧按起步姿态画：脸占屏 ≥15–20%，全身/中全景留步行动空间；同场景固定 BG/光位，face_id/服装锁定；
+  ReActor/Kontext 只修脸够大的失败段，小脸/侧脸不强换。
+- 成片身份均值 <0.55 的走位镜头不直接入批量：先拆镜或 ReActor 仅对脸够大的失败段修脸。
+- 无口型走路镜头丢弃 H3 自生成音轨，混脚步/开门/环境底噪/BGM/CosyVoice2 画外音。
+- 验收：先单条测 walk_in（中全景、2–4 秒、走两步停住）、turn_around、medium_full 起身走一步；
+  看手脚畸形、脸/服装一致、背景稳、起终点连续。通过后再各 1 条 4 步对比，再测 walk_out / sit_down / stand_up，最后再进 E01 批量。
 
 ### 拆镜与禁止项
 - **长台词 + 大动作必须拆镜**：说话近景 + 无台词动作/反应镜头 + 画外音。

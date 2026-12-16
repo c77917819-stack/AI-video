@@ -1043,14 +1043,23 @@
         const val = (k) => shEl.querySelector(`[data-ss-field="${k}"]`)?.value ?? "";
         const speakers = splitScriptNames(val("speakers"));
         const listeners = splitScriptNames(val("listeners"));
-        const cast = [...new Set([...speakers, ...listeners])];
+        const castRaw = splitScriptNames(val("cast"));
+        const cast = castRaw.length ? castRaw : [...new Set([...speakers, ...listeners])];
         const lipBox = shEl.querySelector('[data-ss-field="needs_lipsync"]');
         const needsLip = !!(lipBox && lipBox.checked);
         const lipRaw = String(val("lipsync_target") || "").trim();
+        const contVal = (k) => shEl.querySelector(`[data-ss-cont="${k}"]`)?.value ?? "";
         return {
+          shot_id: String(shEl.dataset.shotId || val("shot_id") || "").trim(),
           dialogue: String(val("dialogue") || "").trim(),
           visual: String(val("visual") || "").trim(),
-          target_sec: Number(val("target_sec")) || 6,
+          target_sec:
+            Number(val("target_sec")) ||
+            (["action_walk_no_dialogue", "action_turn_no_dialogue", "action_stand_sit_no_dialogue"].includes(
+              String(val("performance_type") || "")
+            )
+              ? 3
+              : 6),
           performance_type: String(val("performance_type") || "dialogue"),
           needs_lipsync: needsLip,
           lipsync_target: needsLip ? lipRaw || speakers[0] || null : null,
@@ -1061,7 +1070,22 @@
           ambient_sfx: String(val("ambient_sfx") || "").trim(),
           composition_layout: String(val("composition_layout") || "").trim(),
           start_pose_en: String(val("start_pose_en") || "").trim(),
+          end_pose_en: String(val("end_pose_en") || "").trim(),
           body_motion_en: String(val("body_motion_en") || "").trim(),
+          camera_motion_en: String(val("camera_motion_en") || "").trim(),
+          scene_need: String(val("scene_need") || "").trim(),
+          shot_size: String(val("shot_size") || "").trim(),
+          dialogue_mode: String(val("dialogue_mode") || "").trim(),
+          audio_policy: String(val("audio_policy") || "").trim(),
+          voiceover_text: String(val("voiceover_text") || "").trim(),
+          walk_stage: String(shEl.dataset.walkStage || "").trim(),
+          walk_progression_split: shEl.dataset.walkSplit === "1",
+          continuity: {
+            screen_direction: String(contVal("screen_direction") || "").trim(),
+            from_shot: String(contVal("from_shot") || "").trim(),
+            to_shot: String(contVal("to_shot") || "").trim(),
+            position_match: String(contVal("position_match") || "").trim(),
+          },
         };
       });
       return {
@@ -1371,7 +1395,7 @@
       const spScenes = (sp && sp.scenes) || [];
       const spClipN =
         Number(sp?.clip_count || 0) ||
-        spScenes.reduce((a, s) => a + ((s.clips || []).length || 0), 0);
+        spScenes.reduce((a, s) => a + (((s.shots || s.clips) || []).length || 0), 0);
       const hasScript =
         spClipN > 0 ||
         clips.some((c) => {
@@ -1418,11 +1442,32 @@
       </ol>`;
     };
 
+    // 走位阶段中文标签（逐场剧本与详情页共用，必须定义在分支外）
+    const WALK_STAGE_LABEL = { walk: "走位走两步", arrive: "到达中景", talk: "特写说话" };
     // Detail view: L/R — left preview+timeline, right 画面/台词编辑
     if (videoStudioView === "detail" && videoSelectedEp != null && videoSelectedEp > 0) {
       const epn = Number(videoSelectedEp);
       const prodEp = epList.find((e) => Number(e.index) === epn);
-      const spEp = spEps.find((e) => Number(e.index) === epn);
+      // 兼容旧 screenplay（scenes[].clips）与新 episode_scripts（scenes[].shots）
+      const spEpFromScript = (() => {
+        const es = scriptMapSide.get(epn);
+        if (!es || !Array.isArray(es.scenes)) return null;
+        return {
+          index: epn,
+          title: es.title || "",
+          clip_count: es.scenes.reduce((a, s) => a + (((s.shots || s.clips) || []).length || 0), 0),
+          scenes: es.scenes.map((sc, i) => ({
+            id: sc.id || `场${i + 1}`,
+            title: sc.title || sc.location || "",
+            location: sc.location || "",
+            summary: sc.summary || "",
+            goal: sc.goal || "",
+            shots: sc.shots || sc.clips || [],
+            clips: sc.shots || sc.clips || [],
+          })),
+        };
+      })();
+      const spEp = spEps.find((e) => Number(e.index) === epn) || spEpFromScript;
       const prodClips = (prodEp && prodEp.clips) || [];
       // 统一片列表：优先生产切片；否则展平剧本片
       const unified = [];
@@ -1437,6 +1482,18 @@
             dialogue: shot.dialogue || "",
             framing: shot.framing || "",
             target_sec: Number(shot.target_sec || clipSecDef) || 10,
+            ptype: shot.performance_type || "",
+            scene_need: shot.scene_need || "",
+            shot_size: shot.shot_size || "",
+            walk_stage: shot.walk_stage || "",
+            dialogue_mode: shot.dialogue_mode || "",
+            audio_policy: shot.audio_policy || "",
+            voiceover_text: shot.voiceover_text || "",
+            start_pose_en: shot.start_pose_en || "",
+            end_pose_en: shot.end_pose_en || "",
+            body_motion_en: shot.body_motion_en || "",
+            camera_motion_en: shot.camera_motion_en || "",
+            continuity: shot.continuity || null,
             note: cl.manual_rework_note || cl.rework_feedback || shot.note || "",
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
@@ -1451,16 +1508,28 @@
       } else {
         let ord = 0;
         for (const sc of spEp?.scenes || []) {
-          for (const cl of sc.clips || []) {
+          for (const cl of (sc.shots || sc.clips) || []) {
             ord += 1;
             unified.push({
-              id: String(cl.id || `S${ord}`),
+              id: String(cl.shot_id || cl.id || `S${ord}`),
               ord,
               status: "剧本",
-              visual: cl.visual || cl.action || "",
+              visual: cl.visual || cl.action || cl.prompt || "",
               dialogue: cl.dialogue || "",
               framing: cl.framing || "",
               target_sec: Number(cl.target_sec || clipSecDef) || 10,
+              ptype: cl.performance_type || "",
+              scene_need: cl.scene_need || "",
+              shot_size: cl.shot_size || "",
+              walk_stage: cl.walk_stage || "",
+              dialogue_mode: cl.dialogue_mode || "",
+              audio_policy: cl.audio_policy || "",
+              voiceover_text: cl.voiceover_text || "",
+              start_pose_en: cl.start_pose_en || "",
+              end_pose_en: cl.end_pose_en || "",
+              body_motion_en: cl.body_motion_en || "",
+              camera_motion_en: cl.camera_motion_en || "",
+              continuity: cl.continuity || null,
               note: cl.note || "",
               storyboard: "",
               clip: "",
@@ -1619,12 +1688,34 @@
               </div>
             </div>`
           : "";
+        const cont = selected.continuity && typeof selected.continuity === "object" ? selected.continuity : null;
+        const walkMetaRows = [
+          selected.ptype ? ["表演类型", `${selected.ptype}`] : null,
+          selected.walk_stage ? ["走位阶段", selected.walk_stage === "walk" ? "走位走两步" : selected.walk_stage === "arrive" ? "到达中景" : selected.walk_stage === "talk" ? "特写说话" : selected.walk_stage] : null,
+          selected.scene_need ? ["走位需求", selected.scene_need] : null,
+          selected.shot_size ? ["景别档位", selected.shot_size] : null,
+          selected.dialogue_mode ? ["对白模式", selected.dialogue_mode] : null,
+          selected.audio_policy ? ["音轨策略", selected.audio_policy] : null,
+          selected.voiceover_text ? ["画外音", selected.voiceover_text] : null,
+          cont && cont.screen_direction ? ["画面方向", cont.screen_direction] : null,
+          cont && (cont.from_shot || cont.to_shot) ? ["衔接镜头", `${cont.from_shot || "—"} → ${cont.to_shot || "—"}`] : null,
+          cont && cont.position_match ? ["站位匹配", cont.position_match] : null,
+          selected.start_pose_en ? ["起步姿态 start_pose", selected.start_pose_en] : null,
+          selected.end_pose_en ? ["到达姿态 end_pose", selected.end_pose_en] : null,
+          selected.body_motion_en ? ["动作时间轴", selected.body_motion_en] : null,
+        ].filter(Boolean);
+        const walkMetaHtml = walkMetaRows.length
+          ? `<details class="clip-walk-meta"><summary>走位 / 表演元数据${selected.ptype ? ` · ${esc(selected.ptype)}` : ""}${selected.walk_stage ? ` · ${esc(selected.walk_stage)}` : ""}</summary><dl>${walkMetaRows
+              .map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(String(v))}</dd></div>`)
+              .join("")}</dl></details>`
+          : "";
         return `<article class="detail-editor sp-clip clip-card" data-ep="${epn}" data-clip="${esc(selected.id)}" data-sp-ep="${epn}" data-sp-clip="${esc(selected.id)}">
           <header class="detail-editor-head">
             <span class="clip-ord">#${selected.ord}</span>
             <strong class="clip-id">${esc(selected.id)}</strong>
-            <span class="muted clip-status">${esc(clipMediaLabel(selected))} · ${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}</span>
+            <span class="muted clip-status">${esc(clipMediaLabel(selected))} · ${esc(selected.status)}${selected.framing ? ` · ${esc(selected.framing)}` : ""}${selected.walk_stage ? ` · 走位:${esc(selected.walk_stage)}` : ""}</span>
           </header>
+          ${walkMetaHtml}
           <div class="clip-lr">
             <div class="clip-lr-main" aria-label="画面台词">
               <label class="sp-field sp-fill sp-fill-visual"><span class="sp-label">画面</span><textarea class="sp-visual detail-visual" rows="6">${esc(selected.visual)}</textarea></label>
@@ -1677,16 +1768,38 @@
       if (scriptScenes.length) {
         scriptBody = scriptScenes
           .map((sc, si) => {
-            const clips = sc.clips || [];
+            const clips = (sc.shots || sc.clips) || [];
             const clipLines = clips.length
               ? `<ol class="ep-script-clips">${clips
                   .map((cl, ci) => {
-                    const vis = String(cl.visual || cl.action || "").trim();
+                    const vis = String(cl.visual || cl.action || cl.prompt || "").trim();
                     const dlg = String(cl.dialogue || "").trim();
+                    const vo = String(cl.voiceover_text || "").trim();
+                    const cont = cl.continuity && typeof cl.continuity === "object" ? cl.continuity : null;
+                    const metaBits = [
+                      cl.framing,
+                      cl.performance_type,
+                      cl.walk_stage ? `走位:${WALK_STAGE_LABEL[cl.walk_stage] || cl.walk_stage}` : "",
+                      cl.scene_need,
+                      cl.shot_size,
+                      cl.target_sec ? `${cl.target_sec}s` : "",
+                      cl.dialogue_mode,
+                      cl.audio_policy,
+                    ].filter(Boolean);
+                    const contBits = cont
+                      ? [
+                          cont.screen_direction ? `方向:${cont.screen_direction}` : "",
+                          cont.from_shot ? `承接:${cont.from_shot}` : "",
+                          cont.to_shot ? `接续:${cont.to_shot}` : "",
+                          cont.position_match ? `站位:${cont.position_match}` : "",
+                        ].filter(Boolean)
+                      : [];
                     return `<li>
-                      <strong>${esc(cl.id || `片${ci + 1}`)}</strong>
-                      ${cl.framing ? `<span class="muted"> · ${esc(cl.framing)}</span>` : ""}
+                      <strong>${esc(cl.shot_id || cl.id || `片${ci + 1}`)}</strong>
+                      ${metaBits.length ? `<span class="muted"> · ${esc(metaBits.join(" · "))}</span>` : ""}
+                      ${contBits.length ? `<div class="ep-script-cont muted">${esc(contBits.join(" ｜ "))}</div>` : ""}
                       <div class="ep-script-vis">${esc(vis || "（无画面）")}</div>
+                      ${vo ? `<div class="ep-script-dlg">画外音：「${esc(vo.slice(0, 160))}」</div>` : ""}
                       ${dlg ? `<div class="ep-script-dlg">「${esc(dlg.slice(0, 160))}」</div>` : ""}
                     </li>`;
                   })
@@ -1836,7 +1949,8 @@
     for (let i = 1; i <= listN; i++) {
       const prod = byProd[i];
       const sp = bySp[i];
-      const pipe = epPipelineSteps(prod, sp);
+      const epScript = scriptMapSide.get(i);
+      const pipe = epPipelineSteps(prod, sp || (epScript ? { scenes: epScript.scenes } : null));
       const stepLabel = EP_STEPS[pipe.currentIdx] || "规划";
       if (prod && ((prod.clips || []).length || prod.assemble || prod.status === "generating")) {
         const stInfo = clipStatusHint(prod.clips || []);
@@ -1858,12 +1972,26 @@
               ? "可打开合集"
               : stInfo.hint + " · 点击进入",
         });
-      } else if (sp || byOutline[i]) {
-        const n = pipe.spClipN;
+      } else if (sp || byOutline[i] || epScript) {
+        let scriptN = 0;
+        let walkN = 0;
+        for (const sc of (sp || epScript)?.scenes || []) {
+          for (const sh of (sc.shots || sc.clips) || []) {
+            scriptN += 1;
+            if (
+              ["action_walk_no_dialogue", "action_turn_no_dialogue", "action_stand_sit_no_dialogue"].includes(
+                String(sh.performance_type || "")
+              )
+            ) {
+              walkN += 1;
+            }
+          }
+        }
+        const n = pipe.spClipN || scriptN;
         const ou = byOutline[i] || {};
         listSource.push({
           idx: i,
-          title: ou.title || sp?.title || `第${i}集`,
+          title: ou.title || sp?.title || epScript?.title || `第${i}集`,
           summary: ou.summary || "",
           n,
           done: 0,
@@ -1873,7 +2001,9 @@
           clickable: true,
           pipe,
           stepLabel,
-          hint: n ? `${n} 剧本片 · 当前「${stepLabel}」` : `原文已就绪 · 待切片对镜`,
+          hint: n
+            ? `${n} 剧本片${walkN ? ` · 含走位拆镜 ${walkN} 镜` : ""} · 当前「${stepLabel}」`
+            : `原文已就绪 · 待切片对镜`,
         });
       } else if (prod) {
         listSource.push({
@@ -2450,14 +2580,71 @@
         return !!(sc && Array.isArray(sc.scenes) && sc.scenes.length && sc.confirmed);
       }).length;
       const PTYPES = [
-        ["dialogue", "对白"],
-        ["action", "动作"],
-        ["silent_action", "无声动作"],
-        ["reaction", "反应"],
-        ["group", "群像"],
-        ["monologue", "独白"],
-        ["voiceover", "旁白"],
+        ["dialogue_closeup", "特写说话"],
+        ["dialogue_small_action", "中景说话+小动作"],
+        ["multi_dialogue_small_action", "多人同框说话"],
+        ["reaction_silent", "无台词反应"],
+        ["action_no_dialogue", "无台词动作"],
+        ["action_walk_no_dialogue", "走位·行走"],
+        ["action_turn_no_dialogue", "走位·转身"],
+        ["action_stand_sit_no_dialogue", "走位·起身/坐下"],
+        ["dialogue", "对白（旧）"],
+        ["action", "动作（旧）"],
+        ["silent_action", "无声动作（旧）"],
+        ["reaction", "反应（旧）"],
+        ["group", "群像（旧）"],
+        ["monologue", "独白（旧）"],
+        ["voiceover", "旁白（旧）"],
       ];
+      const WALK_PT = new Set([
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+      ]);
+      const SCENE_NEED_OPTS = [
+        ["", "（非走位）"],
+        ["walk_in", "入画 walk_in"],
+        ["walk_out", "出画 walk_out"],
+        ["cross_screen", "横穿 cross_screen"],
+        ["stand_up_sit_down", "起身/坐下 stand_up_sit_down"],
+        ["turn_around", "原地转身 turn_around"],
+        ["multi_blocking", "多走位 multi_blocking"],
+      ];
+      const SHOT_SIZE_OPTS = [
+        ["", "（默认）"],
+        ["medium_full", "中全景 medium_full"],
+        ["full_body", "全景 full_body"],
+      ];
+      const DIALOGUE_MODE_OPTS = [
+        ["", "（自动）"],
+        ["none", "无对白 none"],
+        ["offscreen_voiceover", "画外音 offscreen_voiceover"],
+        ["on_screen", "同屏口型 on_screen"],
+      ];
+      const AUDIO_POLICY_OPTS = [
+        ["", "（自动）"],
+        ["pinned_fitted", "钉扎配音 pinned_fitted"],
+        ["discard_h3_mux_fitted_voiceover", "丢弃H3+画外音"],
+        ["discard_h3_mux_ambient_bgm", "丢弃H3+环境音"],
+        ["discard_h3_mux_silence", "丢弃H3+静音"],
+      ];
+      const SCREEN_DIR_OPTS = [
+        ["", "（自动）"],
+        ["left_to_right", "左→右"],
+        ["right_to_left", "右→左"],
+        ["toward_center", "向中心"],
+        ["away_from_center", "离中心"],
+        ["in_place", "原地"],
+      ];
+      const optList = (base, cur) => {
+        const v = String(cur || "");
+        if (v && !base.some(([x]) => x === v)) return [[v, v], ...base];
+        return base;
+      };
+      const optsHtml = (list, cur) =>
+        list
+          .map(([v, lab]) => `<option value="${esc(v)}"${String(cur || "") === v ? " selected" : ""}>${esc(lab)}</option>`)
+          .join("");
       const layoutVal = (v) => (Array.isArray(v) ? v.join("；") : String(v || ""));
       const sceneEditorHtml =
         cur && Array.isArray(cur.scenes) && cur.scenes.length
@@ -2480,13 +2667,19 @@
                   ${(sc.shots || [])
                     .map((sh, hi) => {
                       const pt = String(sh.performance_type || ptype || "dialogue");
-                      const opts = PTYPES.some(([v]) => v === pt)
-                        ? PTYPES
-                        : [[pt, pt], ...PTYPES];
-                      return `<div class="script-shot" data-ss-shot="${hi}">
+                      const isWalk = WALK_PT.has(pt);
+                      const opts = optList(PTYPES, pt);
+                      const shId = String(sh.shot_id || sh.id || "");
+                      const walkStage = String(sh.walk_stage || "");
+                      const cont = sh.continuity && typeof sh.continuity === "object" ? sh.continuity : {};
+                      const walkBadge = walkStage
+                        ? `<span class="ep-pill">${esc(WALK_STAGE_LABEL[walkStage] || walkStage)}</span>`
+                        : "";
+                      return `<div class="script-shot" data-ss-shot="${hi}" data-shot-id="${esc(shId)}" data-walk-stage="${esc(walkStage)}" data-walk-split="${sh.walk_progression_split ? "1" : "0"}">
                         <div class="script-shot-head">
-                          <strong>#${hi + 1} · ${esc(sh.framing || "中景")}</strong>
-                          <label>时长<input class="script-num" type="number" min="4" max="8" step="0.5" data-ss-field="target_sec" value="${esc(sh.target_sec ?? 6)}" />s</label>
+                          <strong>#${hi + 1}${shId ? ` · ${esc(shId)}` : ""} · ${esc(sh.framing || "中景")}</strong>
+                          ${walkBadge}
+                          <label>时长<input class="script-num" type="number" min="${isWalk ? 2 : 4}" max="${isWalk ? 4 : 8}" step="0.5" data-ss-field="target_sec" value="${esc(sh.target_sec ?? (isWalk ? 3 : 6))}" />s</label>
                           <label>表演类型
                             <select class="script-in" data-ss-field="performance_type">${opts
                               .map(([v, lab]) => `<option value="${esc(v)}"${pt === v ? " selected" : ""}>${esc(lab)} (${esc(v)})</option>`)
@@ -2496,17 +2689,33 @@
                           <label>对口型角色<input class="script-in" data-ss-field="lipsync_target" value="${esc(sh.lipsync_target || "")}" placeholder="角色名，留空自动取说话人" /></label>
                         </div>
                         <div class="script-shot-grid">
+                          <label>角色（逗号分隔）<input class="script-in" data-ss-field="cast" value="${esc((sh.cast || []).join("，"))}" /></label>
                           <label>说话人（逗号分隔）<input class="script-in" data-ss-field="speakers" value="${esc((sh.speakers || []).join("，"))}" /></label>
                           <label>倾听人（逗号分隔）<input class="script-in" data-ss-field="listeners" value="${esc((sh.listeners || []).join("，"))}" /></label>
                           <label>情绪状态<input class="script-in" data-ss-field="emotion_state" value="${esc(sh.emotion || sh.emotion_state || "")}" /></label>
                           <label>环境音<input class="script-in" data-ss-field="ambient_sfx" value="${esc(sh.ambient_sfx || sc.ambient_sfx || "")}" /></label>
                         </div>
+                        <div class="script-shot-grid">
+                          <label>走位需求 scene_need<select class="script-in" data-ss-field="scene_need">${optsHtml(optList(SCENE_NEED_OPTS, sh.scene_need), sh.scene_need)}</select></label>
+                          <label>景别档位 shot_size<select class="script-in" data-ss-field="shot_size">${optsHtml(optList(SHOT_SIZE_OPTS, sh.shot_size), sh.shot_size)}</select></label>
+                          <label>对白模式 dialogue_mode<select class="script-in" data-ss-field="dialogue_mode">${optsHtml(optList(DIALOGUE_MODE_OPTS, sh.dialogue_mode), sh.dialogue_mode)}</select></label>
+                          <label>音轨策略 audio_policy<select class="script-in" data-ss-field="audio_policy">${optsHtml(optList(AUDIO_POLICY_OPTS, sh.audio_policy), sh.audio_policy)}</select></label>
+                        </div>
                         <label>台词<textarea class="script-ta" rows="2" data-ss-field="dialogue">${esc(sh.dialogue || "")}</textarea></label>
+                        <label>画外音 voiceover_text<textarea class="script-ta" rows="2" data-ss-field="voiceover_text">${esc(sh.voiceover_text || "")}</textarea></label>
                         <label>画面 / 动作描述（中文）<textarea class="script-ta" rows="2" data-ss-field="visual">${esc(sh.visual || "")}</textarea></label>
                         <div class="script-shot-grid">
                           <label>起势动作 start_pose_en<input class="script-in" data-ss-field="start_pose_en" value="${esc(sh.start_pose_en || "")}" /></label>
+                          <label>到达姿态 end_pose_en<input class="script-in" data-ss-field="end_pose_en" value="${esc(sh.end_pose_en || "")}" /></label>
                           <label>连续动作 body_motion_en<input class="script-in" data-ss-field="body_motion_en" value="${esc(sh.body_motion_en || "")}" /></label>
+                          <label>机位 camera_motion_en<input class="script-in" data-ss-field="camera_motion_en" value="${esc(sh.camera_motion_en || "")}" /></label>
                           <label>站位 composition_layout<input class="script-in" data-ss-field="composition_layout" value="${esc(layoutVal(sh.composition_layout || sc.composition_layout))}" /></label>
+                        </div>
+                        <div class="script-shot-grid script-cont-grid">
+                          <label>画面方向 screen_direction<select class="script-in" data-ss-cont="screen_direction">${optsHtml(optList(SCREEN_DIR_OPTS, cont.screen_direction), cont.screen_direction)}</select></label>
+                          <label>承接镜头 from_shot<input class="script-in" data-ss-cont="from_shot" value="${esc(cont.from_shot || "")}" /></label>
+                          <label>接续镜头 to_shot<input class="script-in" data-ss-cont="to_shot" value="${esc(cont.to_shot || "")}" /></label>
+                          <label>站位匹配 position_match<input class="script-in" data-ss-cont="position_match" value="${esc(cont.position_match || "")}" /></label>
                         </div>
                       </div>`;
                     })
@@ -2519,7 +2728,7 @@
       bodyHtml = `<div class="video-page video-scripts-card">
         ${videoPageHeader("③½单集逐场剧本（人工确认后才可切片对镜）", { backLabel: "返回集解析" })}
         ${wfBar}
-        <p class="lede">集解析后、切片对镜前：按约 ${esc(epSecDef)} 秒生成逐场剧本，必须包含台词、说话人与倾听人、角色起势/连续动作、多人左中右站位、情绪状态与环境音。人工确认后切片对镜会硬继承 performance_type / body_motion_en / speakers / listeners / composition_layout / needs_lipsync / lipsync_target。</p>
+        <p class="lede">集解析后、切片对镜前：按约 ${esc(epSecDef)} 秒生成逐场剧本，必须包含台词、说话人与倾听人、角色起势/连续动作、多人左中右站位、情绪状态与环境音。走位镜头（walk_in / walk_out / turn_around / stand_up_sit_down）自动拆成「中全景走 1–2 步停住(2–4s) → 中景到达/停住 → 特写说话/反应(有台词才拆)」，并带 scene_need / shot_size / start_pose_en / end_pose_en / continuity / audio_policy。人工确认后切片对镜会硬继承 performance_type / body_motion_en / speakers / listeners / composition_layout / needs_lipsync / lipsync_target 及全部走位字段。</p>
         ${!parseDone ? `<p class="muted">请先在「③集解析」完成分集大纲与原文切分，再生成逐场剧本。</p>` : ""}
         <div class="script-summary-row">
           <span class="ep-pill">共 ${epsForList.length} 集</span>

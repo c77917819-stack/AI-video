@@ -82,10 +82,35 @@ def test_length_capped():
     assert r["len_out"] <= 1500
 
 
-def test_push_in_is_kept_for_dialogue():
-    """推近会让脸变大，对出片有利，不能当运镜一起删掉。"""
+def test_push_in_is_banned_for_dialogue():
+    """硬禁推镜：任何 push-in/zoom/dolly 措辞都删除并替换成固定机位锁定。"""
     r = sanitize_h3_prompt("镜头缓缓推近他的脸，他说：走吧。", has_dialogue=True)
-    assert "推近" in r["prompt"]
+    assert "推近" not in r["prompt"]
+    assert "static locked-off camera" in r["prompt"].lower()
+
+
+def test_walk_approach_and_closeup_are_banned():
+    """走位镜头禁止走向镜头/持续靠近/走到大特写，统一改成走两步停在中景位。"""
+    r = sanitize_h3_prompt(
+        "全景，林修走向镜头，持续靠近，最终走到大特写，camera pans to follow him",
+        has_dialogue=False,
+        framing="中全景",
+        performance_type="action_walk_no_dialogue",
+        shot_size="medium_full",
+        body_motion_en="the man walks toward camera in a continuous approach, ends close to camera in a big close-up",
+        end_pose_en="ends close to camera in a big close-up",
+    )
+    out = r["prompt"]
+    low = out.lower()
+    assert "走向镜头" not in out
+    assert "持续靠近" not in out
+    assert "continuous approach" not in low
+    assert "大特写" not in out
+    assert "walk toward camera" not in low
+    assert "ends close to camera" not in low
+    assert "big close-up" not in low
+    assert "takes two steps forward and stops at mid-ground" in low
+    assert "no zoom" in low
 
 
 def test_no_garbage_punctuation():

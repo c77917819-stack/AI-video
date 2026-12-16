@@ -153,11 +153,17 @@ def build_h3_prompt(shot: dict) -> str:
 
     bits = [visual]
     needs_lipsync = bool(sh.get("needs_lipsync", bool(dialogue)))
-    # 只有需要口型的镜头才把台词写进文本条件；无台词动作镜头的画外音不写台词，
+    ptype = str(sh.get("performance_type") or "")
+    # 只有需要口型的镜头才把台词写进文本条件；无台词动作/走位镜头的画外音不写台词，
     # 只提示「画外音、不对口型」，避免 H3 让画面里的人跟着张嘴。
     if dialogue and needs_lipsync and "dialogue" not in visual.lower() and dialogue not in visual:
         bits.append(f"Dialogue: {dialogue}")
-    if str(sh.get("performance_type") or "") == "action_no_dialogue":
+    if ptype in (
+        "action_no_dialogue",
+        "action_walk_no_dialogue",
+        "action_turn_no_dialogue",
+        "action_stand_sit_no_dialogue",
+    ):
         bits.append("offscreen voice-over narration if any, the on-screen character does not speak and keeps lips steady")
     if location:
         bits.append(f"keep scene BG {location}")
@@ -170,11 +176,14 @@ def build_h3_prompt(shot: dict) -> str:
         framing=framing,
         emotion=emotion,
         dialogue=dialogue,
-        performance_type=str(sh.get("performance_type") or ""),
+        performance_type=ptype,
         body_motion_en=str(sh.get("body_motion_en") or ""),
         camera_motion_en=str(sh.get("camera_motion_en") or ""),
         listeners_clause=listeners_clause_en(sh),
         gesture_level=str(sh.get("gesture_level") or ""),
+        cast=list(sh.get("cast") or []),
+        shot_size=str(sh.get("shot_size") or ""),
+        end_pose_en=str(sh.get("end_pose_en") or ""),
     )
     return clean["prompt"]
 

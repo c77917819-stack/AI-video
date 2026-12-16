@@ -31,6 +31,7 @@ ComfyUI 那边靠 `MiniMaxH3AddGuide` 把 TTS 的音频 latent 当 keyframe 钉�
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import torch
@@ -56,24 +57,45 @@ class AudioPinner:
 
     # -- 编码 ---------------------------------------------------------------
     def _build_rows(self, audio_vae) -> torch.Tensor:
+        """返回 ``(channels, frames, dim)`` 的归一化音频 latent。
+
+        注意：``fitted.wav`` 当前是双声道但左右相同（dual-mono）；旧实现先
+        flatten 成 414 行再 ``rows[:207]``，碰巧取到左声道并复制给双声道。
+        这里改为按声道保留，避免以后换真立体声时静默丢掉右声道。
+        """
         from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference
 
         ref = MiniMaxH3AudioReference.from_file(str(self.audio_path))
         # 编排脚本会在 encode 时才把模块搬上 cuda，此刻查到的 device 是过期的。
         # 这里自己搬一次，读完真实 device/dtype 再编码。
+        was_cpu = next(audio_vae.parameters()).device.type == "cpu"
         audio_vae.to("cuda")
         p = next(audio_vae.parameters())
         dev, vdt = p.device, p.dtype
-        with torch.no_grad():
-            # 与 diffusers encoders.py 里参考音频的编码方式保持一致：
-            # (channels, samples) -> [:, None] -> (channels, 1, samples)
-            posterior = audio_vae.encode(ref.audio.to(dev, dtype=vdt)[:, None], return_dict=False)[0]
-            latents = posterior.mode().float().cpu().transpose(1, 2)
-            mean = torch.tensor(audio_vae.config.latents_mean).view(1, 1, -1)
-            std = torch.tensor(audio_vae.config.latents_std).view(1, 1, -1)
-            rows = ((latents - mean) / std).reshape(-1, latents.shape[-1])
-        self._log("pin_rows_built", rows=int(rows.shape[0]), dim=int(rows.shape[1]),
-                  sr=getattr(ref, "sample_rate", None))
+        try:
+            with torch.no_grad():
+                # 与 diffusers encoders.py 里参考音频的编码方式保持一致：
+                # (channels, samples) -> [:, None] -> (channels, 1, samples)
+                wav = ref.audio.to(dev, dtype=vdt)
+                if wav.ndim == 1:
+                    wav = wav[None]
+                posterior = audio_vae.encode(wav[:, None], return_dict=False)[0]
+                latents = posterior.mode().float().cpu().transpose(1, 2)  # (ch, frames, dim)
+                mean = torch.tensor(audio_vae.config.latents_mean).view(1, 1, -1)
+                std = torch.tensor(audio_vae.config.latents_std).view(1, 1, -1)
+                rows = (latents - mean) / std
+        finally:
+            # 别把 audio VAE 留在显存里；钉扎是在第一个去噪步懒加载的，
+            # 否则后续每条片都要少一块可用显存（gpu_blocks 更易 OOM）。
+            if was_cpu:
+                audio_vae.to("cpu")
+                torch.cuda.empty_cache()
+        raw = rows.contiguous().numpy()
+        self.rows_md5 = hashlib.md5(raw.tobytes()).hexdigest()
+        self._log("pin_rows_built", rows=int(rows.shape[0] * rows.shape[1]),
+                  channels=int(rows.shape[0]), frames=int(rows.shape[1]),
+                  dim=int(rows.shape[2]), sr=getattr(ref, "sample_rate", None),
+                  audio=str(self.audio_path), rows_md5=self.rows_md5)
         return rows
 
     # -- 施加 ---------------------------------------------------------------
@@ -90,19 +112,25 @@ class AudioPinner:
         per = target // channels
         if per <= 0:
             return
-        rows = self._rows
-        if rows.shape[0] >= per:
-            mono = rows[:per]
-        else:
-            # 音频比画面短：尾部补静音（各维零 = 均值），不要重复末帧否则会嗡嗡响
-            mono = torch.cat([rows, torch.zeros(per - rows.shape[0], rows.shape[1])], dim=0)
-        pinned = mono.repeat(channels, 1).to(device=audio.device, dtype=audio.dtype)
+        rows = self._rows  # (input_channels, frames, dim)
+        out = []
+        for ch in range(channels):
+            # 单声道源平铺到每个声道；立体声源按声道取，缺失的声道退回第 0 声道。
+            rc = rows[ch] if ch < rows.shape[0] else rows[0]
+            if rc.shape[0] >= per:
+                part = rc[:per]
+            else:
+                # 音频比画面短：尾部补静音（各维零 = 均值），不要重复末帧否则会嗡嗡响
+                part = torch.cat([rc, torch.zeros(per - rc.shape[0], rc.shape[1], dtype=rc.dtype)], dim=0)
+            out.append(part)
+        pinned = torch.cat(out, dim=0).to(device=audio.device, dtype=audio.dtype)
         audio[nref:nref + target] = pinned
         self.applied += 1
         if not self._reported:
             self._reported = True
             self._log("pin_applied", nref_rows=nref, target_rows=target, channels=channels,
                       rows_per_channel=per, total_rows=total,
+                      audio=str(self.audio_path), rows_md5=getattr(self, "rows_md5", None),
                       dtype=str(audio.dtype), device=str(audio.device))
 
     def __call__(self, components, block_state) -> None:
