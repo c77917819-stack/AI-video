@@ -43,15 +43,51 @@ def _install_repeat_guard(loop_state: dict) -> None:
     orig = _llm_mod.Qwen2LM.inference
     max_ratio = float(os.environ.get("COSYVOICE_MAX_TOKEN_TEXT_RATIO", "14"))
 
-    def guarded(self, *a, **kw):
-        kw.setdefault("max_token_text_ratio", max_ratio)
+    def guarded(
+        self,
+        text,
+        text_len,
+        prompt_text,
+        prompt_text_len,
+        prompt_speech_token,
+        prompt_speech_token_len,
+        embedding,
+        sampling: int = 25,
+        max_token_text_ratio: float | None = None,
+        min_token_text_ratio: float = 2,
+        uuid: str = "",
+    ):
+        ratio = max_ratio if max_token_text_ratio is None else max_token_text_ratio
+        try:
+            n_text = int(text_len.item()) if hasattr(text_len, "item") else int(text_len)
+        except Exception:
+            n_text = 0
+        max_len = max(1, int(n_text * ratio))
         tokens: list[int] = []
-        for tok in orig(self, *a, **kw):
+        count = 0
+        for tok in orig(
+            self,
+            text=text,
+            text_len=text_len,
+            prompt_text=prompt_text,
+            prompt_text_len=prompt_text_len,
+            prompt_speech_token=prompt_speech_token,
+            prompt_speech_token_len=prompt_speech_token_len,
+            embedding=embedding,
+            sampling=sampling,
+            max_token_text_ratio=ratio,
+            min_token_text_ratio=min_token_text_ratio,
+            uuid=uuid,
+        ):
+            count += 1
             tokens.append(int(tok))
             if _looks_like_repeat(tokens):
                 loop_state["loop"] = True
                 return
             yield tok
+        # 没吐 EOS 而是撞到 max_len：说明模型在拖长/复读被硬截断，不能当正常语音放行
+        if count >= max_len:
+            loop_state["loop"] = True
 
     _llm_mod.Qwen2LM.inference = guarded  # type: ignore[assignment]
 

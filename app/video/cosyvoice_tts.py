@@ -698,6 +698,13 @@ def synthesize_cosyvoice(
         instruct = _compose_instruct(
             emotion, emo_key, cand_preset, intensity=intensity, style_instruct=style_instruct
         )
+        # CosyVoice2 instruct2 会把 instruct 文本当 prompt_text，与参考音频实际内容不一致时，
+        # 中文短句很容易陷入复读/拖长（实测掉进 2–3 倍时长且反复重试）。参考音频有配套文本时
+        # 默认走 zero_shot 克隆，音色更贴参考、生成稳定；需要 instruct2 时可用环境变量切回。
+        synth_mode = str(os.environ.get("AI_VIDEO_COSYVOICE_SYNTH_MODE") or "zero_shot").strip().lower()
+        instruct_full = instruct
+        if synth_mode != "instruct" and prompt_text:
+            instruct = ""
         speed = base_speed
         attempts = 0
         worker_meta: dict = {}
@@ -827,7 +834,8 @@ def synthesize_cosyvoice(
                             "ref_voice": ref_voice,
                             "ref_wav": ref_wav,
                             "prompt_text": prompt_text,
-                            "instruct": instruct,
+                            "instruct": instruct_full,
+                            "synth_mode": "zero_shot" if not instruct else "instruct2",
                             "speed": speed,
                             "base_speed": base_speed,
                             "attempts": attempts,

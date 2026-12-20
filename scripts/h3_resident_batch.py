@@ -283,7 +283,13 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
         # 配音更新（voice_stale.flag 或 voice.wav 比中间产物新）→ 失效 fitted/plan/embeds/latents/成片
         stale_flag = out_dir / "voice_stale.flag"
         voice_mtime = voice.stat().st_mtime if voice.is_file() else 0.0
-        if voice_mtime and (stale_flag.is_file() or stale_flag.stat().st_mtime >= voice_mtime - 1.0):
+        flag_fresh = False
+        if stale_flag.is_file():
+            try:
+                flag_fresh = stale_flag.stat().st_mtime >= voice_mtime - 1.0
+            except OSError:
+                flag_fresh = False
+        if voice_mtime and (stale_flag.is_file() or flag_fresh):
             done = False
         job = {
             "id": cid,
@@ -409,11 +415,29 @@ def run_driver(args) -> int:
         batch_log("persistent_nothing_to_do")
         return 0
 
-    phases = ["encode"] + (["denoise", "decode"] if not args.encode_only else [])
+    chunk_n = int(getattr(args, "interleave_chunk", 0) or 0)
+    # 任务列表：(phase, 该阶段处理的 job 子集, work json, 阶段日志, 阶段标签)
+    tasks: list[tuple[str, list[dict], Path, Path, str]] = [
+        ("encode", active, work_json, work / "phase_encode.log", "encode"),
+    ]
+    if not args.encode_only:
+        if chunk_n > 0:
+            # 分块交错：encode 全部完成后，每 chunk 先 denoise 再立刻 decode，mp4 逐块落盘。
+            # 代价：每个 chunk 重载一次 DiT(~77s)+VAE(~5s)，chunk 越大开销占比越低。
+            for ci, start in enumerate(range(0, len(active), chunk_n), 1):
+                chunk = active[start:start + chunk_n]
+                cw = work / f"resolved_jobs_chunk{ci:02d}.json"
+                cw.write_text(json.dumps({"jobs": chunk}, ensure_ascii=False, indent=2), encoding="utf-8")
+                tasks.append(("denoise", chunk, cw, work / "phase_denoise.log", f"denoise@chunk{ci}"))
+                tasks.append(("decode", chunk, cw, work / "phase_decode.log", f"decode@chunk{ci}"))
+        else:
+            tasks.append(("denoise", active, work_json, work / "phase_denoise.log", "denoise"))
+            tasks.append(("decode", active, work_json, work / "phase_decode.log", "decode"))
+
     phase_rc: dict[str, int] = {}
-    for phase in phases:
+    for phase, task_jobs, task_work, phase_log, label in tasks:
         pending = []
-        for j in active:
+        for j in task_jobs:
             if phase == "encode" and Path(j["embeds"]).is_file() and not args.force_encode:
                 continue
             if phase == "denoise" and (
@@ -425,7 +449,7 @@ def run_driver(args) -> int:
                 continue
             pending.append(j["id"])
         if not pending:
-            batch_log("persistent_phase_skip", stage=phase, reason="no_pending")
+            batch_log("persistent_phase_skip", stage=label, reason="no_pending")
             continue
         if args.no_mem_gate:
             gate = {"skipped": True}
@@ -438,13 +462,12 @@ def run_driver(args) -> int:
                 _drop_page_cache()
             except Exception:
                 pass
-        batch_log("persistent_phase_start", stage=phase, pending=pending, mem_gate=gate)
-        phase_log = work / f"phase_{phase}.log"
+        batch_log("persistent_phase_start", stage=label, pending=pending, mem_gate=gate)
         cmd = [
             str(args.python or TORCH_PY_DEFAULT),
             str(Path(__file__).resolve()),
             "--phase", phase,
-            "--work", str(work_json),
+            "--work", str(task_work),
             "--phase-log", str(phase_log),
             "--model", str(args.model),
             "--gpu-blocks", str(args.gpu_blocks or 0),
@@ -456,11 +479,16 @@ def run_driver(args) -> int:
         attempts = 2 if phase == "encode" else 1
         for attempt in range(attempts):
             with phase_log.open("a", encoding="utf-8") as fh:
-                fh.write(f"\n===== phase {phase} attempt {attempt + 1} @ {time.strftime('%F %T')} =====\n")
+                fh.write(f"\n===== phase {label} attempt {attempt + 1} @ {time.strftime('%F %T')} =====\n")
                 fh.flush()
                 try:
                     phase_env = dict(os.environ)
                     phase_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                    if phase == "encode":
+                        # 长 prompt（走位镜头 ~3.8k 字）在 40GiB 文本编码器预算下会 OOM，
+                        # 留 ~13GiB 给长序列激活/KV。
+                        phase_env.setdefault("H3_ENCODE_GPU_GIB", "34")
+                        phase_env.setdefault("H3_ENCODE_CPU_GIB", "32")
                     p = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT), env=phase_env)
                     rc = p.returncode
                 except Exception as exc:
@@ -471,9 +499,9 @@ def run_driver(args) -> int:
             # 阶段进程被 OOM 杀掉（rc=-9/137）且还没产出：等内存回落后重试一次
             if attempt + 1 < attempts:
                 wait_for_memory(min_avail_mb=44000.0, min_swap_free_mb=12000.0, timeout_s=600.0)
-                batch_log("persistent_phase_retry", stage=phase, rc=rc, attempt=attempt + 1)
-        phase_rc[phase] = rc
-        batch_log("persistent_phase_done", stage=phase, rc=rc, sec=round(time.time() - t0, 1))
+                batch_log("persistent_phase_retry", stage=label, rc=rc, attempt=attempt + 1)
+        phase_rc[label] = rc
+        batch_log("persistent_phase_done", stage=label, rc=rc, sec=round(time.time() - t0, 1))
         try:
             os.sync()
         except Exception:
@@ -1365,6 +1393,7 @@ def main() -> int:
     ap.add_argument("--force-denoise", action="store_true")
     ap.add_argument("--force-decode", action="store_true")
     ap.add_argument("--encode-only", action="store_true")
+    ap.add_argument("--interleave-chunk", type=int, default=0, help=">0 时按该条数分块 denoise→decode 交错，mp4 逐块落盘")
     ap.add_argument("--no-mem-gate", action="store_true")
     ap.add_argument("--model", default=MODEL_DEFAULT)
     ap.add_argument("--lora", default=None)
