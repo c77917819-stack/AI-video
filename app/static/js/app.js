@@ -1,4 +1,14 @@
 (() => {
+  const _tr = (s, en) => (window.I18N ? window.I18N.t(s, en) : s);
+  function relDisplayPath(p) {
+    const s = String(p || "").replace(/\\/g, "/").trim();
+    if (!s) return "";
+    const m = s.match(/\/data\/novels\/[^/]+\/(.+)$/);
+    if (m) return m[1];
+    const m2 = s.match(/\/(video\/.+|audience\/.+|profiles\.json)$/);
+    if (m2) return m2[1];
+    return s.replace(/^\/home\/[^/]+\/Projects\/[^/]+\//, "");
+  }
   let novels = [];
   let chat = null;
   let current = null;
@@ -249,9 +259,9 @@
   }
 
   function syncModelChip() {
-    const model = $("model").value || "未选择模型";
+    const model = $("model").value || _tr("未选择模型");
     const review = $("review-model").value;
-    $("model-chip").textContent = review && review !== model ? `${model} / 审校:${review}` : model;
+    $("model-chip").textContent = review && review !== model ? _tr(`${model} / 审校:${review}`) : model;
   }
 
   function setHashQuiet(next, { replace = false } = {}) {
@@ -1494,7 +1504,7 @@
       <div class="aud-head-stats">
         <span class="aud-stat">画像 <strong>${esc(profiles.count ?? 0)}</strong> 人</span>
         <span class="aud-stat">Seed <strong>${esc(profiles.seed ?? 20261217)}</strong></span>
-        <span class="aud-stat">可复用 JSON <code>${esc(profiles.path || st.profiles_file || "")}</code></span>
+        <span class="aud-stat">可复用 JSON <code>${esc(relDisplayPath(profiles.path || st.profiles_file || ""))}</code></span>
       </div>
     </div>`;
 
@@ -8597,7 +8607,7 @@ document.addEventListener("click", async (ev) => {
 
   function setBusy(on) {
     document.querySelectorAll("button").forEach((b) => {
-      if (b.id === "open-settings" || b.id === "close-settings" || b.id === "theme-toggle") return;
+      if (b.id === "open-settings" || b.id === "close-settings" || b.id === "theme-toggle" || b.id === "lang-toggle") return;
       b.disabled = !!on;
     });
   }
@@ -8608,10 +8618,25 @@ document.addEventListener("click", async (ev) => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     const btn = $("theme-toggle");
     if (btn) {
-      btn.textContent = dark ? "亮色" : "暗色";
+      btn.textContent = _tr(dark ? "亮色" : "暗色");
       btn.setAttribute("aria-pressed", dark ? "true" : "false");
-      btn.title = dark ? "切换到亮色模式" : "切换到暗黑模式";
+      btn.title = _tr(dark ? "切换到亮色模式" : "切换到暗黑模式");
     }
+  }
+
+  function initLang() {
+    const btn = $("lang-toggle");
+    if (!btn || !window.I18N) return;
+    btn.onclick = () => {
+      const next = window.I18N.toggleLang();
+      applyTheme(document.documentElement.dataset.theme || "light");
+      syncModelChip();
+      status(next === "en" ? "Switched to English" : "已切换为中文", "ok");
+    };
+    window.I18N.onChange(() => {
+      applyTheme(document.documentElement.dataset.theme || "light");
+      syncModelChip();
+    });
   }
 
   function initTheme() {
@@ -9413,6 +9438,7 @@ document.addEventListener("click", async (ev) => {
     if (window.__closeToolbarMenu) window.__closeToolbarMenu();
   });
   initTheme();
+  initLang();
   $("close-settings").onclick = () => $("settings-drawer").classList.remove("open");
   $("settings-drawer").onclick = (e) => {
     if (e.target === $("settings-drawer")) $("settings-drawer").classList.remove("open");

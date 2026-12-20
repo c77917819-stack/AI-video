@@ -9,11 +9,51 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+
+def _looks_like_repeat(tokens: list[int]) -> bool:
+    """检测 LLM 语音 token 生成是否陷入循环重复（CosyVoice2 偶发拖长 2–3 倍的根因）。
+
+    自然语音 token 近似随机，连续 6 个 token 在最近 72 个 token 内精确重现几乎不可能；
+    而重复幻觉会按同一段 token 循环。检测到后提前停止生成，由服务端丢弃并重采样。
+    """
+    n = len(tokens)
+    if n < 36:
+        return False
+    tail = tokens[-6:]
+    lo = max(0, n - 6 - 72)
+    # 要求更早的窗口与尾部不重叠，避免相邻滑动窗口误报
+    for i in range(lo, n - 12):
+        if tokens[i:i + 6] == tail:
+            return True
+    return False
+
+
+def _install_repeat_guard(loop_state: dict) -> None:
+    """包一层 Qwen2LM.inference：限制最大生成长度，并在重复循环时提前停止。"""
+    from cosyvoice.llm import llm as _llm_mod
+
+    orig = _llm_mod.Qwen2LM.inference
+    max_ratio = float(os.environ.get("COSYVOICE_MAX_TOKEN_TEXT_RATIO", "14"))
+
+    def guarded(self, *a, **kw):
+        kw.setdefault("max_token_text_ratio", max_ratio)
+        tokens: list[int] = []
+        for tok in orig(self, *a, **kw):
+            tokens.append(int(tok))
+            if _looks_like_repeat(tokens):
+                loop_state["loop"] = True
+                return
+            yield tok
+
+    _llm_mod.Qwen2LM.inference = guarded  # type: ignore[assignment]
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
@@ -37,6 +77,16 @@ def main() -> int:
     sample_rate = int(cosy.sample_rate)
     print(f"[cosyvoice-server] model loaded in {time.time() - t0:.1f}s sr={sample_rate}", flush=True)
     lock = threading.Lock()
+    loop_state = {"loop": False}
+    try:
+        _install_repeat_guard(loop_state)
+        print("[cosyvoice-server] repeat guard installed", flush=True)
+    except Exception as exc:  # 不影响主流程；客户端仍有重试兜底
+        print(f"[cosyvoice-server] repeat guard install failed: {exc}", flush=True)
+    try:
+        srv_tries = max(1, min(8, int(os.environ.get("COSYVOICE_SERVER_ATTEMPTS") or 4)))
+    except Exception:
+        srv_tries = 4
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -84,26 +134,42 @@ def main() -> int:
                 if not Path(prompt_wav).is_file():
                     raise RuntimeError(f"prompt_wav missing: {prompt_wav}")
                 t1 = time.time()
+                used_mode = "instruct2" if (mode == "instruct2" and instruct) else "zero_shot"
+                chars = len(re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text))
+                speech = None
+                attempts_used = 0
                 with lock:
-                    used_mode = "instruct2" if (mode == "instruct2" and instruct) else "zero_shot"
-                    if used_mode == "instruct2":
-                        if not instruct.endswith("<|endofprompt|>"):
-                            instruct = instruct + "<|endofprompt|>"
-                        gen = cosy.inference_instruct2(
-                            text, instruct, prompt_wav, stream=False, speed=speed, text_frontend=False
-                        )
-                    else:
-                        gen = cosy.inference_zero_shot(
-                            text, prompt_text, prompt_wav, stream=False, speed=speed, text_frontend=False
-                        )
-                    chunks = []
-                    for item in gen:
-                        speech = item.get("tts_speech")
-                        if isinstance(speech, torch.Tensor):
-                            chunks.append(speech.detach().cpu())
-                    if not chunks:
+                    for _attempt in range(srv_tries):
+                        attempts_used += 1
+                        loop_state["loop"] = False
+                        if used_mode == "instruct2":
+                            if not instruct.endswith("<|endofprompt|>"):
+                                instruct = instruct + "<|endofprompt|>"
+                            gen = cosy.inference_instruct2(
+                                text, instruct, prompt_wav, stream=False, speed=speed, text_frontend=False
+                            )
+                        else:
+                            gen = cosy.inference_zero_shot(
+                                text, prompt_text, prompt_wav, stream=False, speed=speed, text_frontend=False
+                            )
+                        chunks = []
+                        for item in gen:
+                            sp = item.get("tts_speech")
+                            if isinstance(sp, torch.Tensor):
+                                chunks.append(sp.detach().cpu())
+                        if not chunks:
+                            continue
+                        cand = torch.cat(chunks, dim=1)
+                        dur = cand.shape[-1] / sample_rate
+                        bad = bool(loop_state["loop"])
+                        # 极端拖长（字/秒 < 1.55）或 token 循环截断：丢弃并在服务端重采样
+                        if chars > 0 and dur > 0 and (chars / max(0.05, dur)) < 1.55:
+                            bad = True
+                        speech = cand
+                        if not bad:
+                            break
+                    if speech is None:
                         raise RuntimeError("cosyvoice produced no audio")
-                    speech = torch.cat(chunks, dim=1)
                     torchaudio.save(str(out_path), speech, sample_rate)
                 meta = {
                     "ok": True,
@@ -113,6 +179,8 @@ def main() -> int:
                     "sample_rate": sample_rate,
                     "frames": int(speech.shape[-1]),
                     "load_sec": 0.0,
+                    "attempts": attempts_used,
+                    "loop_cut": bool(loop_state["loop"]),
                     "synth_sec": round(time.time() - t1, 2),
                     "elapsed_sec": round(time.time() - t1, 2),
                 }

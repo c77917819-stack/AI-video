@@ -685,7 +685,7 @@ def _shot_entry(sh: dict[str, Any], scene_id: str, scene_no: int, idx: int) -> d
         "intensity": sh.get("intensity"),
         "pause_ms": sh.get("pause_ms"),
         "speaker": str(sh.get("speaker") or ""),
-        "voice_id": str(sh.get("voice_id") or sh.get("tts_voice") or ""),
+        "voice_id": str(sh.get("tts_voice") or sh.get("voice_id") or ""),
         "tts_voice": str(sh.get("tts_voice") or sh.get("voice_id") or ""),
         "tts_qc_pass": sh.get("tts_qc_pass"),
         "tts_qc": {
@@ -706,21 +706,27 @@ def _voice_bible_manifest(proj: dict[str, Any]) -> dict[str, Any]:
     for name, entry in (vb.get("characters") or {}).items():
         if not isinstance(entry, dict):
             continue
+        # Voice Bible 条目字段在顶层；兼容旧结构里嵌套的 preset
         preset = entry.get("preset") if isinstance(entry.get("preset"), dict) else {}
+        def _pick(k, default=None):
+            v = entry.get(k)
+            if v is None or v == "":
+                v = preset.get(k, default)
+            return v
         chars.append({
             "name": str(name),
-            "voice_id": str(entry.get("voice_id") or ""),
-            "ref_audio": str(entry.get("ref_audio") or ""),
-            "role_type": str(entry.get("role_type") or preset.get("role_type") or ""),
-            "age_range": str(entry.get("age_range") or preset.get("age_range") or ""),
-            "gender": str(entry.get("gender") or preset.get("gender") or ""),
-            "personality": entry.get("personality") if isinstance(entry.get("personality"), list) else [],
-            "is_narrator": bool(entry.get("is_narrator") or preset.get("is_narrator")),
-            "emotion": str(entry.get("emotion") or preset.get("default_emotion") or ""),
-            "rate": preset.get("rate"),
-            "pitch": preset.get("pitch"),
-            "formant": preset.get("formant"),
-            "reverb": preset.get("reverb"),
+            "voice_id": str(_pick("voice_id") or ""),
+            "ref_audio": str(_pick("ref_audio") or ""),
+            "role_type": str(_pick("role_type") or ""),
+            "age_range": str(_pick("age_range") or ""),
+            "gender": str(_pick("gender") or ""),
+            "personality": _pick("personality") if isinstance(_pick("personality"), list) else [],
+            "is_narrator": bool(_pick("is_narrator")),
+            "emotion": str(_pick("emotion") or _pick("default_emotion") or ""),
+            "rate": _pick("rate"),
+            "pitch": _pick("pitch"),
+            "formant": _pick("formant"),
+            "reverb": _pick("reverb"),
         })
     locks = proj.get("locks") if isinstance(proj.get("locks"), dict) else {}
     return {
@@ -1496,8 +1502,9 @@ def _voice_issues_from_manifest(manifest: dict[str, Any]) -> tuple[float, list[s
                     dialogue_shots += 1
                 if sh.get("tts_qc_pass") is False:
                     qc_bad.append(sid)
-                if str(sh.get("voice_id") or "").startswith("vl_") and str(sh.get("tts_voice") or "") and not sh.get("tts_voice"):
-                    missing_voice.append(sid)
+                if txt and (mode in {"offscreen_voiceover", "onscreen_dialogue"} or sh.get("needs_lipsync")):
+                    if not str(sh.get("tts_voice") or sh.get("voice_id") or "").startswith("vl_"):
+                        missing_voice.append(sid)
     if qc_bad:
         add(f"声音出戏：配音硬质检未通过镜头 {', '.join(qc_bad[:6])}")
     if missing_voice:
@@ -2926,6 +2933,24 @@ def build_rewrite_proposal(
         or _is_voice_issue_type(request.get("issue_type"))
         or (fmt == FORMAT_SHORT_DRAMA and instruction and any(k in instruction for k in ("重生成配音", "重录配音", "重生成旁白", "重新配音", "重新混音")))
     )
+    proposal_id = proposal_id or f"prop_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    now = _iso_now()
+    base = {
+        "proposal_id": proposal_id,
+        "created_at": now,
+        "project_type": fmt,
+        "project_type_label": format_label(fmt),
+        "target": target,
+        "instruction": instruction,
+        "baseline_run_id": baseline_run_id,
+        "requires_confirmation": True,
+        "applied": False,
+        "locks_preserved": True,
+        "keep_locks": [
+            "face_id", "scene_id", "voice_id", "ref_images",
+            "aspect/style", "core setting", "character arc",
+        ],
+    }
     if fmt == FORMAT_SHORT_DRAMA and voice_only:
         # 仅生成「声音重生成建议」：不改剧本文字/画面，人工确认后重生成配音/旁白/混音并标下游 stale
         eps_by_num = {int(e.get("episode") or 0): e for e in manifest.get("episodes") or []}
@@ -3017,24 +3042,6 @@ def build_rewrite_proposal(
             },
         }
     llm = llm_factory("write")
-    proposal_id = proposal_id or f"prop_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    now = _iso_now()
-    base = {
-        "proposal_id": proposal_id,
-        "created_at": now,
-        "project_type": fmt,
-        "project_type_label": format_label(fmt),
-        "target": target,
-        "instruction": instruction,
-        "baseline_run_id": baseline_run_id,
-        "requires_confirmation": True,
-        "applied": False,
-        "locks_preserved": True,
-        "keep_locks": [
-            "face_id", "scene_id", "voice_id", "ref_images",
-            "aspect/style", "core setting", "character arc",
-        ],
-    }
     if fmt == FORMAT_SHORT_DRAMA:
         scripts = [s for s in (proj.get("episode_scripts") or []) if isinstance(s, dict)] if proj else []
         script_by_ep = {int(s.get("episode") or 0): s for s in scripts if int(s.get("episode") or 0) > 0}

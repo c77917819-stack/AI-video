@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import subprocess
 import threading
 import uuid
 import time
@@ -711,6 +712,16 @@ def _sync_projection_from_parsed(proj: dict, novel: dict | None = None) -> bool:
             for k in ("chapters", "source_text", "source_char_count", "confirmed", "frozen", "stale", "scenes", "validation", "episode_style"):
                 if k in base and base[k] not in (None, "", []):
                     merged.setdefault(k, base[k])
+            # 分集卡被用户手动编辑过（edited_at）：以 short_drama 中的编辑值为准，
+            # 不被 episode_outline / ledger / proj.episodes 的旧解析值覆盖。
+            if base.get("edited_at"):
+                for k in (
+                    "title", "summary", "hook", "emotion", "core", "core_conflict",
+                    "target_sec", "duration", "duration_sec", "characters", "key_props",
+                    "core_actions", "compliance_notes", "edited_at",
+                ):
+                    if k in base:
+                        merged[k] = base[k]
             merged_eps.append(merged)
         if merged_eps != (sd.get("episodes") or []):
             sd["episodes"] = merged_eps
@@ -6307,7 +6318,17 @@ class VideoPipeline:
             except Exception:
                 pass
             # 逐镜自动标注 speaker / dialogue_mode / emotion / intensity / rate / pause
-            annotate_shot_voice(shot)
+            # 传角色锁定条目，避免默认 pause_ms/rate 覆盖 Voice Bible 预设
+            try:
+                from app.video.voice_bible import get_voice_entry
+
+                _spk_hint = str(shot.get("speaker") or shot.get("lipsync_target") or "").strip()
+                if str(shot.get("dialogue_mode") or "") == "offscreen_voiceover" or shot.get("is_narration"):
+                    _spk_hint = "旁白"
+                _ventry = get_voice_entry(proj, _spk_hint) if _spk_hint else None
+            except Exception:
+                _ventry = None
+            annotate_shot_voice(shot, voice_entry=_ventry)
             cl["shot"] = shot
             path = folder / "voice.wav"
             lines = ""
@@ -6369,20 +6390,35 @@ class VideoPipeline:
                 emo = str(shot.get("emotion") or "")
                 sb_tts = style_mod.style_from_project(proj)
                 voice_style = {}
+                mode = "offscreen_voiceover" if is_narration_shot else "onscreen_dialogue"
                 if sb_tts.get("confirmed"):
                     voice_style = style_mod.style_voice_params(
                         sb_tts, ep, voice_id=vinfo["voice"] or ""
                     )
                     voice_style["speaker"] = vinfo.get("speaker") or ""
-                mode = "offscreen_voiceover" if is_narration_shot else "onscreen_dialogue"
+                    # 风格卡的旁白语速/旁白 instruct 只作用于旁白；同屏对白使用角色 Voice Bible 预设，避免串味
+                    if not is_narration_shot:
+                        voice_style["speed"] = 1.0
+                        voice_style.pop("instruct", None)
+                _vb_style = proj.get("voice_bible") or {}
+                _cur_vid = str(vinfo.get("voice") or "")
+                _blocked = {
+                    str(e.get("voice_id") or "")
+                    for e in (_vb_style.get("characters") or {}).values()
+                    if isinstance(e, dict) and e.get("voice_id") and str(e.get("voice_id")) != _cur_vid
+                }
+                _nar_vid = str((_vb_style.get("narrator") or {}).get("voice_id") or _vb_style.get("narrator_voice_id") or "")
+                if _nar_vid and _nar_vid != _cur_vid:
+                    _blocked.add(_nar_vid)
                 voice_style.update({
                     "voice_preset": vinfo.get("preset") or {},
                     "dialogue_mode": mode,
                     "emotion_key": shot.get("emotion_key") or "",
                     "intensity": shot.get("intensity", 0.5),
                     "pause_ms": shot.get("pause_ms"),
-                    "engine": (proj.get("voice_bible") or {}).get("engine") or "",
-                    "mix": (proj.get("voice_bible") or {}).get("mix") or {},
+                    "engine": _vb_style.get("engine") or "",
+                    "mix": _vb_style.get("mix") or {},
+                    "blocked_voice_ids": sorted(x for x in _blocked if x),
                 })
                 try:
                     try:

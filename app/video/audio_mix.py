@@ -121,11 +121,12 @@ def mix_bgm_onto_video(
     if work_amb is not None:
         work_amb = Path(work_amb)
 
-    inputs = ["-i", str(video_in), "-i", str(work_bgm)]
+    # 用输入级 -stream_loop -1 循环铺底（替代 aloop=size=2e+09 的巨大缓冲，避免混音时内存尖刺）
+    inputs = ["-i", str(video_in), "-stream_loop", "-1", "-i", str(work_bgm)]
     next_idx = 2
     amb_idx = None
     if work_amb is not None:
-        inputs += ["-i", str(work_amb)]
+        inputs += ["-stream_loop", "-1", "-i", str(work_amb)]
         amb_idx = next_idx
         next_idx += 1
     sfx_idx = None
@@ -136,10 +137,10 @@ def mix_bgm_onto_video(
 
     def _build_filters(use_duck: bool) -> list[str]:
         chains: list[str] = []
-        chains.append(f"[1:a]aloop=loop=-1:size=2e+09,volume={vol:.3f},lowpass=f=6800[bgm0]")
+        chains.append(f"[1:a]volume={vol:.3f},lowpass=f=6800[bgm0]")
         beds = ["[bgm0]"]
         if amb_idx is not None:
-            chains.append(f"[{amb_idx}:a]aloop=loop=-1:size=2e+09,volume={amb_vol:.3f},lowpass=f=4800[amb0]")
+            chains.append(f"[{amb_idx}:a]volume={amb_vol:.3f},lowpass=f=4800[amb0]")
             beds.append("[amb0]")
         if len(beds) > 1:
             chains.append(f"{''.join(beds)}amix=inputs=2:duration=longest:normalize=0[bg]")

@@ -280,6 +280,11 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
 
         out_mp4 = out_dir / "clip_h3.mp4"
         done = out_mp4.is_file() and out_mp4.stat().st_size > 1000 and not args.retry_failed and not args.force
+        # 配音更新（voice_stale.flag 或 voice.wav 比中间产物新）→ 失效 fitted/plan/embeds/latents/成片
+        stale_flag = out_dir / "voice_stale.flag"
+        voice_mtime = voice.stat().st_mtime if voice.is_file() else 0.0
+        if voice_mtime and (stale_flag.is_file() or stale_flag.stat().st_mtime >= voice_mtime - 1.0):
+            done = False
         job = {
             "id": cid,
             "storyboard": str(sb),
@@ -307,7 +312,17 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
         if sb.is_file() and voice.is_file():
             fitted = out_dir / "fitted.wav"
             plan_path = out_dir / "plan.json"
-            if plan_path.is_file() and fitted.is_file():
+            vm = voice.stat().st_mtime
+            # 配音比中间产物新：作废旧拟合/嵌入/去噪/成片，避免成片口型/旁白与最新配音不一致
+            for old in (plan_path, fitted, out_dir / "prompt_embeds.pt", out_dir / "latents.pt", out_mp4):
+                if old.is_file() and old.stat().st_mtime < vm - 1.0:
+                    try:
+                        old.unlink()
+                    except Exception:
+                        pass
+            if (not out_mp4.is_file()) and done:
+                done = False
+            if plan_path.is_file() and fitted.is_file() and fitted.stat().st_mtime >= vm - 1.0:
                 plan = json.loads(plan_path.read_text(encoding="utf-8"))
             else:
                 try:
@@ -1297,6 +1312,10 @@ def phase_decode(work: dict, args) -> int:
             }
             (out_dir / "decode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             (out_dir / "clip_h3.mp4.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                (out_dir / "voice_stale.flag").unlink(missing_ok=True)
+            except Exception:
+                pass
             log("clip_decode_done", **meta)
             _clip_log(out_dir, f"[persistent decode] ok sec={meta['sec']} -> {out_mp4}")
             ok_ids.append(j["id"])

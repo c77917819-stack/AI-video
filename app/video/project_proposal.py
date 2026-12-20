@@ -140,8 +140,18 @@ def _save_index(store_root: Path, index: dict) -> None:
     tmp.replace(p)
 
 
+_PROPOSAL_ID_RE = re.compile(r"^prop_[A-Za-z0-9_-]+$")
+
+
 def _proposal_path(store_root: Path, proposal_id: str) -> Path:
-    return _proposals_root(store_root) / f"{proposal_id}.json"
+    pid = str(proposal_id or "")
+    if not _PROPOSAL_ID_RE.fullmatch(pid):
+        raise ValueError(f"非法的项目创建确认卡 ID：{proposal_id}")
+    root = _proposals_root(store_root).resolve()
+    p = (root / f"{pid}.json").resolve()
+    if p.parent != root:
+        raise ValueError(f"非法的项目创建确认卡 ID：{proposal_id}")
+    return p
 
 
 def load_proposal(store_root: Path, proposal_id: str) -> dict:

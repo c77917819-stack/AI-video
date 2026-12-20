@@ -1,86 +1,148 @@
-# 妙笔生影（Web）
+[English](README.md) | [中文说明](README.zh-CN.md)
 
-浏览器写作与生影工作台。流程：**先对话 → 根据对话创建书 → 书况/写作 → 短篇可生影**。
+# Miaobi Studio (`AI-video`)
 
-生成链路已接线为：
+**AI Short-Drama & Story-to-Video Workbench** — an end-to-end browser workspace for turning ideas, scripts, and novels into structured short dramas, character/scene bibles, voiced episodes, and rendered video clips.
 
-`面板按钮 → 主编 Orchestrator → 专职 Agent → Tool 读写书稿`
+> **Source-Available Notice (All Rights Reserved):** This repository is publicly visible for viewing and personal, non-commercial study only. Modifying, creating derivative works, redistributing, or using this software commercially is prohibited without prior written permission. See [LICENSE](LICENSE).
 
-| Agent | Skill | 主要工具 |
+---
+
+## Key Capabilities
+
+### 1. Multi-Agent Story & Short-Drama Authoring
+The authoring pipeline routes UI actions through an **Orchestrator** to specialized agents, skills, and tools:
+
+| Agent | Skill | Primary Tools |
 | --- | --- | --- |
-| ideation | ideation.md | chat / create_novel |
-| architect | architecture.md | apply_architecture |
-| planner | planning.md | append_volume / append_arc / apply_outlines |
-| writer | writing.md | get_chapter_bundle / save_draft / save_revision |
-| reviewer | review.md | save_review |
-| memory | memory.md | apply_commit |
+| `ideation` | `ideation.md` | `chat`, `create_novel` |
+| `architect` | `architecture.md` | `apply_architecture` |
+| `planner` | `planning.md` | `append_volume`, `append_arc`, `apply_outlines` |
+| `writer` | `writing.md` | `get_chapter_bundle`, `save_draft`, `save_revision` |
+| `reviewer` | `review.md` | `save_review` |
+| `memory` | `memory.md` | `apply_commit` |
 
-在页面「模型设置」里可看 `/api/system` 目录：Agent、Tool、Skill 是否已接线。
+- **Long-form continuity**: Finalized chapters emit scene `handoff` summaries injected into subsequent chapters, plus character/foreshadowing recall (`/chapters/{n}/bundle`).
+- **Split model support**: Configure separate `model` (writing) and `review_model` (review/finalization) endpoints.
+- **Resumable batch runs**: Multi-chapter and full-book generation (`/api/novels/{id}/write-book`) support checkpoints, pause/resume, skip, and Markdown/ZIP export.
 
-长篇增强（已落地）：
+### 2. Dialogue Card Mode & Style Bible
+- Unified `project.json` workspace shared across **Chat**, **Cards**, **Writing Desk**, and **Video Studio**.
+- Upload scripts/documents (`.txt`, `.md`, `.docx`, `.pdf`, `.json`) or reference images to generate a **Project Creation Confirmation Card** with editable metadata and type selection.
+- Global **Style Bible** card, clarification cards, episode cards, character cards, and scene cards with pending-diff confirmation.
 
-- 定稿产出场景交接 `handoff`，下一章写作强制注入
-- 写作模型 / 审校定稿模型可分开（`model` / `review_model`）
-- 写章时按人物与伏笔推荐 2～3 条相关旧章摘要（`/chapters/{n}/bundle`）
-- 连写多章带 `run` 断点；失败后可「从断点继续」
-- 一键写完全书：`/api/novels/{id}/write-book`（自动架构/卷/弧 + 连写到目标章数，可续跑）
-- 导出全书 Markdown：`/api/novels/{id}/export` → `book.md`
+### 3. 200-Audience Market Simulation & Targeted Rewrite
+- Generates or reuses a deterministic-seed panel of **200 audience personas** (`profiles.json`).
+- Runs LLM-backed audience evaluations across episodes, chapters, or outlines, surfacing retention/hook metrics and prioritized rewrite targets.
+- Supports targeted and one-click rewrite proposals with before/after recheck loops.
 
-## 启动
+### 4. Video Studio Pipeline
+End-to-end production flow for short dramas (`short_drama`) and short stories (`short_story`):
+
+```
+Idea / Script Import
+  -> Short-Drama Draft / Purification (Human Confirmation)
+  -> Episode Parsing (batched) -> Scene-by-Scene Scripts
+  -> 200-Audience Verification & Rewrite Loop
+  -> Cast & Costume Lock (Flux + IP-Adapter Face-Lock) -> Scene Library
+  -> Shot Breakdown & Fixed-Camera Framing
+  -> TTS Voice Bible (CosyVoice2 / Edge-TTS) & Audio Post-Processing
+  -> Video Generation (H3 / LTX / ComfyUI) & Audio Mixing
+  -> Episode Assembly & ZIP Export
+```
+
+- **Identity consistency gate**: Face-lock verification automatically retries drifting shots and pauses after consecutive failures for manual redraw/rerun.
+- **Bilingual Web UI**: Built-in **EN / 中文** language switcher in the top bar (defaults to browser language or English, persisted in `localStorage`) alongside Light/Dark theme switching.
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Python 3.10+
+- `ffmpeg` (for audio/video muxing and processing)
+- An OpenAI-compatible LLM endpoint (e.g., local **Ollama** with `qwen2.5:14b` or a cloud API)
+- Optional GPU stack for local image/video/TTS generation (ComfyUI, Flux + IP-Adapter, H3/LTX, CosyVoice2)
+
+### Installation & Run
 
 ```bash
-cd /home/vipuser/Projects/AI-video
+git clone https://github.com/c77917819-stack/AI-video.git
+cd AI-video
+
+python3 -m venv .venv
 source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env
+# Edit .env with your local paths and API keys as needed
+
 python -m app.main
 ```
 
-打开 http://127.0.0.1:8765
+Open `http://127.0.0.1:8765` in your browser.
+
+### Running Tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-## 本地开源模型（写小说）
+---
 
-本机推荐 **Ollama + Qwen2.5:14B**（中文长篇；V100 32GB 很轻松，也可再拉 `qwen2.5:32b`）。
+## Local LLM Setup (Ollama)
+
+For local Chinese/English story and script generation, **Ollama + Qwen2.5:14B** (or `qwen2.5:32b`) is recommended:
 
 ```bash
-# 启动 Ollama（CUDA）
+# Start Ollama
 bash scripts/start-ollama.sh
 
-# 拉取写作模型（约 9GB；国内可用 ModelScope，见下方）
-~/.local/bin/ollama pull qwen2.5:14b
-# 或导入本地 GGUF 为 novel-qwen：
-#   ollama create novel-qwen -f scripts/novel-modelfile
+# Pull a writing model
+ollama pull qwen2.5:14b
 
-# 把面板设置切到本地
+# Optionally switch panel settings to local Qwen
 python3 scripts/use-local-qwen.py
 ```
 
-面板「模型设置」也可手改：
+Or configure directly in the Web UI under **Model Settings**:
+- **Base URL**: `http://127.0.0.1:11434/v1`
+- **API Key**: `ollama`
+- **Writing / Review Model**: `qwen2.5:14b` (or `novel-qwen`)
 
-- Base URL：`http://127.0.0.1:11434/v1`
-- API Key：`ollama`
-- 模型 / 审校模型：`novel-qwen` 或 `qwen2.5:14b`
+---
 
-云端 DeepSeek 与本地可随时在设置里切换。
+## Configuration
 
-## 短篇 → 视频工作室（MVP）
+See [`.env.example`](.env.example) for all supported environment variables, including:
+- **LLM & Context**: `AI_VIDEO_LLM_CTX`
+- **Image Generation / Face-Lock**: `COMFYUI_URL`, `AI_VIDEO_COMFYUI`, `AI_VIDEO_IMAGE`, `AI_VIDEO_FLUX_MODEL`, `AI_VIDEO_FLUX_IP_WEIGHT`
+- **Video Generation**: `AI_VIDEO_VIDEO`, `AI_VIDEO_H3_ROOT`, `AI_VIDEO_H3_PYTHON`, `AI_VIDEO_LTX`, `AI_VIDEO_LTX_GGUF`
+- **TTS & Audio**: `AI_VIDEO_TTS`, `AI_VIDEO_TTS_ENGINE`
+- **Optional Web Search**: `TAVILY_API_KEY`
 
-仅 `format=short_story`。书桌侧栏/书况点「生成视频」或「编辑」→ `#/book/{id}/video`。
+---
 
-流程：导演提纯+时长 → 提纯审（人确认）→ 描述/表演/摄影 → 定妆 lock（**角色参考图 + IP-Adapter 锁脸**）→ 队列一片片（生图→生图审→TTS→成片≈**10s**→片审）→ 合集 → 导出 zip。
+## Key API Endpoints
 
-- 变脸硬闸不过：该片自动重跑；连续 2 次标红暂停，可手动「重绘/重跑」。
-- 生图/视频默认占位，可在 `project.providers` 切 `comfyui`（钩子已留）；TTS/口型接口预留。
-- 不做番茄上传 API；视频包与番茄书稿发布包分开导出。
-
-```bash
-# API 要点
-POST /api/novels/{id}/video/open
-POST /api/novels/{id}/video/director
-POST /api/novels/{id}/video/confirm   # {accepted, total_sec, episode_count}
-POST /api/novels/{id}/video/queue     # {drain:true} 一片片跑完
-POST /api/novels/{id}/video/retry     # {ep, clip_id, from_step}
-GET  /api/novels/{id}/video/export.zip
+```text
+GET  /api/system                         # Agent, Tool, and Skill wiring catalog
+POST /api/novels/{id}/write-book         # Automated book generation (resumable)
+GET  /api/novels/{id}/export             # Export full book Markdown
+POST /api/novels/{id}/video/open         # Initialize/open Video Studio project
+POST /api/novels/{id}/video/director     # Director purification & timing
+POST /api/novels/{id}/video/confirm      # Confirm plan {accepted, total_sec, episode_count}
+POST /api/novels/{id}/video/queue        # Drain shot generation queue {drain: true}
+POST /api/novels/{id}/video/retry        # Retry clip {ep, clip_id, from_step}
+GET  /api/novels/{id}/video/export.zip   # Export assembled video package
 ```
+
+---
+
+## License
+
+**Source-Available — All Rights Reserved.**
+
+Copyright (c) 2026 c77917819-stack. All Rights Reserved.
+
+You may view and study the source code on GitHub for personal, non-commercial evaluation only. You may **not** modify, create derivative works from, redistribute, sublicense, or use this software for commercial purposes without prior written permission. See [LICENSE](LICENSE) for full terms.

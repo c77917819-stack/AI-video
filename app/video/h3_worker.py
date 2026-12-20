@@ -457,6 +457,12 @@ def generate_ref2va(
             )
         except Exception as exc:
             meta["audio_policy_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            meta["ok"] = False
+            meta["error"] = "audio_policy_gate_failed"
+            try:
+                out_mp4.unlink(missing_ok=True)
+            except Exception:
+                pass
         return meta
 
     # Real call path: subprocess into torch env when available; still explicit on failure.
@@ -605,4 +611,10 @@ def generate_ref2va(
         )
     except Exception as exc:
         meta["audio_policy_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        meta["ok"] = False
+        meta["error"] = "audio_policy_gate_failed"
+        try:
+            out_mp4.unlink(missing_ok=True)
+        except Exception:
+            pass
     return meta

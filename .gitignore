@@ -5,3 +5,12 @@ data/novels/
 data/chats/
 data/settings.json
 data/active_chat.json
+data/*.log
+data/proposals/
+.bak-workflow
+*.bak-*
+artifacts/
+.env
+.env.local
+.env.*.local
+.env.ltx

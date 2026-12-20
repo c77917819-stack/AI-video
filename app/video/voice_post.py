@@ -59,9 +59,17 @@ def build_filter_chain(
     parts.append("highpass=f=65")
     if role == "elder":
         parts.append("lowpass=f=7200")
-    # proximity 近讲低频（120-160Hz）
+    # proximity 近讲低频（120-160Hz）：若角色 EQ 已带同频段提升则不再叠加，避免低频糊/削波
     prox = float(p.get("proximity") or 0.0)
-    if prox > 0.01:
+    _prox_in_eq = False
+    for eq in p.get("eq") or []:
+        try:
+            if 105 <= float(eq.get("f") or 0) <= 155 and float(eq.get("g") or 0) > 0.5:
+                _prox_in_eq = True
+                break
+        except Exception:
+            continue
+    if prox > 0.01 and not _prox_in_eq:
         g = round(1.5 + prox * 8.5, 2)
         parts.append(f"equalizer=f=130:t=q:w=1.0:g={g}")
     # 角色 EQ

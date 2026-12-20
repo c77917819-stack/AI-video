@@ -38,7 +38,21 @@ def _now() -> str:
 
 def _safe_name(name: str) -> str:
     n = re.sub(r"[^\w\u4e00-\u9fff.\-]+", "_", str(name or "file"))[:80]
-    return n or "file"
+    # 拒绝 "." / ".." 及纯点号名称（否则会指向目录本身/上级目录）
+    if not n.strip("."):
+        return "file"
+    return n
+
+
+def _safe_path_component(value: str) -> str:
+    """清洗用于目录名的卡片类型/名称：去掉路径分隔符与 "."/".."，"*"（全部）保留。"""
+    s = str(value or "").strip()
+    if s in {"", "*"}:
+        return s
+    s = re.sub(r"[^\w\u4e00-\u9fff.\-]+", "_", s)[:80]
+    if not s.strip("."):
+        return "_"
+    return s
 
 
 def ensure_card_mode(proj: dict, *, enabled: bool = True) -> dict:
@@ -812,7 +826,9 @@ def _dialogue_cards(proj: dict, *, episode: int | None = None) -> list[dict]:
             continue
         for d in ep.get("dialogue_cards") or []:
             card = dict(d)
-            kind = card.get("kind") or card.get("dialogue_mode") or ""
+            kind = str(card.get("kind") or card.get("dialogue_mode") or "").strip()
+            if kind == "on_screen":
+                kind = "onscreen_dialogue"
             needs = bool(card.get("needs_lipsync"))
             if kind in {"offscreen_voiceover"}:
                 card["dialogue_mode"] = "offscreen_voiceover"
@@ -1239,7 +1255,14 @@ def confirm_clarifications(store_root: Path, novel_id: str, values: dict | None 
         {"aspect": aspect, "size": [w, h], "style_bible_confirmed": bool(sb.get("confirmed"))}
     )
     # 更新每集 target_sec（未冻结的可改；已冻结保留）
-    sd = proj.get("short_drama") or {}
+    sd = proj.get("short_drama") if isinstance(proj.get("short_drama"), dict) else {}
+    proj["short_drama"] = sd
+    # 同步各处每集时长，避免 cards_get 的 _heal_episode_timing 以 short_drama 旧值为准回写
+    sd["episode_sec"] = ep_sec
+    for key in ("episode_plan", "duration", "episode_outline"):
+        blk = proj.get(key)
+        if isinstance(blk, dict) and blk:
+            blk["episode_sec"] = ep_sec
     for ep in sd.get("episodes") or []:
         if not ep.get("frozen"):
             ep["target_sec"] = ep_sec
@@ -1955,9 +1978,20 @@ def import_images(store_root: Path, novel_id: str, *, files: list[dict], binding
         vkey = f"{kind}:{name}"
         vlist = versions.setdefault(vkey, [])
         next_ver = max([int(v.get("version") or 0) for v in vlist] + [0]) + 1
-        out_dir = vroot / "uploads" / "images" / vkey.replace(":", "_").replace("*", "all") / f"v{next_ver:03d}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_kind = _safe_path_component(kind) or "character"
+        safe_name = _safe_path_component(name)
+        safe_key = f"{safe_kind}:{safe_name}".replace(":", "_").replace("*", "all")
+        images_root = (vroot / "uploads" / "images").resolve()
+        out_dir = vroot / "uploads" / "images" / safe_key / f"v{next_ver:03d}"
         out_path = out_dir / _safe_name(fname)
+        if (
+            not out_dir.resolve().is_relative_to(images_root)
+            or out_dir.resolve() == images_root
+            or not out_path.resolve().is_relative_to(images_root)
+            or out_path.resolve().parent != out_dir.resolve()
+        ):
+            raise ValueError(f"非法的上传目标路径：{kind}/{name}/{fname}")
+        out_dir.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(data)
         rel = str(out_path.relative_to(vroot))
         rec = {

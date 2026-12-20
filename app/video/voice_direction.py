@@ -176,6 +176,8 @@ def annotate_shot_voice(
     cast = [str(c) for c in (shot.get("cast") or []) if str(c).strip()]
     ptype = str(shot.get("performance_type") or "")
     raw_mode = str(shot.get("dialogue_mode") or "").strip().lower()
+    if raw_mode == "on_screen":
+        raw_mode = "onscreen_dialogue"
     dialogue = str(shot.get("dialogue") or "").strip()
     existing_vo = str(shot.get("voiceover_text") or "").strip()
     # 1) 拆出台词前缀里的 speaker
@@ -266,8 +268,17 @@ def annotate_shot_voice(
     import os
 
     emo_scale = max(0.88, min(1.12, base_rate))
-    shot.setdefault("rate", round(emo_scale, 3))
-    shot.setdefault("pause_ms", int(entry.get("pause_ms") or 240) if entry else 240)
+    if entry:
+        # 角色已锁定到 Voice Bible：以预设为准刷新，避免旧默认值（240ms / 1.0）覆盖角色停顿
+        shot["rate"] = round(emo_scale, 3)
+        shot["pause_ms"] = int(entry.get("pause_ms") or 240)
+        vid = str(entry.get("voice_id") or "").strip()
+        if vid:
+            shot["voice_id"] = vid
+            shot["tts_voice"] = vid
+    else:
+        shot.setdefault("rate", round(emo_scale, 3))
+        shot.setdefault("pause_ms", int(entry.get("pause_ms") or 240) if entry else 240)
     max_chars = 18 if not shot.get("is_narration") else 22
     txt = str(shot.get("voiceover_text") if shot.get("is_narration") else clean_dialogue or dialogue)
     beats = split_dialogue_beats(txt, max_chars=max_chars)

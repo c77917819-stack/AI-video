@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.video.face_weights import default_ip_adapter
+
 
 # 单镜 3–5 秒（2 分钟一集约 20–40 条；不硬做长镜头，H3 长镜易脸崩/动作发软）。
 DEFAULT_CLIP_SEC = 4.0

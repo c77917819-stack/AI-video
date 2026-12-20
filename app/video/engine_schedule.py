@@ -617,7 +617,7 @@ def split_overlong_shot(shot: dict) -> list[dict]:
         need = estimate_dialogue_speak_sec(dialogue)
         if need > CLIP_SEC_MAX + 0.05:
             raise RuntimeError(
-                f"镜头 {base_id} 台词过长（约需 {need:.1f}s>8s），禁止截断台词。"
+                f"镜头 {base_id} 台词过长（约需 {need:.1f}s>{CLIP_SEC_MAX:g}s），禁止截断台词。"
                 f"完整台词：{dialogue}。请在切片阶段拆成说话镜+倾听/反应镜，或缩短台词后重试。"
             )
         speak_sec = float(DEFAULT_CLIP_SEC)

@@ -226,8 +226,14 @@ def analyze_wav(path: str | Path, *, text: str = "") -> dict:
     S = np.abs(librosa.stft(mono.astype(np.float32), n_fft=1024, hop_length=256)) ** 2
     freqs = librosa.fft_frequencies(sr=sr, n_fft=1024)
     total_e = float(S.sum() + 1e-12)
-    centroid = librosa.feature.spectral_centroid(S=np.sqrt(S), sr=sr, n_fft=1024)
-    centroid_med = round(float(np.median(centroid)), 1)
+    centroid = np.asarray(librosa.feature.spectral_centroid(S=np.sqrt(S), sr=sr, n_fft=1024)).reshape(-1)
+    # 只在有声帧上取中位数：TTS 尾部补静音/长停顿超过一半时，全帧中位数会被静音帧的 0 拉成 0
+    _fe = S.sum(axis=0)
+    _mask = _fe > max(1e-12, float(_fe.max()) * 1e-4)
+    if _mask.any() and len(_mask) == len(centroid):
+        centroid_med = round(float(np.median(centroid[_mask])), 1)
+    else:
+        centroid_med = round(float(np.median(centroid)), 1)
     band = lambda lo, hi: float(S[(freqs >= lo) & (freqs < hi)].sum())
     sibilance = round(band(4000, 9000) / total_e, 4)
     low_ratio = round(band(60, 300) / total_e, 4)
@@ -356,7 +362,11 @@ def evaluate(qc: dict, proto: dict | None) -> dict:
     add("mono", int(qc.get("channels") or 1) == 1, qc.get("channels"), 1)
     sr = int(qc.get("sample_rate") or 0)
     add("sample_rate", sr >= 24000, sr, ">= 24000")
-    add("not_silent", float(qc.get("silence_ratio") or 0) <= 0.72, qc.get("silence_ratio"), "<= 0.72")
+    # 成片配音会按镜头时长尾部补静音，silence_ratio 天然可能偏高；
+    # 用「有效语音时长 + 整体 RMS」判断是否为空轨，而不是看整段静音比例。
+    speech_dur = float(qc.get("speech_dur") or 0.0)
+    rms_db = float(qc.get("rms_db") or -99)
+    add("not_silent", speech_dur >= 0.3 and rms_db > -45.0, round(speech_dur, 2), "speech_dur>=0.3s & rms>-45dB")
     add("no_dc", abs(float(qc.get("dc_offset") or 0)) <= 0.02, qc.get("dc_offset"), "<= 0.02")
     sib_ok = float(qc.get("sibilance") or 0) <= float(t.get("max_sibilance") or 0.4)
     add("sibilance", sib_ok, qc.get("sibilance"), f"<= {t.get('max_sibilance') or 0.4}")

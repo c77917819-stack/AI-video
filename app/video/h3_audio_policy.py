@@ -275,6 +275,11 @@ def finalize_mp4_audio(
 
     mux_env = _env_series(video_mp4)
     corr = env_corr(mux_env, fitted_env) if fitted_env is not None else float("nan")
+    # 硬质检（与常驻批处理一致）：同屏对白成片音轨必须与 TTS 包络显著相关
+    if pin and corr == corr and corr < 0.5:
+        raise RuntimeError(f"pinned_mux_env_corr_low: {corr:.3f} < 0.5 (TTS/成片包络不一致)")
+    if (not pin) and not str(policy).startswith("unpinned_discard_h3_mux"):
+        raise RuntimeError(f"offscreen_voiceover_must_discard_h3_audio: policy={policy}")
     return {
         "pin": bool(pin),
         "h3_audio_discarded": True,

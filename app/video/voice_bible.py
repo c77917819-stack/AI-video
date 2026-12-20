@@ -716,9 +716,23 @@ def ensure_project_voice_bible(
     names = [str(c.get("name")) for c in cards]
     # 已有 voice_bible 且角色集合没变、非 force：只做同步，不重分配（跨集不乱换）
     complete = bool(existing and existing.get("locked"))
+    # heuristic_after_llm 不永久锁死：冷却期（默认 600s）后可再次尝试 Qwen 升级字段
+    def _llm_retry_due(entry: dict[str, Any] | None) -> bool:
+        if not entry:
+            return False
+        src = str(entry.get("fields_source") or "")
+        if src == "heuristic":
+            return True
+        if src == "heuristic_after_llm":
+            try:
+                return time.time() >= float(entry.get("llm_retry_after") or 0)
+            except Exception:
+                return True
+        return False
+
     if complete:
-        # 草稿/卡片阶段先用启发式创建声线（快速）；到定妆/剧本阶段允许 Qwen 抽字段升级一次
-        if use_llm and existing.get("fields_source") == "heuristic":
+        # 草稿/卡片阶段先用启发式创建声线（快速）；到定妆/剧本阶段允许 Qwen 抽字段升级
+        if use_llm and _llm_retry_due(existing):
             complete = False
         for nm in names:
             if nm not in old_char:
@@ -738,7 +752,7 @@ def ensure_project_voice_bible(
         vb = build_voice_bible_from_locks(
             locks,
             overrides=overrides,
-            use_llm=use_llm and (force or not existing or existing.get("fields_source") == "heuristic"),
+            use_llm=use_llm and (force or not existing or _llm_retry_due(existing)),
             llm=llm,
             engine=engine or (existing or {}).get("engine"),
         )
@@ -770,8 +784,13 @@ def ensure_project_voice_bible(
                         }
                         vb["characters"][nm] = voice_entry_from_proto(proto, fields, overrides.get(nm))
         if use_llm and vb.get("fields_source") == "heuristic":
-            # 本轮 Qwen 不可用/失败：避免之后每次调用都重复超时；保留升级标记供手动重试 force=True
+            # 本轮 Qwen 不可用/失败：冷却一段时间再自动重试，避免每次调用都卡超时，也不永久放弃 LLM
             vb["fields_source"] = "heuristic_after_llm"
+            try:
+                cooldown = float(os.environ.get("AI_VIDEO_VOICE_LLM_RETRY_SEC") or 600)
+            except Exception:
+                cooldown = 600.0
+            vb["llm_retry_after"] = time.time() + max(30.0, cooldown)
         proj["voice_bible"] = vb
     else:
         proj["voice_bible"] = existing

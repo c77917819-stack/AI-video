@@ -56,7 +56,15 @@ INSTRUCT_BY_EMOTION: dict[str, str] = {
 }
 
 _MAX_SPEED = 1.35
+# 台词略超镜头时长时允许临时提快到 1.6（仍在服务端 0.5–2.0 范围内）；再超则 QC 报 overflow，不硬裁半句
+_OVERFLOW_MAX_SPEED = 1.6
 _MIN_SPEED = 0.75
+# 质检语速过快时允许临时再放慢到 0.62（服务端允许 0.5–2.0）
+_MIN_ADAPT_SPEED = 0.62
+
+
+def _spoken_char_count(text: str) -> int:
+    return len(re.sub(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()\[\]【】\-—…]", "", str(text or "")))
 
 
 def _root() -> Path:
@@ -429,7 +437,7 @@ def _compose_instruct(
     def _strip_speed_clauses(s: str) -> str:
         # CosyVoice2 instruct2 会把「语速偏慢/略快」等文字指令过度放大成 2–3 倍拖长；
         # 语速统一交给 speed 参数控制，文本指令只保留年龄/性别/性格/情绪/音色。
-        s = re.sub(r"[，；]?[^，；。]*(?:语速|节奏|语流)[^，；。]*", "", str(s or ""))
+        s = re.sub(r"[，；]?[^，；。]*(?:语速|节奏|语流|停顿|拖长)[^，；。]*", "", str(s or ""))
         s = re.sub(r"[，；]{2,}", "，", s).strip("，；。 ")
         return s
 
@@ -656,9 +664,11 @@ def synthesize_cosyvoice(
         timeout = 900.0
 
     # 候选声线：主原型 + 备用（QC 不通过自动换备用）
+    # 但备用声线不能是项目里其它角色/旁白已锁定的声线，否则会「音色串角」；被占用的备用直接跳过
+    blocked = {str(x) for x in (style.get("blocked_voice_ids") or []) if str(x)}
     candidates: list[tuple[str, dict]] = [(str(mapped), voice_entry)]
     for bid in (voice_entry.get("backup_voice_ids") or []):
-        if bid == mapped:
+        if bid == mapped or str(bid) in blocked:
             continue
         bp = get_prototype(str(bid))
         if bp and bp.get("voice_id"):
@@ -693,14 +703,31 @@ def synthesize_cosyvoice(
         worker_meta: dict = {}
         beats_n = 1
         beats: list[str] = []
-        # 同一候选声线 QC 失败时先自动重试一次（CosyVoice2 偶发拖慢/重复），再换备用声线
-        for qc_try in range(1, 3):
+        char_count = _spoken_char_count(text)
+        _qt = cand_preset.get("qc_targets") if isinstance(cand_preset.get("qc_targets"), dict) else {}
+        _rate_t = _qt.get("rate_cps") or [2.0, 6.5]
+        try:
+            rate_lo, rate_hi = float(_rate_t[0]), float(_rate_t[1])
+        except Exception:
+            rate_lo, rate_hi = 2.0, 6.5
+        rate_mid = (rate_lo + rate_hi) / 2.0
+
+        def _adapt_speed(cur_speed: float, cur_rate: float) -> float:
+            """按实测语速反向修正 speed：偏慢提速、偏快放慢，收敛到目标语速区间中值。"""
+            if cur_rate <= 0.01 or char_count <= 0:
+                return cur_speed
+            lo_cap = _MIN_ADAPT_SPEED if cur_rate > rate_hi else _MIN_SPEED
+            raw_s = cur_speed * (rate_mid / cur_rate)
+            return round(max(lo_cap, min(_OVERFLOW_MAX_SPEED, raw_s)), 3)
+
+        # 同一候选声线 QC 失败时先自动重试并自适应语速（CosyVoice2 偶发拖慢/重复/抢拍），再换未占用的备用声线
+        for qc_try in range(1, 5):
             end_sec = 0.0
             try:
                 with tempfile.TemporaryDirectory(prefix="cosyvoice_") as tmpdir:
                     tmp = Path(tmpdir)
                     raw = tmp / "raw.wav"
-                    for attempt in range(3):
+                    for attempt in range(4):
                         attempts += 1
                         attempts_total += 1
                         try:
@@ -721,15 +748,32 @@ def synthesize_cosyvoice(
                             work_dir=tmp,
                         )
                         end_sec = float(speech_end_seconds(raw) or audio_seconds(raw) or 0.0)
-                        if target <= 0 or end_sec <= target - 0.06:
+                        adjusted = False
+                        if target > 0 and end_sec > target - 0.06:
+                            # 装不下：按超出比例提速；仍装不下则不硬裁，交给 QC 显式报 overflow
+                            ratio = end_sec / max(0.1, target - 0.12)
+                            need = min(_OVERFLOW_MAX_SPEED, round(speed * ratio * 1.02, 3))
+                            if need > speed + 0.01 and attempt < 3:
+                                speed = need
+                                adjusted = True
+                        elif char_count > 0 and end_sec > 0.05:
+                            # 时长装得下但语速偏离目标：自适应往回拉，避免拖长重复或抢拍
+                            cur_rate = char_count / max(0.12, end_sec)
+                            if cur_rate < rate_lo * 0.96 and attempt < 3:
+                                need = _adapt_speed(speed, cur_rate)
+                                if need > speed + 0.02:
+                                    speed = need
+                                    adjusted = True
+                            elif cur_rate > rate_hi * 1.04 and attempt < 3:
+                                need = _adapt_speed(speed, cur_rate)
+                                if need < speed - 0.02:
+                                    speed = need
+                                    adjusted = True
+                        if not adjusted:
                             break
-                        ratio = end_sec / max(0.1, target - 0.06)
-                        need = min(_MAX_SPEED, round(speed * ratio * 1.015, 3))
-                        if need <= speed + 0.01:
-                            break
-                        speed = need
-                    overflow = bool(target > 0 and end_sec > target - 0.06)
-                    if target > 0:
+                    # 语音仍超出镜头时长：禁止 atrim 硬切半句；保留完整语音，由 overflow 质检显式拦截
+                    overflow = bool(target > 0 and end_sec > target - 0.02)
+                    if target > 0 and not overflow:
                         _pad_or_trim(raw, target)
                     post_info = postprocess_wav(
                         raw,
@@ -740,13 +784,42 @@ def synthesize_cosyvoice(
                         # 同屏对白：干近；旁白/画外音：保留预设轻空间
                         extra_reverb="none" if (str(style.get("dialogue_mode") or "") == "onscreen_dialogue" and not narration) else None,
                     )
-                    if target > 0:
+                    if target > 0 and not overflow:
                         # 后处理后再核一次时长（loudnorm 可能带来极短尾部变化）
                         got = _pad_or_trim(path, target)
                     else:
                         got = 0.0
                     final_sec = got if got else round(float(audio_seconds(path) or end_sec or 0.0), 3)
                     qc = _run_qc(path, cand_voice, text)
+                    if overflow:
+                        # 语音超出镜头时长：QC 显式判失败并记录，避免静默剪掉半句台词
+                        qc["fails"] = list(qc.get("fails") or []) + ["overflow"]
+                        qc["pass"] = False
+                        qc["metrics"] = {**(qc.get("metrics") or {}), "speech_end_sec": round(end_sec, 3), "target_sec": round(target, 3)}
+                    if not qc.get("pass"):
+                        # 语速/超长失败：用实测语速修正 speed，下一次 qc_try 直接朝目标语速收敛
+                        fs = set(qc.get("fails") or [])
+                        if "rate" in fs or "overflow" in fs:
+                            try:
+                                cur_rate = float((qc.get("metrics") or {}).get("rate_cps") or 0.0)
+                            except Exception:
+                                cur_rate = 0.0
+                            if overflow:
+                                ratio = end_sec / max(0.1, max(0.2, target - 0.12))
+                                speed = min(_OVERFLOW_MAX_SPEED, round(max(speed, speed * ratio * 1.02), 3))
+                            elif cur_rate > 0 and char_count > 0 and (cur_rate < rate_lo or cur_rate > rate_hi):
+                                new_speed = _adapt_speed(speed, cur_rate)
+                                if abs(new_speed - speed) > 0.01:
+                                    speed = new_speed
+                                else:
+                                    # 已在速度上下限：下一次重试靠采样运气，轻微反向拉一格
+                                    speed = round(
+                                        max(_MIN_ADAPT_SPEED, min(_OVERFLOW_MAX_SPEED, speed + (0.06 if cur_rate < rate_lo else -0.06))),
+                                        3,
+                                    )
+                            elif cur_rate > 0:
+                                # 语速落在区间内但被判 rate（边界抖动）：下一次保持原速重采样即可
+                                pass
                     if qc.get("pass"):
                         chosen_result = {
                             "voice": cand_voice,
