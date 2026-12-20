@@ -25,17 +25,24 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
             "cinematic film lighting, soft shadows, true-to-life color grade, "
             "live-action film still, documentary realism"
         ),
+        # 空镜画风锚点不能写 film still / shot on 35mm anamorphic lens / production still：
+        # 这些词会被 SDXL/Flux 当成「画面里要有摄影机/三脚架/片场设备」，在空场景里凭空画出摄像机。
         "prompt_scene": (
-            "photorealistic cinematic film still, RAW photo, shot on 35mm anamorphic lens, "
-            "cinematic film lighting, true-to-life color grade, "
-            "live-action production still, high detail, no illustration"
+            "photorealistic location photograph, RAW photo, natural lighting, "
+            "soft shadows, true-to-life color grade, live-action landscape photo, "
+            "high detail, realistic textures, no illustration"
         ),
         "negative": (
             "anime, 2d, illustration, painting, drawing, cartoon, manga, comic, sketch, "
             "cel shading, flat shading, 3d render, cgi, plastic skin, doll, figurine, "
-            "oversaturated, airbrushed, watermark, text"
+            "oversaturated, airbrushed, watermark, text, camera, tripod, film equipment"
         ),
-        "anchors": ("photorealistic photograph of a real human", "photorealistic cinematic film still"),
+        # 第 0 项人物用、第 1 项空镜用；第 2 项是旧数据兼容锚点（只用于识别旧 live 图）
+        "anchors": (
+            "photorealistic photograph of a real human",
+            "photorealistic location photograph",
+            "photorealistic cinematic film still",
+        ),
     },
     "3d": {
         "label": "3D",
@@ -138,9 +145,10 @@ def style_anchors(style: str | None = None) -> tuple[str, ...]:
 def style_anchor(style: str | None = None, *, human: bool = True) -> str:
     """Short marker a prompt must contain to prove it was built for this style."""
     preset = STYLE_PRESETS[normalize_style(style)]
+    anchors = preset.get("anchors") or ("",)
     if human:
-        return (preset.get("anchors") or ("",))[0]
-    return (preset.get("anchors") or ("",))[-1]
+        return anchors[0]
+    return anchors[1] if len(anchors) > 1 else anchors[0]
 
 
 def prompt_matches_style(prompt: Any, style: str | None = None) -> bool:
@@ -193,6 +201,10 @@ def compose_image_prompt(
     from app.video.prompt_guard import sanitize_visual_prompt
 
     core = sanitize_visual_prompt(core).strip() or "cinematic scene"
+    if scene:
+        from app.video.prompt_guard import sanitize_scene_camera_terms
+
+        core = sanitize_scene_camera_terms(core).strip() or "cinematic scene"
     low = core.lower()
     # 已经自带画风词 / 画幅词时不要重复堆叠
     already = any(a.lower() in low for a in style_anchors(style) if a)

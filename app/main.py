@@ -256,10 +256,34 @@ class JobControlIn(BaseModel):
 class ChatMessageIn(BaseModel):
     message: str
     agent: str = ""  # @选择 的对话 Agent：advisor / short_drama，空则从 @mention 或默认顾问
+    chat_id: str = ""  # 指定会话（跟当前作品绑定）；空则用活跃会话
 
 
 class CreateFromChatIn(BaseModel):
     format: str = "serial"  # serial | short_story
+    chat_id: str = ""
+
+
+class ProjectProposalIn(BaseModel):
+    files: list[dict] = Field(default_factory=list)
+    images: list[dict] = Field(default_factory=list)
+    text: str = ""
+    params: dict = Field(default_factory=dict)
+    chat_id: str = ""
+    append_messages: bool = True
+    retry_stage: str = ""
+
+
+class ProjectProposalCreateIn(BaseModel):
+    proposal_id: str
+    project_type: str = ""
+    episode_count: int | None = None
+    episode_sec: int | None = None
+    aspect: str | None = None
+    style: str | None = None
+    age_split: str | None = None
+    title: str | None = None
+    confirm_override: bool = False
 
 
 class VideoConfirmIn(BaseModel):
@@ -277,7 +301,7 @@ class VideoDirectorIn(BaseModel):
     episode_count: int | None = Field(default=None, ge=1, le=200)
     episode_min: int | None = Field(default=None, ge=1, le=10)  # UI minutes → backend *60
     episode_sec: int | None = Field(default=None, ge=30, le=2000)  # legacy; prefer episode_min
-    clip_sec: int | None = Field(default=None, ge=4, le=8)  # 单镜 4–8 秒
+    clip_sec: int | None = Field(default=None, ge=3, le=5)  # 单镜 3–5 秒（2 分钟 20–40 条）
     note: str = ""  # optional director opinion fed into导演 Agent
 
 
@@ -327,7 +351,7 @@ class VideoScreenplayClipIn(BaseModel):
     clip_id: str
     visual: str | None = None
     dialogue: str | None = None
-    target_sec: float | None = Field(default=None, ge=4, le=8)  # 单镜 4–8 秒
+    target_sec: float | None = Field(default=None, ge=3, le=5)  # 单镜 3–5 秒
     note: str = ""
     rewrite: bool = False  # LLM rewrite from note
     expand: bool = False  # 扩写视觉+景别+运镜（短提示补强）
@@ -338,6 +362,66 @@ class VideoScreenplayClipIn(BaseModel):
 class VideoEpisodeRewriteIn(BaseModel):
     ep: int = Field(ge=1, le=200)
     note: str = ""  # optional director/user suggestion
+
+
+class AudienceSimulateIn(BaseModel):
+    ep: int | None = Field(default=None, ge=1, le=200)
+    chapters: list[int] | None = None
+    concurrency: int = Field(default=5, ge=1, le=8)
+    batch_size: int = Field(default=10, ge=5, le=10)
+    seed: int | None = None
+    groups: list[str] | None = None
+    leader_only: bool = False
+    use_llm: bool = True
+
+
+class AudienceProfilesIn(BaseModel):
+    seed: int | None = None
+    force: bool = False
+
+
+class AudienceRewriteProposeIn(BaseModel):
+    target_id: str = ""
+    mode: str = ""
+    episode: int | None = Field(default=None, ge=1, le=200)
+    scene_ids: list[str] | None = None
+    shot_id: str | None = None
+    chapters: list[int] | None = None
+    outline: bool = False
+    instruction: str = ""
+    voice_only: bool = False
+
+
+class AudienceRewriteConfirmIn(BaseModel):
+    proposal_id: str
+    accepted: bool = True
+    note: str = ""
+
+
+class AudienceRewriteOneclickIn(BaseModel):
+    max_targets: int = Field(default=5, ge=1, le=10)
+    mode: str = ""
+    instruction: str = ""
+    note: str = ""
+    ep: int | None = Field(default=None, ge=1, le=200)
+    chapters: list[int] | None = None
+
+
+class AudienceRecheckIn(BaseModel):
+    sample_n: int = Field(default=40, ge=20, le=50)
+    seed: int | None = None
+    groups: list[str] | None = None
+    concurrency: int = Field(default=5, ge=1, le=8)
+    use_llm: bool = True
+
+
+class AudienceRollbackIn(BaseModel):
+    version_id: str
+    note: str = ""
+
+
+class AudienceNoteIn(BaseModel):
+    note: str = ""
 
 
 class VideoEpisodeReviewIn(BaseModel):
@@ -352,6 +436,11 @@ class VideoCastRefIn(BaseModel):
     missing_only: bool = True  # when not force, only fill gaps
     wait: bool = False  # True = block until done (scripts/selftest); UI uses async default
     note: str = ""  # optional redraw suggestion fed into image prompt
+
+
+class VideoCastReviewIn(BaseModel):
+    name: str
+    approve: bool = True
 
 
 class VideoSceneRefsIn(BaseModel):
@@ -648,9 +737,22 @@ def list_novels() -> list[dict]:
     return store.list_novels()
 
 
-@app.get("/api/chat")
-def get_chat() -> dict:
+def _resolve_chat_for_ui(chat_id: str = "") -> dict:
+    """按 chat_id 取会话并设为活跃（供切书后对话区/发消息与当前作品对齐）；空或不存在回退活跃会话。"""
+    cid = (chat_id or "").strip()
+    if cid:
+        try:
+            chat_obj = store.load_chat(cid)
+            store.set_active_chat(cid)
+            return chat_obj
+        except FileNotFoundError:
+            pass
     return store.get_or_create_active_chat()
+
+
+@app.get("/api/chat")
+def get_chat(chat_id: str = "") -> dict:
+    return _resolve_chat_for_ui(chat_id)
 
 
 @app.post("/api/chat/new")
@@ -664,19 +766,49 @@ def chat_agents() -> dict:
     return {"default": "advisor", "agents": engine.chat_agents()}
 
 
+def _maybe_attach_text_proposal(chat_obj: dict, message_text: str):
+    """文本消息解析完回复后：命中剧本/长文材料则挂一张项目创建确认卡。"""
+    from app.video import project_proposal as pp
+
+    if not pp.should_propose_from_text(message_text):
+        return None
+    try:
+        proposal = pp.build_proposal_from_text(
+            store.root, store, chat_id=chat_obj.get("id") or "", text=message_text
+        )
+    except Exception:
+        return None
+    already = any(
+        (m.get("project_proposal") or {}).get("id") == proposal.get("id")
+        for m in (chat_obj.get("messages") or [])
+        if isinstance(m, dict)
+    )
+    if already:
+        return None
+    pp.attach_proposal_to_chat(store, chat_obj, proposal)
+    return proposal
+
+
 @app.post("/api/chat/message")
 def chat_message(body: ChatMessageIn) -> dict:
-    chat = store.get_or_create_active_chat()
+    chat = _resolve_chat_for_ui(body.chat_id)
     try:
-        return engine.chat_reply(chat["id"], body.message, agent=body.agent)
+        res = engine.chat_reply(chat["id"], body.message, agent=body.agent)
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
+    try:
+        _maybe_attach_text_proposal(res, body.message)
+        if res.get("id"):
+            res = store.load_chat(res["id"])
+    except Exception:
+        pass
+    return res
 
 
 @app.post("/api/chat/message/stream")
 def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
-    """SSE: meta → token* → done|error. Frontend renders tokens as they arrive."""
-    chat = store.get_or_create_active_chat()
+    """SSE: meta → token* → proposal? → done|error. Frontend renders tokens as they arrive."""
+    chat = _resolve_chat_for_ui(body.chat_id)
     chat_id = chat["id"]
     message = body.message
     agent = body.agent
@@ -684,6 +816,22 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
     def generate():
         try:
             for evt in engine.chat_reply_stream(chat_id, message, agent=agent):
+                if evt.get("event") == "done":
+                    chat_obj = evt.get("chat") or store.load_chat(chat_id)
+                    proposal = None
+                    try:
+                        proposal = _maybe_attach_text_proposal(chat_obj, message)
+                    except Exception:
+                        proposal = None
+                    if proposal is not None:
+                        from app.video import project_proposal as pp
+
+                        yield f"data: {json.dumps({'event': 'proposal', 'proposal': pp.public_proposal(proposal)}, ensure_ascii=False)}\n\n"
+                        try:
+                            chat_obj = store.load_chat(chat_id)
+                        except Exception:
+                            pass
+                    evt = {**evt, "chat": chat_obj}
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
@@ -700,9 +848,132 @@ def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
     )
 
 
+@app.post("/api/chat/proposal")
+def chat_project_proposal(body: ProjectProposalIn) -> dict:
+    """文件/图片/文本解析 → 在对话流生成【项目创建确认卡】，此时不创建项目。"""
+    from app.video import project_proposal as pp
+
+    try:
+        chat_obj = store.load_chat(body.chat_id) if body.chat_id else store.get_or_create_active_chat()
+    except FileNotFoundError:
+        chat_obj = store.get_or_create_active_chat()
+    try:
+        proposal = pp.build_proposal(
+            store.root,
+            store,
+            chat_id=chat_obj.get("id") or "",
+            text=body.text,
+            files=body.files,
+            images=body.images,
+            params=body.params,
+        )
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.append_messages:
+        already = any(
+            (m.get("project_proposal") or {}).get("id") == proposal.get("id")
+            for m in (chat_obj.get("messages") or [])
+            if isinstance(m, dict)
+        )
+        if not already:
+            chat_obj = pp.append_preview_messages(store, chat_obj, proposal)
+    return {
+        "ok": True,
+        "proposal": pp.public_proposal(proposal),
+        "chat": chat_obj,
+        "chat_id": chat_obj.get("id") or "",
+        "reused": bool(proposal.get("reused")),
+    }
+
+
+@app.post("/api/chat/proposal/stream")
+def chat_project_proposal_stream(body: ProjectProposalIn) -> StreamingResponse:
+    """SSE：stage_start/end · skill_used · token · progress · card_new · warning/error · confirm_card。"""
+    from app.video import project_proposal as pp
+
+    def generate():
+        try:
+            for evt in pp.stream_proposal_events(
+                store.root,
+                store,
+                chat_id=body.chat_id,
+                text=body.text,
+                files=body.files,
+                images=body.images,
+                params=body.params,
+                append_messages=body.append_messages,
+                retry_stage=body.retry_stage,
+            ):
+                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'event': 'error', 'stage': body.retry_stage or 'read', 'message': str(exc)[:300], 'retryable': True, 'retry_stage': body.retry_stage or 'read'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache, no-store",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "Content-Type": "text/event-stream; charset=utf-8",
+        },
+    )
+
+
+@app.get("/api/chat/proposal/{proposal_id}/episode/{ep}")
+def get_proposal_episode_detail(proposal_id: str, ep: int) -> dict:
+    """懒加载单集场次详情（首屏只出分集主卡骨架，不一次吐完整厚剧本）。"""
+    from app.video import project_proposal as pp
+
+    try:
+        return pp.load_proposal_episode_detail(store.root, proposal_id, ep)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/chat/proposal/create")
+def create_project_proposal(body: ProjectProposalCreateIn) -> dict:
+    """点击确认卡类型按钮：幂等创建 short_drama / short_story / serial 并返回直接路由。"""
+    from app.video import project_proposal as pp
+
+    try:
+        return pp.create_project_from_proposal(
+            store.root,
+            store,
+            body.proposal_id,
+            project_type=body.project_type,
+            episode_count=body.episode_count,
+            episode_sec=body.episode_sec,
+            aspect=body.aspect,
+            style=body.style,
+            age_split=body.age_split,
+            title=body.title,
+            confirm_override=bool(body.confirm_override),
+        )
+    except pp.CrossIntentConfirmRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.payload) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/chat/proposal/{proposal_id}")
+def get_project_proposal(proposal_id: str) -> dict:
+    from app.video import project_proposal as pp
+
+    try:
+        proposal = pp.load_proposal(store.root, proposal_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "proposal": pp.public_proposal(proposal)}
+
+
 @app.post("/api/chat/create-novel")
 def create_novel_from_chat(body: CreateFromChatIn = CreateFromChatIn()) -> dict:
-    chat = store.get_or_create_active_chat()
+    chat = _resolve_chat_for_ui(body.chat_id)
     try:
         return engine.create_novel_from_chat(chat["id"], format=body.format or "serial")
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
@@ -745,6 +1016,176 @@ def get_novel(novel_id: str) -> dict:
     return novel
 
 
+class CardsImportIn(BaseModel):
+    files: list[dict] = Field(default_factory=list)
+    params: dict = Field(default_factory=dict)
+
+
+class CardsImagesIn(BaseModel):
+    files: list[dict] = Field(default_factory=list)
+    bindings: list[dict] = Field(default_factory=list)
+
+
+class CardImageDiffIn(BaseModel):
+    accepted: bool = True
+
+
+class CardActionIn(BaseModel):
+    action: str
+    payload: dict = Field(default_factory=dict)
+
+
+class StyleBibleSaveIn(BaseModel):
+    style_bible: dict = Field(default_factory=dict)
+    confirm: bool = False
+
+
+class StyleBibleConfirmIn(BaseModel):
+    style_bible: dict | None = None
+
+
+class StyleBibleEpisodeIn(BaseModel):
+    episode: int
+    tweak: dict = Field(default_factory=dict)
+
+
+class ChatImportDramaIn(BaseModel):
+    files: list[dict] = Field(default_factory=list)
+    params: dict = Field(default_factory=dict)
+    chat_id: str = ""
+    novel_id: str = ""
+
+
+def _card_error(exc: Exception) -> HTTPException:
+    """卡片/风格/闸门错误统一转中文 400。"""
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail="找不到这部小说")
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/novels/{novel_id}/cards")
+def get_cards(novel_id: str, ep: int | None = Query(default=None), include_dialogue: bool = Query(default=True)) -> dict:
+    """对话卡片模式：与纯聊天/书桌/视频工作台共用同一 project.json 真源。"""
+    try:
+        return video_pipe.cards_get(novel_id, ep=ep, include_dialogue=include_dialogue)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/cards/import-files")
+def cards_import_files(novel_id: str, body: CardsImportIn) -> dict:
+    """文件/剧本导入（txt/md/docx/pdf/json）：原样保留，先出卡片底稿，不自动批量生成。"""
+    try:
+        return video_pipe.cards_import_files(novel_id, files=body.files, params=body.params)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/upload-script")
+def upload_script(novel_id: str, body: CardsImportIn) -> dict:
+    """文件上传兼容别名（对话卡片模式）。"""
+    try:
+        return video_pipe.cards_import_files(novel_id, files=body.files, params=body.params)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/cards/import-images")
+def cards_import_images(novel_id: str, body: CardsImagesIn) -> dict:
+    """多图上传：版本号 + Diff 待确认；不自动覆盖旧资产。"""
+    try:
+        return video_pipe.cards_import_images(novel_id, files=body.files, bindings=body.bindings)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/assets/upload")
+def upload_assets(novel_id: str, body: CardsImagesIn) -> dict:
+    """多图上传兼容别名：绑定到角色阶段卡/场景卡/道具年代画风参考卡。"""
+    try:
+        return video_pipe.cards_import_images(novel_id, files=body.files, bindings=body.bindings)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/cards/image-diffs/{diff_id}")
+def cards_confirm_image_diff(novel_id: str, diff_id: str, body: CardImageDiffIn = CardImageDiffIn()) -> dict:
+    """图片 Diff 确认：确认才把新版本吸附到卡片（旧参考图保留不覆盖）。"""
+    try:
+        return video_pipe.cards_confirm_image_diff(novel_id, diff_id, accepted=bool(body.accepted))
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/cards/action")
+def cards_action(novel_id: str, body: CardActionIn) -> dict:
+    """卡片操作：编辑/排序/增删/确认冻结/派生分集微调/确认澄清/解冻风格等。"""
+    try:
+        return video_pipe.cards_action(novel_id, body.action, body.payload)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/chat/import-drama")
+def chat_import_drama(body: ChatImportDramaIn) -> dict:
+    """对话开书：上传文档直接建 short_drama 项目 + 导入卡/风格卡/4集主卡/角色阶段卡（不自动批量）。"""
+    try:
+        if body.novel_id:
+            store.load_novel(body.novel_id)
+            return video_pipe.cards_import_files(body.novel_id, files=body.files, params=body.params)
+        return video_pipe.chat_import_drama(body.files, params=body.params, chat_id=body.chat_id)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/chat/upload-script")
+def chat_upload_script(body: ChatImportDramaIn) -> dict:
+    """对话开书文件上传别名（txt/md/docx/pdf/json）。"""
+    try:
+        if body.novel_id:
+            store.load_novel(body.novel_id)
+            return video_pipe.cards_import_files(body.novel_id, files=body.files, params=body.params)
+        return video_pipe.chat_import_drama(body.files, params=body.params, chat_id=body.chat_id)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.get("/api/novels/{novel_id}/style-bible")
+def get_style_bible(novel_id: str) -> dict:
+    """项目级全局导演风格卡（style_bible）。"""
+    try:
+        return video_pipe.style_bible_get(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+
+
+@app.put("/api/novels/{novel_id}/style-bible")
+def put_style_bible(novel_id: str, body: StyleBibleSaveIn) -> dict:
+    """保存/调整全局导演风格卡；confirm=true 时确认冻结并解锁下游继承。"""
+    try:
+        return video_pipe.style_bible_save(novel_id, body.style_bible, confirm=bool(body.confirm))
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/style-bible/confirm")
+def confirm_style_bible(novel_id: str, body: StyleBibleConfirmIn = StyleBibleConfirmIn()) -> dict:
+    """确认并冻结全局导演风格卡（项目级 style_bible）。"""
+    try:
+        return video_pipe.style_bible_confirm(novel_id, body.style_bible)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/style-bible/episode")
+def episode_style_bible(novel_id: str, body: StyleBibleEpisodeIn) -> dict:
+    """分集微调卡：继承全局风格与红线，只允许改语气/节奏/镜头/色彩/声音。"""
+    try:
+        return video_pipe.style_bible_episode(novel_id, body.episode, body.tweak)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _card_error(exc) from exc
+
+
 @app.get("/api/novels/{novel_id}/story-bible")
 def get_story_bible(novel_id: str) -> dict:
     """故事设定库（人物卡 + 场景卡）：统一真源。"""
@@ -766,6 +1207,181 @@ def put_story_bible(novel_id: str, body: StoryBibleSaveIn) -> dict:
             characters=body.characters or None,
             scenes=body.scenes or None,
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+# ── 200人观众模拟 + 审查后改写（文本旁路，不占 H3/Flux 显存）──────────────
+
+
+@app.get("/api/novels/{novel_id}/audience/status")
+def audience_status(novel_id: str) -> dict:
+    """观众市场校验状态：总分/各组分布/毒点爽点/版本/gate/任务进度/可选审查范围。"""
+    try:
+        return video_pipe.audience_get(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/profiles")
+def audience_profiles(novel_id: str, body: AudienceProfilesIn = AudienceProfilesIn()) -> dict:
+    """固定 seed 生成/复用 200 个可复现观众画像（10组×20人，落盘 JSON）。"""
+    try:
+        return video_pipe.audience_profiles(novel_id, seed=body.seed, force=body.force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/simulate")
+def audience_simulate(novel_id: str, body: AudienceSimulateIn = AudienceSimulateIn()) -> dict:
+    """启动 200 人观众审查（分层 map-reduce：分批 5–10 并发评分→10组长→1总控）。
+
+    短剧按集/场/场景/镜头审查（ep 指定第几集）；短篇/长篇按章节/大纲审查。
+    文本旁路：与 H3/Flux 错峰，不占视频显存；结果落盘可续跑/分组重跑/只让组长复核。
+    """
+    try:
+        return video_pipe.audience_start_review(
+            novel_id,
+            ep=body.ep,
+            chapters=body.chapters,
+            seed=body.seed,
+            concurrency=body.concurrency,
+            batch_size=body.batch_size,
+            groups=body.groups,
+            leader_only=body.leader_only,
+            use_llm=body.use_llm,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/rewrite/propose")
+def audience_rewrite_propose(novel_id: str, body: AudienceRewriteProposeIn) -> dict:
+    """生成人工可确认的局部/全书/全剧改写建议（不落盘正文，必须 confirm 才应用）。"""
+    try:
+        return video_pipe.audience_rewrite_propose(
+            novel_id,
+            target_id=body.target_id,
+            mode=body.mode,
+            episode=body.episode,
+            scene_ids=body.scene_ids,
+            shot_id=body.shot_id,
+            chapters=body.chapters,
+            outline=body.outline,
+            instruction=body.instruction,
+            voice_only=bool(body.voice_only),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/rewrite/oneclick")
+def audience_rewrite_oneclick(novel_id: str, body: AudienceRewriteOneclickIn = AudienceRewriteOneclickIn()) -> dict:
+    """⚡ 一键改写：按总控优先目标依次生成建议并采用（每项生新版本 + 下游标 stale；仍受复检/人工确认闸门管控）。"""
+    try:
+        return video_pipe.audience_rewrite_oneclick(
+            novel_id,
+            max_targets=body.max_targets,
+            mode=body.mode,
+            instruction=body.instruction,
+            note=body.note,
+            episode=body.ep,
+            chapters=body.chapters,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/rewrite/confirm")
+def audience_rewrite_confirm(novel_id: str, body: AudienceRewriteConfirmIn) -> dict:
+    """人工确认采用/驳回改写建议；采用后生成 v2/v3 快照并把下游切成 stale。"""
+    try:
+        return video_pipe.audience_rewrite_confirm(
+            novel_id, body.proposal_id, accepted=body.accepted, note=body.note
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/rewrite/rollback")
+def audience_rewrite_rollback(novel_id: str, body: AudienceRollbackIn) -> dict:
+    """回滚到指定版本（v1 基线 / 上一版），恢复剧本/章节与 gate 状态。"""
+    try:
+        return video_pipe.audience_rewrite_rollback(novel_id, body.version_id, note=body.note)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/recheck")
+def audience_recheck(novel_id: str, body: AudienceRecheckIn = AudienceRecheckIn()) -> dict:
+    """改写后抽样复检：10组长 + 20–50 观众（不跑满 200 人）；通过后可人工确认放行。"""
+    try:
+        return video_pipe.audience_recheck(
+            novel_id,
+            sample_n=body.sample_n,
+            seed=body.seed,
+            groups=body.groups,
+            concurrency=body.concurrency,
+            use_llm=body.use_llm,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/confirm")
+def audience_confirm(novel_id: str, body: AudienceNoteIn = AudienceNoteIn()) -> dict:
+    """人工确认改写稿 + 抽样复检通过后放行闸门（下游 stale 资产仍需重生成/重审）。"""
+    try:
+        return video_pipe.audience_confirm(novel_id, note=body.note)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    except ValueError as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/audience/force-pass")
+def audience_force_pass(novel_id: str, body: AudienceNoteIn = AudienceNoteIn()) -> dict:
+    """人工强制通过：复检未通过/达迭代上限时由人拍板放行。"""
+    try:
+        return video_pipe.audience_force_pass(novel_id, note=body.note)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这部小说") from exc
     except ValueError as exc:
@@ -1778,7 +2394,7 @@ def video_source_split(novel_id: str) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/analyze-episodes")
 def video_analyze_episodes(novel_id: str, force: bool = False) -> dict:
-    """⑥切片对镜：微观分镜（shot_director，按集调用，单镜 4–8 秒）。需集解析 + 场景入库。"""
+    """⑥切片对镜：微观分镜（shot_director，按集调用，单镜 3–5 秒，2 分钟 20–40 条）。需集解析 + 场景入库。"""
     try:
         store.load_novel(novel_id)
         return video_pipe.analyze_episodes(novel_id, force=force)
@@ -2083,7 +2699,7 @@ def video_episode_rewrite(novel_id: str, body: VideoEpisodeRewriteIn) -> dict:
 
 @app.post("/api/novels/{novel_id}/video/episode/script")
 def video_episode_script(novel_id: str, body: VideoEpisodeRewriteIn) -> dict:
-    """✨ 生成本集剧本并切片：本集原文 + 大纲 → 导演扩写台词动作 → 拆成 4–8 秒的片。
+    """✨ 生成本集剧本并切片：本集原文 + 大纲 → 导演扩写台词动作 → 拆成 3–5 秒的片。
 
     与 /episode/rewrite 同一条管线，但语义明确：0 片时点它就该长出切片。
     """
@@ -2258,6 +2874,19 @@ def video_cast_ref(novel_id: str, body: VideoCastRefIn) -> dict:
             note=body.note or "",
         )
     except (RuntimeError, FileNotFoundError) as exc:
+        raise _fail(exc) from exc
+
+
+@app.post("/api/novels/{novel_id}/video/cast-review")
+def video_cast_review(novel_id: str, body: VideoCastReviewIn) -> dict:
+    """奶奶/爷爷等老年定妆人工核对闸：通过入库 / 退回重抽。"""
+    try:
+        store.load_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到这部小说") from exc
+    try:
+        return video_pipe.resolve_cast_review(novel_id, name=body.name, approve=body.approve)
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
 
 

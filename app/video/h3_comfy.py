@@ -845,6 +845,7 @@ def generate(
     audio: Path,
     out_mp4: Path,
     *,
+    audio_ref: Path | None = None,
     prompt: str = "",
     seconds: float = 6.0,
     seed: int = 0,
@@ -898,14 +899,17 @@ def generate(
         # 没显式指定就按首帧图定画布，避免横屏项目被塞进竖画幅
         width, height = canvas_for_image(image)
     frames = snap_frames(seconds) if frames is None else int(frames)
-    aud_info = probe_audio(audio)
+    # audio_ref：喂给 H3 的参考音频（needs_lipsync=false 时是等长低底噪驱动音频）；
+    # audio：成片要铺的真实配音（画外音/对白），仅在 audio_mode="tts" 时混回成片。
+    ref_audio = Path(audio_ref) if audio_ref else audio
+    aud_info = probe_audio(ref_audio)
     video_seconds = frames / 24.0
     if aud_info.get("seconds") and aud_info["seconds"] + 0.15 < video_seconds:
         # 不阻断：模型会把没有音频的尾段当成静音继续生成，画面仍然完整。
         # 但要明确告诉调用方「口型只覆盖前 N 秒」，否则会被当成模型不准。
         aud_info["shorter_than_video"] = round(video_seconds - aud_info["seconds"], 2)
     img_name = push_input(image)
-    aud_name = push_input(audio)
+    aud_name = push_input(ref_audio)
     wf = build_workflow(
         image_name=img_name,
         audio_name=aud_name,

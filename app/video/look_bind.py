@@ -8,6 +8,38 @@ from app.video.camera import apply_camera_to_shot, infer_camera_from_shot, norma
 from app.video.render_spec import compose_negative
 
 
+def _project_style_ep(proj: dict | None, shot: dict | None) -> tuple[dict, int | None]:
+    """取项目级 style_bible（已确认才生效）+ 镜头所属集号。"""
+    from app.video import style_bible as style_mod
+
+    p = proj if isinstance(proj, dict) else {}
+    sb = style_mod.style_from_project(p)
+    if not sb:
+        for sub in (p.get("purify"), p.get("crew_pack")):
+            if isinstance(sub, dict) and isinstance(sub.get("style_bible"), dict):
+                raw = sub["style_bible"]
+                if isinstance(raw.get("global"), dict):
+                    raw = raw["global"]
+                sb = style_mod.normalize_style_bible(raw)
+                break
+    if not sb or not sb.get("confirmed"):
+        return {}, None
+    sh = shot or {}
+    ep = sh.get("episode") or sh.get("ep") or sh.get("episode_index") or sh.get("episode_no")
+    try:
+        ep_i = int(ep) if ep not in (None, "") else None
+    except Exception:
+        ep_i = None
+    if ep_i is None:
+        sid = str(sh.get("shot_id") or "")
+        import re as _re
+
+        m = _re.match(r"E0*(\d+)", sid, _re.I)
+        if m:
+            ep_i = int(m.group(1))
+    return sb, ep_i
+
+
 def aesthetic_pack(proj: dict | None = None, shot: dict | None = None) -> dict:
     """优先片级 aesthetic，否则全片 purify.aesthetic / crew_pack.aesthetic。"""
     sh = shot or {}
@@ -100,6 +132,12 @@ def camera_prompt_bits(cam: dict | None, *, framing: str = "") -> str:
 def shot_negative(shot: dict | None = None, *, proj: dict | None = None, style: str | None = None) -> str:
     aes = aesthetic_pack(proj, shot)
     extra = str(aes.get("negative_suffix") or (shot or {}).get("negative") or "").strip()
+    sb, ep = _project_style_ep(proj, shot)
+    if sb:
+        from app.video import style_bible as style_mod
+
+        neg = style_mod.style_negative_bits(sb, ep)
+        extra = (extra + ", " + neg).strip(", ") if extra else neg
     return compose_negative(style, extra)
 
 
@@ -139,8 +177,24 @@ def stamp_look_on_shot(shot: dict, *, proj: dict | None = None, force: bool = Tr
         sh.get("camera") if isinstance(sh.get("camera"), dict) else {},
         framing=str(sh.get("framing") or ""),
     )
+    style_bits = ""
+    sb, ep_i = _project_style_ep(proj, sh)
+    if sb:
+        from app.video import style_bible as style_mod
+
+        style_bits = style_mod.style_flux_bits(sb, ep_i)
+        sh["style_bible_episode"] = ep_i
+        sh["style_bible_applied"] = True
+        sh["style_bible"] = {
+            "confirmed": True,
+            "exec": sb.get("exec") or {},
+            "red_lines": sb.get("red_lines") or [],
+            "episode_overrides": sb.get("episode_overrides") or {},
+        }
+        if ep_i is not None:
+            sh["episode"] = ep_i
     base = str(sh.get("prompt") or sh.get("visual") or "").strip()
-    extras = [b for b in (cam_bits, aes_bits) if b]
+    extras = [b for b in (cam_bits, aes_bits, style_bits) if b]
     for bit in extras:
         missing = [p.strip() for p in bit.split(",") if p.strip() and p.strip().lower() not in base.lower()]
         if missing:
@@ -232,6 +286,26 @@ def i2v_prompt_for_shot(
         clean.append(b)
     prompt = "。".join(clean)
     cam["note"] = prompt
+    sb, ep_i = _project_style_ep(proj, sh)
+    if sb:
+        from app.video import style_bible as style_mod
+
+        h3_bits = style_mod.style_h3_bits(sb, ep_i)
+        if h3_bits and h3_bits.lower() not in prompt.lower():
+            prompt = f"{prompt}。{h3_bits}" if prompt else h3_bits
+        cam["note"] = prompt
+        cam["style_bible"] = {
+            "confirmed": True,
+            "episode": ep_i,
+            "exec": sb.get("exec") or {},
+            "red_lines": sb.get("red_lines") or [],
+        }
+        cam["episode"] = ep_i
+        try:
+            prompt = style_mod.sanitize_for_prompt(prompt)
+            cam["note"] = prompt
+        except Exception:
+            pass
     cam["multi_person"] = bool(sh.get("is_multi_person"))
     cam["speaker"] = sh.get("speaker") or ""
     cam["silent_cast"] = list(sh.get("silent_cast") or [])

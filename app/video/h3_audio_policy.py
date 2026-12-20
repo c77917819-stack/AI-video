@@ -10,9 +10,124 @@
 
 from __future__ import annotations
 
+import array
 import json
+import math
+import os
 import subprocess
+import wave
 from pathlib import Path
+
+# 无口型镜头喂给 H3 的「驱动音频」硬约束：
+# 必须是极低能量（纯静音级底噪）、且与原始配音严格等长（同采样率/声道/帧数）。
+DRIVE_AUDIO_RMS_MAX = 2e-3
+DRIVE_AUDIO_SEC_TOL = 0.02
+
+
+def wav_stats(path: str | Path) -> dict:
+    """读取 wav 参数/时长/RMS（标准库，不依赖 torch/numpy）。"""
+    path = Path(path)
+    with wave.open(str(path), "rb") as w:
+        ch = w.getnchannels()
+        sw = w.getsampwidth()
+        sr = w.getframerate()
+        n = w.getnframes()
+        raw = w.readframes(n)
+    rms = 0.0
+    if sw == 2 and raw:
+        a = array.array("h")
+        a.frombytes(raw[: len(raw) // 2 * 2])
+        if len(a):
+            mean_sq = sum(float(x) * float(x) for x in a) / len(a)
+            rms = math.sqrt(mean_sq) / 32768.0
+    return {
+        "channels": int(ch),
+        "sampwidth": int(sw),
+        "rate": int(sr),
+        "frames": int(n),
+        "sec": round(n / float(sr or 1), 4),
+        "rms": round(float(rms), 6),
+    }
+
+
+def ensure_drive_audio(fitted: str | Path, drive: str | Path) -> dict:
+    """生成与 fitted.wav 严格等长的极低底噪驱动音频。
+
+    用于 needs_lipsync=false 镜头：H3 仍需要一条音频参考，但绝不能听到带人声的
+    fitted.wav，否则模型会按人声去驱动口型，与最终混入的画外音对不上。
+    """
+    fitted = Path(fitted)
+    drive = Path(drive)
+    drive.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(fitted), "rb") as w:
+        params = w.getparams()
+    if params.sampwidth == 2:
+        pat = (-3, 2, -1, 3, 0, -2, 1, 2)
+        base = array.array("h", [pat[i % len(pat)] for i in range(params.nchannels * 64)])
+        reps = (params.nframes // 64) + 1
+        data = (base * reps)[: params.nframes * params.nchannels]
+        raw_out = data.tobytes()
+    else:
+        nbytes = params.nframes * params.nchannels * params.sampwidth
+        fill = b"\x80" if params.sampwidth == 1 else b"\x00"
+        raw_out = fill * nbytes
+    tmp = drive.with_name(drive.name + ".tmp")
+    with wave.open(str(tmp), "wb") as wo:
+        wo.setnchannels(params.nchannels)
+        wo.setsampwidth(params.sampwidth)
+        wo.setframerate(params.framerate)
+        wo.writeframes(raw_out)
+    os.replace(tmp, drive)
+    return wav_stats(drive)
+
+
+def resolve_h3_audio_ref(
+    fitted: str | Path,
+    *,
+    needs_lipsync: bool,
+    drive_path: str | Path | None = None,
+) -> tuple[Path, dict]:
+    """按 needs_lipsync 决定喂给 H3 的音频参考，并做硬校验。
+
+    - needs_lipsync=true：返回 fitted.wav 本身（真实配音，配合钉扎）。
+    - needs_lipsync=false：生成/复用等长低底噪 drive_audio.wav，断言不等于 fitted、
+      长度一致、RMS 极低；返回 (drive_path, stats)。
+    """
+    fitted = Path(fitted)
+    if not fitted.is_file():
+        raise RuntimeError(f"missing_fitted_wav: {fitted}")
+    fit_st = wav_stats(fitted)
+    if needs_lipsync:
+        return fitted, {"audio_ref_path": str(fitted), "drive_audio_rms": fit_st["rms"], "fitted_sec": fit_st["sec"]}
+    drive = Path(drive_path) if drive_path else fitted.with_name("drive_audio.wav")
+    ref_st = {"sec": 0.0, "frames": -1, "rms": 1.0}
+    if drive.is_file() and drive.resolve() != fitted.resolve():
+        try:
+            ref_st = wav_stats(drive)
+        except Exception:
+            ref_st = {"sec": 0.0, "frames": -1, "rms": 1.0}
+    if (
+        not drive.is_file()
+        or drive.resolve() == fitted.resolve()
+        or ref_st["frames"] != fit_st["frames"]
+        or ref_st["rms"] > DRIVE_AUDIO_RMS_MAX
+    ):
+        ref_st = ensure_drive_audio(fitted, drive)
+    if drive.resolve() == fitted.resolve():
+        raise RuntimeError("needs_lipsync=false 时音频参考不能是 fitted.wav")
+    if abs(ref_st["sec"] - fit_st["sec"]) > DRIVE_AUDIO_SEC_TOL or ref_st["frames"] != fit_st["frames"]:
+        raise RuntimeError(
+            f"drive_audio 长度与 fitted.wav 不一致: drive={ref_st['sec']}s/{ref_st['frames']}f "
+            f"fitted={fit_st['sec']}s/{fit_st['frames']}f"
+        )
+    if ref_st["rms"] > DRIVE_AUDIO_RMS_MAX:
+        raise RuntimeError(f"drive_audio RMS 过高: {ref_st['rms']} > {DRIVE_AUDIO_RMS_MAX}")
+    return drive, {
+        "audio_ref_path": str(drive),
+        "drive_audio_rms": ref_st["rms"],
+        "drive_audio_sec": ref_st["sec"],
+        "fitted_sec": fit_st["sec"],
+    }
 
 
 def _env_series(path: Path, sr: int = 16000, hop_s: float = 0.05):

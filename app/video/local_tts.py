@@ -418,6 +418,7 @@ class EdgeTTSProvider:
         seconds: float | None = None,
         voice: str | None = None,
         emotion: str = "",
+        style: dict | None = None,
     ) -> Path:
         path = Path(path)
         if path.suffix.lower() != ".wav":
@@ -434,6 +435,7 @@ def synthesize_tts(
     voice: str | None = None,
     emotion: str = "",
     engine: str | None = None,
+    style: dict | None = None,
 ) -> dict:
     """统一 TTS 入口：默认优先 CosyVoice2-0.5B，不可用或失败时回退 edge-tts。
 
@@ -448,7 +450,16 @@ def synthesize_tts(
         path = path.with_suffix(".wav")
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    chosen = (engine or os.environ.get("AI_VIDEO_TTS_ENGINE") or "").strip().lower()
+    style = dict(style or {}) if isinstance(style, dict) else {}
+    chosen = (engine or style.get("engine") or os.environ.get("AI_VIDEO_TTS_ENGINE") or "").strip().lower()
+    requested_engine = chosen or "auto"
+    engine_fallback = False
+    if chosen in {"indextts", "indextts2", "gpt_sovits", "gptsovits", "f5_tts", "f5tts", "f5", "chattts"}:
+        # 项目级开关：其他引擎当前未安装 → 记录后在 CosyVoice2 上安全回退
+        requested_engine = chosen
+        chosen = "cosyvoice2"
+        engine_fallback = True
+        style = {**style, "engine": "cosyvoice2"}
     if chosen in {"edge", "edge-tts"}:
         return synthesize_edge_tts(path, text=text, seconds=seconds, voice=voice, emotion=emotion)
 
@@ -468,16 +479,65 @@ def synthesize_tts(
         try:
             from app.video.cosyvoice_tts import synthesize_cosyvoice
 
-            return synthesize_cosyvoice(
-                path, text=text, seconds=seconds, voice=voice, emotion=emotion
+            meta_c = synthesize_cosyvoice(
+                path, text=text, seconds=seconds, voice=voice, emotion=emotion, style=style
             )
+            if requested_engine not in {"", "auto", "cosyvoice", "cosyvoice2", "cosyvoice2-0.5b"}:
+                meta_c["engine_requested"] = requested_engine
+                meta_c["engine_fallback"] = engine_fallback
+                try:
+                    path.with_suffix(".tts.json").write_text(
+                        json.dumps(meta_c, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+            return meta_c
         except Exception as exc:
             cosy_error = f"{type(exc).__name__}: {str(exc)[:400]}"
+            # 硬质检不通过绝不允许静默退回 edge-tts 冒充合格配音
+            if "voice_qc_failed" in str(exc) or "qc_failed" in str(exc):
+                raise
 
-    meta = synthesize_edge_tts(path, text=text, seconds=seconds, voice=voice, emotion=emotion)
+    # edge-tts 兜底：Voice Library 声线 ID 映射到相近 edge 声线，并尽量套用声学预设保持年龄感
+    edge_voice = voice
+    post_preset = style.get("voice_preset") or style.get("preset")
+    try:
+        if voice and not is_usable_voice(voice):
+            from app.video.cosyvoice_tts import get_prototype
+
+            proto = get_prototype(voice) if str(voice).startswith("vl_") else None
+            if proto:
+                post_preset = post_preset or proto
+                role, gender = proto.get("role_type"), proto.get("gender")
+                if role == "child":
+                    edge_voice = "zh-CN-YunxiaNeural" if gender == "male" else "zh-CN-XiaoyiNeural"
+                elif role == "elder":
+                    edge_voice = "zh-CN-YunyangNeural" if gender == "male" else "zh-CN-XiaoxiaoNeural"
+                elif gender == "female":
+                    edge_voice = "zh-CN-XiaoxiaoNeural"
+                else:
+                    edge_voice = "zh-CN-YunjianNeural"
+            else:
+                edge_voice = DEFAULT_VOICE
+    except Exception:
+        edge_voice = DEFAULT_VOICE if (voice and not is_usable_voice(voice)) else voice
+    meta = synthesize_edge_tts(path, text=text, seconds=seconds, voice=edge_voice, emotion=emotion)
+    if isinstance(post_preset, dict) and post_preset and path.is_file():
+        try:
+            from app.video.voice_post import postprocess_wav
+
+            tmp_post = path.with_suffix(".edgepost.wav")
+            postprocess_wav(path, tmp_post, preset=post_preset, target_lufs=-18.0)
+            tmp_post.replace(path)
+            meta["postprocess_fallback"] = "voice_post_on_edge"
+        except Exception:
+            pass
     if chosen in {"cosyvoice", "cosyvoice2", "cosyvoice2-0.5b"}:
         meta["fallback_from"] = "cosyvoice2-0.5b"
         meta["cosyvoice_error"] = cosy_error or "cosyvoice unavailable"
+    if requested_engine not in {"", "auto", "edge", "edge-tts"}:
+        meta["engine_requested"] = requested_engine
+        meta["engine_fallback"] = True
         try:
             path.with_suffix(".tts.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"

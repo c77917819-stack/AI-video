@@ -30,10 +30,14 @@ from typing import Any
 # ── 字段定义 ────────────────────────────────────────────────────────────────
 CHAR_CN_FIELDS = (
     "role",
-    "gender",
+    "age_stage",
     "age_range",
+    "role_type",
+    "gender",
     "appearance",
     "clothing",
+    "outfit",
+    "era",
     "voice_hint",
     "identity",
     "desire",
@@ -52,9 +56,13 @@ SCENE_ALL_FIELDS = SCENE_CN_FIELDS + SCENE_VISUAL_FIELDS + SCENE_LOCK_FIELDS
 _FIELD_LABELS = {
     "role": "角色定位",
     "gender": "性别",
+    "age_stage": "年龄阶段",
     "age_range": "年龄",
+    "role_type": "角色类型",
+    "outfit": "服装",
     "appearance": "中文外貌",
     "clothing": "服装",
+    "era": "年代",
     "voice_hint": "声线气质",
     "identity": "身份",
     "desire": "欲望",
@@ -216,6 +224,7 @@ def normalize_card(card: dict[str, Any], *, kind: str) -> dict[str, Any]:
         c["face_id"] = face_id
         c["voice_id"] = voice_id
         c["ref_images"] = asset_lock["ref_images"]
+        c["ref_image"] = asset_lock["ref_images"][0] if asset_lock["ref_images"] else str(c.get("ref_image") or "")
     else:
         for f in SCENE_CN_FIELDS:
             val = cn_src.get(f)
@@ -227,6 +236,27 @@ def normalize_card(card: dict[str, Any], *, kind: str) -> dict[str, Any]:
             if _is_empty(val):
                 val = c.get(f)
             visual_src[f] = "" if _is_empty(val) else str(val).strip()
+        # 旧场景锚点可能是单字 riverside/woods 或把「奶奶」翻进空镜：
+        # 归一化为可用的空镜 Prompt（新写的完整 Prompt 命中 anchor 时原样保留）。
+        try:
+            from app.video.novel_cast import scene_prompt_for_location
+
+            _fresh = scene_prompt_for_location(
+                name,
+                {
+                    "name": name,
+                    "visual": cn_src.get("visual") or c.get("visual") or "",
+                    "lighting": cn_src.get("lighting") or c.get("lighting") or "",
+                    "time_of_day": cn_src.get("time_of_day") or c.get("time_of_day") or "",
+                    "prompt_en": visual_src.get("prompt_en") or "",
+                    "ref_prompt": visual_src.get("ref_prompt") or "",
+                },
+            )
+            if _fresh:
+                visual_src["prompt_en"] = _fresh
+                visual_src["ref_prompt"] = _fresh
+        except Exception:
+            pass
 
         scene_src = dict(c.get("scene_lock") or {}) if isinstance(c.get("scene_lock"), dict) else {}
         scene_id = str(
@@ -634,10 +664,16 @@ def apply_bible_to_lock(ch: dict[str, Any], card: dict[str, Any], *, kind: str =
     out = dict(ch or {})
     c = normalize_card(card, kind=kind)
     if kind == "character":
-        for f in ("role", "gender", "age_range", "appearance", "clothing", "voice_hint", "identity", "desire", "flaw", "arc"):
+        for f in (
+            "role", "age_stage", "age_range", "role_type", "gender",
+            "appearance", "clothing", "outfit", "era", "voice_hint",
+            "identity", "desire", "flaw", "arc",
+        ):
             val = get_field(c, f)
             if not _is_empty(val):
                 out[f] = val
+        if out.get("outfit") and not out.get("clothing"):
+            out["clothing"] = out["outfit"]
         for f in CHAR_VISUAL_FIELDS:
             val = get_field(c, f)
             if not _is_empty(val):
@@ -654,6 +690,8 @@ def apply_bible_to_lock(ch: dict[str, Any], card: dict[str, Any], *, kind: str =
         # 只补缺失 ref_images，绝不用空值覆写已有资产
         if not out.get("ref_images") and card_ref_images(c):
             out["ref_images"] = card_ref_images(c)
+        if out.get("ref_images"):
+            out.setdefault("ref_image", out["ref_images"][0])
         out.setdefault("story_bible_card", c.get("id"))
     else:
         for f in ("visual", "lighting", "time_of_day", "mood"):
@@ -664,6 +702,19 @@ def apply_bible_to_lock(ch: dict[str, Any], card: dict[str, Any], *, kind: str =
             val = get_field(c, f)
             if not _is_empty(val):
                 out[f] = val
+        # 旧场景卡可能只有 "riverside"/"woods" 或把人物（grandmother）写进空镜：
+        # 统一过场景规则归一化，避免旧锚点继续生成错误背景。
+        try:
+            from app.video.novel_cast import scene_prompt_for_location
+
+            _fresh = scene_prompt_for_location(
+                str(out.get("name") or c.get("name") or ""), out
+            )
+            if _fresh:
+                out["prompt_en"] = _fresh
+                out["ref_prompt"] = _fresh
+        except Exception:
+            pass
         scene_id = get_field(c, "scene_id")
         if scene_id:
             out["scene_id"] = scene_id
@@ -677,15 +728,40 @@ def apply_bible_to_lock(ch: dict[str, Any], card: dict[str, Any], *, kind: str =
     return out
 
 
-def bible_prompt_block(bible: dict[str, Any], *, limit: int = 7000) -> str:
-    """给切片 / 提纯模型读的故事设定库摘要（核心设定 + 动态状态，不得改写）。"""
+def bible_prompt_block(
+    bible: dict[str, Any],
+    *,
+    limit: int = 7000,
+    char_names: set[str] | None = None,
+    scene_names: set[str] | None = None,
+    compact: bool = False,
+) -> str:
+    """给切片 / 提纯模型读的故事设定库摘要（核心设定 + 动态状态，不得改写）。
+
+    ``char_names`` / ``scene_names`` 只保留与本集相关的卡；``compact=True`` 去掉
+    英文视觉锚点/动态状态等长字段，避免单集剧本 Prompt 超出本地模型上下文窗口。
+    """
     b = normalize_story_bible(bible)
     if not b.get("characters") and not b.get("scenes"):
         return ""
     lines = ["【故事设定库（Story Bible）· 强制继承，禁止重抽或改写核心设定】"]
-    if b.get("characters"):
+    chars = b.get("characters") or []
+    scenes = b.get("scenes") or []
+    if char_names is not None:
+        chars = [
+            c for c in chars
+            if str(c.get("name") or "") in char_names
+            or any(str(c.get("name") or "") in n or n in str(c.get("name") or "") for n in char_names)
+        ]
+    if scene_names is not None:
+        scenes = [
+            s for s in scenes
+            if str(s.get("name") or "") in scene_names
+            or any(str(s.get("name") or "") in n or n in str(s.get("name") or "") for n in scene_names)
+        ]
+    if chars:
         lines.append("人物卡：")
-        for c in b["characters"]:
+        for c in chars:
             bits = [
                 f"- {c.get('name')}（{get_field(c, 'role') or '角色'}，{get_field(c, 'gender') or '—'}/{get_field(c, 'age_range') or '—'}）",
                 f"face_id={get_field(c, 'face_id')}",
@@ -696,23 +772,23 @@ def bible_prompt_block(bible: dict[str, Any], *, limit: int = 7000) -> str:
                 bits.append(f"中文设定：{get_field(c, 'appearance')}")
             if get_field(c, "clothing"):
                 bits.append(f"服装：{get_field(c, 'clothing')}")
-            if get_field(c, "description_en"):
+            if not compact and get_field(c, "description_en"):
                 bits.append(f"英文视觉锚点：{get_field(c, 'description_en')}")
             if card_has_asset(c):
                 bits.append("已有定妆图（保留原 face_id）")
-            if get_field(c, "identity") or get_field(c, "desire"):
+            if not compact and (get_field(c, "identity") or get_field(c, "desire")):
                 bits.append(f"身份/欲望：{get_field(c, 'identity')} / {get_field(c, 'desire')}")
             ds = c.get("dynamic_state") or {}
             versions = ds.get("versions") or []
-            if versions:
+            if versions and not compact:
                 vs = []
                 for v in versions[:6]:
                     vs.append(f"{v.get('id')}[{v.get('at') or '—'}/{v.get('label') or '状态'}] {v.get('state') or ''} {v.get('outfit') or ''} {v.get('injury') or ''}".strip())
                 bits.append("动态状态版本（追加，不覆盖母版）：" + "；".join(vs))
             lines.append(" ".join(str(x) for x in bits if x))
-    if b.get("scenes"):
+    if scenes:
         lines.append("场景卡：")
-        for s in b["scenes"]:
+        for s in scenes:
             bits = [
                 f"- {s.get('name')}（scene_id={get_field(s, 'scene_id') or '待定'}，bg_key={get_field(s, 'bg_key')}）",
             ]
@@ -720,13 +796,13 @@ def bible_prompt_block(bible: dict[str, Any], *, limit: int = 7000) -> str:
                 bits.append(f"中文场景：{get_field(s, 'visual')}")
             if get_field(s, "lighting") or get_field(s, "time_of_day"):
                 bits.append(f"光影/时间：{get_field(s, 'lighting')} / {get_field(s, 'time_of_day')}")
-            if get_field(s, "prompt_en"):
+            if not compact and get_field(s, "prompt_en"):
                 bits.append(f"英文视觉锚点：{get_field(s, 'prompt_en')}")
             if card_has_asset(s):
                 bits.append("已有场景图（保留原 scene_id）")
             ds = s.get("dynamic_state") or {}
             versions = ds.get("versions") or []
-            if versions:
+            if versions and not compact:
                 vs = []
                 for v in versions[:6]:
                     vs.append(f"{v.get('id')}[{v.get('at') or '—'}/{v.get('label') or '状态'}] {v.get('state') or ''} {v.get('damage') or ''}".strip())
@@ -850,6 +926,33 @@ def collect_sources(novel: dict | None, proj: dict | None) -> dict[str, Any]:
     skipped_voice_placeholders = 0
 
     _placeholder_names = {"主角", "配角", "路人", "群演", "角色"}
+    # 泛指占位 / 合称不是独立角色：朋友、路人、众人等不建卡；爷爷奶奶拆成爷爷+奶奶。
+    _generic_role_names = {
+        "朋友", "路人", "路人甲", "群众", "众人", "人们", "所有人", "大家", "几个人",
+        "某人", "对方", "旁人", "围观者", "村民", "同学们",
+    }
+    _combo_role_names = {
+        "爷爷奶奶": ("爷爷", "奶奶"),
+        "父母": ("父亲", "母亲"),
+        "爸妈": ("爸", "妈"),
+        "爹娘": ("爹", "娘"),
+    }
+    _known_names: set[str] = set()
+    for _grp in (
+        (locks_service := (proj.get("locks") or {})).get("characters") or [],
+        (proj.get("purify") or {}).get("characters") or [],
+        (novel.get("short_drama") or {}).get("characters") or [],
+        (novel.get("architecture") or {}).get("characters") or [],
+    ):
+        for _it in _grp:
+            _nm = _it.get("name") if isinstance(_it, dict) else _it
+            if _nm:
+                _known_names.add(str(_nm).strip())
+    _stage_bases = {
+        nm
+        for nm in _known_names
+        if any(nm.startswith(st) for st in ("童年", "少年", "青年", "成年"))
+    }
 
     def _is_stub_placeholder(name: str, item: Any) -> bool:
         """跳过项目初始化生成的「主角/配角」占位锁，避免把它当真实角色写进设定库。"""
@@ -868,6 +971,14 @@ def collect_sources(novel: dict | None, proj: dict | None) -> dict[str, Any]:
         nonlocal skipped_lock_placeholders
         s = _src_char(origin, item)
         if not s:
+            return
+        nm = s["name"]
+        if nm in _generic_role_names:
+            return
+        if nm in _combo_role_names and all(x in _known_names for x in _combo_role_names[nm]):
+            return
+        # 已有「童年陈默/少年陈默/青年陈默/成年陈默」阶段卡时，不再生成泛化「陈默」重复卡
+        if nm in _stage_bases:
             return
         if _is_stub_placeholder(s["name"], item):
             if origin == "locks.characters":

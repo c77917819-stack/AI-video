@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -171,7 +172,14 @@ def generate_sdxl_inline(
 
     ip_cfg = ip_adapter or default_ip_adapter()
     ip_cfg.setdefault("weight", REF_ONLY_WEIGHT_DEFAULT)
-    ip_cfg["weight"] = clamp_ref_only(ip_cfg.get("weight"))
+    cast_ref = bool(ip_cfg.get("cast_ref"))
+    if cast_ref:
+        try:
+            ip_cfg["weight"] = max(0.65, min(0.75, float(ip_cfg.get("weight") or 0.70)))
+        except (TypeError, ValueError):
+            ip_cfg["weight"] = 0.70
+    else:
+        ip_cfg["weight"] = clamp_ref_only(ip_cfg.get("weight"))
     negative = compose_negative_guard(
         negative
     ) + ", blurry, low quality, watermark, text, deformed face, different person"
@@ -228,7 +236,39 @@ def generate_sdxl_inline(
             if dtype == torch.float16 and not root.is_dir():
                 load_kw["variant"] = "fp16"
             pipe = AutoPipelineForText2Image.from_pretrained(model_id, **load_kw)
-            pipe = pipe.to(device)
+            # 显存紧张（例如同卡还常驻着 Qwen3-32B 文本模型）时，整模型 .to("cuda")
+            # 必然 CUDA OOM。这里自动降级为 model CPU offload：UNet/VAE/文本编码器按需
+            # 上卡，峰值显存显著下降，只用几 GB 也能把定妆图画出来。
+            cpu_offload = False
+            if device == "cuda":
+                try:
+                    free_b, _total_b = torch.cuda.mem_get_info()
+                    free_gib = free_b / (1024.0**3)
+                    want_offload = os.environ.get("AI_VIDEO_SDXL_CPU_OFFLOAD", "").lower() in {"1", "true", "yes"}
+                    want_seq = os.environ.get("AI_VIDEO_SDXL_SEQ_OFFLOAD", "").lower() in {"1", "true", "yes"}
+                    # 实测：同卡被 32B 文本模型占掉 ~39G、仅剩 ~9G 时，model offload 峰值
+                    # 仍会 OOM（UNet+VAE 峰值 ~9.6G）；sequential offload 峰值低且 4 步只要十几秒。
+                    #   < 10G：sequential offload（一次只上一个小模块）
+                    #   10–14G：model offload（按需整块上卡）
+                    #   >= 14G：整模型常驻显存最快
+                    if want_seq or free_gib < 10.0:
+                        pipe.enable_sequential_cpu_offload()
+                        cpu_offload = True
+                    elif want_offload or free_gib < 14.0:
+                        pipe.enable_model_cpu_offload()
+                        cpu_offload = True
+                except Exception:
+                    cpu_offload = False
+            if not cpu_offload:
+                pipe = pipe.to(device)
+            try:
+                pipe.vae.enable_slicing()
+            except Exception:
+                pass
+            try:
+                pipe.vae.enable_tiling()
+            except Exception:
+                pass
             # Do NOT load IP-Adapter until a real face ref exists — loading it
             # breaks pure text2img (encoder_hid_dim_type) on some diffusers builds.
             _PIPE = pipe  # type: ignore
@@ -237,6 +277,7 @@ def generate_sdxl_inline(
                 "model": model_id,
                 "device": device,
                 "dtype": str(dtype),
+                "cpu_offload": cpu_offload,
                 "ip_adapter": False,
                 "ip_adapter_error": "",
                 "ip_adapter_source": "",
@@ -309,15 +350,39 @@ def generate_sdxl_inline(
                 break
 
     w, h = width - (width % 8), height - (height % 8)
-    # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
-    gen_w, gen_h = min(w, 1024), min(h, 576)
+    if cast_ref or abs(w - h) <= 64:
+        # 定妆 1:1 方图：避免 16:9 宽画幅引出双人/双脸，头部占满画面
+        # 1024x1024 在 Qwen 占卡时注意力和激活需 ~9G 会 OOM；768x768 仅需 ~3G、约 15 秒。
+        side = 768 if (w >= 768 and h >= 768) else min(w, h)
+        gen_w, gen_h = side - (side % 8), side - (side % 8)
+        aspect_tail = "1:1 square portrait, solo headshot fills frame, centered head and shoulders"
+    else:
+        # Prefer 1024x576 for SDXL-Turbo stability on this box; upscale/pad to target later
+        gen_w, gen_h = min(w, 1024), min(h, 576)
+        # 不要写 "film still"：会让 SDXL 在场景里画摄影机/片场设备
+        aspect_tail = "16:9 widescreen, natural landscape view"
     gen_w, gen_h = gen_w - (gen_w % 8), gen_h - (gen_h % 8)
     clean_prompt = sanitize_visual_prompt(prompt or title or "cinematic still") or "cinematic still"
-    full_prompt = f"{clean_prompt}, 16:9 widescreen, film still, highly detailed"
-    from app.video.prompt_guard import flux_avoid_suffix
+    if not cast_ref and ("empty scene" in clean_prompt.lower() or "no humans" in clean_prompt.lower()):
+        from app.video.prompt_guard import sanitize_scene_camera_terms
 
-    full_prompt = full_prompt + " " + flux_avoid_suffix()
-    seed_int = abs(hash(seed or "|".join(face_ids) or title)) % (2**31 - 1)
+        clean_prompt = sanitize_scene_camera_terms(clean_prompt) or clean_prompt
+    if cast_ref:
+        # 定妆母版：clean_prompt 已含「年龄+外观+单人正面头肩构图」且 <=58 词；
+        # 绝不再拼重型风格前缀 / aspect_tail / "Avoid:" 后缀（会撑爆 CLIP 77-token，
+        # 把真正的人物年龄与构图约束截掉，导致奶奶年轻化、儿童画成大人、构图跑偏）。
+        from app.video.novel_cast import _CAST_FRAMING_EN
+
+        full_prompt = clean_prompt.strip().rstrip(".")
+        if "one person only" not in full_prompt.lower():
+            full_prompt = f"{full_prompt}, {_CAST_FRAMING_EN}"
+    else:
+        full_prompt = f"{clean_prompt}, {aspect_tail}, highly detailed"
+        from app.video.prompt_guard import flux_avoid_suffix
+
+        full_prompt = full_prompt + " " + flux_avoid_suffix()
+    _seed_src = str(seed or "|".join(face_ids) or title)
+    seed_int = int(hashlib.md5(_seed_src.encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
     device = _PIPE_META.get("device") or "cpu"  # type: ignore
     generator = torch.Generator(device=device).manual_seed(seed_int)
 
@@ -338,7 +403,10 @@ def generate_sdxl_inline(
         }
         applied = False
         if with_ip and ref_img is not None and _IP_READY:  # type: ignore
-            w = max(0.55, min(0.65, float(ip_cfg.get("weight") or 0.60)))
+            if cast_ref:
+                w = max(0.65, min(0.75, float(ip_cfg.get("weight") or 0.70)))
+            else:
+                w = max(0.55, min(0.65, float(ip_cfg.get("weight") or 0.60)))
             pipe.set_ip_adapter_scale(w)
             kwargs["ip_adapter_image"] = ref_img
             applied = True
@@ -442,6 +510,8 @@ class LocalSDXLImageProvider:
         ip_adapter: dict | None = None,
         video_root: Path | None = None,
         negative: str = "",
+        width: int | None = None,
+        height: int | None = None,
     ) -> dict:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -464,9 +534,11 @@ class LocalSDXLImageProvider:
                     refs.append(str(p.resolve()))
         meta_out = path.with_suffix(".meta.json")
         from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only
-        from app.video.prompt_guard import compose_negative_guard, sanitize_visual_prompt
+        from app.video.prompt_guard import compose_negative_guard, sanitize_scene_camera_terms, sanitize_visual_prompt
 
         clean_prompt = sanitize_visual_prompt(subtitle or title or "cinematic still") or "cinematic still"
+        if "empty scene" in clean_prompt.lower() or "no humans" in clean_prompt.lower():
+            clean_prompt = sanitize_scene_camera_terms(clean_prompt) or clean_prompt
         cmd = [
             str(py),
             "-m",
@@ -482,7 +554,15 @@ class LocalSDXLImageProvider:
             "--face-ids",
             "|".join(face_ids),
             "--ip-weight",
-            str(clamp_ref_only((ip_adapter or {}).get("weight") or REF_ONLY_WEIGHT_DEFAULT)),
+            str(
+                max(0.65, min(0.75, float((ip_adapter or {}).get("weight") or 0.70)))
+                if (ip_adapter or {}).get("cast_ref")
+                else clamp_ref_only((ip_adapter or {}).get("weight") or REF_ONLY_WEIGHT_DEFAULT)
+            ),
+            "--width",
+            str(int(width or 1280)),
+            "--height",
+            str(int(height or 720)),
             "--meta-out",
             str(meta_out),
             "--negative",
@@ -492,6 +572,8 @@ class LocalSDXLImageProvider:
             pass
         if (ip_adapter or {}).get("required"):
             cmd.append("--ip-required")
+        if (ip_adapter or {}).get("cast_ref"):
+            cmd.append("--cast-ref")
         for r in refs:
             cmd += ["--ref", r]
         env = os.environ.copy()

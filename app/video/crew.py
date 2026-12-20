@@ -5,15 +5,16 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from typing import Any, Callable
 
 from app.llm import LLMError, LocalLLM
 
 MAX_EPISODES = 200
 DEFAULT_EPISODE_SEC = 60
-DEFAULT_CLIP_SEC = 6  # 单镜 4–8 秒（默认 6）
-CLIP_SEC_MIN = 4
-CLIP_SEC_MAX = 8
+DEFAULT_CLIP_SEC = 4  # 单镜 3–5 秒（默认 4）
+CLIP_SEC_MIN = 3
+CLIP_SEC_MAX = 5
 
 
 def _multi_person_rules() -> str:
@@ -74,7 +75,7 @@ def compute_episode_plan(
     """全书拆集算法：目标集数 × 每集时长 → 每集片数与片时长。
 
     规则提炼自 drama-skills / ai-short-film / ai-drama：
-    先分集账本，再拆场；默认约 1 分/集；单片 4–8s。
+    先分集账本，再拆场；默认约 1 分/集；单片 3–5s。
     """
     # 每集秒数与规划页一致：1–10 分钟；用户传入的集数严格采用，不因篇幅偷偷改小
     ep_sec = max(30, min(600, int(episode_sec or DEFAULT_EPISODE_SEC)))
@@ -245,10 +246,18 @@ class CrewLLM:
             return {}
 
 
-def _ground(prompt: str, novel: dict | None, *, kind: str, note: str = "") -> str:
-    """Attach clock + search_web brief for video crew prompts."""
+def _ground(prompt: str, novel: dict | None, *, kind: str, note: str = "", web: bool = True) -> str:
+    """Attach clock + search_web brief for video crew prompts.
+
+    ``web=False`` 只注入时钟，不带联网检索摘要：逐场剧本/分镜是纯虚构创作，
+    搜索来的短剧/漫画网页摘要既无关又白占几千字上下文，还会顶爆本地模型窗口。
+    """
     from app.searchkit import ground_prompt, novel_research_query
 
+    if not web:
+        from app.contextkit import clock_block
+
+        return f"{clock_block()}\n\n{prompt}"
     q = novel_research_query(novel, kind=kind, note=note)
     return ground_prompt(prompt, query=q, store=None, force_web=True)
 
@@ -406,7 +415,7 @@ def normalize_purify_scenes(data: dict, *, episode_target: int | None = None, no
         sc["id"] = sid
         n = max(1, min(12, int(sc.get("shot_count") or 1)))
         sc["shot_count"] = n
-        # 场景总时长 ≈ n × 单镜（单镜 4–8s）；场景总时长本身不夹到单镜上限
+        # 场景总时长 ≈ n × 单镜（单镜 3–5s）；场景总时长本身不夹到单镜上限
         try:
             sec = float(sc.get("target_sec") or sc.get("approx_sec") or 0)
         except (TypeError, ValueError):
@@ -808,18 +817,21 @@ def extract_global_assets_from_outline(
 硬性（数量与范围）：
 - 只要主要角色和主要场景（主角约 3～8 人，主场景约 5～15 个）。
 - 不要从原文里把路人甲（卖包子的老王、出租车司机、一闪而过的群众）提出来；没有外貌戏份的龙套一律省略。
+- **不要输出「朋友 / 同学 / 路人」这类泛指占位角色卡**；有名字的童年玩伴（如二胖、小磊）必须单独列卡，并明确是 8–10 岁小孩（role_type=child）。
+- **合称角色（如「爷爷奶奶」）必须拆成「爷爷」「奶奶」两张卡**，禁止把合称当独立角色。
+- **多阶段主角（童年/少年/青年/成年）每个阶段独立建卡**，各自独立 face_id / outfit / 视觉年龄；四个阶段像同一个人不同年龄，但年龄感必须严格区分（童年 8–10 岁像小孩、少年 13–16 岁带稚气（少年陈默 13–14 岁）/90年代可长中发、青年 20 岁、成年 30 岁疲惫沧桑）。
+- 年纪规则：奶奶 65–70 岁农村老太太（深皱纹/眼袋/皮肤松弛/灰白发挽髻/旧棉袄）；爷爷 68–75 岁（满脸皱纹/老年斑/稀疏白发/旧棉衣），**绝不能年轻化**；严禁把角色年龄统一默认 28/30 岁。
 - 禁止输出分集镜头表、禁止写剧情。
 
 【角色扩写规则】每个角色必须写满，不能只写「短发、瘦」这种两三个词：
+- 必须写结构化字段：age_stage（童年/少年/青年/成年/老年）、age_range（**角色真实年龄具体数字**，如 8-10岁 / 13-14岁 / 20岁左右 / 30岁左右 / 65-70岁 / 68-75岁；不是出场集数）、role_type（child/teen/youth/adult/elder）、gender、outfit（服装颜色+款式）、era（年代背景）。无依据时按年龄阶段和角色身份合理推断，不得留空。
 - appearance（中文详细描述，至少 60 字）：年龄 / 性别 / 身高体型 / 发型（长度+颜色+刘海） / 脸型五官 / 常穿服装（颜色+款式+内搭） / 神态眼神。
   示例：林修，25 岁东亚男性，偏瘦，戴黑色方框眼镜，黑色短发且刘海微碎，身穿深灰色休闲夹克，内搭白色 T 恤，表情冷峻，眼神锐利。
 - description_en（纯英文外貌速写，20～40 词，供分镜复用）：a 25-year-old East Asian man, lean build, short messy black hair, black square-rimmed glasses, dark grey casual jacket over a white t-shirt, cold sharp eyes
-- prompt_en（纯英文 Flux 定妆 Prompt，逗号分隔，必须是下面这段固定骨架开头）：
-  photorealistic photograph of a real human, single person alone in frame, one face only, front view, looking at viewer, plain seamless grey studio backdrop, neutral expression, closed mouth, head and shoulders framing
-  后面依次写：a 25-year-old East Asian male, lean build, short messy black hair, black square-rimmed glasses,
-  dark grey casual jacket over a white t-shirt, cold and sharp expression, 8k, highly detailed
-  注意：prompt_en 必须是干净裁切的单人正脸母版（front view / single person / one face only / neutral expression / closed mouth），
-  禁止多角度设定集、拼图、多个视图、双脸、文字/数字/水印/UI 界面；不要写镜头运动、不要写剧情、不要出现中文。
+- prompt_en（纯英文定妆 Prompt，自然短句，45–60 词，**不是多视图设定集**）：
+  必须包含一个明确年龄数字 + 年龄阶段视觉锚点（儿童/少年/青年/成年/老年）+ 性别族裔 + 发型五官 + 服装 + 单人正面头肩构图：
+  solo, one person only, centered head-and-shoulders portrait, front view looking at viewer, neutral expression, closed mouth, plain light grey background, photorealistic portrait photograph
+  注意：必须单人正面头肩像；禁止 character reference sheet / side view / full body / multiple views / collage / 拼图、双脸、文字/数字/水印/UI 界面；不要写镜头运动、不要写剧情、不要出现中文；不要用 16:9 宽画幅。
 - clothing：中文服装要点（颜色 + 款式）。
 - voice_hint：声音气质（一句话）。
 
@@ -829,12 +841,19 @@ def extract_global_assets_from_outline(
 - lighting：中文光影（如「傍晚冷光侧逆光」「顶灯白光」）。
 - time_of_day：中文时间（清晨 / 白天 / 黄昏 / 夜晚）。
 - prompt_en（纯英文 Flux 空镜 Prompt，必须以 empty scene, no humans 开头）：
-  依次写空间类型、材质陈设、光源与光位、色调、机位镜头（如 wide angle, 24mm lens, eye level），
-  结尾 cinematic lighting, photorealistic, depth of field, 8k。
+  依次写空间类型、材质陈设、光源与光位、色调、视角（如 eye-level perspective），
+  结尾 natural lighting, photorealistic, realistic textures, 8k。
+  禁止写任何摄影器材/镜头参数词：camera, camcorder, tripod, film still, production still, wide angle, 24mm lens, 35mm anamorphic lens（会把模型带偏，在空场景里画出摄影机或三脚架）。
   示例：empty scene, no humans, modern corporate office, floor-to-ceiling windows, glass partitions,
-  blue glow from computer monitors, cold color grading, wide angle, 24mm lens, eye level,
-  cinematic lighting, photorealistic, depth of field, 8k
-  注意：prompt_en 必须出现 empty scene / no humans；禁止人物、人手、人群、剪影；
+  blue glow from computer monitors, cold color grading, eye-level perspective,
+  natural lighting, photorealistic, depth of field, 8k
+  注意：prompt_en 必须出现 empty scene / no humans；禁止人物、人手、人群、剪影、亲属称谓（奶奶/爷爷/孩子/路人）；
+  即使 visual 里写了「奶奶站在门口」「几个孩子」，prompt_en 也只能写空院门/晾衣/饭桌/灯光，绝不能把人写进空镜；
+  必须忠实场景名里的关键物件：『找西瓜/瓜田』写 hillside watermelon field, rows of green striped watermelons on vines, wooden melon shed（不能画成麦田/空草地）；
+  『河边/浅滩』写 village river, crystal clear transparent water with visible pebbled riverbed near the bank, deeper clear blue-green water in the middle of the river, smooth pebbles, an old small concrete bridge spanning the river with weathered railing, water grass, earthen bank slope, old clothes, cloth shoes, a worn fishing net and an enamel basin on rocks（不能只写一个 riverside，也不要写 muddy/brown water；有桥上跳水情节时要带旧水泥小桥；抓鱼网具/搪瓷盆作为岸边静物即可，不画人）；
+  『回家』写 courtyard gate, wet clothes on clothesline, dinner table, warm lamp light；
+  『村里院落』与『村口/村巷』要区分：院落写泥砖平房/柴火/竹椅/晾衣绳/半开院门，村巷才写窄巷/老槐树/关闭的院门；
+  写不出具体物件时宁可按场景名逐一列出看得见的东西，禁止只输出一个词或泛泛的 fields/woods。
   只写纯视觉的光影/材质/陈设，禁止文字/数字/百分比/倒计时/UI/HUD/数据流/代码/字幕概念（界面后期叠加）。
 
 {ep_n} 集大纲：
@@ -851,10 +870,12 @@ logline：{outline.get('logline') or ''}
   "logline": "",
   "style_brief": "",
   "characters": [
-    {{"name": "", "role": "主角", "gender": "", "age_range": "",
-      "appearance": "中文详细描述（≥60字）",
+    {{"name": "", "role": "主角", "gender": "", "age_stage": "童年/少年/青年/成年/老年",
+      "age_range": "例如 8-10岁 / 15-17岁 / 20岁左右 / 30岁左右 / 65-70岁",
+      "role_type": "child/teen/youth/adult/elder", "outfit": "服装颜色+款式", "era": "年代背景",
+      "appearance": "中文详细描述（≥60字，年龄/性别/体型/发型五官/服装/神态）",
       "description_en": "A 25-year-old East Asian man, lean build, short messy black hair, ...",
-      "prompt_en": "photorealistic photograph of a real human, single person alone in frame, one face only, front view, looking at viewer, plain seamless grey studio backdrop, neutral expression, closed mouth, head and shoulders framing, a 25-year-old East Asian male, lean build, short messy black hair, ..., 8k, highly detailed",
+      "prompt_en": "A 25-year-old Chinese man with short black hair, faded dark jacket over grey T-shirt, solo, one person only, centered head-and-shoulders portrait, front view looking at viewer, neutral expression, closed mouth, plain light grey background, photorealistic portrait photograph",
       "clothing": "", "voice_hint": ""}}
   ],
   "locations": [
@@ -887,13 +908,31 @@ logline：{outline.get('logline') or ''}
             "name": name,
             "role": str(c.get("role") or ""),
             "gender": str(c.get("gender") or ""),
+            "age_stage": str(c.get("age_stage") or ""),
             "age_range": str(c.get("age_range") or ""),
+            "role_type": str(c.get("role_type") or ""),
+            "outfit": str(c.get("outfit") or c.get("clothing") or ""),
+            "era": str(c.get("era") or ""),
             "appearance": appearance,
             "description_en": desc_en,
             "prompt_en": str(c.get("prompt_en") or "").strip(),
-            "clothing": str(c.get("clothing") or ""),
+            "clothing": str(c.get("clothing") or c.get("outfit") or ""),
             "voice_hint": str(c.get("voice_hint") or ""),
         }
+        # 结构化字段补齐（年龄阶段/角色类型/性别/服装/年代，关键角色明确年龄锚点）
+        try:
+            from app.video.novel_cast import infer_cast_structure
+
+            st = infer_cast_structure(entry, novel)
+            for k in ("age_stage", "age_range", "role_type", "gender", "outfit", "era"):
+                if st.get(k):
+                    entry[k] = st[k]
+            if st.get("appearance") and len(str(st["appearance"])) > len(entry.get("appearance") or ""):
+                entry["appearance"] = st["appearance"]
+            if not entry.get("description_en"):
+                entry["description_en"] = st.get("appearance") or ""
+        except Exception:
+            pass
         # 强制骨架：design sheet / 正面 / 单人 / 纯色背景 / 中性表情 / 闭嘴
         entry["prompt_en"] = character_prompt_en(entry)
         characters.append(entry)
@@ -1742,7 +1781,7 @@ def densify_screenplay_episode(
     hint_n = int(clips_target or 0) or None
     suggestion = (note or "").strip() or (
         f"按本集时长 {ep_sec} 秒，由你决定场次数、片数、每片秒数与画面/台词提示词；"
-        "单片 4～8 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
+        "单片 3～5 秒；画面含构图/光影/动作/人物并加厚；禁止整集只 1 场 1 片。"
     )
 
     flat: list[tuple[dict, dict]] = []
@@ -1905,7 +1944,7 @@ def _llm_densify_episode(
     hint_line = (
         f"- 参考（非写死）：若单片约 {int(clip_sec)}s，大约 {clips_hint} 片/集——你可按节奏增减\n"
         if clips_hint
-        else f"- 参考单片约 {int(clip_sec)} 秒（4～8），片数由你定\n"
+        else f"- 参考单片约 {int(clip_sec)} 秒（3～5），片数由你定（2 分钟一集约 20～40 条，不硬做长镜头）\n"
     )
     prompt = f"""你是本集导演。按「集时长」规划本集场次、片数、每片秒数与画面/台词提示词。
 硬性：
@@ -2030,7 +2069,7 @@ def rewrite_screenplay_episode(
 ) -> dict:
     """重写本集：导演按集时长重规划片数/秒数/提示词，再必要时润色偏短片。"""
     suggestion = (note or "").strip() or (
-        "按本集时长规划场次与片数；画面可拍（构图光影动作人物）、台词加厚；单片 4～8 秒。"
+        "按本集时长规划场次与片数；画面可拍（构图光影动作人物）、台词加厚；单片 3～5 秒。"
     )
     ep = dict(episode)
     if densify:
@@ -2120,7 +2159,7 @@ def review_screenplay_episode(
     hint = (note or "").strip()
     prompt = f"""你是短剧分集审查。评本集剧本切片质量：
 1) 画面是否可拍（构图/动作/光影是否具体）
-2) 时长是否合理（单片 4～8s，整集节奏）
+2) 时长是否合理（单片 3～5s，整集节奏）
 3) 人物一致性（出场角色是否连贯）
 4) 台词与画面是否匹配
 集：{json.dumps({"index": ep_no, "title": episode_sp.get("title"), "clip_count": len(clips_sp)}, ensure_ascii=False)}
@@ -2253,8 +2292,8 @@ SCREENPLAY_INHERIT_FIELDS = (
     "gesture_level",
 )
 
-# 走位镜头时长硬约束 2-4 秒（单一动作）；其余镜头 4-8 秒。
-WALK_SEC_MIN = 2.0
+# 走位镜头时长硬约束 3-4 秒（单一动作）；其余镜头 3-5 秒。
+WALK_SEC_MIN = 3.0
 WALK_SEC_MAX = 4.0
 
 
@@ -2264,7 +2303,7 @@ def _is_walk_shot(sh: dict | None) -> bool:
     return str((sh or {}).get("performance_type") or "").strip() in WALK_TYPES
 
 
-def _script_sec(v: Any, default: float = 6.0, *, walk: bool = False) -> float:
+def _script_sec(v: Any, default: float = 4.0, *, walk: bool = False) -> float:
     try:
         s = float(v)
     except (TypeError, ValueError):
@@ -2294,7 +2333,7 @@ def _clean_names(v: Any) -> list[str]:
 def _fit_script_durations(shots: list[dict], target_sec: int) -> None:
     """把逐场剧本总时长对齐到本集目标时长。
 
-    走位镜头固定 2–4 秒不参与拉伸；其余镜头在 4–8 秒内调整。
+    走位镜头固定 2–4 秒不参与拉伸；其余镜头在 3–5 秒内调整。
     """
     if not shots:
         return
@@ -2306,8 +2345,8 @@ def _fit_script_durations(shots: list[dict], target_sec: int) -> None:
     fixed_sum = float(sum(float(sh.get("target_sec") or 0) for sh in shots if _is_walk_shot(sh)))
     lo = fixed_sum + CLIP_SEC_MIN * len(flex)
     hi = fixed_sum + CLIP_SEC_MAX * len(flex)
-    target = max(lo, min(hi, int(round(target_sec or 0)) or len(shots) * 6))
-    cur = float(sum(float(sh.get("target_sec") or 6) for sh in shots))
+    target = max(lo, min(hi, int(round(target_sec or 0)) or len(shots) * 4))
+    cur = float(sum(float(sh.get("target_sec") or 4) for sh in shots))
     # 有界调整：只动非走位镜头，每次挪 1 秒
     for _ in range(10000):
         diff = target - cur
@@ -2316,7 +2355,7 @@ def _fit_script_durations(shots: list[dict], target_sec: int) -> None:
         step = 1.0 if diff > 0 else -1.0
         moved = False
         for sh in flex:
-            val = float(sh.get("target_sec") or 6)
+            val = float(sh.get("target_sec") or 4)
             if step > 0 and val < CLIP_SEC_MAX:
                 sh["target_sec"] = val + 1.0
                 cur += 1.0
@@ -2406,6 +2445,12 @@ def normalize_episode_screenplay(
                         piece["lipsync_target"] = piece["speakers"][0]
                 else:
                     piece["lipsync_target"] = None
+                try:
+                    from app.video.voice_direction import annotate_shot_voice
+
+                    annotate_shot_voice(piece, scene_emotion=str(sc.get("emotion") or ""))
+                except Exception:
+                    pass
                 shots.append(piece)
         if not shots:
             continue
@@ -2515,8 +2560,13 @@ def write_episode_screenplay(
     render: dict | None = None,
     asset_manifest: dict | None = None,
     note: str = "",
+    progress_cb=None,
 ) -> dict:
-    """单集逐场剧本（~120s）：输入本集底稿+原文+角色/场景锁+画幅风格，输出可拍摄逐场稿。"""
+    """单集逐场剧本：输入本集底稿+原文+角色/场景锁+画幅风格，输出可拍摄逐场稿。
+
+    长集（如 10 分钟/600 秒 ≈ 120+ 镜）单次输出会被 max_tokens 截断，因此按
+    「目标时长 → 镜头数 → 分段」拆成多轮调用并并发 2 路，最后合并归一化。
+    """
     from app.video.novel_cast import character_bible, format_character_block
     from app.video.story_bible import bible_prompt_block
 
@@ -2540,6 +2590,66 @@ def write_episode_screenplay(
     ep_i = int(episode.get("index") or 1)
     ep_sec = int(episode.get("target_sec") or purify.get("episode_sec") or DEFAULT_EPISODE_SEC)
     source_text = str(episode.get("source_text") or "")[:8000]
+    # 只喂本集相关的人物/场景卡：整本故事设定库有 7k+ 字，全塞进去会超出
+    # 本地模型（llama-server -np 4 时单槽 20480 tokens）的上下文窗口。
+    ep_cast_names: set[str] = set()
+    ep_locs: set[str] = set()
+    for nm in episode.get("characters") or []:
+        s = str(nm or "").strip()
+        if s:
+            ep_cast_names.add(s)
+    for sc in episode.get("scenes") or []:
+        if not isinstance(sc, dict):
+            continue
+        for nm in sc.get("characters") or []:
+            s = str(nm or "").strip()
+            if s:
+                ep_cast_names.add(s)
+        loc = str(sc.get("location") or "").strip()
+        if loc:
+            ep_locs.add(loc)
+    stage_map = {1: "童年陈默", 2: "少年陈默", 3: "青年陈默", 4: "成年陈默"}
+    ep_chenmo_stage = stage_map.get(ep_i) if "陈默" in ep_cast_names else ""
+    if ep_chenmo_stage:
+        ep_cast_names.add(ep_chenmo_stage)
+    chenmo_stages = {"童年陈默", "少年陈默", "青年陈默", "成年陈默"}
+    if ep_cast_names:
+        matched = []
+        for c in chars:
+            nm = str(c.get("name") or "")
+            if not nm:
+                continue
+            if ep_chenmo_stage and nm in chenmo_stages and nm != ep_chenmo_stage:
+                continue
+            if nm in ep_cast_names or any(
+                k and len(k) >= 2 and (k in nm or nm in k) for k in ep_cast_names if k not in chenmo_stages
+            ):
+                matched.append(c)
+        if matched:
+            chars = matched
+    loc_rows = []
+    for l in purify.get("locations") or []:
+        if not isinstance(l, dict):
+            continue
+        nm = str(l.get("name") or "").strip()
+        if not nm:
+            continue
+        if ep_locs and not (nm in ep_locs or any(nm in x or x in nm for x in ep_locs)):
+            continue
+        loc_rows.append(
+            {
+                "name": nm,
+                "visual": str(l.get("visual") or "")[:110],
+                "lighting": l.get("lighting") or l.get("time_of_day") or "",
+            }
+        )
+    if not loc_rows:
+        loc_rows = [
+            {"name": str(s.get("location") or "")}
+            for s in (purify.get("scenes") or [])
+            if isinstance(s, dict) and str(s.get("location") or "").strip()
+        ][:10]
+    locations_block = json.dumps(loc_rows, ensure_ascii=False)[:1800]
     episode_brief = {
         k: episode.get(k)
         for k in (
@@ -2555,24 +2665,54 @@ def write_episode_screenplay(
         if asset_manifest
         else ""
     )
-    story_bible_block = bible_prompt_block(novel.get("story_bible") or {})
-    prompt = f"""你是短剧逐场编剧（shot_director）。现在只写第 {ep_i} 集的「单集逐场剧本」，供人工确认后再切片。
+    story_bible_block = bible_prompt_block(
+        novel.get("story_bible") or {},
+        char_names=ep_cast_names or None,
+        scene_names=ep_locs or None,
+        compact=True,
+        limit=2600,
+    )
+    style_block = purify.get("style_bible_block") or ""
+    if not style_block:
+        try:
+            from app.video import style_bible as style_mod
+
+            sb_cur = purify.get("style_bible")
+            if isinstance(sb_cur, dict) and sb_cur.get("confirmed"):
+                style_block = style_mod.style_prompt_block(sb_cur, ep_i)
+        except Exception:
+            style_block = ""
+    ep_scenes_meta = [
+        {
+            "scene_no": s.get("scene_no") or i + 1,
+            "title": s.get("title") or s.get("name") or "",
+            "location": s.get("location") or "",
+            "characters": s.get("characters") or s.get("cast") or [],
+        }
+        for i, s in enumerate(episode.get("scenes") or [])
+        if isinstance(s, dict)
+    ]
+    ep_scenes_block = json.dumps(ep_scenes_meta, ensure_ascii=False) if ep_scenes_meta else "（无预分场，按本集底稿与原文自行分场）"
+
+    def _build_prompt(chunk_block: str = "") -> str:
+        return f"""你是短剧逐场编剧（shot_director）。现在只写第 {ep_i} 集的「单集逐场剧本」，供人工确认后再切片。
 画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label} · 本集目标时长 {ep_sec} 秒。
 硬性：
 - 只写本集，不要重规划集数，不要写其他集。
-- 逐场推进：按场景/地点/时段分场；每个镜头 4～8 秒，全部镜头时长合计约 {ep_sec} 秒。
+- 逐场推进：按场景/地点/时段分场；每个镜头 3～5 秒，全部镜头时长合计约 {ep_sec} 秒。
 - 每个镜头必须给出：台词（dialogue，完整一句，不得超长；一句太长就拆成「说话镜 + 倾听反应镜」，禁止截断台词）、
   人物动作起势（start_pose_en）与连续动作时间轴（body_motion_en，按秒描述 0-1.5s / 1.5-3s…）、
   谁说话（speakers）谁倾听（listeners）、多人左中右站位（composition_layout，如 left:角色A, center:角色B, right:角色C；单人 center:角色A）、
   情绪（emotion，具体情绪词）、环境音（ambient_sfx，具体声源）。
 - performance_type 八选一：dialogue_closeup / dialogue_small_action / multi_dialogue_small_action / reaction_silent / action_no_dialogue / action_walk_no_dialogue / action_turn_no_dialogue / action_stand_sit_no_dialogue。
-- 走位镜头（action_walk_no_dialogue / action_turn_no_dialogue / action_stand_sit_no_dialogue）必须带 scene_need（walk_in / walk_out / cross_screen / stand_up_sit_down / turn_around / multi_blocking）、shot_size（full_body / medium_full，默认 medium_full）、start_pose_en（起步姿态）、end_pose_en（到达姿态：takes two short steps sideways toward screen-left/right while keeping the same distance from the camera and stops at mid-ground；禁止向前走/takes two steps forward）、continuity（screen_direction/from_shot/to_shot/position_match）、dialogue_mode=offscreen_voiceover 或 none、audio_policy；固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow 和 walk toward camera / continuous approach，时长 2-4 秒，只走 1-2 步或转身/起身。
+- 走位镜头（action_walk_no_dialogue / action_turn_no_dialogue / action_stand_sit_no_dialogue）必须带 scene_need（walk_in / walk_out / cross_screen / stand_up_sit_down / turn_around / multi_blocking）、shot_size（full_body / medium_full，默认 medium_full）、start_pose_en（起步姿态）、end_pose_en（到达姿态：takes two short steps sideways toward screen-left/right while keeping the same distance from the camera and stops at mid-ground；禁止向前走/takes two steps forward）、continuity（screen_direction/from_shot/to_shot/position_match）、dialogue_mode=offscreen_voiceover 或 none、audio_policy；固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow 和 walk toward camera / continuous approach，时长 2-4 秒，只走 1-2 步或原地转身。set scene_need=stand_up_sit_down 时按“已坐稳的坐姿状态镜头 / 已站定的站姿状态镜头”设计：首帧直接画好最终坐姿或站姿，只做小幅自然微动作 + 画外音，禁止写完整站→坐/坐→站过渡（H3 3 秒内会头顶出画、脸高翻倍或拉成特写）。
 - 走位默认拆镜：中全景走 1-2 步停住（脸占屏 15-25%）→ 中景到达/停住 → 特写说话/反应（有台词才 4 步 + 钉扎）；禁止一条长镜头从全景一路走到大特写；dialogue_walk 默认拆镜，长台词另拆说话镜。
 - needs_lipsync：只有说话镜头且 speakers 非空时为 true，此时 lipsync_target 写唯一说话人角色名；倾听/反应/动作/走位镜头 false 且 lipsync_target=null。
 - 多人同框同镜只能有一个说话人；另一人闭嘴倾听；一句台词两人都说就拆成两个镜头。
 - action_desc_en 必须纯英文（Flux 首帧用），只写纯视觉画面：谁+在哪+穿什么+动作+环境光影+景别；严禁数字/时间/字幕/UI/文字概念。
 - 必须继承故事设定库：核心人设/场景/服装/face_id / scene_id / voice_id 不得改写；动态换装/受伤等引用 state_version。
 - 台词要口语化、短句、强动作、可拍摄；不要旁白式梗概。
+- 旁白/第一人称回忆（成年陈默旁白）：原文里的旁白句必须单独做成 offscreen_voiceover 镜头：dialogue 留空，voiceover_text=旁白原句（可拆成 1-2 句），dialogue_mode="offscreen_voiceover"，needs_lipsync=false，lipsync_target=null，speakers=[]，performance_type=reaction_silent 或 action_no_dialogue（画面人物闭嘴、不开口），每集旁白 2～4 句即可，不要每镜都加旁白；同屏对白必须 dialogue_mode="on_screen"、needs_lipsync=true、lipsync_target=唯一说话人，禁止把旁白和同屏台词混在同一镜。
 
 {_multi_person_rules()}
 
@@ -2587,12 +2727,16 @@ def write_episode_screenplay(
 人设：
 {format_character_block(chars)}
 
-主要场景（全局）：
-{json.dumps(purify.get('locations') or [{'name': s.get('location')} for s in (purify.get('scenes') or [])], ensure_ascii=False)[:2500]}
+主要场景（本集）：
+{locations_block}
+
+本集预分场（剧情顺序参考）：
+{ep_scenes_block}
+{style_block}
 {story_bible_block}
 {asset_block}
 {'补充要求：' + note if note else ''}
-
+{chunk_block}
 输出 JSON（只输出一个 JSON 对象）：
 {{
   "episode": {ep_i},
@@ -2612,7 +2756,7 @@ def write_episode_screenplay(
       "shots": [
         {{
           "shot_no": 1,
-          "target_sec": 6,
+          "target_sec": 4,
           "framing": "近景/中近景/过肩中景/中远景/全景",
           "composition": "single | ots | wide_group",
           "cast": ["同框所有角色名"],
@@ -2629,10 +2773,10 @@ def write_episode_screenplay(
           "emotion": "具体情绪词",
           "composition_layout": "left:角色A, center:角色B, right:角色C（单人 center:角色A）",
           "start_pose_en": "英文起势描述：景别+身体姿态+手的位置（走位镜头画起步姿态）",
-          "end_pose_en": "英文到达姿态（走位镜头必填：走两步后站定/转身朝向/已站起或已坐下）",
+          "end_pose_en": "英文到达姿态（走位镜头必填：走两步后站定/转身朝向；坐姿/站姿状态镜头保持同一姿态与景别）",
           "body_motion_en": "0-1.5s 说话人前倾并抬手小幅度比划；1.5-3s 手放下；listeners blink and nod slightly",
           "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
-          "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
+          "continuity": {{"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""}},
           "action_desc_en": "纯英文画面：景别+谁+在哪+穿什么+动作+环境光影",
           "dialogue": "本镜完整台词（无台词留空；走位镜头默认不写同屏台词）",
           "visual": "中文画面描述（谁+在哪+动作+光影+景别）",
@@ -2642,9 +2786,132 @@ def write_episode_screenplay(
     }}
   ]
 }}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55, agent="shot_director") or {}
+
+    # 单次调用能稳定产出的镜头数：12 镜 ≈ 50 秒（约 5k tokens），再长会被 max_tokens 截断。
+    PER_CHUNK_SHOTS = 12
+    total_shots_target = max(6, int(math.ceil(ep_sec / 4.5)))
+    n_chunks = max(1, int(math.ceil(total_shots_target / PER_CHUNK_SHOTS)))
+    if n_chunks == 1:
+        data = crew.ask_json(
+            _ground(_build_prompt(), novel, kind="storyboard", web=False),
+            temperature=0.55,
+            agent="shot_director",
+        ) or {}
+        script = normalize_episode_screenplay(
+            data,
+            episode=ep_i,
+            target_sec=ep_sec,
+            aspect=aspect,
+            style_label=style_label,
+            title=str(episode.get("title") or f"第{ep_i}集"),
+        )
+        if not script.get("scenes"):
+            raise RuntimeError("逐场剧本生成失败：模型未返回可用场次（请确认本地模型在线后重试）。")
+        script["note"] = note
+        script["source"] = "episode_draft+source_text+locks+render"
+        return script
+
+    # 长集分段生成：镜头数按目标时长分配，每段绑定预分场的一个段落（或同一场的前/中/后段）。
+    base_shots = total_shots_target // n_chunks
+    rem = total_shots_target % n_chunks
+    chunk_specs = []
+    n_scenes = len(ep_scenes_meta)
+    for k in range(n_chunks):
+        c_shots = base_shots + (1 if k < rem else 0)
+        c_sec = int(round(c_shots * 4.5))
+        seg = ""
+        if n_scenes:
+            if n_chunks >= n_scenes:
+                si = min(n_scenes - 1, (k * n_scenes) // n_chunks)
+                local_ix = k - (si * n_chunks + n_scenes - 1) // n_scenes
+                part_total = max(1, (n_chunks + n_scenes - 1 - si) // n_scenes)
+                part_tag = f"（本场第 {local_ix + 1}/{part_total} 段）" if part_total > 1 else ""
+                scm = ep_scenes_meta[si]
+            else:
+                si = min(n_scenes - 1, k)
+                part_tag = ""
+                scm = ep_scenes_meta[si]
+            seg = (
+                f"第{scm.get('scene_no')}场《{scm.get('title')}》{part_tag}；"
+                f"地点：{scm.get('location') or '同预分场'}；"
+                f"出场人物：{'、'.join(scm.get('characters') or []) or '按剧本'}。"
+            )
+        else:
+            seg = f"按原文剧情顺序推进，本段约占全片 {int(round(100 * k / n_chunks))}%~{int(round(100 * (k + 1) / n_chunks))}%。"
+        chunk_block = (
+            f"\n【本段任务（第 {k + 1}/{n_chunks} 段）】\n"
+            f"- 本集共 {ep_sec} 秒，分 {n_chunks} 段生成；你只写第 {k + 1} 段，约 {max(20, c_sec)} 秒。\n"
+            f"- 必须输出 {c_shots} 个完整镜头（每个字段齐全，禁止写“略/同上/其余略”，禁止只给场次提纲）。\n"
+            f"- 本段剧情范围：{seg}\n"
+            f"- 段间衔接：延续上一段同一场人物/时间/服装/站位，向前推进新动作或新台词，不要重复上一段已拍内容；本段结尾留一个自然动作/台词钩子。\n"
+            f"- 每个镜头 visual/body_motion_en 控制在一两句内（不超过 45 字/词），避免冗长重复，确保完整 JSON 不超字数。\n"
+        )
+        chunk_specs.append((k, c_shots, chunk_block))
+    raw_scenes: list[dict] = []
+    meta_title = ""
+    meta_summary = ""
+    meta_logline = ""
+    done = 0
+    lock = threading.Lock()
+
+    def _run_chunk(spec):
+        k, c_shots, blk = spec
+        last_data: dict = {}
+        for attempt in range(2):
+            data0 = crew.ask_json(
+                _ground(_build_prompt(blk), novel, kind="storyboard", web=False),
+                temperature=0.55 + 0.05 * attempt,
+                agent="shot_director",
+            ) or {}
+            scs = data0.get("scenes") if isinstance(data0.get("scenes"), list) else []
+            shots_n = sum(len(s.get("shots") or []) for s in scs if isinstance(s, dict))
+            last_data = data0
+            if scs and shots_n > 0:
+                break
+        return k, c_shots, last_data
+
+    def _report(msg: str) -> None:
+        if progress_cb:
+            try:
+                progress_cb(done, n_chunks, msg)
+            except Exception:
+                pass
+
+    _report(f"逐场剧本：共 {n_chunks} 段（每段约 {PER_CHUNK_SHOTS} 镜），启动生成…")
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    chunk_results: dict[int, tuple[int, dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(2, n_chunks)) as pool:
+        futs = [pool.submit(_run_chunk, sp) for sp in chunk_specs]
+        for fut in as_completed(futs):
+            k, c_shots, data0 = fut.result()
+            scs = data0.get("scenes") if isinstance(data0.get("scenes"), list) else []
+            scs = [s for s in scs if isinstance(s, dict)]
+            chunk_results[k] = (c_shots, data0)
+            if not meta_summary and data0.get("summary"):
+                meta_summary = str(data0.get("summary") or "").strip()
+            if not meta_logline and data0.get("logline"):
+                meta_logline = str(data0.get("logline") or "").strip()
+            if not meta_title and data0.get("title"):
+                meta_title = str(data0.get("title") or "").strip()
+            with lock:
+                done += 1
+            _report(f"逐场剧本：第 {k + 1}/{n_chunks} 段完成（{sum(len(s.get('shots') or []) for s in scs)} 镜）")
+
+    # 并发完成顺序是乱的：必须按段号 0..n-1 拼接，保证剧情顺序正确。
+    for k in range(n_chunks):
+        data0 = (chunk_results.get(k) or (0, {}))[1] or {}
+        scs = data0.get("scenes") if isinstance(data0.get("scenes"), list) else []
+        raw_scenes.extend(s for s in scs if isinstance(s, dict))
+
+    merged = {
+        "title": meta_title or str(episode.get("title") or f"第{ep_i}集"),
+        "logline": meta_logline,
+        "summary": meta_summary or str(episode.get("summary") or ""),
+        "scenes": raw_scenes,
+    }
     script = normalize_episode_screenplay(
-        data,
+        merged,
         episode=ep_i,
         target_sec=ep_sec,
         aspect=aspect,
@@ -2652,9 +2919,12 @@ def write_episode_screenplay(
         title=str(episode.get("title") or f"第{ep_i}集"),
     )
     if not script.get("scenes"):
-        raise RuntimeError("逐场剧本生成失败：模型未返回可用场次（请确认本地模型在线后重试）。")
+        raise RuntimeError(
+            f"逐场剧本分段生成失败：{n_chunks} 段均未返回可用场次（请确认本地模型在线后重试）。"
+        )
     script["note"] = note
     script["source"] = "episode_draft+source_text+locks+render"
+    script["segmented"] = {"chunks": n_chunks, "requested_shots": total_shots_target}
     return script
 
 
@@ -2667,7 +2937,7 @@ def write_crew_pack_for_episode(
     render: dict | None = None,
     asset_manifest: dict | None = None,
 ) -> dict:
-    """切片对镜：只处理单集（大纲+本集原文片段+资产清单），单镜 4–8 秒。"""
+    """切片对镜：只处理单集（大纲+本集原文片段+资产清单），单镜 3–5 秒。"""
     from app.video.novel_cast import character_bible, format_character_block
 
     rend = render or {}
@@ -2692,6 +2962,57 @@ def write_crew_pack_for_episode(
     ep_i = int(episode.get("index") or 1)
     ep_sec = int(episode.get("target_sec") or purify.get("episode_sec") or DEFAULT_EPISODE_SEC)
     source_text = str(episode.get("source_text") or "")[:8000]
+    # 只喂本集相关人物/场景（story bible 全量 7k+ 字会顶爆本地模型上下文）
+    ep_cast_names: set[str] = set()
+    ep_locs: set[str] = set()
+    scene_script0 = episode.get("scene_script") if isinstance(episode.get("scene_script"), dict) else None
+    if scene_script0:
+        for sc in scene_script0.get("scenes") or []:
+            if not isinstance(sc, dict):
+                continue
+            for nm in sc.get("cast") or []:
+                s = str(nm or "").strip()
+                if s:
+                    ep_cast_names.add(s)
+            loc0 = str(sc.get("location") or "").strip()
+            if loc0:
+                ep_locs.add(loc0)
+    for nm in episode.get("characters") or []:
+        s = str(nm or "").strip()
+        if s:
+            ep_cast_names.add(s)
+    stage_map = {1: "童年陈默", 2: "少年陈默", 3: "青年陈默", 4: "成年陈默"}
+    ep_chenmo_stage = stage_map.get(ep_i) if "陈默" in ep_cast_names else ""
+    if ep_chenmo_stage:
+        ep_cast_names.add(ep_chenmo_stage)
+    chenmo_stages = {"童年陈默", "少年陈默", "青年陈默", "成年陈默"}
+    if ep_cast_names:
+        matched = []
+        for c in chars:
+            nm = str(c.get("name") or "")
+            if not nm:
+                continue
+            if ep_chenmo_stage and nm in chenmo_stages and nm != ep_chenmo_stage:
+                continue
+            if nm in ep_cast_names or any(
+                k and len(k) >= 2 and (k in nm or nm in k) for k in ep_cast_names if k not in chenmo_stages
+            ):
+                matched.append(c)
+        if matched:
+            chars = matched
+    loc_rows = []
+    for l in purify.get("locations") or []:
+        if not isinstance(l, dict):
+            continue
+        nm = str(l.get("name") or "").strip()
+        if not nm:
+            continue
+        if ep_locs and not (nm in ep_locs or any(nm in x or x in nm for x in ep_locs)):
+            continue
+        loc_rows.append({"name": nm, "visual": str(l.get("visual") or "")[:110], "lighting": l.get("lighting") or l.get("time_of_day") or ""})
+    if not loc_rows:
+        loc_rows = [{"name": str(s.get("location") or "")} for s in (purify.get("scenes") or []) if isinstance(s, dict) and str(s.get("location") or "").strip()][:10]
+    locations_block = json.dumps(loc_rows, ensure_ascii=False)[:1800]
     outline_one = {
         "index": ep_i,
         "title": episode.get("title"),
@@ -2710,8 +3031,23 @@ def write_crew_pack_for_episode(
     )
     from app.video.story_bible import bible_prompt_block
 
-    story_bible_block = bible_prompt_block(novel.get("story_bible") or {})
-    scene_script = episode.get("scene_script") if isinstance(episode.get("scene_script"), dict) else None
+    story_bible_block = bible_prompt_block(
+        novel.get("story_bible") or {},
+        char_names=ep_cast_names or None,
+        scene_names=ep_locs or None,
+        compact=True,
+        limit=2600,
+    )
+    style_block = ""
+    try:
+        from app.video import style_bible as style_mod
+
+        sb_cur = purify.get("style_bible")
+        if isinstance(sb_cur, dict) and sb_cur.get("confirmed"):
+            style_block = style_mod.style_prompt_block(sb_cur, ep_i)
+    except Exception:
+        style_block = ""
+    scene_script = scene_script0
     script_block = ""
     if scene_script and scene_script.get("scenes"):
         script_block = (
@@ -2725,7 +3061,7 @@ def write_crew_pack_for_episode(
 画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
 硬性：
 - 只处理本集，不要重新规划全集数，不要输出其他集的镜头。
-- 单镜 4～8 秒（禁止 8～12 秒）。本集总时长约 {ep_sec} 秒，镜头数按总时长÷单镜估算。
+- 单镜 3～5 秒（禁止 8～12 秒）。本集总时长约 {ep_sec} 秒，镜头数按总时长÷单镜估算。
 - 每个镜头必须绑定资产清单中的 face_id / scene_id（若有）/ voice_id。
 - 每个镜头必须输出纯英文 action_desc_en（供 Flux 首帧，禁止中文），只写纯视觉画面（谁+在哪+穿什么+动作+环境光影+景别），例如 "medium shot, upper body framing, a young man sitting at a modern office desk in a dress shirt, dim ambient lighting, office background visible"。
 - action_desc_en / prompt 中严禁出现数字、百分比、时间/倒计时/时钟、文字/字幕、warning/error/alert 界面、UI/HUD/overlay、progress bar、代码/日志/数据流等文字概念（这些由后期叠加）。
@@ -2749,8 +3085,9 @@ def write_crew_pack_for_episode(
 人设：
 {format_character_block(chars)}
 
-主要场景（全局）：
-{json.dumps(purify.get('locations') or [{'name': s.get('location')} for s in (purify.get('scenes') or [])], ensure_ascii=False)[:2500]}
+主要场景（本集）：
+{locations_block}
+{style_block}
 {story_bible_block}
 {asset_block}
 {script_block}
@@ -2788,17 +3125,17 @@ def write_crew_pack_for_episode(
       "end_pose_en": "走位镜头填英文到达姿态（如已走两步站定/已完成转身朝向/已站起），非走位留空",
       "body_motion_en": "0-1.5s the speaker leans slightly forward and raises one hand in a small gesture; 1.5-3s lowers the hand slowly; listeners blink and nod slightly",
       "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
-      "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
+      "continuity": {{"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""}},
       "action_desc_en": "medium two-shot, over-the-shoulder framing, two people in an office with environment visible, Li Ming is speaking, Su Na is listening silently with mouth closed",
       "dialogue": "",
-      "target_sec": 6,
+      "target_sec": 4,
       "state_version": "若人物/场景有动态状态版本（换装/受伤/毁坏），填对应版本 id；否则留空",
       "ambient_sfx": "环境音，如 空调低鸣/雨声",
       "ambient_sound": ""
     }}
   ]
 }}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55, agent="shot_director") or {}
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard", web=False), temperature=0.55, agent="shot_director") or {}
     shots = [s for s in (data.get("shots") or []) if isinstance(s, dict)]
     if not shots:
         from app.video.engine_schedule import AGENT_SLICE_FAIL
@@ -2911,7 +3248,7 @@ def write_crew_pack(
     )
     prompt = f"""你是分镜导演（shot_director）。按场景拆镜、定时长。画幅 {aspect} · 视觉风格 {style_label} · 片种 {kind_label}。
 【硬约束】以场景为单位拆镜：每个 scene 拆 shot_count 镜（1～3），该场所有镜 target_sec 之和 ≈ 场景 target_sec。
-单镜 4～8 秒（禁止 8～12 秒）。prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
+单镜 3～5 秒（禁止 8～12 秒）。prompt 必须写明角色外貌/身份（用人设），并带上「{style_label}」「{aspect}」。
 景别写在 framing；movement / suggested_move 写运镜（运镜 Agent 稍后细化机器参数）。
 【硬约束·提示词】每镜 prompt 必须 ≥80 字，且同时写清：①视觉（姿态/站位/环境/光影）②景别 ③运镜意图；禁止只写「中景」「对话」等空壳。
 【纯视觉·禁文字】prompt / visual / action_desc_en 中严禁写数字、百分比、时间/倒计时/时钟、中文/英文 UI、文字/字幕、warning/error/alert 界面、进度条、代码/日志/数据流；这些由后期叠加。中景写 medium shot / upper body，单人写 single person, one face only，禁止把中景写成满脸特写。
@@ -2959,15 +3296,15 @@ def write_crew_pack(
       "end_pose_en": "",
       "body_motion_en": "",
       "camera_motion_en": "",
-      "continuity": {"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""},
+      "continuity": {{"screen_direction": "left_to_right | right_to_left | toward_center | away_from_center | in_place", "from_shot": "", "to_shot": "", "position_match": ""}},
       "action_desc_en": "medium shot, upper body framing, a young man in a suit leaning slightly forward, one hand half raised, studio lighting, single person, one face only",
-      "target_sec": 6,
+      "target_sec": 4,
       "ambient_sfx": "环境音，如 雨声/叹气",
       "ambient_sound": "环境音，如 雨声/叹气"
     }}
   ]
 }}"""
-    data = crew.ask_json(_ground(prompt, novel, kind="storyboard"), temperature=0.55, agent="shot_director") or {}
+    data = crew.ask_json(_ground(prompt, novel, kind="storyboard", web=False), temperature=0.55, agent="shot_director") or {}
     if not data.get("shots"):
         from app.video.engine_schedule import AGENT_SLICE_FAIL
 
@@ -3234,11 +3571,12 @@ def build_locks(crew: CrewLLM, novel: dict, purify: dict, *, render: dict | None
 输出 JSON：
 {{
   "style": {{"seed": "seed-xxx", "palette": "", "lens": "35mm", "medium": "{style_label}", "aspect": "{aspect}", "visual_style": "{style_id}", "face_lock_policy": "strict", "ip_adapter_required": true}},
-  "characters": [{{"name": "", "face_id": "face_xxx", "appearance": "", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "干净裁切的正面单人母版，头肩构图、纯色背景、无文字无多视图", "ip_adapter": {{"enabled": true, "weight": 0.60, "ref_only_weight": 0.60, "faceid_weight": 0.60, "model": "ip-adapter-sdxl"}}}}],
+  "characters": [{{"name": "", "face_id": "face_xxx", "age_stage": "", "age_range": "", "role_type": "child/teen/youth/adult/elder", "gender": "", "outfit": "", "era": "", "appearance": "", "wardrobe": [], "props": [], "do_not": ["随意改脸", "换脸"], "ref_prompt": "干净裁切的正面单人母版，头肩构图、纯色背景、无文字无多视图", "ip_adapter": {{"enabled": true, "weight": 0.60, "ref_only_weight": 0.60, "faceid_weight": 0.60, "model": "ip-adapter-sdxl"}}}}],
   "locations": [{{"id": "L1", "name": "", "mood": "", "ref_prompt": ""}}]
 }}
 硬约束：每个角色必须有稳定且互不相同的 face_id（格式 face_姓名，禁止 face_xxx）；
-ref_prompt 必须强制写出性别/年龄/发型（从人设推断）；禁止变脸/改名/发型串人/复用同图。"""
+ref_prompt 必须是单人正面头肩像（1:1，solo, one person only, centered head-and-shoulders portrait, front view, neutral expression, closed mouth, plain light grey background），禁止多视图设定集（reference sheet / side view / full body）与 16:9 宽画幅；
+ref_prompt 必须强制写出准确年龄数字/role_type/gender/发型/服装（从人设推断，奶奶爷爷 65–75 岁明确高龄皱纹，童年伙伴是 8–10 岁儿童，不得默认 28/30 岁）；禁止变脸/改名/发型串人/复用同图。"""
     data = crew.ask_json(_ground(prompt, novel, kind="cast"), temperature=0.45, agent="vision_translator")
     from app.video.novel_cast import prepare_character_lock
 

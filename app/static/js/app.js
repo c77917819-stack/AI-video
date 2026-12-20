@@ -2,6 +2,7 @@
   let novels = [];
   let chat = null;
   let current = null;
+  let lastOpenedNovelId = ""; // 记住最近打开的作品，供顶栏模式切换续接（离开书架后失效）
   let tab = "status";
   let selectedChapter = null;
   let progressTimer = null;
@@ -21,6 +22,11 @@
   let videoScriptEp = null; // 短剧：单集逐场剧本当前选中集
   /** 提纯页未保存草稿：避免重渲染把输入冲回旧锁定值 */
   let videoPlanDraft = null; // { episode_count, episode_min, note } | null
+  let audienceState = null;
+  let audiencePollTimer = null;
+  let audienceForm = {};
+  let audienceOneclickBusy = false; // 一键改写进行中（防止重复点击/重渲染后误触发）
+  let audiencePendingMsg = ""; // 单次改写建议生成中（等待本地模型返回时的可见进度提示）
     const VIDEO_PAGES = [
     ["draft", "短剧底稿"],
     ["analyze", "①分析小说"],
@@ -31,6 +37,7 @@
     ["scenes", "⑤场景入库"],
     ["episodes", "⑥切片对镜"],
     ["images", "⑦生成合成"],
+    ["audience", "观众校验"],
     ["export", "导出"],
   ];
   const VIDEO_PAGE_BACK = {
@@ -44,6 +51,7 @@
     images: "episodes",
     export: "episodes",
     detail: "episodes",
+    audience: "scripts",
   };
   let castRefPollTimer = null;
   let castRefRefreshing = false;
@@ -63,13 +71,22 @@
   ]);
 
   const $ = (id) => document.getElementById(id);
+  let statusTimer = 0;
   const status = (text, kind = "") => {
     // Never toast huge truncated model dumps
     if (typeof text === "string" && text.length > 220) {
       text = text.slice(0, 200).replace(/\s+/g, " ") + "…";
     }
-    $("status").textContent = text;
-    $("status").className = kind;
+    const el = $("status");
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = text ? `${kind || ""} is-show`.trim() : "";
+    clearTimeout(statusTimer);
+    if (text) {
+      statusTimer = setTimeout(() => {
+        el.classList.remove("is-show");
+      }, kind === "err" ? 8000 : 5000);
+    }
   };
   const esc = (s) =>
     String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -259,14 +276,14 @@
       if (n > 0) return `#/book/${id}/video/episode/${n}`;
       return `#/book/${id}/video/episodes`;
     }
-    if (!["draft", "analyze", "purify", "cast", "scenes", "library", "episode_parse", "scripts", "episodes", "images", "export"].includes(seg)) seg = "purify";
+    if (!["draft", "analyze", "purify", "cast", "scenes", "library", "episode_parse", "scripts", "episodes", "images", "audience", "export"].includes(seg)) seg = "purify";
     return `#/book/${id}/video/${seg}`;
   }
 
   function parseVideoHash(hash) {
     const h = String(hash || location.hash || "");
     const m = h.match(
-      /^#\/book\/([a-zA-Z0-9]+)\/video(?:\/(draft|analyze|purify|cast|scenes|library|assets|episode_parse|scripts|episodes|images|export|episode)(?:\/(\d+))?)?\/?$/
+      /^#\/book\/([a-zA-Z0-9]+)\/video(?:\/(draft|analyze|purify|cast|scenes|library|assets|episode_parse|scripts|episodes|images|audience|export|episode)(?:\/(\d+))?)?\/?$/
     );
     if (!m) return null;
     let page = m[2] || "analyze";
@@ -291,6 +308,7 @@
     stopWatchRun();
     stopStream();
     stopCastRefPoll();
+    status("");
     current = null;
     selectedChapter = null;
     inVideoStudio = false;
@@ -302,6 +320,8 @@
       $("video-studio").hidden = true;
       $("video-studio").classList.remove("open");
     }
+    hideCardShell();
+    syncModeSwitch("chat");
     $("view-tag").textContent = "妙笔生影 · 对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
@@ -360,8 +380,22 @@
           const written = Number(item.written) || 0;
           const total = Number(item.chapters) || 0;
           const pct = total ? Math.round((Math.max(written, committed) / Math.max(1, total)) * 100) : 0;
+          const vstatusMap = {
+            new: "未开始",
+            done: "已完成",
+            draft: "草稿",
+            purifying: "提纯中",
+            awaiting_setting_confirm: "待冻结设定",
+            awaiting_script_review: "待确认剧本",
+            awaiting_cast_confirm: "待确认定妆",
+            queued: "排队中",
+            running_queue: "生成中",
+            running: "生成中",
+            error: "出错",
+          };
+          const vstatusRaw = item.video?.status || "已建";
           const vpill = item.video?.has_project
-            ? `<span class="pill is-video">视频 ${esc(item.video.status || "已建")}</span>`
+            ? `<span class="pill is-video">视频 ${esc(vstatusMap[vstatusRaw] || vstatusRaw)}</span>`
             : "";
           return `<article class="shelf-card" data-shelf-id="${esc(item.id)}" tabindex="0" role="button" aria-label="打开《${esc(item.title || "未命名")}》">
             ${cover}
@@ -380,7 +414,7 @@
               ${
                 fkey === "short_story" || fkey === "serial"
                   ? `<button type="button" class="ghost" data-shelf-adapt="${esc(item.id)}">改编为短剧</button>`
-                  : ""
+                  : `<button type="button" class="ghost" data-shelf-cards="${esc(item.id)}">对话卡片</button>`
               }
             </div>
           </article>`;
@@ -416,12 +450,19 @@
         }
       };
     });
+    grid.querySelectorAll("[data-shelf-cards]").forEach((btn) => {
+      btn.onclick = () =>
+        openCardMode({ syncHash: true, novelId: btn.dataset.shelfCards }).catch((e) => status(e.message, "err"));
+    });
   }
 
   function showShelf() {
     stopWatchRun();
     stopStream();
     stopCastRefPoll();
+    status("");
+    hideCardShell();
+    syncModeSwitch("");
     current = null;
     selectedChapter = null;
     inVideoStudio = false;
@@ -447,7 +488,10 @@
       return;
     }
     stopCastRefPoll();
+    status("");
     inVideoStudio = false;
+    hideCardShell();
+    syncModeSwitch("desk");
     $("home").classList.add("hidden");
     $("shelf")?.setAttribute("hidden", "");
     $("desk").classList.add("open");
@@ -695,7 +739,7 @@
         videoSelectedClipId = null;
       }
     }
-    if (!["draft", "analyze", "purify", "cast", "scenes", "assets", "episode_parse", "scripts", "episodes", "images", "export", "detail"].includes(videoStudioView)) {
+    if (!["draft", "analyze", "purify", "cast", "scenes", "assets", "episode_parse", "scripts", "episodes", "images", "audience", "export", "detail"].includes(videoStudioView)) {
       videoStudioView = "draft";
     }
     const want = videoHashFor(current.id, videoStudioView, videoSelectedEp);
@@ -711,6 +755,8 @@
       videoPageHistory = [];
     }
     inVideoStudio = true;
+    hideCardShell();
+    syncModeSwitch("video");
     $("home").classList.add("hidden");
     $("shelf")?.setAttribute("hidden", "");
     $("desk").classList.remove("open");
@@ -755,6 +801,7 @@
       videoStudioView === "scripts" ||
       videoStudioView === "episodes" ||
       videoStudioView === "images" ||
+      videoStudioView === "audience" ||
       videoStudioView === "detail" ||
       videoStudioView === "export";
     studio.classList.toggle("video-studio--sub", sub);
@@ -782,7 +829,14 @@
     const nav = $("video-top-nav");
     if (!nav) return;
     syncVideoSideChrome();
-    const active = videoStudioView === "detail" ? "episodes" : videoStudioView;
+    // 素材库在内部复用 scenes 视图，顶栏按钮 data-vpage 是 assets，需要做别名映射
+    // 否则点进素材库后顶栏不会高亮当前页。
+    const active =
+      videoStudioView === "detail"
+        ? "episodes"
+        : videoStudioView === "scenes" || videoStudioView === "library"
+          ? "assets"
+          : videoStudioView;
     nav.querySelectorAll("[data-vpage]").forEach((btn) => {
       const on = btn.dataset.vpage === active;
       btn.classList.toggle("is-on", on);
@@ -815,11 +869,17 @@
       // 否则集列表永远点不进去（0 片时死锁）。进入门槛与模块三一致：场景入库完成即可。
       detail: "scene_refs",
       export: "analyze_episodes",
+      audience: null,
     };
     const need = pageNeed[next];
     if (need) {
       const idx = order.indexOf(need);
-      const blocked = idx >= 0 && order.slice(0, idx + 1).some((s) => !completed[s]);
+      // setting_pack 是「集解析后的冻结闸门」，不在阶段顺序 order 里，必须单独判 freezes，
+      // 否则静态顶栏点「定妆」会在未冻结设定时被放进去（进去后所有按钮又被后端拒绝）。
+      const blocked =
+        need === "setting_pack"
+          ? !((wf.freezes || {}).setting_pack)
+          : idx >= 0 && order.slice(0, idx + 1).some((s) => !completed[s]);
       // also infer from artifacts when completed flags stale
       const inferredOk = (() => {
         if (need === "analyze_novel") return !!(videoState?.project?.novel_analysis?.done || videoState?.project?.novel_analysis?.characters?.length);
@@ -835,9 +895,15 @@
         return true;
       })();
       if (blocked && !inferredOk && !completed[need]) {
-        const labels = { analyze_novel: "分析小说", purify: "提纯", episode_parse: "集解析", setting_pack: "冻结设定（在集解析页点「🔒 冻结设定，进入定妆」）", cast_characters: "人物入库", scene_refs: "场景入库", analyze_episodes: "切片对镜", generate_images: "生成合成" };
-        status(`请先完成「${labels[need] || need}」再进入此步`, "err");
-        return;
+        if (need === "setting_pack") {
+          status("请先在集解析页点「🔒 冻结设定，进入定妆」", "err");
+          // 直接退回集解析页，避免停在打不开的定妆页
+          next = "episode_parse";
+        } else {
+          const labels = { analyze_novel: "分析小说", purify: "提纯", episode_parse: "集解析", cast_characters: "人物入库", scene_refs: "场景入库", analyze_episodes: "切片对镜", generate_images: "生成合成" };
+          status(`请先完成「${labels[need] || need}」再进入此步`, "err");
+          return;
+        }
       }
     }
     if (push && videoStudioView && videoStudioView !== next) {
@@ -1166,6 +1232,107 @@
         }
       };
     });
+    panel.querySelectorAll("[data-ss-draft-save]").forEach((btn) => {
+      btn.onclick = async () => {
+        const wrap = btn.closest("[data-ss-draft-scene]");
+        if (!wrap) return;
+        const ep = Number(videoScriptEp) || 1;
+        const scNo = Number(wrap.dataset.ssDraftScene) || 0;
+        const fields = {};
+        wrap.querySelectorAll("[data-ss-draft-field]").forEach((el) => {
+          fields[el.dataset.ssDraftField] = el.value;
+        });
+        const oldText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "保存中…";
+        try {
+          setBusy(true);
+          await api(`/api/novels/${current.id}/cards/action`, {
+            method: "POST",
+            body: JSON.stringify({ action: "edit_scene", payload: { episode: ep, scene_no: scNo, fields } }),
+          });
+          videoScriptEp = ep;
+          videoStudioView = "scripts";
+          status(`第 ${ep} 集第 ${scNo} 场已写回同一 project.json（分集底稿/卡片模式/逐场剧本同步）`, "ok");
+          await refreshVideo();
+        } catch (e) {
+          status(e.message, "err");
+        } finally {
+          setBusy(false);
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
+      };
+    });
+  }
+
+  // 「✨ 生成本集剧本并切片」在集列表页与详情页都会出现，统一在这里绑定，
+  // 否则集列表页的按钮没有 click handler，点下去毫无反应。
+  function bindEpisodeScriptSliceHandlers(panel) {
+    panel.querySelectorAll("[data-gen-script-ep]").forEach((btn) => {
+      if (btn.dataset.sliceBound === "1") return;
+      btn.dataset.sliceBound = "1";
+      btn.onclick = async () => {
+        const ep = Number(btn.dataset.genScriptEp);
+        const card = btn.closest("[data-ep-card]");
+        const label = btn.innerHTML;
+        const isDrama = formatKey(current?.meta?.format) === "short_drama";
+        const scripts = (videoState?.project?.episode_scripts || []).filter((x) => x && typeof x === "object");
+        const cur = scripts.find((x) => Number(x.episode) === ep);
+        const epConfirmed = !!(cur && Array.isArray(cur.scenes) && cur.scenes.length && cur.confirmed);
+        btn.disabled = true;
+        btn.innerHTML = "生成中…";
+        card?.classList.add("is-casting");
+        try {
+          setBusy(true);
+          connectStream(current.id, { reset: true });
+          if (isDrama && !epConfirmed) {
+            // 短剧必须先有已人工确认的逐场剧本，再切片对镜；
+            // 列表页这个按钮在没有逐场剧本（或旧草稿明显不全）时负责先生成逐场剧本，再引导到确认页。
+            const scList = Array.isArray(cur?.scenes) ? cur.scenes : [];
+            // 已有逐场剧本就直接送去人工确认，不要因为模型写得比目标时长短就反复重抽；
+            // 只有完全没有剧本时才调用模型生成。
+            const needGen = scList.length === 0;
+            let genScript = cur;
+            if (needGen) {
+              status(`第 ${ep} 集：正在生成完整逐场剧本（台本/动作/站位/环境音）…`, "ok");
+              const res = await api(`/api/novels/${current.id}/video/episode-script/generate`, {
+                method: "POST",
+                body: JSON.stringify({ ep, force: false, note: "" }),
+              });
+              genScript = res?.script || genScript;
+            }
+            videoScriptEp = ep;
+            videoStudioView = "scripts";
+            const scNow = Array.isArray(genScript?.scenes) ? genScript.scenes : [];
+            const nShots = scNow.reduce((n, sc) => n + (Array.isArray(sc?.shots) ? sc.shots.length : 0), 0);
+            const dSec = Number(genScript?.duration_sec || 0);
+            const detail = nShots ? `（${nShots} 镜${dSec ? ` / 约 ${Math.round(dSec)} 秒` : ""}）` : "";
+            status(`第 ${ep} 集逐场剧本已生成${detail}，请在「逐场剧本」里检查后点「保存并人工确认」，确认后再切片对镜`, "ok");
+            await refreshVideo();
+            return;
+          }
+          status(`第 ${ep} 集：读原文 → 导演扩写台词动作 → 切片…（约 1–2 分钟）`, "ok");
+          const res = await api(`/api/novels/${current.id}/video/episode/script`, {
+            method: "POST",
+            body: JSON.stringify({ ep, note: "" }),
+          });
+          const n = Number(res.clip_count || 0);
+          videoStudioView = "detail";
+          videoSelectedEp = ep;
+          videoSelectedClipId = null;
+          status(n ? `第 ${ep} 集已切出 ${n} 片` : `第 ${ep} 集剧本已生成，但还没切片`, n ? "ok" : "err");
+          await refreshVideo();
+        } catch (err) {
+          status(err.message || "本集剧本生成失败", "err");
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = label;
+          card?.classList.remove("is-casting");
+          setBusy(false);
+        }
+      };
+    });
   }
 
   function videoSourceInfo(proj) {
@@ -1206,6 +1373,785 @@
     if (side) {
       side.innerHTML = `<span class="format-badge format-short_drama">短剧</span> <span class="format-badge ${info.adapted ? "format-adapted" : "format-short_drama"}">${esc(info.adapted ? info.label : "原生短剧")}</span>`;
     }
+  }
+
+  // ── 200人观众模拟 + 审查后改写面板（短剧台 / 书桌共用；文本旁路）──────────
+
+  function audFmtRate(run) {
+    if (!run) return "—";
+    if (run.continue_watch_rate != null && !Number.isNaN(Number(run.continue_watch_rate))) {
+      return `${Number(run.continue_watch_rate).toFixed(1)}%`;
+    }
+    const r = Number(run.continue_rate);
+    if (Number.isNaN(r)) return "—";
+    return `${Math.round((r <= 1 ? r * 100 : r))}%`;
+  }
+
+  function audFmtScore(v, digits = 1) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toFixed(digits) : "—";
+  }
+
+  function audVerdictClass(v) {
+    if (v === "爆款") return "is-hit";
+    if (v === "回炉") return "is-rework";
+    return "is-mediocre";
+  }
+
+  function audParseChapters(input) {
+    const out = [];
+    String(input || "")
+      .split(/[,，\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .forEach((tok) => {
+        const m = tok.match(/^(\d+)\s*[-~～]\s*(\d+)$/);
+        if (m) {
+          const a = Number(m[1]);
+          const b = Number(m[2]);
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          for (let i = lo; i <= hi && i - lo < 200; i += 1) out.push(i);
+        } else {
+          const n = Number(tok);
+          if (Number.isInteger(n) && n > 0) out.push(n);
+        }
+      });
+    return Array.from(new Set(out)).sort((a, b) => a - b);
+  }
+
+  function audEnsureForm(st) {
+    const nid = current?.id || "";
+    if (!audienceForm || audienceForm.novelId !== nid) {
+      audienceForm = {
+        novelId: nid,
+        targetId: "",
+        mode: "",
+        instruction: "",
+        ep: "",
+        chapters: "",
+        groups: "",
+        leaderOnly: false,
+        sampleN: 40,
+        gateNote: "",
+        applyNote: "",
+      };
+    }
+    const eps = st?.scope_options?.episodes || [];
+    if (!audienceForm.ep && eps.length) audienceForm.ep = String(eps[0].episode || "");
+    if (!audienceForm.sampleN) audienceForm.sampleN = 40;
+  }
+
+  function audDiffHtml(diff) {
+    const d = diff || {};
+    const changes = Array.isArray(d.changes) ? d.changes : [];
+    if (!changes.length && !d.text) return `<p class="muted">无文本 diff（可能是结构/字段级改写）。</p>`;
+    const rows = changes
+      .slice(0, 60)
+      .map(
+        (c) => `<div class="aud-diff-row">
+          <div class="aud-diff-path">${esc(c.path || "")}</div>
+          <div class="aud-diff-cols">
+            <div class="aud-diff-before"><span class="aud-diff-tag">改前</span><pre>${esc(String(c.before ?? ""))}</pre></div>
+            <div class="aud-diff-after"><span class="aud-diff-tag">改后</span><pre>${esc(String(c.after ?? ""))}</pre></div>
+          </div>
+        </div>`
+      )
+      .join("");
+    const text = d.text ? `<details class="aud-diff-text"><summary>查看完整文本 diff</summary><pre>${esc(d.text)}</pre></details>` : "";
+    return `${rows}${text}`;
+  }
+
+  function audienceInnerHtml(st) {
+    const fmt = st.project_type || "";
+    const isDrama = fmt === "short_drama";
+    const run = st.latest_run || {};
+    const gate = st.gate || {};
+    const job = st.job || {};
+    const running = !!job.running;
+    const busyMsg = st.video_busy || "";
+    const opts = st.scope_options || {};
+    const episodes = opts.episodes || [];
+    const targets = run.targets || [];
+    const profiles = st.profiles || {};
+    const stale = st.stale_summary || {};
+    const pending = st.pending_proposal || {};
+    const versions = st.versions || [];
+    const lastRecheck = st.last_recheck || {};
+    const form = audienceForm;
+    const activeTarget = run.priority_targets || [];
+    const jobPct = Math.max(0, Math.min(100, Number(job.progress?.percent || 0)));
+    const isFmt = (fmtLabel) => `<span class="format-badge format-${esc(fmt)}">${esc(fmtLabel)}</span>`;
+    const fmtLabel = isDrama ? "短剧 short_drama" : fmt === "serial" ? "长篇 serial" : "短篇 short_story";
+    const unitLabel = isDrama ? "集 / 场 / 场景 / 镜头" : "章 / 大纲";
+
+    let html = "";
+    html += `<div class="aud-head">
+      <div class="aud-head-main">
+        <div class="aud-title">200人观众市场校验 <span class="muted">· 1 总控 → 10 组长 → 200 观众（每组20人）</span></div>
+        <div class="aud-sub">${isFmt(fmtLabel)} · 审查粒度：${esc(unitLabel)} · 文本旁路（CPU/本地文本模型，不占 H3/Flux 显存）</div>
+      </div>
+      <div class="aud-head-stats">
+        <span class="aud-stat">画像 <strong>${esc(profiles.count ?? 0)}</strong> 人</span>
+        <span class="aud-stat">Seed <strong>${esc(profiles.seed ?? 20261217)}</strong></span>
+        <span class="aud-stat">可复用 JSON <code>${esc(profiles.path || st.profiles_file || "")}</code></span>
+      </div>
+    </div>`;
+
+    if (busyMsg) {
+      html += `<div class="aud-alert is-warn"><strong>⏸ 与视频任务错峰</strong><span>${esc(busyMsg)}</span></div>`;
+    }
+    if (audiencePendingMsg) {
+      html += `<div class="aud-alert is-run">
+        <div class="aud-job-head"><strong>⏳ 正在生成改写建议…</strong><span>本地文本模型生成中（文本旁路，不占视频显存）</span></div>
+        <div class="aud-progress"><i class="aud-progress-indet"></i></div>
+        <div class="aud-job-msg">${esc(audiencePendingMsg)}</div>
+      </div>`;
+    }
+    if (job && (job.running || job.message || job.error)) {
+      const cls = job.error ? "is-err" : job.running ? "is-run" : "is-ok";
+      const isOneclick = job.kind === "oneclick";
+      const jobTitle = isOneclick
+        ? (running ? "⚡ 一键改写进行中" : job.error ? "⛔ 一键改写失败" : "✅ 最近一次一键改写")
+        : (running ? "⏳ 观众任务进行中" : job.error ? "⛔ 任务失败" : "✅ 最近一次观众任务");
+      const stepIcon = (s) => (s === "done" ? "✅" : s === "error" ? "⚠️" : s === "running" ? "⏳" : "⚪");
+      const stepsHtml = isOneclick && Array.isArray(job.steps) && job.steps.length
+        ? `<ol class="aud-step-list">${job.steps
+            .map(
+              (st, i) => `<li class="aud-step is-${esc(st.status || "pending")}">
+                <span class="aud-step-ico">${stepIcon(st.status)}</span>
+                <span class="aud-step-main"><strong>${esc(st.target_id || `#${i + 1}`)}</strong>${st.issue_type ? ` <span class="aud-badge">${esc(st.issue_type)}</span>` : ""}${st.status === "running" ? ` <span class="muted">（${i + 1}/${esc(job.progress?.total || job.steps.length)}）生成中…</span>` : ""}${st.message ? ` <span class="muted">${esc(st.message)}</span>` : ""}</span>
+              </li>`
+            )
+            .join("")}</ol>`
+        : "";
+      html += `<div class="aud-alert ${cls}">
+        <div class="aud-job-head">
+          <strong>${jobTitle}</strong>
+          <span>${esc(job.kind || "")} · ${esc(job.run_id || "")}${isOneclick && job.progress?.total ? ` · ${esc(job.progress.done || 0)}/${esc(job.progress.total)}` : ""}</span>
+        </div>
+        <div class="aud-progress"><i style="width:${jobPct}%"></i></div>
+        <div class="aud-job-msg">${esc(job.error || job.progress?.message || job.message || "")}</div>
+        ${stepsHtml}
+      </div>`;
+    }
+
+    // ⚡ 最近一次一键改写结果（每项版本 + 摘要 + 可展开 diff）
+    const lastOne = st.last_oneclick || {};
+    if (lastOne && ((lastOne.applied || []).length || (lastOne.errors || []).length)) {
+      const ocApplied = lastOne.applied || [];
+      const ocErrors = lastOne.errors || [];
+      html += `<div class="aud-card aud-oneclick-result">
+        <div class="aud-target-head-row">
+          <div class="section-h">⚡ 最近一次一键改写结果（${esc(ocApplied.length)} 项已应用${ocErrors.length ? ` · ${esc(ocErrors.length)} 项失败` : ""}）</div>
+          <span class="muted">${esc(lastOne.finished_at || lastOne.created_at || "")} · 版本 ${esc((lastOne.version_ids || []).join(" → ") || "—")}</span>
+        </div>
+        ${
+          ocErrors.length
+            ? `<div class="aud-alert is-warn"><strong>未生效项</strong><span>${ocErrors.map((e) => `${esc(e.target_id || "")}：${esc(e.error || "")}`).join("；")}</span></div>`
+            : ""
+        }
+        ${
+          ocApplied.length
+            ? `<div class="aud-target-list">${ocApplied
+                .map(
+                  (a) => `<div class="aud-target-card sev-${esc(String(a.severity || "medium").toLowerCase())}">
+                    <div class="aud-target-head">
+                      <strong class="aud-tid">${esc(a.target_id || "")}</strong>
+                      ${a.issue_type ? `<span class="aud-badge">${esc(a.issue_type)}</span>` : ""}
+                      <span class="aud-badge">${esc(a.version_id || "新版本")}</span>
+                      <span class="aud-badge">变更 ${esc(a.change_count ?? 0)} 处</span>
+                      <span class="muted">${esc(a.proposal_id || "")}</span>
+                    </div>
+                    ${a.summary ? `<div>${esc(a.summary)}</div>` : ""}
+                    ${(a.warnings || []).length ? `<div class="muted">提示：${esc((a.warnings || []).join("；"))}</div>` : ""}
+                    ${a.diff && (a.diff.change_count || a.diff.text || (a.diff.changes || []).length) ? `<details class="aud-details"><summary>查看改写前后 diff（${esc(a.diff.change_count ?? 0)} 处）</summary><div class="aud-diff-wrap">${audDiffHtml(a.diff)}</div></details>` : `<div class="muted">本次无可见文本差异</div>`}
+                  </div>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+        <p class="muted">一键改写已写入新版本并把下游切片/首帧/配音/视频标 stale；仍需在下方闸门点「一键抽样复检」+「人工确认改写稿并放行」。</p>
+      </div>`;
+    } else {
+      // 单次改写/人工采用后的最近改写结果（复用版本快照里的 diff，默认展开，确保“改了什么”一眼可见）
+      const lastRewriteVer = versions
+        .slice()
+        .reverse()
+        .find((v) => v && (v.kind === "rewrite" || (v.diff && (v.diff.change_count || v.diff.text || (v.diff.changes || []).length))));
+      if (lastRewriteVer) {
+        const lvDiff = lastRewriteVer.diff || {};
+        const lvTarget = lastRewriteVer.target || {};
+        const lvLabel = lvTarget.summary_label || lvTarget.target_id || lvTarget.mode || "局部改写";
+        html += `<div class="aud-card aud-oneclick-result aud-rewrite-result">
+          <div class="aud-target-head-row">
+            <div class="section-h">✍️ 最近一次改写结果（版本 ${esc(lastRewriteVer.version_id || "")}）</div>
+            <span class="muted">${esc(lastRewriteVer.created_at || "")} · 当前版本 ${esc(st.active_version || "—")}</span>
+          </div>
+          <div class="aud-target-head" style="margin-bottom:4px">
+            <span class="aud-badge">${esc(lvLabel)}</span>
+            <span class="aud-badge">变更 ${esc(lvDiff.change_count ?? 0)} 处</span>
+            <span class="aud-badge">stale 切片 ${esc(lastRewriteVer.stale_marked?.clips ?? 0)}</span>
+          </div>
+          ${lastRewriteVer.summary ? `<div>${esc(lastRewriteVer.summary)}</div>` : ""}
+          ${(lastRewriteVer.warnings || []).length ? `<div class="muted">提示：${esc((lastRewriteVer.warnings || []).join("；"))}</div>` : ""}
+          ${(lastRewriteVer.diff && (lastRewriteVer.diff.change_count || lastRewriteVer.diff.text || (lastRewriteVer.diff.changes || []).length))
+            ? `<details class="aud-details" open><summary>查看改写前后 diff（${esc(lvDiff.change_count ?? 0)} 处）</summary><div class="aud-diff-wrap">${audDiffHtml(lvDiff)}</div></details>`
+            : `<div class="muted">该版本没有可见文本差异（可能只调整了结构字段）</div>`}
+          <p class="muted">改写已写入版本快照；需在下方闸门完成「一键抽样复检」+「人工确认改写稿并放行」后才能继续首帧/视频生成。</p>
+        </div>`;
+      }
+    }
+
+    html += `<div class="aud-card">
+      <div class="section-h">① 跑观众审查（分层 map-reduce：分批 10 人/次 × 5 并发 → 10 组长 → 1 总控）</div>
+      <div class="aud-form-grid">
+        ${
+          isDrama
+            ? `<label class="aud-field">审查集（按集/场/场景/镜头，不走小说正文）
+                <select id="aud-ep">
+                  ${episodes
+                    .map(
+                      (e) => `<option value="${esc(e.episode)}"${String(form.ep) === String(e.episode) ? " selected" : ""}>第${esc(e.episode)}集 · ${e.has_script ? `${esc(e.scene_count)}场/${esc(e.shot_count)}镜${e.script_confirmed ? " · 已确认" : " · 待确认"}` : "暂无逐场剧本"}</option>`
+                    )
+                    .join("")}
+                </select>
+              </label>`
+            : `<label class="aud-field">审查章节范围（留空=全书/全部大纲章节）
+                <input id="aud-chapters" type="text" placeholder="例如 1-3 或 1,2,5；大纲审查可只改大纲" value="${esc(form.chapters || "")}" />
+              </label>`
+        }
+        <label class="aud-field">抽样重跑/仅审查组（可选，G01–G10）
+          <input id="aud-groups" type="text" placeholder="例如 G01,G04；留空=10组全跑" value="${esc(form.groups || "")}" />
+        </label>
+        <label class="aud-check">
+          <input id="aud-leader-only" type="checkbox" ${form.leaderOnly ? "checked" : ""} />
+          只让 10 组长复核（复用上次观众评分，省算力）
+        </label>
+      </div>
+      <div class="row aud-actions">
+        <button type="button" class="primary" data-aud-act="simulate" ${running || busyMsg ? "disabled" : ""}>${form.leaderOnly ? "让 10 组长复核上次结果" : "跑 200 人观众审查"}</button>
+        <button type="button" class="ghost" data-aud-act="profiles" ${running ? "disabled" : ""}>生成/复用 200 观众画像（固定 seed）</button>
+        <span class="muted">画像含年龄/性别/城市线级/职业/场景/偏好/爽点/毒点/容忍度/付费意愿/吐槽倾向，落盘 JSON 可复用。</span>
+      </div>
+    </div>`;
+
+    // Latest run summary
+    if (run && run.run_id) {
+      const scopeText = isDrama
+        ? `第 ${esc((run.scope?.episodes || [run.scope?.episode]).filter(Boolean).join("、") || "—")} 集`
+        : (run.scope?.outline ? "大纲/分章规划" : `第 ${esc((run.scope?.chapters || []).slice(0, 12).join("、") || "—")} 章`);
+      html += `<div class="aud-card aud-result-card">
+        <div class="aud-result-top">
+          <div class="aud-score-box">
+            <div class="aud-score-num">${audFmtScore(run.overall_score)}<small>/10</small></div>
+            <div class="aud-verdict ${audVerdictClass(run.verdict)}">${esc(run.verdict_label || run.verdict || "—")}</div>
+          </div>
+          <div class="aud-metrics">
+            <div class="aud-metric"><span>继续观看率</span><strong>${audFmtRate(run)}</strong></div>
+            <div class="aud-metric"><span>钩子 Hook</span><strong>${audFmtScore(run.avg_hook_score ?? run.avg_hook)}</strong></div>
+            <div class="aud-metric"><span>节奏 Pacing</span><strong>${audFmtScore(run.avg_pacing_score ?? run.avg_pacing)}</strong></div>
+            <div class="aud-metric"><span>逻辑 Logic</span><strong>${audFmtScore(run.avg_logic_score ?? run.avg_logic)}</strong></div>
+            <div class="aud-metric"><span>完播倾向</span><strong>${esc(run.completion_tendency || "—")}</strong></div>
+            <div class="aud-metric"><span>互动倾向</span><strong>${esc(run.interaction_tendency || "—")}</strong></div>
+          </div>
+        </div>
+        <p class="aud-summary">${esc(run.summary || "")}</p>
+        <p class="muted">Run ${esc(run.run_id)} · ${esc(run.created_at || "")} · 范围：${scopeText} · 观众 ${esc(run.audience_count ?? 0)} 人 · 本地模型 ${esc(run.llm_ok_count ?? 0)} / 兜底 ${esc(run.fallback_count ?? 0)} · ${esc(run.kind || "")}</p>
+        <div class="aud-two-col">
+          <div class="aud-list-box">
+            <div class="section-h">Top 毒点</div>
+            ${(run.top_poisons || run.top_toxins || []).length ? `<ul class="aud-list aud-poison">${(run.top_poisons || run.top_toxins || []).map((x) => `<li><strong>${esc(x.count ?? 1)}×</strong> ${esc(x.text || x)}</li>`).join("")}</ul>` : `<p class="muted">暂无</p>`}
+          </div>
+          <div class="aud-list-box">
+            <div class="section-h">Top 爽点 / 亮点</div>
+            ${(run.top_highlights || []).length ? `<ul class="aud-list aud-highlight">${(run.top_highlights || []).map((x) => `<li><strong>${esc(x.count ?? 1)}×</strong> ${esc(x.text || x)}</li>`).join("")}</ul>` : `<p class="muted">暂无</p>`}
+          </div>
+        </div>
+        <div class="aud-target-head-row">
+          <div class="section-h">总控优先修改目标（定位到${esc(unitLabel)}）</div>
+          ${
+            activeTarget.length
+              ? `<button type="button" class="primary aud-oneclick-btn" data-aud-act="oneclick" ${running || busyMsg || audienceOneclickBusy ? "disabled" : ""} title="按优先级（高→中→低）依次为总控目标生成改写建议并采用">⚡ 一键改写（${Math.min(activeTarget.length, 5)} 项）</button>`
+              : ""
+          }
+        </div>
+        ${
+          activeTarget.length
+            ? `<div class="aud-target-list">${activeTarget
+                .map(
+                  (t) => `<div class="aud-target-card sev-${esc(String(t.severity || "medium").toLowerCase())}">
+                    <div class="aud-target-head">
+                      <strong class="aud-tid">${esc(t.target_id || "")}</strong>
+                      <span class="aud-badge">${esc(t.issue_type || "毒点")}</span>
+                      <span class="aud-sev">${esc(String(t.severity || "medium").toLowerCase() === "high" ? "高" : String(t.severity || "medium").toLowerCase() === "low" ? "低" : "中")}</span>
+                      <button type="button" class="ghost aud-mini-btn" data-aud-pick="${esc(t.target_id || "")}" data-aud-suggestion="${esc((t.suggestion || t.instruction || t.reason || "").slice(0, 900))}">填入改写目标</button>
+                      <button type="button" class="primary aud-mini-btn" data-aud-act="propose-target" data-aud-propose-target="${esc(t.target_id || "")}" data-aud-suggestion="${esc((t.suggestion || t.instruction || t.reason || "").slice(0, 900))}" ${running || busyMsg || audienceOneclickBusy ? "disabled" : ""}>生成该目标改写建议</button>
+                    </div>
+                    ${t.reason ? `<div class="muted">问题：${esc(t.reason)}</div>` : ""}
+                    ${t.suggestion ? `<div>建议：${esc(t.suggestion)}</div>` : ""}
+                  </div>`
+                )
+                .join("")}</div>`
+            : `<p class="muted">本次总控没有定位到具体目标；可在下方手动选择目标 ID（${isDrama ? "E01 / E01_S01 / E01_S01_01" : "CH001 / OUTLINE"}）。</p>`
+        }
+        <div class="section-h">10 组分布</div>
+        <div class="aud-groups-grid">${(run.groups || [])
+          .map(
+            (g) => `<div class="aud-group-card">
+              <div class="aud-group-head"><strong>${esc(g.group_id || "")} ${esc(g.group_name || "")}</strong><span>${audFmtScore(g.avg_score)} · ${audFmtRate(g)}</span></div>
+              <div class="muted">样本 ${esc(g.sample_size ?? 20)} 人 · 继续 ${esc(g.continue_count ?? "—")} 人</div>
+              ${(g.top_poisons || []).length ? `<div class="aud-mini-label">毒点</div><ul class="aud-list aud-poison">${(g.top_poisons || []).slice(0, 3).map((x) => `<li>${esc(x.text || x)}${x.count ? ` <em>×${esc(x.count)}</em>` : ""}</li>`).join("")}</ul>` : ""}
+              ${(g.top_highlights || []).length ? `<div class="aud-mini-label">爽点</div><ul class="aud-list aud-highlight">${(g.top_highlights || []).slice(0, 3).map((x) => `<li>${esc(x.text || x)}${x.count ? ` <em>×${esc(x.count)}</em>` : ""}</li>`).join("")}</ul>` : ""}
+              ${(g.suggestions || []).length ? `<div class="aud-mini-label">建议</div><div class="muted">${esc((g.suggestions || []).slice(0, 2).map((s) => `${s.target_id || ""} ${s.issue || ""} ${s.suggestion || s.issue || ""}`.trim()).join("；"))}</div>` : ""}
+            </div>`
+          )
+          .join("")}</div>
+        <details class="aud-details"><summary>保留项 vs 可改项</summary>
+          <div class="muted">保留：${esc((run.keep_items || run.preserve_items || []).join("；") || "已锁角色/场景资产、face_id/scene_id/voice_id/ref_images、画幅风格、核心设定、人物弧光、集数/时长")}</div>
+          <div class="muted">可改：${esc((run.editable_items || []).join("；") || "台词、画面/动作描述、局部节奏与钩子")}</div>
+        </details>
+      </div>`;
+    } else {
+      html += `<div class="aud-card"><p class="muted">尚未跑观众审查。选择范围后点「跑 200 人观众审查」。短剧按集/场/场景/镜头审查（携带 scene_id、场景清单、composition_layout、continuity）；短篇/长篇按章节/大纲审查。</p></div>`;
+    }
+
+    // Gate + recheck + confirm
+    if (gate && Object.keys(gate).length) {
+      const blocked = !!gate.blocked;
+      const canConfirm = !running && !busyMsg && !(gate.requires_recheck && !gate.recheck_passed);
+      html += `<div class="aud-card aud-gate-card ${blocked ? "is-locked" : "is-released"}">
+        <div class="aud-gate-head">
+          <strong>${blocked ? "🔒 改写闸门锁定中" : "✅ 改写闸门已放行"}</strong>
+          <span class="aud-badge">版本 ${esc(gate.version_id || st.active_version || "v1")}</span>
+          <span class="aud-badge">迭代 ${esc(gate.iteration ?? st.iteration ?? 0)}/${esc(gate.max_auto_iterations ?? st.max_auto_iterations ?? 2)}</span>
+          <span class="aud-badge">${gate.recheck_passed ? "复检通过" : gate.requires_recheck ? "待抽样复检" : "无需复检"}</span>
+          <span class="aud-badge">${gate.confirm_passed || gate.force_passed ? "人工已确认" : "待人工确认"}</span>
+        </div>
+        <p class="aud-gate-reason">${esc(gate.reason || "")}</p>
+        <p class="muted">改写后下游切片/首帧/配音/视频标记 stale：当前 stale 切片 <strong>${esc(stale.clips_stale ?? 0)}</strong>/${esc(stale.clips_total ?? 0)}，stale 集 ${esc((stale.episodes || []).join("、") || "—")}。未放行前禁止进入首帧生成/H3 批量/合片。</p>
+        ${
+          lastRecheck && lastRecheck.run_id
+            ? `<div class="aud-recheck-box ${lastRecheck.passed ? "is-ok" : "is-err"}">
+                <strong>最近复检：${lastRecheck.passed ? "通过" : "未通过"}</strong>
+                <span>${audFmtScore(lastRecheck.overall_score)}（基线 ${audFmtScore(lastRecheck.baseline_score)}，Δ ${Number(lastRecheck.score_delta ?? 0) >= 0 ? "+" : ""}${audFmtScore(lastRecheck.score_delta, 2)}）· 抽样 ${esc(lastRecheck.sample_count ?? 0)} 观众 + 10 组长 · ${esc(lastRecheck.verdict_label || "")}</span>
+                <div class="muted">${esc((lastRecheck.pass_reasons || []).join("；"))}</div>
+              </div>`
+            : ""
+        }
+        <div class="aud-form-grid">
+          <label class="aud-field">抽样复检人数（10 组长 + 20–50 观众，不跑满 200）
+            <input id="aud-sample-n" type="number" min="20" max="50" value="${esc(form.sampleN || 40)}" />
+          </label>
+          <label class="aud-field">人工确认 / 强制通过备注
+            <input id="aud-gate-note" type="text" placeholder="例如：确认改写方向，允许重生成首帧" value="${esc(form.gateNote || "")}" />
+          </label>
+        </div>
+        <div class="row aud-actions">
+          <button type="button" class="primary" data-aud-act="recheck" ${running || busyMsg ? "disabled" : ""}>一键抽样复检（10组长+${esc(form.sampleN || 40)}观众）</button>
+          <button type="button" class="primary" data-aud-act="confirm" ${canConfirm ? "" : "disabled"} title="${gate.requires_recheck && !gate.recheck_passed ? "需先完成抽样复检" : "人工确认改写稿并放行"}">人工确认改写稿并放行</button>
+          <button type="button" class="ghost" data-aud-act="force-pass" ${running || busyMsg ? "disabled" : ""}>人工强制通过</button>
+          ${gate.needs_human || gate.max_iterations_reached ? `<span class="aud-alert-inline">自动迭代已达上限：请人工拍板（强制通过 / 回滚 / 再次手动改写）</span>` : ""}
+        </div>
+      </div>`;
+    }
+
+    // Proposal form
+    html += `<div class="aud-card">
+      <div class="section-h">② 审查后改写（必须人工确认后执行，不静默覆盖）</div>
+      <p class="muted">默认局部改写：只改问题${isDrama ? "集/场/场景/镜头（只改逐场剧本/切片字段，不写小说正文）" : "章/大纲"}；可选${isDrama ? "整集/全剧改写" : "大纲/全书改写"}。改写白名单只允许台词、画面/动作、情绪/表演提示；已锁 face_id / scene_id / voice_id / ref_images、场景清单、光线/时段、composition_layout、continuity、集数/时长、画幅风格全部锁定。</p>
+      <div class="aud-form-grid">
+        <label class="aud-field">定位目标（target_id）
+          <select id="aud-target">
+            <option value="">（不指定，按集/模式自动）</option>
+            ${targets
+              .map((t) => `<option value="${esc(t.target_id || "")}"${String(form.targetId || "") === String(t.target_id || "") ? " selected" : ""}>${esc(t.target_id || "")}${t.label ? ` · ${esc(t.label)}` : ""}</option>`)
+              .join("")}
+          </select>
+        </label>
+        <label class="aud-field">改写范围模式
+          <select id="aud-mode">
+            <option value=""${form.mode === "" ? " selected" : ""}>自动按目标（局部优先）</option>
+            ${
+              isDrama
+                ? `<option value="scene"${form.mode === "scene" ? " selected" : ""}>局部：选中场景/镜头</option>
+                   <option value="episode"${form.mode === "episode" ? " selected" : ""}>整集改写（保持集数/时长）</option>
+                   <option value="full_drama"${form.mode === "full_drama" ? " selected" : ""}>全剧改写（保持每集时长/资产锁）</option>`
+                : `<option value="chapters"${form.mode === "chapters" ? " selected" : ""}>局部：选中章节</option>
+                   <option value="outline"${form.mode === "outline" ? " selected" : ""}>大纲/分章规划改写</option>
+                   <option value="full_book"${form.mode === "full_book" ? " selected" : ""}>全书改写</option>`
+            }
+          </select>
+        </label>
+        <label class="aud-field aud-wide">修改指令 / 观众毒点建议
+          <textarea id="aud-instruction" rows="3" placeholder="${isDrama ? "例如：第2场钩子太弱、台词拖沓；保留原场景/站位/光线，只加强冲突和结尾反转。" : "例如：第2章节奏拖沓、结尾缺钩子；保留人物弧光与核心设定，强化冲突与章末悬念。"}">${esc(form.instruction || "")}</textarea>
+        </label>
+      </div>
+      <div class="row aud-actions">
+        <button type="button" class="primary" data-aud-act="propose" ${running || busyMsg ? "disabled" : ""}>生成改写建议（只出 diff，不改正文）</button>
+      </div>
+    </div>`;
+
+    // Pending proposal
+    if (pending && pending.proposal_id) {
+      html += `<div class="aud-card aud-proposal-card">
+        <div class="aud-target-head">
+          <strong>待人工确认改写建议</strong>
+          <span class="aud-badge">${esc(pending.proposal_id)}</span>
+          <span class="aud-badge">${pending.locks_preserved ? "锁定项已保留" : "锁定校验异常"}</span>
+        </div>
+        <p>${esc(pending.summary || "")}</p>
+        <p class="muted">目标：${esc(pending.target?.summary_label || pending.target?.target_id || pending.target?.mode || "—")} · 变更 ${esc(pending.diff?.change_count ?? 0)} 处 · 必须人工确认才落盘</p>
+        ${(pending.warnings || []).length ? `<div class="aud-alert is-warn"><strong>提示</strong><span>${esc((pending.warnings || []).join("；"))}</span></div>` : ""}
+        <div class="aud-diff-wrap">${audDiffHtml(pending.diff)}</div>
+        <div class="aud-form-grid">
+          <label class="aud-field aud-wide">采用备注（可选）
+            <input id="aud-apply-note" type="text" placeholder="例如：采用局部改写，复检后重生成首帧" value="${esc(form.applyNote || "")}" />
+          </label>
+        </div>
+        <div class="row aud-actions">
+          <button type="button" class="primary" data-aud-act="apply-proposal" ${running || busyMsg ? "disabled" : ""}>人工确认采用并改写（生成新版本 + 下游标 stale）</button>
+          <button type="button" class="ghost" data-aud-act="reject-proposal" ${running || busyMsg ? "disabled" : ""}>驳回建议</button>
+        </div>
+      </div>`;
+    }
+
+    // Versions
+    html += `<div class="aud-card">
+      <div class="section-h">③ 版本与回滚（v2/v3 快照，旧版可回滚，diff 可查）</div>
+      ${
+        versions.length
+          ? `<div class="aud-version-list">${versions
+              .map(
+                (v) => `<div class="aud-version-row ${v.version_id === st.active_version ? "is-active" : ""}">
+                  <div class="aud-version-head">
+                    <strong>${esc(v.version_id || "")}</strong>
+                    <span class="aud-badge">${v.version_id === st.active_version ? "当前版本" : esc(v.status || "")}</span>
+                    ${v.recheck_status ? `<span class="aud-badge">${v.recheck_status === "passed" ? "复检通过" : "复检未通过"}</span>` : ""}
+                    <span class="muted">${esc(v.created_at || "")} · ${esc(v.label || "")}</span>
+                    <span class="muted">变更 ${esc(v.diff?.change_count ?? 0)} 处 · stale 切片 ${esc(v.stale_marked?.clips ?? 0)}</span>
+                    <button type="button" class="ghost aud-mini-btn" data-aud-rollback="${esc(v.version_id || "")}" ${v.version_id === st.active_version ? "disabled" : ""}>回滚到此版本</button>
+                  </div>
+                  ${v.summary ? `<div class="muted">${esc(v.summary)}</div>` : ""}
+                  ${v.diff && (v.diff.changes?.length || v.diff.text) ? `<details class="aud-details"><summary>查看该版本 diff</summary><div class="aud-diff-wrap">${audDiffHtml(v.diff)}</div></details>` : ""}
+                </div>`
+              )
+              .join("")}</div>`
+          : `<p class="muted">尚无版本快照：首次采用改写建议时会自动保存 v1 基线，再生成 v2。</p>`
+      }
+    </div>`;
+
+    return html;
+  }
+
+  async function audienceCall(path, body, okMsg) {
+    const id = current?.id;
+    if (!id) throw new Error("未打开项目");
+    try {
+      const data = await api(`/api/novels/${id}${path}`, {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+      });
+      if (okMsg) status(okMsg, "ok");
+      await audienceRefresh();
+      return data;
+    } catch (err) {
+      status(err.message || String(err), "err");
+      await audienceRefresh().catch(() => {});
+      throw err;
+    }
+  }
+
+  function audienceRenderNow() {
+    const root = $("audience-panel-root");
+    if (root && audienceState) {
+      root.innerHTML = audienceInnerHtml(audienceState);
+      audienceBind(root);
+    }
+  }
+
+  function audienceBind(root) {
+    if (!root) return;
+    const bindText = (id, key) => {
+      const el = root.querySelector(`#${id}`);
+      if (!el) return;
+      const ev = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(ev, () => {
+        audienceForm[key] = el.type === "checkbox" ? el.checked : el.value;
+      });
+    };
+    bindText("aud-ep", "ep");
+    bindText("aud-chapters", "chapters");
+    bindText("aud-groups", "groups");
+    bindText("aud-leader-only", "leaderOnly");
+    bindText("aud-sample-n", "sampleN");
+    bindText("aud-gate-note", "gateNote");
+    bindText("aud-target", "targetId");
+    bindText("aud-mode", "mode");
+    bindText("aud-instruction", "instruction");
+    bindText("aud-apply-note", "applyNote");
+
+    const st = audienceState || {};
+    const isDrama = st.project_type === "short_drama";
+
+    root.querySelectorAll("[data-aud-pick]").forEach((btn) => {
+      btn.onclick = () => {
+        audienceForm.targetId = btn.dataset.audPick || "";
+        audienceForm.instruction = btn.dataset.audSuggestion || audienceForm.instruction || "";
+        audienceForm.mode = "";
+        const rootNow = $("audience-panel-root");
+        if (rootNow) {
+          const newHtml = audienceInnerHtml(audienceState || {});
+          rootNow.innerHTML = newHtml;
+          audienceBind(rootNow);
+        }
+        status(`已填入改写目标 ${audienceForm.targetId}，可编辑指令后点「生成改写建议」`, "ok");
+      };
+    });
+
+    root.querySelectorAll("[data-aud-act]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled || audienceOneclickBusy) return;
+        const act = btn.dataset.audAct || "";
+        try {
+          if (act === "profiles") {
+            btn.disabled = true;
+            await audienceCall("/audience/profiles", {}, "已生成/复用 200 个观众画像（固定 seed，落盘 JSON）");
+          } else if (act === "simulate") {
+            const body = { concurrency: 5, batch_size: 10, use_llm: true, leader_only: !!audienceForm.leaderOnly };
+            if (isDrama) {
+              const epn = Number(audienceForm.ep || root.querySelector("#aud-ep")?.value || 0);
+              if (epn > 0) body.ep = epn;
+            } else {
+              const chs = audParseChapters(audienceForm.chapters);
+              if (chs.length) body.chapters = chs;
+            }
+            const gs = String(audienceForm.groups || "")
+              .split(/[,，\s]+/)
+              .map((x) => x.trim().toUpperCase())
+              .filter((x) => /^G\d{1,2}$/.test(x));
+            if (gs.length) body.groups = gs;
+            btn.disabled = true;
+            status(body.leader_only ? "正在让 10 位组长复核上次观众结果（不重跑 200 人）…" : "已启动 200 人观众审查（文本旁路，分批 5 并发，不占视频显存）…", "");
+            const res = await audienceCall("/audience/simulate", body, body.leader_only ? "已启动组长复核，结果落盘后可继续查看" : "已启动 200 人观众审查，结果自动落盘可续跑");
+            const jid = res?.job?.run_id || "";
+            status(`${body.leader_only ? "组长复核" : "200 人观众审查"}进行中${jid ? `（${jid}）` : ""}…`, "");
+          } else if (act === "recheck") {
+            const n = Math.max(20, Math.min(50, Number(audienceForm.sampleN || 40) || 40));
+            btn.disabled = true;
+            status(`正在抽样复检：10 组长 + ${n} 观众（不跑满 200 人）…`, "");
+            await audienceCall("/audience/recheck", { sample_n: n, use_llm: true }, `已启动抽样复检（${n} 观众 + 10 组长）`);
+          } else if (act === "propose") {
+            const body = {
+              target_id: String(audienceForm.targetId || "").trim(),
+              mode: String(audienceForm.mode || "").trim(),
+              instruction: String(audienceForm.instruction || "").trim(),
+            };
+            if (isDrama) {
+              const epn = Number(audienceForm.ep || root.querySelector("#aud-ep")?.value || 0);
+              if (epn > 0 && !body.target_id) body.episode = epn;
+            } else {
+              const chs = audParseChapters(audienceForm.chapters);
+              if (chs.length && !body.target_id) body.chapters = chs;
+              if (body.mode === "outline") body.outline = true;
+            }
+            btn.disabled = true;
+            audiencePendingMsg = `目标：${body.target_id || "按当前集自动定位"} · 正在生成局部改写建议（本地模型约需 1–2 分钟）；生成后会出现「待人工确认改写建议」卡片，展示改前/改后 diff。`;
+            audienceRenderNow();
+            status("正在调用本地文本模型生成局部改写建议（只出 diff，不改正文/不占视频显存）…", "");
+            let proposeOk = false;
+            try {
+              await audienceCall("/audience/rewrite/propose", body, "改写建议已生成：请核对 diff 后人工确认采用或驳回");
+              proposeOk = true;
+            } finally {
+              audiencePendingMsg = "";
+              if (!proposeOk) await audienceRefresh().catch(() => {});
+              else audienceRenderNow();
+            }
+          } else if (act === "propose-target") {
+            const tid = btn.dataset.audProposeTarget || "";
+            const sug = btn.dataset.audSuggestion || "";
+            const body = { target_id: tid, mode: "", instruction: sug };
+            if (!isDrama && tid.toUpperCase() === "OUTLINE") body.outline = true;
+            btn.disabled = true;
+            audiencePendingMsg = `目标：${tid} · 正在按总控定位生成改写建议（本地模型约需 1–2 分钟）；生成后会出现「待人工确认改写建议」卡片，展示改前/改后 diff。`;
+            audienceRenderNow();
+            status(`正在按总控定位 ${tid} 生成改写建议…`, "");
+            let proposeOk = false;
+            try {
+              await audienceCall("/audience/rewrite/propose", body, `已生成 ${tid} 的改写建议，请查看 diff 后人工确认`);
+              proposeOk = true;
+            } finally {
+              audiencePendingMsg = "";
+              if (!proposeOk) await audienceRefresh().catch(() => {});
+              else audienceRenderNow();
+            }
+          } else if (act === "oneclick") {
+            if (audienceOneclickBusy) return;
+            const targets = ((audienceState?.latest_run?.priority_targets) || []).filter((t) => t && String(t.target_id || "").trim());
+            const rank = { high: 0, medium: 1, low: 2 };
+            const ordered = targets
+              .slice()
+              .sort((a, b) => (rank[String(a.severity || "medium").toLowerCase()] ?? 1) - (rank[String(b.severity || "medium").toLowerCase()] ?? 1));
+            const maxTargets = Math.min(ordered.length, 5);
+            if (!maxTargets) {
+              status("暂无总控优先修改目标，请先跑 200 人观众审查", "err");
+              return;
+            }
+            const preview = ordered
+              .slice(0, maxTargets)
+              .map((t) => `${String(t.severity || "medium").toLowerCase() === "high" ? "高" : String(t.severity || "medium").toLowerCase() === "low" ? "低" : "中"}·${t.target_id}`)
+              .join("、");
+            if (
+              !window.confirm(
+                `一键改写：将按优先级依次为以下 ${maxTargets} 个总控目标生成改写建议并直接采用（每项生成一个新版本，下游切片/首帧/配音/视频标记 stale）：\n\n${preview}\n\n完成后仍需「抽样复检 + 人工确认」才放行。是否继续？`
+              )
+            )
+              return;
+            audienceOneclickBusy = true;
+            btn.disabled = true;
+            status(`⚡ 一键改写已启动（${maxTargets} 项：${preview}），正在后台按优先级逐条生成并应用，进度会自动刷新（每条约 1–2 分钟，不占视频显存）…`, "");
+            const body = {
+              max_targets: maxTargets,
+              mode: String(audienceForm.mode || "").trim(),
+              instruction: String(audienceForm.instruction || "").trim(),
+              note: String(audienceForm.applyNote || "").trim() || "一键改写",
+            };
+            if (isDrama) {
+              const epn = Number(audienceForm.ep || root.querySelector("#aud-ep")?.value || 0);
+              if (epn > 0) body.ep = epn;
+            } else {
+              const chs = audParseChapters(audienceForm.chapters);
+              if (chs.length) body.chapters = chs;
+            }
+            try {
+              await audienceCall("/audience/rewrite/oneclick", body, "");
+            } finally {
+              audienceOneclickBusy = false;
+              await audienceRefresh().catch(() => {});
+            }
+          } else if (act === "apply-proposal") {
+            const pid = audienceState?.pending_proposal?.proposal_id || "";
+            if (!pid) return;
+            if (!window.confirm("确认采用该改写建议？\n\n将生成新版本（v2/v3）并立即把相关切片/首帧/配音/视频标记 stale；未重新确认/复检前禁止首帧/H3批量/合片。")) return;
+            btn.disabled = true;
+            await audienceCall(
+              "/audience/rewrite/confirm",
+              { proposal_id: pid, accepted: true, note: String(audienceForm.applyNote || "").trim() },
+              "已应用改写：新版本已生成，下游相关切片/首帧/配音/视频已标 stale 并锁定闸门"
+            );
+          } else if (act === "reject-proposal") {
+            const pid = audienceState?.pending_proposal?.proposal_id || "";
+            if (!pid) return;
+            if (!window.confirm("确认驳回该改写建议？不会改动任何内容。")) return;
+            await audienceCall("/audience/rewrite/confirm", { proposal_id: pid, accepted: false, note: "人工驳回" }, "已驳回改写建议（未改动正文）");
+          } else if (act === "confirm") {
+            if (!window.confirm("确认人工采用改写稿并放行闸门？\n\n下游 stale 切片/首帧/配音/视频仍需重新生成/重审，不会自动恢复为通过。")) return;
+            await audienceCall("/audience/confirm", { note: String(audienceForm.gateNote || "").trim() }, "人工确认完成，闸门已放行；请重新生成/重审 stale 下游资产");
+          } else if (act === "force-pass") {
+            if (!window.confirm("确认人工强制通过？\n\n用于复检未通过或迭代达上限时由人拍板；下游 stale 资产仍需重生成/重审。")) return;
+            await audienceCall("/audience/force-pass", { note: String(audienceForm.gateNote || "").trim() }, "已人工强制通过并放行闸门");
+          } else if (act === "rollback") {
+            // handled by separate rollback buttons
+          }
+        } catch (_) {
+          // audienceCall already surfaced error + refreshed
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    });
+
+    root.querySelectorAll("[data-aud-rollback]").forEach((btn) => {
+      btn.onclick = async () => {
+        const vid = btn.dataset.audRollback || "";
+        if (!vid) return;
+        if (!window.confirm(`确认回滚到 ${vid}？\n\n将恢复该版本保存的剧本/章节内容与闸门状态（可再次回滚，版本历史保留）。`)) return;
+        btn.disabled = true;
+        try {
+          await audienceCall("/audience/rewrite/rollback", { version_id: vid, note: "" }, `已回滚到 ${vid}`);
+        } catch (_) {
+          btn.disabled = false;
+        }
+      };
+    });
+  }
+
+  async function audienceRefresh() {
+    const id = current?.id;
+    if (!id) return;
+    if (audiencePollTimer) {
+      clearTimeout(audiencePollTimer);
+      audiencePollTimer = null;
+    }
+    try {
+      const prevJob = audienceState && audienceState.job ? audienceState.job : null;
+      const prevPendingId = (audienceState && audienceState.pending_proposal && audienceState.pending_proposal.proposal_id) || "";
+      const prevActiveVer = (audienceState && audienceState.active_version) || "";
+      const st = await api(`/api/novels/${id}/audience/status`);
+      if (!current || current.id !== id) return;
+      audienceState = st;
+      audEnsureForm(st);
+      const root = $("audience-panel-root");
+      if (root) {
+        root.innerHTML = audienceInnerHtml(st);
+        audienceBind(root);
+      }
+      // 任务由“进行中”转为完成时给一次结果提示（一键改写 / 观众审查）
+      const jobNow = st.job || {};
+      if (prevJob && prevJob.running && !jobNow.running && prevJob.run_id === jobNow.run_id) {
+        if (jobNow.kind === "oneclick") {
+          const res = jobNow.result || {};
+          const okN = (res.applied || []).length;
+          const errs = res.errors || [];
+          const failNote = errs.length ? `，${errs.length} 项失败（${errs.map((x) => x.target_id).join("、")}）` : "";
+          status(
+            okN
+              ? `⚡ 一键改写完成：${okN} 项已应用${failNote}。结果与 diff 见页面顶部「最近一次一键改写结果」卡片；请抽样复检 + 人工确认`
+              : `一键改写未生效${errs[0] ? `：${errs[0].error}` : ""}`,
+            okN ? "ok" : "err"
+          );
+          setTimeout(() => {
+            const card = root && root.querySelector(".aud-oneclick-result");
+            if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 120);
+        } else if (jobNow.kind && jobNow.kind !== "oneclick" && !jobNow.error) {
+          status(jobNow.message || "观众任务完成", "ok");
+        }
+      }
+      // 单独生成改写建议后，自动滚到 diff 确认卡片
+      const pendNow = (st.pending_proposal && st.pending_proposal.proposal_id) || "";
+      if (pendNow && pendNow !== prevPendingId && root) {
+        setTimeout(() => {
+          const card = root.querySelector(".aud-proposal-card");
+          if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 120);
+      }
+      // 改写被采用生成新版本后，自动滚到“最近一次改写结果”卡片（diff 默认展开）
+      if (root && st.active_version && prevActiveVer && st.active_version !== prevActiveVer) {
+        setTimeout(() => {
+          const card = root.querySelector(".aud-rewrite-result") || root.querySelector(".aud-oneclick-result");
+          if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 150);
+      }
+      if (st.job && st.job.running && current && current.id === id) {
+        audiencePollTimer = setTimeout(() => {
+          audienceRefresh().catch(() => {});
+        }, 1500);
+      }
+    } catch (err) {
+      const root = $("audience-panel-root");
+      if (root) {
+        root.innerHTML = `<div class="aud-alert is-err"><strong>加载观众校验失败</strong><span>${esc(err.message || String(err))}</span></div>`;
+      }
+    }
+  }
+
+  function mountAudiencePanel() {
+    const root = $("audience-panel-root");
+    if (!root) return;
+    root.innerHTML = `<p class="muted">加载观众校验状态…</p>`;
+    audienceRefresh().catch((e) => status(e.message || String(e), "err"));
   }
 
   function renderVideoStudio() {
@@ -1889,7 +2835,7 @@
     }
 
     // —— Paged views: purify | cast | episodes | export (detail handled above) ——
-    const page = ["draft", "analyze", "purify", "cast", "scenes", "assets", "episode_parse", "scripts", "episodes", "images", "export"].includes(videoStudioView)
+    const page = ["draft", "analyze", "purify", "cast", "scenes", "assets", "episode_parse", "scripts", "episodes", "images", "audience", "export"].includes(videoStudioView)
       ? videoStudioView
       : "draft";
     if (videoStudioView !== page && videoStudioView !== "detail") videoStudioView = page;
@@ -2080,20 +3026,42 @@
                   ? []
                   : (c.ref_images || []).filter(Boolean);
             const ready = refs.length > 0;
-            const src = ready ? coverUrl(current.id, refs[0]) : "";
+            const pendingRef = job.status === "review" ? (job.pending_rel || job.rel || "") : "";
+            const showRef = ready ? refs[0] : pendingRef;
+            const src = showRef ? coverUrl(current.id, showRef) : "";
             const media = src
-              ? `<button type="button" class="cast-thumb" data-cast-zoom="${esc(refs[0])}" data-cast-name="${esc(name)}" title="放大" ${jobBusy ? "disabled" : ""}>
-                   <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" /></button>`
-              : `<div class="cast-thumb cast-thumb-empty"><span>${jobBusy ? "绘制中…" : "缺定妆"}</span></div>`;
+              ? `<button type="button" class="cast-thumb ${pendingRef ? "is-pending" : ""}" data-cast-zoom="${esc(showRef)}" data-cast-name="${esc(name)}" title="${pendingRef ? "待人工核对 · 点击放大" : "放大"}" ${jobBusy ? "disabled" : ""}>
+                   <img src="${src}" alt="定妆 ${esc(name)}" loading="lazy" />${pendingRef ? `<span class="cast-pending-tag">待人工核对年龄</span>` : ""}</button>`
+              : `<div class="cast-thumb cast-thumb-empty"><span>${job.status === "error" ? "生成失败" : jobBusy ? "绘制中…" : "缺定妆"}</span></div>`;
             const pct = Math.max(0, Math.min(100, Number(job.pct) || (jobBusy ? 8 : 0)));
+            const progKind = job.status === "error" ? "is-error" : (job.status === "review" ? "is-review" : "is-busy");
             const progress =
-              jobBusy || job.status === "error"
-                ? `<div class="cast-progress ${job.status === "error" ? "is-error" : "is-busy"}" data-cast-progress="${esc(name)}">
+              jobBusy || job.status === "error" || job.status === "review"
+                ? `<div class="cast-progress ${progKind}" data-cast-progress="${esc(name)}">
                      <div class="cast-progress-track"><div class="cast-progress-bar" style="width:${pct}%"></div></div>
                      <span class="cast-progress-label">${esc(job.message || "")}${job.error ? ` · ${esc(job.error)}` : ""}</span></div>`
                 : `<div class="cast-progress" data-cast-progress="${esc(name)}" hidden>
                      <div class="cast-progress-track"><div class="cast-progress-bar" style="width:0%"></div></div>
                      <span class="cast-progress-label"></span></div>`;
+            const reviewActions = job.status === "review"
+              ? `<div class="row cast-actions cast-review-actions">
+                   <button type="button" class="primary" data-cast-review="approve" data-cast-review-name="${esc(name)}">通过入库</button>
+                   <button type="button" class="ghost" data-cast-review="reject" data-cast-review-name="${esc(name)}">退回重抽（年龄不符）</button>
+                 </div>` : "";
+            const gateInfo = job.metrics && Object.keys(job.metrics).length
+              ? `脸数 ${job.metrics.faces} · 脸高占比 ${job.metrics.face_h_ratio} · 脸面积 ${job.metrics.face_area_ratio}`
+              : "";
+            const debugInfo = `<details class="cast-debug">
+                <summary>排查信息（实际 Prompt / Seed / Face_ID / Ref）</summary>
+                <div class="cast-debug-body">
+                  <div><b>年龄阶段：</b>${esc(job.age_stage || c.age_stage || "—")}（${esc(job.role_type || c.role_type || "—")} / ${esc(job.age_range || c.age_range || "—")}）</div>
+                  <div><b>Seed：</b><code>${esc(job.seed || c.seed || "")}</code></div>
+                  <div><b>Face_ID：</b><code>${esc(job.face_id || c.face_id || "")}</code></div>
+                  <div><b>Ref：</b><code>${esc(job.rel || pendingRef || refs[0] || "")}</code></div>
+                  ${gateInfo ? `<div><b>硬闸：</b>${esc(gateInfo)}</div>` : ""}
+                  <div><b>实际 Prompt：</b><pre>${esc(job.prompt || c.ref_prompt || c.prompt_en || "")}</pre></div>
+                </div>
+              </details>`;
             const notePrev = esc(c.rework_note || job.note || "");
             return `<article class="cast-card ${jobBusy ? "is-casting" : ""}" data-cast-name="${esc(name)}">
               ${media}
@@ -2107,8 +3075,11 @@
                     <span class="muted prompt-save-hint" data-prompt-hint></span>
                   </div>
                 </details>
+                <div class="cast-struct muted">${esc([c.age_stage, c.age_range, c.role_type, c.gender, c.outfit || c.clothing, c.era].filter(Boolean).join(" · "))}</div>
+                ${debugInfo}
                 <label class="cast-note-label muted">重绘建议<textarea class="cast-note" rows="2" ${jobBusy ? "disabled" : ""}>${notePrev}</textarea></label>
                 ${progress}
+                ${reviewActions}
                 <div class="row cast-actions">
                   <button type="button" class="${ready ? "ghost" : "primary"}" data-cast-ref="${esc(name)}" data-cast-force="1" ${jobBusy ? "disabled" : ""}>${ready ? "重绘定妆" : "生成定妆图"}</button>
                 </div>
@@ -2132,13 +3103,18 @@
          <p class="muted">闸门：设定集 ${wf.freezes?.setting_pack ? "已冻" : "未冻"} · 视觉宪法 ${wf.freezes?.visual_constitution ? "已冻" : "未冻"} · 分镜表 ${wf.freezes?.shot_table ? "已冻" : "未冻"}</p>`
       : "";
 
-    if (page === "draft") {
+    if (page === "audience") {
+      bodyHtml = `<div class="video-page audience-page">
+        ${videoPageHeader("观众市场校验 + 审查后改写（文本旁路 · 不占 H3/Flux 显存）", { backLabel: "返回" })}
+        <div id="audience-panel-root"><p class="muted">加载观众校验状态…</p></div>
+      </div>`;
+    } else if (page === "draft") {
       bodyHtml = `<div class="video-page video-draft-page">
         ${videoPageHeader("短剧底稿（分集表 / 角色 / 场景 / 画幅风格）", { backLabel: "返回书架" })}
         ${wfBar}
         <p class="lede">短剧台只给 short_drama：这里维护分集底稿、角色/场景清单与画幅风格；不走逐章小说正文。保存后依次走 提纯 → 集解析 → 冻结设定 → 定妆 → 逐场剧本确认 → 切片对镜 → 生成合成 → 导出。</p>
-        <div class="row video-draft-actions" style="gap:8px;flex-wrap:wrap;margin:10px 0">
-          <button type="button" class="ghost" data-vpage="purify">下一步：提纯 →</button>
+        <div class="row video-draft-actions">
+          <button type="button" class="primary" data-vpage="purify">下一步：提纯 →</button>
           <button type="button" class="ghost" data-vpage="episode_parse">集解析 →</button>
           <button type="button" class="ghost" data-vpage="scripts">逐场剧本 →</button>
           <button type="button" class="ghost" data-vpage="assets">素材库</button>
@@ -2173,18 +3149,24 @@
     } else if (page === "purify") {
       const srcOutlineEps = (proj.episode_outline?.episodes || []).filter((e) => e && e.index);
       const srcRows = srcOutlineEps
-        .map((e) => ({
-          idx: Number(e.index),
-          title: String(e.title || ""),
-          chapters: (e.chapters || []).join(","),
-          chars: Number(e.source_char_count || String(e.source_text || "").length || 0),
-          head: String(e.source_text || "")
-            .split("\n")
-            .filter((l) => l && !l.startsWith("## "))
-            .join(" ")
-            .trim()
-            .slice(0, 36),
-        }))
+        .map((e) => {
+          const chList = (Array.isArray(e.chapters) ? e.chapters : [])
+            .map((x) => String(x || "").trim())
+            .filter(Boolean);
+          return {
+            idx: Number(e.index),
+            title: String(e.title || ""),
+            chapters: chList.join("、"),
+            chapterList: chList,
+            chars: Number(e.source_char_count || String(e.source_text || "").length || 0),
+            head: String(e.source_text || "")
+              .split("\n")
+              .filter((l) => l && !l.startsWith("## "))
+              .join(" ")
+              .trim()
+              .slice(0, 48),
+          };
+        })
         .sort((a, b) => a.idx - b.idx);
       const srcGot = srcRows.filter((r) => r.chars > 0);
       const srcTotal = srcGot.reduce((a, r) => a + r.chars, 0);
@@ -2207,7 +3189,11 @@
                     .map(
                       (r) => `<div class="src-split-row">
                         <span class="src-split-idx">E${String(r.idx).padStart(2, "0")}</span>
-                        <span class="muted">${esc(r.chapters || "—")}</span>
+                        <span class="src-split-chapters">${
+                          r.chapterList.length
+                            ? r.chapterList.map((c) => `<span class="src-split-chip">${esc(c)}</span>`).join("")
+                            : `<span class="muted">—</span>`
+                        }</span>
                         <span class="src-split-chars">${esc(r.chars)}</span>
                         <span class="src-split-head-txt">${esc(r.head || "—")}</span>
                       </div>`
@@ -2222,7 +3208,7 @@
         <div class="video-page video-purify-card">
           ${videoPageHeader("提纯 · 规划", { backLabel: "返回短剧台" })}
           <div class="section-h">导演提纯 · 规划</div>
-          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置。总时长 = 集数 × 每集分钟。本页只保存规划；分集大纲在下一步「集解析」生成。可用「重新调整集数」改到最多 200 集。</p>
+          <p class="video-plan-lead">集数与每集<strong>分钟</strong>分开设置（每集 1–10 分钟，短剧常用 2–3 分钟）。总时长 = 集数 × 每集分钟。本页只保存规划；分集大纲在下一步「集解析」生成。可用「重新调整集数」改到最多 200 集。</p>
           <div class="video-plan-grid">
             <label class="video-plan-field">目标集数
               <input id="v-ep-target" name="episode_count" type="number" min="1" max="200" value="${esc(epInputVal)}" />
@@ -2332,9 +3318,12 @@
       bodyHtml = `
         <div class="video-page video-cast-card">
           ${videoPageHeader("④人物定妆入库", { backLabel: "返回集解析" })}
-          <div class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="row between cast-top-bar" style="align-items:center;gap:8px;flex-wrap:wrap">
             <div class="section-h" style="margin:0">定妆 / 场景 BG · ${esc(castChars.length)} 人 · 缺 ${esc(castMissing.length)}</div>
-            <div class="row" style="gap:8px">
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
+              <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
+              <button type="button" class="ghost" data-manual-char-toggle="cast">+ 手动添加角色</button>
               <button type="button" class="primary" data-vpage="scenes">下一步：场景入库 →</button>
             </div>
           </div>
@@ -2345,12 +3334,8 @@
             <span class="css-k">分辨率</span><span>${esc(rend.resolution || "720p")}</span>
             <span class="cast-style-note">重绘会按当前画风重画；旧图若画风不一致，不会被当成锁脸参考图。</span>
           </div>
+          ${castTaskFlowHtml(castJobs)}
           <div class="cast-grid">${castCards}</div>
-          <div class="row cast-toolbar" style="gap:8px;flex-wrap:wrap;margin-top:10px">
-            <button type="button" class="primary" data-cast-ref-all-missing>补全缺失定妆</button>
-            <button type="button" class="ghost" data-cast-ref-all-force>全部重绘定妆</button>
-          </div>
-          ${manualAddCharacterHtml("cast")}
         </div>`;
     } else if (page === "scenes") {
       const locs = proj.locks?.locations || [];
@@ -2522,11 +3507,21 @@
           <p class="lede">提纯之后 · 剧本提取师：①按目标集数生成大纲 ②从大纲提取主要角色/场景 ③原文切成 N 份。确认清单后冻结，再进定妆。不拆镜头。</p>
           <div class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0">
             <button type="button" class="primary" data-vact="episode_parse">${parseDone ? "重新集解析" : "开始集解析"}</button>
+            ${
+              frozen
+                ? `<button type="button" class="freeze-big-btn freeze-inline is-frozen" data-vpage="cast">✅ 设定已冻结 · 进入定妆 →</button>`
+                : `<button type="button" class="freeze-big-btn freeze-inline" data-vact="confirm" ${parseDone ? "" : "disabled"} title="${parseDone ? "确认下方角色清单与场景清单后冻结；冻结前不能生成定妆图" : "完成集解析后才能冻结设定"}">🔒 冻结设定，进入定妆 →</button>`
+            }
             <button type="button" class="ghost" data-vpage="scripts" ${parseDone ? "" : "disabled"} title="${parseDone ? "" : "需先完成集解析"}">下一步：逐场剧本 →</button>
             <button type="button" class="ghost" data-vpage="cast" ${frozen ? "" : "disabled"} title="${frozen ? "" : "需先冻结设定"}">下一步：人物入库 →</button>
             <button type="button" class="ghost" data-vpage="episodes" ${parseDone ? "" : "disabled"}>查看集列表</button>
             <button type="button" class="ghost" data-prompt-save-all ${parseDone ? "" : "disabled"}>保存全部提示词</button>
           </div>
+          ${
+            frozen
+              ? ""
+              : `<p class="muted" style="margin:-4px 0 10px">${parseDone ? "确认下方角色清单与场景清单后点上方「🔒 冻结设定，进入定妆 →」；冻结前不能生成定妆图。" : "完成集解析后才能冻结设定。"}</p>`
+          }
           <div class="section-h">分集大纲（${esc(oeps.length)} 集）</div>
           ${
             oeps.length
@@ -2538,14 +3533,6 @@
           ${parseDone ? manualAddCharacterHtml("parse") : ""}
           <div class="section-h" style="margin-top:14px">场景清单（确认闸）</div>
           ${locList}
-          <div class="freeze-gate" style="margin-top:18px">
-            ${
-              frozen
-                ? `<button type="button" class="freeze-big-btn is-frozen" data-vpage="cast">✅ 设定已冻结 · 进入定妆 →</button>`
-                : `<button type="button" class="freeze-big-btn" data-vact="confirm" ${parseDone ? "" : "disabled"}>🔒 冻结设定，进入定妆 →</button>
-                   <p class="muted" style="margin-top:6px">${parseDone ? "确认上方角色清单与场景清单后，点此冻结；冻结前不能生成定妆图。" : "完成集解析后才能冻结设定。"}</p>`
-            }
-          </div>
         </div>`;
     } else if (page === "scripts") {
       const outline = proj.episode_outline || {};
@@ -2553,7 +3540,9 @@
       const parseDone = !!outline.done && oeps.length > 0;
       const scriptsList = (proj.episode_scripts || []).filter((x) => x && typeof x === "object");
       const byEp = new Map(scriptsList.map((x) => [Number(x.episode) || 0, x]));
-      const epN = Math.max(1, Math.min(200, epSuggest || oeps.length || 1));
+      const draftEps = ((proj.short_drama || {}).episodes || []).filter((x) => x && typeof x === "object");
+      const draftByEp = new Map(draftEps.map((x) => [Number(x.index) || 0, x]));
+      const epN = Math.max(1, Math.min(200, epSuggest || oeps.length || draftEps.length || 1));
       if (!videoScriptEp || Number(videoScriptEp) < 1 || Number(videoScriptEp) > epN) {
         let pick = 1;
         for (let i = 1; i <= epN; i += 1) {
@@ -2567,8 +3556,11 @@
       }
       const epIdx = Number(videoScriptEp);
       const cur = byEp.get(epIdx) || null;
+      const draftEp = draftByEp.get(epIdx) || null;
       const epsForList = oeps.length
         ? oeps
+        : draftEps.length
+        ? draftEps.map((e) => ({ index: e.index, title: e.title || `第${e.index}集`, summary: e.core || e.summary || "" }))
         : Array.from({ length: epN }, (_, i) => ({ index: i + 1, title: `第${i + 1}集`, summary: "" }));
       const scriptPill = (sc) => {
         if (!sc || !Array.isArray(sc.scenes) || !sc.scenes.length) return `<span class="ep-pill">未生成</span>`;
@@ -2587,7 +3579,7 @@
         ["action_no_dialogue", "无台词动作"],
         ["action_walk_no_dialogue", "走位·行走"],
         ["action_turn_no_dialogue", "走位·转身"],
-        ["action_stand_sit_no_dialogue", "走位·起身/坐下"],
+        ["action_stand_sit_no_dialogue", "状态·坐姿/站姿"],
         ["dialogue", "对白（旧）"],
         ["action", "动作（旧）"],
         ["silent_action", "无声动作（旧）"],
@@ -2606,7 +3598,7 @@
         ["walk_in", "入画 walk_in"],
         ["walk_out", "出画 walk_out"],
         ["cross_screen", "横穿 cross_screen"],
-        ["stand_up_sit_down", "起身/坐下 stand_up_sit_down"],
+        ["stand_up_sit_down", "坐姿/站姿状态 stand_up_sit_down"],
         ["turn_around", "原地转身 turn_around"],
         ["multi_blocking", "多走位 multi_blocking"],
       ];
@@ -2677,16 +3669,21 @@
                         : "";
                       return `<div class="script-shot" data-ss-shot="${hi}" data-shot-id="${esc(shId)}" data-walk-stage="${esc(walkStage)}" data-walk-split="${sh.walk_progression_split ? "1" : "0"}">
                         <div class="script-shot-head">
-                          <strong>#${hi + 1}${shId ? ` · ${esc(shId)}` : ""} · ${esc(sh.framing || "中景")}</strong>
-                          ${walkBadge}
-                          <label>时长<input class="script-num" type="number" min="${isWalk ? 2 : 4}" max="${isWalk ? 4 : 8}" step="0.5" data-ss-field="target_sec" value="${esc(sh.target_sec ?? (isWalk ? 3 : 6))}" />s</label>
-                          <label>表演类型
-                            <select class="script-in" data-ss-field="performance_type">${opts
-                              .map(([v, lab]) => `<option value="${esc(v)}"${pt === v ? " selected" : ""}>${esc(lab)} (${esc(v)})</option>`)
-                              .join("")}</select>
-                          </label>
-                          <label class="check-row"><input type="checkbox" data-ss-field="needs_lipsync" ${sh.needs_lipsync ? "checked" : ""} />需要对口型</label>
-                          <label>对口型角色<input class="script-in" data-ss-field="lipsync_target" value="${esc(sh.lipsync_target || "")}" placeholder="角色名，留空自动取说话人" /></label>
+                          <div class="script-shot-title">
+                            <strong>#${hi + 1}${shId ? ` · ${esc(shId)}` : ""}</strong>
+                            <span class="ep-pill">${esc(sh.framing || "中景")}</span>
+                            ${walkBadge}
+                          </div>
+                          <div class="script-shot-controls">
+                            <label class="script-duration">时长（秒）<input class="script-num" type="number" min="${isWalk ? 2 : 4}" max="${isWalk ? 4 : 8}" step="0.5" data-ss-field="target_sec" value="${esc(sh.target_sec ?? (isWalk ? 3 : 6))}" /></label>
+                            <label class="script-ptype">表演类型
+                              <select class="script-in" data-ss-field="performance_type" title="${esc(pt)}">${opts
+                                .map(([v, lab]) => `<option value="${esc(v)}"${pt === v ? " selected" : ""}>${esc(lab)} (${esc(v)})</option>`)
+                                .join("")}</select>
+                            </label>
+                            <label>对口型角色<input class="script-in" data-ss-field="lipsync_target" value="${esc(sh.lipsync_target || "")}" placeholder="角色名，留空自动取说话人" /></label>
+                            <label class="check-row"><input type="checkbox" data-ss-field="needs_lipsync" ${sh.needs_lipsync ? "checked" : ""} />需要对口型</label>
+                          </div>
                         </div>
                         <div class="script-shot-grid">
                           <label>角色（逗号分隔）<input class="script-in" data-ss-field="cast" value="${esc((sh.cast || []).join("，"))}" /></label>
@@ -2695,7 +3692,7 @@
                           <label>情绪状态<input class="script-in" data-ss-field="emotion_state" value="${esc(sh.emotion || sh.emotion_state || "")}" /></label>
                           <label>环境音<input class="script-in" data-ss-field="ambient_sfx" value="${esc(sh.ambient_sfx || sc.ambient_sfx || "")}" /></label>
                         </div>
-                        <div class="script-shot-grid">
+                        <div class="script-shot-grid script-grid-2">
                           <label>走位需求 scene_need<select class="script-in" data-ss-field="scene_need">${optsHtml(optList(SCENE_NEED_OPTS, sh.scene_need), sh.scene_need)}</select></label>
                           <label>景别档位 shot_size<select class="script-in" data-ss-field="shot_size">${optsHtml(optList(SHOT_SIZE_OPTS, sh.shot_size), sh.shot_size)}</select></label>
                           <label>对白模式 dialogue_mode<select class="script-in" data-ss-field="dialogue_mode">${optsHtml(optList(DIALOGUE_MODE_OPTS, sh.dialogue_mode), sh.dialogue_mode)}</select></label>
@@ -2724,12 +3721,67 @@
               })
               .join("")
           : `<p class="muted">点「生成逐场剧本」生成本集约 ${esc(epSecDef)} 秒逐场稿；生成后可逐场/逐镜编辑再人工确认。</p>`;
+      const draftScenes = draftEp && Array.isArray(draftEp.scenes) ? draftEp.scenes : [];
+      const draftSyncHtml = draftEp
+        ? `<details class="script-draft-sync" open>
+            <summary class="row between" style="align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>📖 分集底稿逐场（与对话卡片模式同一 project.json 真源，编辑同步）</strong>
+              <span class="ep-pill">${esc(draftScenes.length)} 场</span>
+              <span class="ep-pill">${esc(draftEp.duration || draftEp.target_sec || epSecDef)}s</span>
+              <span class="ep-pill">旁白 ${esc(draftScenes.reduce((n, s) => n + ((s.voiceover || []).length || (s.narration || []).length || 0), 0))} · 短句 ${esc(draftScenes.reduce((n, s) => n + ((s.dialogue || s.dialogues || []).length), 0))}</span>
+              ${draftEp.validation && draftEp.validation.ok === false ? `<span class="ep-pill is-warn">⛔ 解析校验标红 ${esc((draftEp.validation.errors || []).length)} 项</span>` : `<span class="ep-pill is-ok">解析完整</span>`}
+            </summary>
+            <p class="muted" style="margin:8px 0 10px">核心：${esc(draftEp.core || draftEp.core_conflict || "—")} · 钩子：${esc(draftEp.hook || "—")}</p>
+            <div class="sd-draft-list" style="display:grid;gap:8px">
+            ${draftScenes
+              .map((sc) => {
+                const dsp = sc.dialogue || sc.dialogues || [];
+                const voArr = sc.voiceover || [];
+                const voText = voArr.length
+                  ? voArr.map((v) => (typeof v === "string" ? v : v.text || "")).filter(Boolean).join("\n")
+                  : (sc.narration || []).join("\n");
+                const dlgText = dsp
+                  .map((d) => (typeof d === "string" ? d : d.speaker ? `${d.speaker}：${d.text || ""}` : d.text || ""))
+                  .join("\n");
+                const acts = (sc.actions || sc.action || []).join("\n");
+                const vis = Array.isArray(sc.visual) ? sc.visual.join("\n") : sc.visual || "";
+                return `<details class="script-scene" data-ss-draft-scene="${esc(sc.scene_no)}">
+                  <summary><strong>第${esc(sc.scene_no)}场 · ${esc(sc.scene_title || sc.title || "场景")}</strong>
+                    <span class="ep-pill">${esc(sc.location || "未定地点")}</span>
+                    <span class="ep-pill">${esc(sc.time || sc.time_of_day || "时段未定")}</span>
+                    <span class="ep-pill">旁白 ${esc(voText ? voText.split("\n").length : 0)} · 短句 ${esc(dsp.length)} · 道具 ${esc((sc.props || []).length)}</span>
+                  </summary>
+                  <div style="display:grid;gap:8px;margin-top:8px">
+                    <div class="script-scene-head">
+                      <label>场名<input class="script-in" data-ss-draft-field="scene_title" value="${esc(sc.scene_title || sc.title || "")}" /></label>
+                      <label>地点<input class="script-in" data-ss-draft-field="location" value="${esc(sc.location || "")}" /></label>
+                      <label>时段<input class="script-in" data-ss-draft-field="time" value="${esc(sc.time || sc.time_of_day || "")}" /></label>
+                    </div>
+                    <label>画面 visual<textarea class="script-ta" rows="3" data-ss-draft-field="visual">${esc(vis)}</textarea></label>
+                    <label>动作 actions（每行一条）<textarea class="script-ta" rows="3" data-ss-draft-field="actions">${esc(acts)}</textarea></label>
+                    <label>旁白 voiceover（offscreen_voiceover / needs_lipsync=false / 严格保留原文）<textarea class="script-ta" rows="2" data-ss-draft-field="voiceover">${esc(voText)}</textarea></label>
+                    <label>同屏短句 dialogue（角色：台词 → onscreen_dialogue / needs_lipsync=true）<textarea class="script-ta" rows="3" data-ss-draft-field="dialogue">${esc(dlgText)}</textarea></label>
+                    <div class="script-scene-head">
+                      <label>道具 props<input class="script-in" data-ss-draft-field="props" value="${esc((sc.props || []).join("、"))}" /></label>
+                      <label>连续性<input class="script-in" data-ss-draft-field="continuity" value="${esc((sc.continuity || []).join("；"))}" /></label>
+                      <label>合规边界<input class="script-in" data-ss-draft-field="compliance_notes" value="${esc((sc.compliance_notes || sc.compliance || []).join("；"))}" /></label>
+                    </div>
+                    <div class="cm-actions">
+                      <button type="button" class="primary" data-ss-draft-save="${esc(sc.scene_no)}">保存本场（写回同一 project.json）</button>
+                    </div>
+                  </div>
+                </details>`;
+              })
+              .join("")}
+            </div>
+          </details>`
+        : "";
       const allConfirmed = confirmedN === epsForList.length && epsForList.length > 0;
       bodyHtml = `<div class="video-page video-scripts-card">
         ${videoPageHeader("③½单集逐场剧本（人工确认后才可切片对镜）", { backLabel: "返回集解析" })}
         ${wfBar}
-        <p class="lede">集解析后、切片对镜前：按约 ${esc(epSecDef)} 秒生成逐场剧本，必须包含台词、说话人与倾听人、角色起势/连续动作、多人左中右站位、情绪状态与环境音。走位镜头（walk_in / walk_out / turn_around / stand_up_sit_down）自动拆成「中全景走 1–2 步停住(2–4s) → 中景到达/停住 → 特写说话/反应(有台词才拆)」，并带 scene_need / shot_size / start_pose_en / end_pose_en / continuity / audio_policy。人工确认后切片对镜会硬继承 performance_type / body_motion_en / speakers / listeners / composition_layout / needs_lipsync / lipsync_target 及全部走位字段。</p>
-        ${!parseDone ? `<p class="muted">请先在「③集解析」完成分集大纲与原文切分，再生成逐场剧本。</p>` : ""}
+        <p class="lede">集解析后、切片对镜前：按约 ${esc(epSecDef)} 秒生成逐场剧本，必须包含台词、说话人与倾听人、角色起势/连续动作、多人左中右站位、情绪状态与环境音。走位镜头（walk_in / walk_out / turn_around）自动拆成「中全景走 1–2 步停住(2–4s) → 中景到达/停住 → 特写说话/反应(有台词才拆)」；stand_up_sit_down 按“已坐稳/已站定”的稳定状态镜头出片（只做小幅自然微动作 + 画外音，不做完整起坐过渡）。所有走位镜头带 scene_need / shot_size / start_pose_en / end_pose_en / continuity / audio_policy。人工确认后切片对镜会硬继承 performance_type / body_motion_en / speakers / listeners / composition_layout / needs_lipsync / lipsync_target 及全部走位字段。</p>
+        ${!parseDone ? `<p class="muted">当前未完成集解析：下方仍同步显示分集底稿逐场原文（不压缩）；集解析/生成逐场分镜仍被闸门锁定。</p>` : ""}
         <div class="script-summary-row">
           <span class="ep-pill">共 ${epsForList.length} 集</span>
           <span class="ep-pill ${allConfirmed ? "is-ok" : "is-warn"}">已确认 ${confirmedN}/${epsForList.length}</span>
@@ -2761,6 +3813,7 @@
               <button type="button" class="ghost" data-ss-save="${epIdx}" data-ss-accepted="0" ${cur && (cur.scenes || []).length ? "" : "disabled"}>保存草稿（待确认）</button>
               <button type="button" class="primary" data-ss-save="${epIdx}" data-ss-accepted="1" ${cur && (cur.scenes || []).length ? "" : "disabled"}>保存并人工确认（允许切片）</button>
             </div>
+            ${draftSyncHtml}
             ${sceneEditorHtml}
           </section>
         </div>
@@ -2980,10 +4033,21 @@
 
     panel.innerHTML = `${pageNav(page)}${bodyHtml}`;
 
+    if (page === "audience") {
+      mountAudiencePanel();
+    }
+
     const syncEpPlanHint = () => {
       const hint = $("v-ep-plan-hint");
-      const n = Math.max(1, Math.min(200, Number($("v-ep-target")?.value || epSuggest) || 1));
-      const mins = Math.max(1, Math.min(10, Number($("v-ep-min")?.value || epMinDef) || 1));
+      const tEl = $("v-ep-target");
+      const mEl = $("v-ep-min");
+      const rawN = Number(tEl?.value || 0);
+      const rawM = Number(mEl?.value || 0);
+      const n = Math.max(1, Math.min(200, rawN > 0 ? rawN : epSuggest));
+      const mins = Math.max(1, Math.min(10, rawM > 0 ? rawM : epMinDef));
+      // 输入越界时把输入框一起夹回合法范围，避免「框里写 20、下面按 10 算」的歧义
+      if (tEl && tEl.value !== "" && Number.isFinite(rawN) && rawN !== n) tEl.value = String(n);
+      if (mEl && mEl.value !== "" && Number.isFinite(rawM) && rawM !== mins) mEl.value = String(mins);
       const note = ($("v-director-note")?.value || "").trim();
       videoPlanDraft = { episode_count: n, episode_min: mins, note };
       const sec = mins * 60;
@@ -3057,6 +4121,7 @@
     });
     bindManualAddCharacter(panel);
     bindEpisodeScriptHandlers(panel);
+    bindEpisodeScriptSliceHandlers(panel);
     bindDramaDraftHandlers(panel);
     panel.querySelectorAll("[data-enter-ep]").forEach((btn) => {
       btn.onclick = () => goVideoPage("detail", { ep: Number(btn.dataset.enterEp) });
@@ -3324,37 +4389,7 @@
       };
     });
 
-    panel.querySelectorAll("[data-gen-script-ep]").forEach((btn) => {
-      btn.onclick = async () => {
-        const ep = Number(btn.dataset.genScriptEp);
-        const card = btn.closest("[data-ep-card]");
-        const label = btn.innerHTML;
-        btn.disabled = true;
-        btn.innerHTML = "生成中…";
-        card?.classList.add("is-casting");
-        try {
-          setBusy(true);
-          status(`第 ${ep} 集：读原文 → 导演扩写台词动作 → 切片…（约 1–2 分钟）`, "ok");
-          const res = await api(`/api/novels/${current.id}/video/episode/script`, {
-            method: "POST",
-            body: JSON.stringify({ ep, note: "" }),
-          });
-          const n = Number(res.clip_count || 0);
-          videoStudioView = "detail";
-          videoSelectedEp = ep;
-          videoSelectedClipId = null;
-          status(n ? `第 ${ep} 集已切出 ${n} 片` : `第 ${ep} 集剧本已生成，但还没切片`, n ? "ok" : "err");
-          await refreshVideo();
-        } catch (err) {
-          status(err.message || "本集剧本生成失败", "err");
-        } finally {
-          btn.disabled = false;
-          btn.innerHTML = label;
-          card?.classList.remove("is-casting");
-          setBusy(false);
-        }
-      };
-    });
+    bindEpisodeScriptSliceHandlers(panel);
 
     panel.querySelectorAll("[data-sp-act]").forEach((btn) => {
       btn.onclick = async () => {
@@ -3679,14 +4714,97 @@
     }
   }
 
+  function castTaskFlowHtml(jobs) {
+    const entries = Object.entries(jobs || {})
+      .filter(([, j]) => j && typeof j === "object")
+      .map(([k, j], idx) => ({ ...j, name: j.name || k, _idx: idx }));
+    if (!entries.length) return "";
+    const rank = { running: 0, queued: 1, review: 2, error: 3, done: 4, skipped: 5 };
+    entries.sort((a, b) => {
+      const ra = rank[a.status] ?? 9;
+      const rb = rank[b.status] ?? 9;
+      if (ra !== rb) return ra - rb;
+      return a._idx - b._idx;
+    });
+    const running = entries.filter((j) => j.status === "running");
+    const queued = entries.filter((j) => j.status === "queued");
+    const failed = entries.filter((j) => j.status === "error");
+    const done = entries.filter((j) => j.status === "done" || j.status === "skipped");
+    const active = running.length + queued.length;
+    const cur = running[0] || queued[0] || null;
+    const curPct = cur ? Math.max(0, Math.min(100, Number(cur.pct) || (cur.status === "queued" ? 4 : 12))) : 0;
+    const LABEL = {
+      running: "⏳ 进行中",
+      queued: "⚪ 排队中",
+      error: "⚠️ 失败",
+      done: "✅ 完成",
+      skipped: "✅ 已有",
+    };
+    const rowsHtml = entries
+      .map((j) => {
+        const st = j.status || "queued";
+        const pct = Math.max(0, Math.min(100, Number(j.pct) || (st === "queued" ? 4 : st === "running" ? 12 : 0)));
+        const detail =
+          st === "error"
+            ? j.error || j.message || "生成失败"
+            : st === "running"
+              ? j.message || "定妆绘制中…"
+              : st === "queued"
+                ? j.message || "排队中…"
+                : j.message || "";
+        return `<li class="ctf-item is-${esc(st)}" data-ctf-name="${esc(j.name)}">
+            <span class="ctf-name">${esc(j.name)}</span>
+            <span class="ctf-chip">${esc(LABEL[st] || st)}${st === "running" ? ` ${esc(pct)}%` : ""}</span>
+            <div class="ctf-bar" aria-hidden="true"><i style="width:${pct}%"></i></div>
+            <span class="ctf-msg" title="${esc(detail)}">${esc(detail)}</span>
+          </li>`;
+      })
+      .join("");
+    return `<section id="cast-task-flow" class="cast-task-flow ${active ? "is-active" : "is-idle"}" aria-label="定妆任务流">
+        <div class="ctf-head">
+          <strong>🎨 定妆任务流</strong>
+          <span class="ctf-sum">${active ? `进行中 ${running.length} · 排队 ${queued.length}` : "队列空闲"} · 完成 ${done.length} · 失败 ${failed.length}</span>
+        </div>
+        ${
+          cur
+            ? `<div class="ctf-now">
+                <div class="ctf-now-track"><i style="width:${curPct}%"></i></div>
+                <span class="ctf-now-label">当前：${esc(cur.name)} · ${esc(cur.message || (cur.status === "queued" ? "排队中…" : "定妆绘制中…"))}</span>
+              </div>`
+            : ""
+        }
+        <ol class="ctf-list">${rowsHtml}</ol>
+      </section>`;
+  }
+
+  function patchCastTaskFlow(jobs) {
+    const panel = $("video-panel");
+    if (!panel) return;
+    const cur = panel.querySelector("#cast-task-flow");
+    const html = castTaskFlowHtml(jobs);
+    if (!cur) {
+      if (!html) return;
+      const grid = panel.querySelector(".cast-grid");
+      if (grid) grid.insertAdjacentHTML("beforebegin", html);
+      return;
+    }
+    if (!html) {
+      cur.remove();
+      return;
+    }
+    cur.outerHTML = html;
+  }
+
   function patchCastJobUI(jobs) {
     const panel = $("video-panel");
     if (!panel || !jobs) return;
+    patchCastTaskFlow(jobs);
     Object.entries(jobs).forEach(([name, job]) => {
       const card = [...panel.querySelectorAll(".cast-card")].find((el) => el.dataset.castName === name);
       if (!card) return;
       const busy = job.status === "running" || job.status === "queued";
       card.classList.toggle("is-casting", busy);
+      card.classList.toggle("is-cast-error", job.status === "error");
       const prog = card.querySelector("[data-cast-progress]");
       if (prog) {
         if (busy || job.status === "error") {
@@ -3715,6 +4833,10 @@
       });
       const thumb = card.querySelector(".cast-thumb");
       if (thumb && thumb.tagName === "BUTTON") thumb.disabled = busy;
+      if (thumb && thumb.classList.contains("cast-thumb-empty")) {
+        const span = thumb.querySelector("span");
+        if (span) span.textContent = job.status === "error" ? "生成失败" : busy ? "绘制中…" : "缺定妆";
+      }
     });
   }
 
@@ -3971,61 +5093,127 @@
   }
 
   function manualAddCharacterHtml(where) {
-    const id = `manual-char-${where}`;
-    return `<div class="manual-char-add" data-manual-char-box="${esc(where)}" style="margin-top:10px">
+    return `<div class="manual-char-add" data-manual-char-box="${esc(where)}">
         <button type="button" class="ghost" data-manual-char-toggle="${esc(where)}">+ 手动添加角色</button>
-        <div class="row manual-char-form" id="${id}" hidden style="gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center">
-          <input type="text" data-manual-char-name placeholder="角色名（必填）" maxlength="40" />
-          <input type="text" data-manual-char-appearance placeholder="外貌描述（用于定妆）" maxlength="300" style="min-width:260px" />
-          <input type="text" data-manual-char-role placeholder="身份/角色（可选）" maxlength="60" />
-          <button type="button" class="primary" data-manual-char-save="${esc(where)}">添加</button>
-          <button type="button" class="ghost" data-manual-char-cancel="${esc(where)}">取消</button>
-        </div>
-        <p class="muted" style="margin:4px 0 0">大纲漏掉的重要角色可在此补充；冻结后、定妆页也能随时添加，已有角色不会被删除。</p>
       </div>`;
   }
 
-  function bindManualAddCharacter(panel) {
-    panel.querySelectorAll("[data-manual-char-toggle]").forEach((btn) => {
-      btn.onclick = () => {
-        const box = btn.closest("[data-manual-char-box]");
-        const form = box?.querySelector(".manual-char-form");
-        if (!form) return;
-        form.hidden = !form.hidden;
-        if (!form.hidden) form.querySelector("[data-manual-char-name]")?.focus();
-      };
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest("[data-cast-review]") : null;
+  if (!btn || !current) return;
+  const name = btn.dataset.castReviewName || "";
+  const approve = btn.dataset.castReview === "approve";
+  if (!name) return;
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/novels/${current.id}/video/cast-review`, {
+      method: "POST",
+      body: JSON.stringify({ name, approve }),
     });
-    panel.querySelectorAll("[data-manual-char-cancel]").forEach((btn) => {
-      btn.onclick = () => {
-        const form = btn.closest("[data-manual-char-box]")?.querySelector(".manual-char-form");
-        if (form) form.hidden = true;
-      };
-    });
-    panel.querySelectorAll("[data-manual-char-save]").forEach((btn) => {
-      btn.onclick = async () => {
-        const form = btn.closest("[data-manual-char-box]")?.querySelector(".manual-char-form");
-        const name = (form?.querySelector("[data-manual-char-name]")?.value || "").trim();
-        const appearance = (form?.querySelector("[data-manual-char-appearance]")?.value || "").trim();
-        const role = (form?.querySelector("[data-manual-char-role]")?.value || "").trim();
+    if (res.project) videoState.project = res.project;
+    videoState.cast_ref_jobs = res.cast_ref_jobs || videoState.cast_ref_jobs;
+    render();
+    status(approve ? `已人工通过并入库：${name}` : `已退回重抽：${name}`, approve ? "ok" : "err");
+  } catch (err) {
+    status(`人工核对失败：${err.message || err}`, "err");
+    btn.disabled = false;
+  }
+});
+
+  function openManualCharacterModal() {
+    if (!current) return;
+    let modal = document.getElementById("manual-char-modal");
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "manual-char-modal";
+      modal.className = "desk-modal manual-char-modal";
+      modal.hidden = true;
+      modal.innerHTML = `<div class="desk-modal-panel manual-char-dialog" role="dialog" aria-modal="true" aria-labelledby="manual-char-title">
+          <div class="desk-modal-head">
+            <strong id="manual-char-title">➕ 手动添加角色</strong>
+            <button type="button" class="ghost manual-char-x" data-manual-char-close aria-label="关闭">×</button>
+          </div>
+          <p class="muted manual-char-tip">大纲漏掉的重要角色可在此补充；冻结后、定妆页也能随时添加，已有角色不会被删除。</p>
+          <label class="manual-char-field">角色名（必填）
+            <input type="text" data-manual-char-name placeholder="例如：少年陈默 / 二胖" maxlength="40" />
+          </label>
+          <label class="manual-char-field">外貌描述（用于定妆）
+            <input type="text" data-manual-char-appearance placeholder="年龄 / 身高体型 / 发型 / 五官 / 服装" maxlength="300" />
+          </label>
+          <label class="manual-char-field">身份/角色（可选）
+            <input type="text" data-manual-char-role placeholder="例如：主角好友 / 反派" maxlength="60" />
+          </label>
+          <div class="row manual-char-actions" style="gap:8px;justify-content:flex-end;margin-top:12px">
+            <button type="button" class="ghost" data-manual-char-close>取消</button>
+            <button type="button" class="primary" data-manual-char-save>添加角色</button>
+          </div>
+        </div>`;
+      document.body.appendChild(modal);
+      modal.addEventListener("click", (e) => {
+        if (e.target === modal) closeManualCharacterModal();
+      });
+      modal.querySelectorAll("[data-manual-char-close]").forEach((b) => {
+        b.onclick = () => closeManualCharacterModal();
+      });
+      modal.querySelector("[data-manual-char-name]")?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") modal.querySelector("[data-manual-char-save]")?.click();
+      });
+      modal.querySelector("[data-manual-char-save]").onclick = async () => {
+        const btn = modal.querySelector("[data-manual-char-save]");
+        const name = (modal.querySelector("[data-manual-char-name]")?.value || "").trim();
+        const appearance = (modal.querySelector("[data-manual-char-appearance]")?.value || "").trim();
+        const role = (modal.querySelector("[data-manual-char-role]")?.value || "").trim();
         if (!name) {
           status("请填写角色名", "err");
+          modal.querySelector("[data-manual-char-name]")?.focus();
           return;
         }
-        btn.disabled = true;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "添加中…";
+        }
         try {
           const res = await api(`/api/novels/${current.id}/video/characters`, {
             method: "POST",
             body: JSON.stringify({ name, appearance, role }),
           });
+          closeManualCharacterModal();
           await refreshVideo();
-          renderVideoStudio();
-          status(res?.added === false ? `角色「${name}」已在清单中` : `已添加角色「${name}」，可在定妆页生成定妆图`, "ok");
+          status(
+            res?.added === false ? `角色「${name}」已在清单中` : `已添加角色「${name}」，可在定妆页生成定妆图`,
+            "ok"
+          );
         } catch (err) {
           status(err.message || "添加角色失败", "err");
         } finally {
-          btn.disabled = false;
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "添加角色";
+          }
         }
       };
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && modal && !modal.hidden) closeManualCharacterModal();
+      });
+    }
+    modal.querySelectorAll("input").forEach((inp) => {
+      inp.value = "";
+    });
+    modal.hidden = false;
+    modal.classList.add("on");
+    setTimeout(() => modal.querySelector("[data-manual-char-name]")?.focus(), 0);
+  }
+
+  function closeManualCharacterModal() {
+    const modal = document.getElementById("manual-char-modal");
+    if (!modal) return;
+    modal.hidden = true;
+    modal.classList.remove("on");
+  }
+
+  function bindManualAddCharacter(panel) {
+    panel.querySelectorAll("[data-manual-char-toggle]").forEach((btn) => {
+      btn.onclick = () => openManualCharacterModal();
     });
   }
 
@@ -5161,13 +6349,487 @@
     renderChatAgentBar();
   }
 
+  const PROPOSAL_TYPE_LABELS = {
+    short_drama: "短剧",
+    short_story: "短篇",
+    serial: "长篇",
+  };
+  const PROPOSAL_STYLE_OPTIONS = [
+    ["live", "真人"],
+    ["3d", "3D"],
+    ["anime", "动漫"],
+    ["comic", "漫画"],
+    ["ink", "水墨"],
+  ];
+  const PROPOSAL_ASPECT_OPTIONS = ["16:9", "9:16", "1:1", "4:3"];
+  const PROPOSAL_AGE_OPTIONS = [
+    ["4stages", "童年 / 少年 / 青年 / 成年（4段）"],
+    ["3stages", "少年 / 青年 / 成年（3段）"],
+    ["2stages", "少年 / 成年（2段）"],
+    ["1stage", "只用成年（1段）"],
+  ];
+
+  function proposalTypeLabel(t) {
+    return PROPOSAL_TYPE_LABELS[t] || t || "项目";
+  }
+
+  function proposalCardHtml(p) {
+    const meta = p.meta || {};
+    const reasons = p.reasons || [];
+    const sb = meta.style_bible || {};
+    const chars = meta.characters || [];
+    const stages = meta.stage_cards || [];
+    const scenes = meta.scenes || [];
+    const props = meta.props || [];
+    const reds = meta.red_lines || [];
+    const ds = meta.dialogue_summary || {};
+    const ev = p.evidence || {};
+    const created = p.status === "created" && p.novel_id;
+    const rec = p.recommended_type || "short_story";
+    const recLabel = proposalTypeLabel(rec);
+    const typeOptions =
+      Array.isArray(p.type_options) && p.type_options.length
+        ? p.type_options
+        : ["short_drama", "short_story", "serial"].map((t) => ({
+            type: t,
+            label: proposalTypeLabel(t),
+            desc: "",
+            recommended: t === rec,
+          }));
+    const reasonHtml = reasons
+      .map(
+        (r) =>
+          `<div class="proposal-reason ${r.hit ? "is-hit" : ""}">
+            <strong>${r.hit ? "✓" : "—"} ${esc(r.label || r.key || "")}</strong>
+            <span>${esc(r.value || "")}</span>
+          </div>`
+      )
+      .join("");
+    const charChips = chars.length
+      ? chars
+          .map((c) => {
+            const stg = (c.stages || []).length
+              ? `（${(c.stages || []).join("/")} · ${c.stage_count || (c.stages || []).length}段）`
+              : "";
+            return `<span class="proposal-chip proposal-chip--stage">${esc(c.name || "角色")}${esc(stg)}</span>`;
+          })
+          .join("")
+      : `<span class="muted">未检测到角色</span>`;
+    const stageChips = stages.length
+      ? stages
+          .slice(0, 12)
+          .map(
+            (c) =>
+              `<span class="proposal-chip proposal-chip--stage" title="${esc(
+                `${c.face_id || ""} · ${c.voice_id || ""}${c.narration_voice_id ? ` · 旁白 ${c.narration_voice_id}` : ""}`
+              )}">${esc(c.stage_label || c.name || "")}${c.clothing ? ` · ${esc(String(c.clothing).slice(0, 16))}` : ""}</span>`
+          )
+          .join("")
+      : "";
+    const sceneChips = scenes.length
+      ? scenes
+          .map(
+            (s) =>
+              `<span class="proposal-chip">${esc(s.name || "场景")}${
+                s.time_of_day ? ` · ${esc(s.time_of_day)}` : ""
+              }</span>`
+          )
+          .join("")
+      : `<span class="muted">未检测到场景</span>`;
+    const propChips = props.length
+      ? props.map((x) => `<span class="proposal-chip">${esc(x)}</span>`).join("")
+      : `<span class="muted">未检测到道具</span>`;
+    const redChips = reds.length
+      ? reds.map((x) => `<span class="proposal-chip proposal-chip--red">${esc(x)}</span>`).join("")
+      : `<span class="muted">无</span>`;
+    const tagChips = (sb.style_tags || [])
+      .map((x) => `<span class="proposal-chip">${esc(x)}</span>`)
+      .join("");
+    const aspectOpts = PROPOSAL_ASPECT_OPTIONS.map(
+      (a) => `<option value="${a}" ${a === (meta.aspect || "16:9") ? "selected" : ""}>${a}</option>`
+    ).join("");
+    const styleOpts = PROPOSAL_STYLE_OPTIONS.map(
+      ([v, l]) =>
+        `<option value="${v}" ${v === (meta.style || "live") ? "selected" : ""}>${l}</option>`
+    ).join("");
+    const ageOpts = PROPOSAL_AGE_OPTIONS.map(
+      ([v, l]) =>
+        `<option value="${v}" ${v === (meta.age_split || "4stages") ? "selected" : ""}>${l}</option>`
+    ).join("");
+    const typeButtonTitle = (t, label) => {
+      if (t === "short_drama") return "确认按短剧创建并进入短剧台";
+      if (t === "short_story") return "按短篇创建";
+      if (t === "serial") return "按长篇创建";
+      return "创建" + label;
+    };
+    const typeButtons = typeOptions
+      .map((opt) => {
+        const t = opt.type;
+        const label = opt.label || proposalTypeLabel(t);
+        const isRec = t === rec;
+        return `<button type="button" class="proposal-type-btn ${isRec ? "is-recommended" : ""}" data-proposal-type="${esc(
+          t
+        )}" ${created ? "disabled" : ""}>
+          <strong>${isRec ? "★ " : ""}${esc(typeButtonTitle(t, label))}（${esc(t)}）</strong>
+          <small>${esc(opt.desc || "")}</small>
+        </button>`;
+      })
+      .join("");
+    const fieldGrid = created
+      ? ""
+      : `<div class="proposal-card__grid">
+          <label class="proposal-field">集数
+            <input data-pf="episode_count" type="number" min="1" max="200" value="${esc(
+              meta.episode_count ?? 4
+            )}" />
+          </label>
+          <label class="proposal-field">单集时长（秒）
+            <input data-pf="episode_sec" type="number" min="30" max="1800" value="${esc(
+              meta.episode_sec ?? 300
+            )}" />
+          </label>
+          <label class="proposal-field">画幅
+            <select data-pf="aspect">${aspectOpts}</select>
+          </label>
+          <label class="proposal-field">风格
+            <select data-pf="style">${styleOpts}</select>
+          </label>
+          <label class="proposal-field">年龄段拆分
+            <select data-pf="age_split">${ageOpts}</select>
+          </label>
+        </div>`;
+    const createdBlock = created
+      ? `<div class="proposal-card__created">
+          <span>已创建${esc(proposalTypeLabel(p.selected_type || rec))}《${esc(meta.title || p.novel_id)}》</span>
+          <button type="button" class="primary" data-proposal-enter data-novel-id="${esc(
+            p.novel_id
+          )}" data-project-type="${esc(p.selected_type || rec)}">${
+            (p.selected_type || rec) === "short_drama"
+              ? "进入短剧台（提纯 / 短剧底稿）→"
+              : (p.selected_type || rec) === "short_story"
+              ? "进入书桌短篇写作页 →"
+              : "进入书桌长篇写作页 →"
+          }</button>
+        </div>`
+      : "";
+    return `
+      <div class="proposal-card__head">
+        <h4>【项目创建确认卡】</h4>
+        <span class="proposal-card__badge">推荐：${esc(recLabel)} · ${esc(rec)}</span>
+        ${created ? `<span class="proposal-card__badge is-warn">已创建 · 幂等</span>` : ""}
+        ${meta.files && meta.files.length ? `<span class="proposal-card__badge">文件 ${meta.files.length}</span>` : ""}
+        ${meta.images && meta.images.length ? `<span class="proposal-card__badge">图片 ${meta.images.length}</span>` : ""}
+      </div>
+      <div class="proposal-card__summary">${esc(p.summary || "")}</div>
+      <div class="proposal-card__reasons">${reasonHtml}</div>
+      ${fieldGrid}
+      <div class="proposal-policy">
+        <strong>旁白/对白策略：</strong>${esc(ds.narration_policy || "旁白 = 画外音")}<br/>
+        <strong>同屏短句：</strong>${esc(ds.dialogue_policy || "同屏短句 = 对白")}<br/>
+        旁白 <strong>${esc(ds.narration_count ?? 0)}</strong> 条 · 同屏短句 <strong>${esc(
+      ds.onscreen_dialogue_count ?? 0
+    )}</strong> 条 · 纯动作/空镜 <strong>${esc(ds.action_count ?? 0)}</strong> 条
+      </div>
+      <details class="proposal-card__section" open>
+        <summary>全局导演风格卡预览（未确认，创建后在短剧台确认冻结）</summary>
+        <div class="proposal-card__chips">${tagChips || `<span class="muted">默认风格</span>`}</div>
+        <div class="proposal-kv">
+          <div><strong>参考气质（仅内部理解，不进 prompt）：</strong>${esc(sb.reference_vibe || "—")}</div>
+          <div><strong>美术色彩：</strong>${esc(sb.art_color || "—")}</div>
+          <div><strong>镜头语言：</strong>${esc(sb.camera_language || "—")}</div>
+          <div><strong>声音旁白：</strong>${esc(sb.sound_narration || "—")}${
+            sb.bgm ? ` ｜ BGM：${esc(sb.bgm)}` : ""
+          }</div>
+        </div>
+      </details>
+      <details class="proposal-card__section" open>
+        <summary>角色 / 场景 / 道具 / 红线预览</summary>
+        <div class="proposal-kv">
+          <div><strong>角色（${esc(chars.length)}）：</strong><div class="proposal-card__chips">${charChips}</div></div>
+          ${
+            stageChips
+              ? `<div><strong>角色阶段卡（${esc(stages.length)}）：</strong><div class="proposal-card__chips">${stageChips}</div></div>`
+              : ""
+          }
+          <div><strong>场景（${esc(scenes.length)}）：</strong><div class="proposal-card__chips">${sceneChips}</div></div>
+          <div><strong>道具（${esc(props.length)}）：</strong><div class="proposal-card__chips">${propChips}</div></div>
+          <div><strong>红线 / 合规约束（${esc(reds.length)}）：</strong><div class="proposal-card__chips">${redChips}</div></div>
+        </div>
+      </details>
+      ${
+        meta.episodes_preview && meta.episodes_preview.length
+          ? `<details class="proposal-card__section" data-proposal-eps>
+              <summary>分集主卡骨架（${esc(meta.episodes_preview.length)} 集 · 场次详情懒加载）</summary>
+              <div class="proposal-ep-list">
+                ${meta.episodes_preview
+                  .map(
+                    (ep) => `<div class="proposal-ep-row" data-ep-row="${esc(ep.index)}">
+                      <div class="proposal-ep-head">
+                        <strong>第 ${esc(ep.index)} 集 · ${esc(ep.title || "")}</strong>
+                        <span class="proposal-chip">${esc(ep.scenes_count || 0)} 场</span>
+                        <span class="proposal-chip">${esc(ep.emotion || "未标情绪")}</span>
+                        <span class="proposal-chip">${esc(ep.target_sec || meta.episode_sec || 300)} 秒</span>
+                        <button type="button" class="ghost" data-proposal-ep="${esc(ep.index)}">加载场次详情</button>
+                      </div>
+                      <div class="muted proposal-ep-meta">${esc(ep.hook ? "钩子：" + ep.hook : "")} ${esc(
+                        ep.summary ? " · 摘要：" + ep.summary : ""
+                      )}</div>
+                      <div class="proposal-ep-detail" data-ep-detail="${esc(ep.index)}" hidden></div>
+                    </div>`
+                  )
+                  .join("")}
+              </div>
+            </details>`
+          : ""
+      }
+      ${createdBlock}
+      <div class="proposal-card__types">${typeButtons}</div>
+      <div class="proposal-card__footer">
+        <span class="proposal-card__status" data-proposal-status>${
+          created
+            ? "已创建，重复点击不会重复建项目（幂等）"
+            : "点上面任类型按钮直接创建并跳转；创建前可先改元数据。短剧 → 视频工作室短剧底稿；短篇/长篇 → 书桌写作页。"
+        }</span>
+        <span class="muted">内容 hash：${esc(String(p.content_hash || "").slice(0, 10))} · 同一对话/同内容幂等</span>
+      </div>
+    `;
+  }
+
+  function confirmCrossIntentChoice(proposal, targetType) {
+    return new Promise((resolve) => {
+      const rec = proposal.recommended_type || "short_drama";
+      const recLabel = proposalTypeLabel(rec);
+      const targetLabel = proposalTypeLabel(targetType);
+      const overlay = document.createElement("div");
+      overlay.className = "proposal-confirm-overlay";
+      overlay.innerHTML = `<div class="proposal-confirm-dialog" role="dialog" aria-modal="true">
+        <h4>跨意图二次确认</h4>
+        <p>内容解析推荐创建为「${esc(recLabel)}」（${esc(rec)}），因为检测到内容包含<strong>分场 / 分镜 / 多年龄段角色</strong>等短剧结构。</p>
+        <p>你选择的是「${esc(targetLabel)}」（${esc(targetType)}）：创建后<strong>不会</strong>生成短剧底稿，也不会接入视频流水线，而是进入书桌写作页。</p>
+        <p>确定仍要创建为「${esc(targetLabel)}」吗？</p>
+        <div class="row">
+          <button type="button" class="ghost" data-ci-cancel>返回改选${esc(recLabel)}</button>
+          <button type="button" class="primary" data-ci-ok>仍创建为${esc(targetLabel)}</button>
+        </div>
+      </div>`;
+      const close = (val) => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey);
+        resolve(val);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") close(false);
+      };
+      overlay.querySelector("[data-ci-cancel]").onclick = () => close(false);
+      overlay.querySelector("[data-ci-ok]").onclick = () => close(true);
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) close(false);
+      });
+      document.addEventListener("keydown", onKey);
+      document.body.appendChild(overlay);
+      overlay.querySelector("[data-ci-ok]").focus();
+    });
+  }
+
+  function collectProposalEdits(card, proposal) {
+    const meta = proposal.meta || {};
+    const val = (name) => card.querySelector(`[data-pf="${name}"]`)?.value;
+    const ep = Number(val("episode_count"));
+    const sec = Number(val("episode_sec"));
+    return {
+      episode_count: Number.isFinite(ep) && ep > 0 ? Math.round(ep) : meta.episode_count,
+      episode_sec: Number.isFinite(sec) && sec > 0 ? Math.round(sec) : meta.episode_sec,
+      aspect: val("aspect") || meta.aspect || "16:9",
+      style: val("style") || meta.style || "live",
+      age_split: val("age_split") || meta.age_split || "4stages",
+    };
+  }
+
+  async function routeProposalCreated(res, proposal) {
+    const nid = res?.novel_id || res?.novel?.id || proposal?.novel_id;
+    if (!nid) return;
+    await refreshBooks();
+    const fmt = res?.format || res?.novel?.format || proposal?.selected_type || proposal?.recommended_type;
+    const route = res?.route || {};
+    if (fmt === "short_drama" || route.kind === "video") {
+      await openNovel(nid, { page: route.page || "purify" });
+      status("短剧已创建：直接进入视频工作室「提纯 / 短剧底稿」页，不进小说书桌，不自动批量生成。", "ok");
+    } else {
+      await openNovel(nid);
+      tab = "text";
+      syncTabs();
+      renderToolbar();
+      renderPanel();
+      status(
+        fmt === "short_story"
+          ? "短篇已创建：直接进入书桌短篇写作页（不自动批量生成）。"
+          : "长篇已创建：直接进入书桌长篇写作页（不自动批量生成）。",
+        "ok"
+      );
+    }
+  }
+
+  async function createFromProposalCard(card, btn) {
+    const proposal = card._proposal;
+    if (!proposal || card._creating) return;
+    const targetType = btn?.dataset?.proposalType || proposal.recommended_type || "short_story";
+    const rec = proposal.recommended_type || "short_drama";
+    let confirmOverride = false;
+    if (rec === "short_drama" && targetType !== "short_drama") {
+      const ok = await confirmCrossIntentChoice(proposal, targetType);
+      if (!ok) return;
+      confirmOverride = true;
+    }
+    const edits = collectProposalEdits(card, proposal);
+    const statusEl = card.querySelector("[data-proposal-status]");
+    const allBtns = Array.from(card.querySelectorAll("[data-proposal-type]"));
+    card._creating = true;
+    allBtns.forEach((b) => {
+      b.disabled = true;
+      b.classList.toggle("is-creating", b === btn);
+    });
+    if (statusEl) {
+      statusEl.textContent = `正在创建${proposalTypeLabel(targetType)}项目…`;
+      statusEl.classList.remove("is-err");
+    }
+    try {
+      const res = await api("/api/chat/proposal/create", {
+        method: "POST",
+        body: JSON.stringify({
+          proposal_id: proposal.id,
+          project_type: targetType,
+          episode_count: edits.episode_count,
+          episode_sec: edits.episode_sec,
+          aspect: edits.aspect,
+          style: edits.style,
+          age_split: edits.age_split,
+          confirm_override: confirmOverride,
+        }),
+      });
+      const nextProposal = res.proposal || {
+        ...proposal,
+        status: "created",
+        selected_type: res.format,
+        novel_id: res.novel_id,
+      };
+      card._proposal = nextProposal;
+      card._creating = false;
+      try {
+        await refreshChat();
+      } catch (_) {}
+      try {
+        await routeProposalCreated(res, nextProposal);
+      } catch (routeErr) {
+        status(routeErr.message || "项目已创建，但跳转失败", "err");
+      }
+    } catch (err) {
+      card._creating = false;
+      allBtns.forEach((b) => {
+        b.disabled = false;
+        b.classList.remove("is-creating");
+      });
+      if (statusEl) {
+        statusEl.textContent = "创建失败：" + (err.message || "未知错误");
+        statusEl.classList.add("is-err");
+      }
+      status(err.message || "创建失败", "err");
+    }
+  }
+
+  async function loadProposalEpisodeDetail(card, ep, btn) {
+    const pid = card._proposal?.id;
+    if (!pid || !ep) return;
+    const box = card.querySelector(`[data-ep-detail="${ep}"]`);
+    if (!box) return;
+    if (box.dataset.loaded === "1") {
+      box.hidden = !box.hidden;
+      if (btn) btn.textContent = box.hidden ? "加载场次详情" : "收起场次详情";
+      return;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "加载中…";
+    }
+    box.hidden = false;
+    box.innerHTML = `<p class="muted">正在懒加载第 ${esc(ep)} 集场次详情…</p>`;
+    try {
+      const data = await api(`/api/chat/proposal/${encodeURIComponent(pid)}/episode/${encodeURIComponent(ep)}`);
+      const scenes = data.scenes || [];
+      box.innerHTML = scenes.length
+        ? scenes
+            .map((sc) => {
+              const narr = (sc.narration || []).map((x) => `<li>旁白：${esc(x)}</li>`).join("");
+              const dlgs = (sc.dialogues || [])
+                .map((d) => {
+                  const vo = d.voiceover || d.dialogue_mode === "offscreen_voiceover";
+                  return `<li>${vo ? "画外音" : "对白"}${d.speaker ? `（${esc(d.speaker)}）` : ""}：${esc(d.text || "")}</li>`;
+                })
+                .join("");
+              const acts = (sc.action || []).slice(0, 4).map((x) => `<li>动作：${esc(x)}</li>`).join("");
+              return `<div class="proposal-scene-detail">
+                <div class="proposal-scene-title"><strong>第${esc(sc.scene_no)}场 · ${esc(sc.title || sc.location || "")}</strong>
+                  <span class="proposal-chip">${esc(sc.location || "")}${sc.time_of_day ? " · " + esc(sc.time_of_day) : ""}</span>
+                  ${sc.emotion ? `<span class="proposal-chip">${esc(sc.emotion)}</span>` : ""}
+                </div>
+                <ul class="proposal-scene-lines">${acts}${dlgs}${narr}</ul>
+              </div>`;
+            })
+            .join("") + `<p class="muted">场次详情按需加载，未一次性写入首屏四集厚剧本。</p>`
+        : `<p class="muted">该集暂无场次明细。</p>`;
+      box.dataset.loaded = "1";
+      if (btn) btn.textContent = "收起场次详情";
+    } catch (err) {
+      box.innerHTML = `<p class="proposal-card__status is-err">加载失败：${esc(err.message || "")}</p>`;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "重试加载";
+      }
+    }
+  }
+
+  function makeProposalCardEl(proposal) {
+    const card = document.createElement("section");
+    card.className = "proposal-card";
+    card.dataset.proposalId = proposal?.id || "";
+    card.dataset.recommendedType = proposal?.recommended_type || "";
+    card._proposal = proposal || {};
+    card.innerHTML = proposalCardHtml(proposal || {});
+    card.addEventListener("click", (e) => {
+      const typeBtn = e.target.closest("[data-proposal-type]");
+      if (typeBtn && card.contains(typeBtn)) {
+        e.preventDefault();
+        createFromProposalCard(card, typeBtn);
+        return;
+      }
+      const epBtn = e.target.closest("[data-proposal-ep]");
+      if (epBtn && card.contains(epBtn)) {
+        e.preventDefault();
+        loadProposalEpisodeDetail(card, epBtn.dataset.proposalEp, epBtn);
+        return;
+      }
+      const enterBtn = e.target.closest("[data-proposal-enter]");
+      if (enterBtn && card.contains(enterBtn)) {
+        e.preventDefault();
+        const nid = enterBtn.dataset.novelId || card._proposal?.novel_id;
+        const fmt = enterBtn.dataset.projectType || card._proposal?.selected_type;
+        if (!nid) return;
+        routeProposalCreated(
+          { novel_id: nid, format: fmt, route: fmt === "short_drama" ? { kind: "video", page: "purify" } : { kind: "desk" } },
+          card._proposal
+        ).catch((err) => status(err.message || "打开项目失败", "err"));
+      }
+    });
+    return card;
+  }
+
   function makeChatMsgEl(m, i, streamIdx) {
     const isUser = m.role === "user";
     const el = document.createElement("article");
     el.className =
       "chat-msg " +
       (isUser ? "chat-msg--user" : "chat-msg--assistant") +
-      (streamIdx === i ? " chat-msg--streaming" : "");
+      (streamIdx === i ? " chat-msg--streaming" : "") +
+      (m.project_proposal && !isUser ? " chat-msg--has-proposal" : "");
     el.dataset.idx = String(i);
     el.dataset.role = isUser ? "user" : "assistant";
 
@@ -5181,6 +6843,9 @@
     text.textContent = body || (streamIdx === i ? "…" : "");
 
     el.append(role, text);
+    if (!isUser && m.project_proposal) {
+      el.appendChild(makeProposalCardEl(m.project_proposal));
+    }
     return el;
   }
 
@@ -5193,6 +6858,7 @@
     messages.forEach((m, i) => frag.appendChild(makeChatMsgEl(m, i, streamIdx)));
     log.replaceChildren(frag);
     log.scrollTop = log.scrollHeight;
+    if (typeof renderCardChat === "function" && inCardMode) renderCardChat();
   }
 
   function paintChatStream(idx) {
@@ -5226,6 +6892,7 @@
     });
     text.textContent = cleanChatText(m.content || "") || "…";
     log.scrollTop = log.scrollHeight;
+    if (typeof renderCardChat === "function" && inCardMode) renderCardChat();
   }
 
   function applyChapterIndex(index) {
@@ -5470,6 +7137,7 @@
         ["导出MD", "export"],
       ],
       bible: [],
+      audience: [],
     };
     const run = current?.run || {};
     const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
@@ -5525,6 +7193,7 @@
       arch: ["architecture", "short-plan", "short-expand"],
       bible: [],
       plan: ["draft", "outlines", "short-expand", "short-plan", "volume", "arc"],
+      audience: [],
       text: ["draft", "iterate", "commit", "auto", "autorun"],
       memory: ["commit", "architecture", "short-plan"],
     };
@@ -6376,6 +8045,12 @@
       return;
     }
 
+    if (tab === "audience") {
+      panel.innerHTML = `<div class="audience-page" id="audience-panel-root"><p class="muted">加载观众校验状态…</p></div>`;
+      mountAudiencePanel();
+      return;
+    }
+
     if (tab === "status") {
       const chars = mem.characters || [];
       const facts = mem.world_facts || [];
@@ -6867,13 +8542,29 @@
     renderShelf();
   }
 
-  async function refreshChat() {
-    chat = await api("/api/chat");
+  async function refreshChat(chatId = "") {
+    const cid = String(chatId || "").trim();
+    chat = await api("/api/chat" + (cid ? `?chat_id=${encodeURIComponent(cid)}` : ""));
     renderChat();
+  }
+
+  async function restoreLastOpenedNovel() {
+    if (current?.id) return current;
+    if (!lastOpenedNovelId) return null;
+    try {
+      await openNovel(lastOpenedNovelId, { syncHash: false, autoRoute: false });
+      return current || null;
+    } catch (e) {
+      lastOpenedNovelId = "";
+      return null;
+    }
   }
 
   async function openNovel(id, { syncHash = true, page = null, autoRoute = true } = {}) {
     current = await api("/api/novels/" + id);
+    lastOpenedNovelId = current?.id || id || "";
+    // 对话区跟随当前作品：切到该作品绑定的 chat_id（避免显示另一部书的会话）
+    await refreshChat(current?.chat_id || current?.meta?.chat_id || "");
     selectedChapter = current.chapters?.[0]?.number ?? null;
     // 严格分工：short_drama 不进书桌，直接进入短剧台（默认「短剧底稿」页）
     if (formatKey(current.meta?.format) === "short_drama") {
@@ -7391,6 +9082,7 @@
   async function sendChatStreaming(message, agentId = "", agentLabel = "顾问") {
     // progress → 步骤条 only；气泡等 token 再流式填充
     if (!chat) chat = { messages: [] };
+    const chatId = chat?.id || "";
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
     chat.messages.push({ role: "assistant", content: "", agent: agentLabel || "顾问" });
@@ -7406,7 +9098,7 @@
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify({ message, agent: agentId || "" }),
+        body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId }),
         cache: "no-store",
       });
       if (!res.ok || !res.body) {
@@ -7458,6 +9150,15 @@
             }
             chat.messages[assistantIdx].content += evt.text;
             paintChatStream(assistantIdx);
+          } else if (evt.event === "proposal" && evt.proposal) {
+            if (chat.messages[assistantIdx]) {
+              chat.messages[assistantIdx].project_proposal = evt.proposal;
+              const msgEl = $("chat-log")?.querySelector(`.chat-msg[data-idx="${assistantIdx}"]`);
+              if (msgEl && !msgEl.querySelector(".proposal-card")) {
+                msgEl.classList.add("chat-msg--has-proposal");
+                msgEl.appendChild(makeProposalCardEl(evt.proposal));
+              }
+            }
           } else if (evt.event === "done") {
             gotDone = true;
             if (evt.chat) chat = evt.chat;
@@ -7488,7 +9189,7 @@
           }
           chat = await api("/api/chat/message", {
             method: "POST",
-            body: JSON.stringify({ message, agent: agentId || "" }),
+            body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId }),
           });
           clearChatFlowProgress();
           renderChat();
@@ -7500,13 +9201,19 @@
       } else {
         status(err.message || "流式中断", "err");
         try {
-          chat = await api("/api/chat");
+          chat = await api("/api/chat" + (chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ""));
           renderChat();
         } catch (_) {}
       }
     } finally {
       setBusy(false);
     }
+  }
+
+  function looksLikeProposalText(text) {
+    const t = String(text || "").trim();
+    if (t.length < 20) return false;
+    return /(第\s*[0-9零一二三四五六七八九十百]+\s*[集场章幕]|主要人物\s*[:：]|合规边界|分场|分镜|旁白\s*[:：]|画外音|(?:^|\n)\s*(?:EP|SC)\d{1,3})/.test(t);
   }
 
   $("chat-send").onclick = async () => {
@@ -7518,6 +9225,11 @@
     $("chat-text").value = "";
     hideMentionMenu();
     syncChatAgentBarState();
+    // 粘贴的剧本/长文材料：走流式解析（分阶段过程回显 + 卡片渐进出现 + 最终确认卡），不让前端解析半截 JSON
+    if (looksLikeProposalText(message)) {
+      await previewProjectProposal([], [], { text: message });
+      return;
+    }
     await sendChatStreaming(
       message,
       active ? active.id : "",
@@ -7580,7 +9292,7 @@
     try {
       const novel = await run(label, "/api/chat/create-novel", {
         method: "POST",
-        body: JSON.stringify({ format: fmt, agent: agent?.id || "" }),
+        body: JSON.stringify({ format: fmt, agent: agent?.id || "", chat_id: chat?.id || "" }),
       });
       await refreshBooks();
       await refreshChat();
@@ -7613,7 +9325,7 @@
       // 显式短篇路径：保留原番茄短篇创建（不覆盖已有短篇/长篇项目）
       const novel = await run("根据对话创建短篇", "/api/chat/create-novel", {
         method: "POST",
-        body: JSON.stringify({ format: "short_story" }),
+        body: JSON.stringify({ format: "short_story", chat_id: chat?.id || "" }),
       });
       await refreshBooks();
       await refreshChat();
@@ -7630,6 +9342,7 @@
 
   $("new-chat").onclick = async () => {
     chat = await api("/api/chat/new", { method: "POST" });
+    lastOpenedNovelId = "";
     activeChatAgentId = "advisor";
     syncChatAgentBarState();
     renderChat();
@@ -8037,6 +9750,1652 @@
     }
   };
 
+  /* ───────────────────────── 对话卡片模式 / 全局导演风格卡 ───────────────────────── */
+  let inCardMode = false;
+  let cardState = null;
+  let cardExpandedEp = null;
+  let cardDialogueFilter = "all";
+  let cardImageTarget = null;
+  let cardClarDraft = {};
+
+  function assetUrl(novelId, rel) {
+    if (!novelId || !rel) return "";
+    const enc = String(rel)
+      .split("/")
+      .map((p) => encodeURIComponent(p))
+      .join("/");
+    return `/api/novels/${novelId}/video/asset/${enc}?t=${Date.now()}`;
+  }
+
+  function readFilesBase64(fileList) {
+    const files = Array.from(fileList || []);
+    return Promise.all(
+      files.map(
+        (f) =>
+          new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => {
+              const s = String(r.result || "");
+              const idx = s.indexOf(",");
+              resolve({ filename: f.name || "upload.bin", content_base64: idx >= 0 ? s.slice(idx + 1) : s });
+            };
+            r.onerror = () => reject(new Error("读取文件失败：" + (f.name || "")));
+            r.readAsDataURL(f);
+          })
+      )
+    );
+  }
+
+  function splitCardList(v) {
+    return Array.from(
+      new Set(
+        String(v || "")
+          .split(/[,，;；、\n]+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      )
+    );
+  }
+
+  function syncModeSwitch(mode) {
+    document.querySelectorAll("#mode-switch [data-mode]").forEach((b) => {
+      const on = b.dataset.mode === mode;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function hideCardShell() {
+    inCardMode = false;
+    document.body.classList.remove("card-mode-open");
+    const box = $("card-mode");
+    if (box) {
+      box.hidden = true;
+      box.classList.remove("open");
+    }
+  }
+
+  function enterCardShell() {
+    stopCastRefPoll();
+    status("");
+    inVideoStudio = false;
+    inCardMode = true;
+    $("home").classList.add("hidden");
+    $("shelf")?.setAttribute("hidden", "");
+    $("desk").classList.remove("open");
+    if ($("video-studio")) {
+      $("video-studio").hidden = true;
+      $("video-studio").classList.remove("open");
+    }
+    const box = $("card-mode");
+    if (box) {
+      box.hidden = false;
+      box.classList.add("open");
+    }
+    document.body.classList.add("card-mode-open");
+    $("view-tag").textContent = "对话卡片模式";
+    syncModeSwitch("cards");
+  }
+
+  function applyCardsPayload(data) {
+    if (!data || typeof data !== "object") return;
+    cardState = data;
+    renderCardHeader();
+    renderPendingDiffs();
+    renderCardDeck();
+    renderCardChat();
+  }
+
+  async function openCardMode({ syncHash = true, novelId = null, ep = null } = {}) {
+    if (novelId && (!current || current.id !== novelId)) {
+      current = await api("/api/novels/" + novelId);
+      if (current?.id) lastOpenedNovelId = current.id;
+      await refreshChat(current?.chat_id || current?.meta?.chat_id || "");
+    }
+    if (current?.id) lastOpenedNovelId = current.id;
+    enterCardShell();
+    if (ep != null) cardExpandedEp = Number(ep) || null;
+    const hashWant = current?.id ? `#/book/${current.id}/cards` : "#/cards";
+    if (syncHash) setHashQuiet(hashWant);
+    $("card-title").textContent = current?.meta?.title
+      ? `《${current.meta.title}》· 对话卡片`
+      : "对话卡片 · 上传剧本开书";
+    const ov = $("card-open-video");
+    if (ov) ov.hidden = !current?.id;
+    renderCardChat();
+    if (current?.id) {
+      await refreshCards(cardExpandedEp);
+    } else {
+      cardState = null;
+      renderCardHeader();
+      renderPendingDiffs();
+      renderCardDeck();
+    }
+  }
+
+  async function refreshCards(ep = cardExpandedEp) {
+    if (!current?.id) return;
+    const q = ep != null ? `?ep=${encodeURIComponent(ep)}` : "";
+    const data = await api(`/api/novels/${current.id}/cards${q}`);
+    cardClarDraft = {};
+    applyCardsPayload(data);
+  }
+
+  function renderCardHeader() {
+    const gate = cardState?.gate || {};
+    const el = $("card-gate");
+    if (!el) return;
+    if (!current?.id) {
+      el.className = "card-gate muted";
+      el.textContent = "尚未选择/导入项目：点右上角「导入剧本」上传 txt/md/docx/pdf/json，或从书架打开短剧项目。";
+      return;
+    }
+    const parseTag = gate.parse_ok === false ? ` · ⛔ 解析不完整(${(gate.parse_errors || []).length}项标红)` : " · 解析完整";
+    if (gate.downstream_blocked) {
+      el.className = "card-gate is-blocked";
+      el.textContent = `⛔ 下游已锁定：${gate.block_reason || "请先确认全局导演风格卡与澄清选项"}${parseTag}（未确认/解析不完整禁止提纯/集解析/逐场剧本/切片/生成）`;
+    } else {
+      el.className = "card-gate is-ok";
+      el.textContent = `✅ 风格卡已确认冻结 · 澄清已确认${parseTag} · 已确认分集 ${gate.episodes_confirmed?.join("、") || "无"}/${gate.episodes_total ?? "—"}；未确认冻结的分集卡仍禁止切片。`;
+    }
+  }
+
+  function renderPendingDiffs() {
+    const box = $("card-pending");
+    if (!box) return;
+    const diffs = cardState?.pending_image_diffs || {};
+    const list = Object.values(diffs).filter((d) => d && !d.confirmed);
+    if (!list.length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    const nid = current?.id;
+    const rows = list
+      .map((d) => {
+        const newHtml = (d.new_files || [])
+          .map(
+            (f) => `<div>
+              <img class="cm-thumb" src="${esc(assetUrl(nid, f.path))}" alt="${esc(f.filename || "")}" onerror="this.hidden=true" />
+              <div class="cm-thumb-path">v${esc(f.version)} · ${esc(f.filename || "")}</div>
+            </div>`
+          )
+          .join("");
+        return `<div class="cm-diff-row" data-diff-id="${esc(d.id)}">
+          <div><strong>图片 Diff 待确认</strong> · 绑定目标：${esc(d.target_kind)} / ${esc(d.target_name)} · 新增 ${esc(d.change_count ?? (d.new_files || []).length)} 张 · 旧图 ${esc((d.old_ref_images || []).length)} 张（不覆盖）</div>
+          <div class="cm-diff-cols">
+            <div class="cm-diff-col"><span class="cm-badge">旧参考图（保留）</span><div class="cm-thumb-row">${
+              (d.old_ref_images || []).length
+                ? (d.old_ref_images || [])
+                    .map(
+                      (p) => `<div><img class="cm-thumb" src="${esc(assetUrl(nid, p))}" alt="" onerror="this.hidden=true" /><div class="cm-thumb-path">${esc(p)}</div></div>`
+                    )
+                    .join("")
+                : `<span class="cm-note">无旧图（首次绑定）</span>`
+            }</div></div>
+            <div class="cm-diff-col"><span class="cm-badge is-warn">确认后追加的新版本</span><div class="cm-thumb-row">${newHtml}</div></div>
+          </div>
+          <div class="cm-actions">
+            <button type="button" class="primary" data-diff-accept="${esc(d.id)}">确认采用（追加版本，不覆盖旧图）</button>
+            <button type="button" class="ghost" data-diff-reject="${esc(d.id)}">丢弃本次上传</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+    box.innerHTML = `<h4>🖼 多图上传版本 Diff（确认后才吸附到角色/场景/风格卡）</h4>${rows}`;
+    box.querySelectorAll("[data-diff-accept]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          status("写入参考图版本…");
+          const data = await api(`/api/novels/${current.id}/cards/image-diffs/${encodeURIComponent(btn.dataset.diffAccept)}`, {
+            method: "POST",
+            body: JSON.stringify({ accepted: true }),
+          });
+          applyCardsPayload(data);
+          status("已追加新版本参考图（旧图保留），并同步到故事设定库与锁脸资产。", "ok");
+        } catch (err) {
+          status(err.message || "确认失败", "err");
+        }
+      };
+    });
+    box.querySelectorAll("[data-diff-reject]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const data = await api(`/api/novels/${current.id}/cards/image-diffs/${encodeURIComponent(btn.dataset.diffReject)}`, {
+            method: "POST",
+            body: JSON.stringify({ accepted: false }),
+          });
+          applyCardsPayload(data);
+          status("已丢弃本次图片 Diff，旧参考图未改动。", "ok");
+        } catch (err) {
+          status(err.message || "操作失败", "err");
+        }
+      };
+    });
+  }
+
+  async function uploadImagesToCard(kind, name, fileList) {
+    if (!current?.id) return status("请先打开或导入一个短剧项目", "err");
+    const files = await readFilesBase64(fileList);
+    if (!files.length) return;
+    const targetName = name || (kind === "style" ? "global" : "*");
+    status(`上传 ${files.length} 张图片到 ${kind}:${targetName}（生成版本号与 Diff，不自动覆盖）…`);
+    try {
+      const data = await api(`/api/novels/${current.id}/cards/import-images`, {
+        method: "POST",
+        body: JSON.stringify({
+          files,
+          bindings: [{ card_kind: kind, card_name: targetName, apply_to_all: targetName === "*" }],
+        }),
+      });
+      cardImageTarget = null;
+      applyCardsPayload(data);
+      status("图片已上传并生成版本 Diff：请在上方黄色区域确认采用或丢弃。", "ok");
+    } catch (err) {
+      status(err.message || "图片上传失败", "err");
+    }
+  }
+
+  function proposalStreamCardHtml(card) {
+    const t = card?.type || "";
+    if (t === "episode_card") {
+      return `<div class="ps-card ps-card--ep" data-ps-card="${esc(card.id || "")}">
+        <div class="ps-card-head"><strong>第 ${esc(card.episode)} 集 · ${esc(card.title || "")}</strong>
+          <span class="proposal-chip">${esc(card.scenes_count || 0)} 场</span></div>
+        <div class="ps-card-meta">${esc(card.emotion || "情绪待定")} ${card.hook ? " · 钩子：" + esc(String(card.hook).slice(0, 36)) : ""}</div>
+        <div class="ps-card-sub muted">标题 / 情绪 / 钩子 / 场次数骨架 · 场次详情懒加载</div>
+      </div>`;
+    }
+    if (t === "character_stage_card") {
+      return `<div class="ps-card ps-card--char" data-ps-card="${esc(card.id || "")}">
+        <div class="ps-card-head"><strong>${esc(card.stage_label || card.name || "角色")}</strong>
+          <span class="proposal-chip proposal-chip--stage">${esc(card.stage || "")}</span></div>
+        <div class="ps-card-meta">${esc(card.face_id || "")} · ${esc(card.voice_id || "")}</div>
+        <div class="ps-card-sub muted">${esc(String(card.clothing || "").slice(0, 40))}</div>
+      </div>`;
+    }
+    if (t === "scene_card") {
+      return `<div class="ps-card ps-card--scene" data-ps-card="${esc(card.id || "")}">
+        <div class="ps-card-head"><strong>场景 · ${esc(card.name || "")}</strong>
+          <span class="proposal-chip">${esc(card.time_of_day || "")}</span></div>
+        <div class="ps-card-sub muted">${esc(String(card.visual || card.lighting || "").slice(0, 50))}</div>
+      </div>`;
+    }
+    if (t === "props_card") {
+      return `<div class="ps-card ps-card--props" data-ps-card="${esc(card.id || "props")}">
+        <div class="ps-card-head"><strong>道具</strong></div>
+        <div class="proposal-card__chips">${(card.props || []).map((x) => `<span class="proposal-chip">${esc(x)}</span>`).join("")}</div>
+      </div>`;
+    }
+    if (t === "dialogue_summary_card") {
+      return `<div class="ps-card ps-card--dlg" data-ps-card="${esc(card.id || "dialogue_summary")}">
+        <div class="ps-card-head"><strong>旁白 / 对白策略</strong></div>
+        <div class="ps-card-meta">旁白（画外音）${esc(card.narration_count ?? 0)} · 同屏短句（对白）${esc(card.onscreen_dialogue_count ?? 0)} · 纯动作/空镜 ${esc(card.action_count ?? 0)}</div>
+      </div>`;
+    }
+    if (t === "style_card") {
+      const sb = card.style_bible || {};
+      return `<div class="ps-card ps-card--style" data-ps-card="${esc(card.id || "style_global_v1")}">
+        <div class="ps-card-head"><strong>全局导演风格卡</strong><span class="proposal-card__badge">未确认</span></div>
+        <div class="proposal-card__chips">${(sb.style_tags || []).map((x) => `<span class="proposal-chip">${esc(x)}</span>`).join("")}</div>
+        <div class="ps-card-sub muted">${esc(String(sb.art_color || "").slice(0, 60))}</div>
+      </div>`;
+    }
+    return "";
+  }
+
+  async function previewProjectProposal(files, images, opts = {}) {
+    const fileList = files || [];
+    const imageList = images || [];
+    const inputText = String(opts?.text || "").trim();
+    if (!fileList.length && !imageList.length && !inputText) return null;
+    const retryStage = opts?.retry_stage || "";
+    const log = $("chat-log");
+    if (!log) return null;
+    if (!retryStage) {
+      const u = document.createElement("article");
+      u.className = "chat-msg chat-msg--user";
+      u.innerHTML = `<div class="chat-msg__role">你</div><div class="chat-msg__text">${
+        fileList.length
+          ? esc(`上传文件：${fileList.map((f) => f.filename || "文件").slice(0, 4).join("、")}${fileList.length > 1 ? ` 等 ${fileList.length} 个` : ""}`)
+          : imageList.length
+          ? esc(`上传图片：${imageList.map((f) => f.filename || "图片").slice(0, 4).join("、")}${imageList.length > 1 ? ` 等 ${imageList.length} 张` : ""}`)
+          : esc(inputText.slice(0, 2000))
+      }</div>`;
+      log.appendChild(u);
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "proposal-live-wrap";
+    const article = document.createElement("article");
+    article.className = "chat-msg chat-msg--assistant chat-msg--has-proposal chat-msg--proposal-stream";
+    article.innerHTML = `<div class="chat-msg__role">短剧编剧 · 流式解析</div>
+      <div class="proposal-process" data-ps-process>
+        <div class="proposal-process__head"><strong>解析过程</strong><span class="proposal-process__model" data-ps-model>模型：…</span></div>
+        <ol class="proposal-timeline" data-ps-timeline></ol>
+        <div class="proposal-progress" data-ps-progress hidden></div>
+      </div>
+      <div class="chat-msg__text" data-ps-text>${retryStage ? "重试阶段：" + esc(retryStage) + "…" : "…"}</div>
+      <div class="proposal-stream-cards" data-ps-cards></div>`;
+    wrap.appendChild(article);
+    log.appendChild(wrap);
+    log.scrollTop = log.scrollHeight;
+
+    const timelineEl = article.querySelector("[data-ps-timeline]");
+    const progressEl = article.querySelector("[data-ps-progress]");
+    const textEl = article.querySelector("[data-ps-text]");
+    const cardsEl = article.querySelector("[data-ps-cards]");
+    const modelEl = article.querySelector("[data-ps-model]");
+    const stages = [];
+    const stageMap = {};
+    const cardStates = {};
+    const cardKey = (card) => String(card?.id || card?.episode || card?.stage_label || card?.name || "card");
+    const paintCard = (card, { append = false } = {}) => {
+      const key = cardKey(card);
+      cardStates[key] = { ...(cardStates[key] || {}), ...card };
+      const html = proposalStreamCardHtml(cardStates[key]);
+      if (!html) return;
+      const tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      const fresh = tmp.firstElementChild;
+      if (!fresh) return;
+      const old = cardsEl.querySelector(`[data-ps-card="${key.replace(/["\\]/g, "")}"]`);
+      if (old && old.parentNode === cardsEl) cardsEl.replaceChild(fresh, old);
+      else if (append) cardsEl.appendChild(fresh);
+    };
+    let streamText = retryStage ? "" : "";
+    let confirmProposal = null;
+    let lastError = null;
+    const scrollBottom = () => {
+      try {
+        log.scrollTop = log.scrollHeight;
+      } catch (_) {}
+    };
+    const renderStages = () => {
+      timelineEl.innerHTML = stages
+        .map((st) => {
+          const mark = st.status === "done" ? "✓" : st.status === "error" ? "✕" : st.status === "running" ? "…" : "○";
+          return `<li class="proposal-tl-item is-${esc(st.status)}">
+            <span class="proposal-tl-mark">${mark}</span>
+            <span class="proposal-tl-body">
+              <strong>${esc(st.label || st.stage)}</strong>
+              ${st.detail ? `<span class="proposal-tl-detail">${esc(st.detail)}</span>` : ""}
+              ${st.summary ? `<span class="proposal-tl-summary">${esc(st.summary)}</span>` : ""}
+            </span>
+          </li>`;
+        })
+        .join("");
+    };
+    const upsertStage = (stage, patch) => {
+      let st = stageMap[stage];
+      if (!st) {
+        st = { stage, label: patch.label || stage, detail: "", summary: "", status: "running" };
+        stageMap[stage] = st;
+        stages.push(st);
+      }
+      Object.assign(st, patch);
+      if (!patch.label && st.label === stage) {
+        // keep
+      }
+      renderStages();
+    };
+
+    status(retryStage ? `正在重试阶段：${retryStage}…` : "正在流式解析内容（过程回显 + 卡片渐进出现）…");
+    setBusy(true);
+    let finalChat = null;
+    try {
+      const resp = await fetch("/api/chat/proposal/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          files: fileList,
+          images: imageList,
+          text: inputText,
+          chat_id: chat?.id || "",
+          retry_stage: retryStage,
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          msg = j.detail?.message || j.detail || msg;
+        } catch (_) {}
+        throw new Error(String(msg));
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      const handleEvt = (evt) => {
+        if (!evt || !evt.event) return;
+        if (evt.event === "stage_start") {
+          upsertStage(evt.stage, {
+            label: evt.label || evt.stage,
+            detail: evt.detail || "",
+            summary: "",
+            status: "running",
+          });
+          progressEl.hidden = false;
+          progressEl.textContent = `▶ ${evt.label || evt.stage}${evt.detail ? " · " + evt.detail : ""}`;
+        } else if (evt.event === "stage_end") {
+          upsertStage(evt.stage, {
+            label: evt.label || stageMap[evt.stage]?.label || evt.stage,
+            status: evt.ok === false ? "error" : "done",
+            summary: evt.summary || "",
+          });
+        } else if (evt.event === "skill_used") {
+          const model = evt.model || "本地模型";
+          modelEl.textContent = `模型：${model} · 流式 stream=true`;
+          upsertStage("skill", {
+            label: "@短剧编剧 Skill",
+            detail: `${evt.mention || "@短剧编剧"} · ${evt.skill || ""} · ${model}`,
+            status: "running",
+          });
+        } else if (evt.event === "token" && evt.text) {
+          streamText += evt.text;
+          textEl.textContent = streamText;
+        } else if (evt.event === "progress") {
+          progressEl.hidden = false;
+          progressEl.textContent = `第 ${evt.current ?? "?"}/${evt.total ?? "?"} · ${evt.label || ""}${evt.detail ? " · " + evt.detail : ""}`;
+          if (evt.stage) upsertStage(evt.stage, { ...(stageMap[evt.stage] || {}) , detail: evt.detail || stageMap[evt.stage]?.detail || "" });
+        } else if (evt.event === "card_new" && evt.card) {
+          paintCard(evt.card, { append: true });
+          scrollBottom();
+        } else if (evt.event === "card_patch" && evt.card_id) {
+          const cur = cardStates[evt.card_id] || { id: evt.card_id, type: evt.card_type || "" };
+          paintCard({ ...cur, ...(evt.patch || {}) });
+          scrollBottom();
+        } else if (evt.event === "warning") {
+          const st = stageMap[evt.stage] || { stage: evt.stage, label: evt.stage, status: "running" };
+          st.summary = `⚠ ${evt.message || "警告"}`;
+          renderStages();
+        } else if (evt.event === "error") {
+          lastError = evt;
+          if (evt.stage) {
+            upsertStage(evt.stage, { status: "error", summary: evt.message || "解析失败" });
+          }
+          progressEl.hidden = false;
+          progressEl.innerHTML = `<span class="is-err">✕ ${esc(evt.message || "解析失败")}</span>
+            ${evt.retryable ? `<button type="button" class="ghost" data-ps-retry="${esc(evt.retry_stage || evt.stage || "read")}">重试该阶段</button>` : ""}`;
+        } else if (evt.event === "confirm_card" && evt.proposal) {
+          confirmProposal = evt.proposal;
+        } else if (evt.event === "done") {
+          if (evt.chat) finalChat = evt.chat;
+          if (evt.proposal) confirmProposal = evt.proposal || confirmProposal;
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const raw = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 2);
+          if (!raw) continue;
+          const lines = raw.split("\n").filter((ln) => ln.startsWith("data:"));
+          for (const ln of lines) {
+            try {
+              handleEvt(JSON.parse(ln.replace(/^data:\s?/, "")));
+            } catch (_) {}
+          }
+        }
+      }
+      // 处理重试按钮
+      article.querySelectorAll("[data-ps-retry]").forEach((btn) => {
+        btn.onclick = () => {
+          wrap.remove();
+          previewProjectProposal(fileList, imageList, { text: inputText, retry_stage: btn.dataset.psRetry || retryStage || "read" });
+        };
+      });
+      if (lastError && !confirmProposal) {
+        status(`解析失败：${lastError.message || "未知错误"}（可重试该阶段）`, "err");
+        return null;
+      }
+      setBusy(false);
+      if (finalChat) chat = finalChat;
+      else chat = await api("/api/chat" + (chat?.id ? `?chat_id=${encodeURIComponent(chat.id)}` : ""));
+      if (confirmProposal) {
+        const finalWrap = document.createElement("div");
+        finalWrap.className = "proposal-final-card";
+        finalWrap.appendChild(makeProposalCardEl(confirmProposal));
+        article.appendChild(finalWrap);
+      }
+      progressEl.hidden = false;
+      progressEl.textContent = confirmProposal
+        ? "✓ 解析完成：请在上方【项目创建确认卡】选择类型直接创建并跳转"
+        : "✓ 解析完成";
+      article.querySelectorAll("[data-ps-retry]").forEach((x) => x.remove());
+      scrollBottom();
+      const lastCard = article.querySelector(".proposal-final-card .proposal-card");
+      if (lastCard) {
+        try {
+          lastCard.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        } catch (_) {}
+      }
+      status("解析完成：过程与分集/角色/风格卡已渐进出现，请在【项目创建确认卡】选择类型直接创建并跳转。", "ok");
+      return { ok: true, proposal: confirmProposal, chat };
+    } catch (err) {
+      setBusy(false);
+      lastError = { message: err.message || "解析失败", retry_stage: retryStage || "read", retryable: true };
+      progressEl.hidden = false;
+      progressEl.innerHTML = `<span class="is-err">✕ ${esc(err.message || "解析失败")}</span>
+        <button type="button" class="ghost" data-ps-retry="${esc(retryStage || "read")}">重试该阶段</button>`;
+      article.querySelectorAll("[data-ps-retry]").forEach((btn) => {
+        btn.onclick = () => {
+          wrap.remove();
+          previewProjectProposal(fileList, imageList, { text: inputText, retry_stage: btn.dataset.psRetry || "read" });
+        };
+      });
+      status(err.message || "解析失败", "err");
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importScriptFiles(fileList) {
+    const files = await readFilesBase64(fileList);
+    if (!files.length) return;
+    // 新项目入口：先解析出【项目创建确认卡】，不直接建项目/不进书桌/不自动批量
+    if (!(current?.id && inCardMode)) {
+      await previewProjectProposal(files, []);
+      return;
+    }
+    // 已在卡片模式打开现有项目：追加导入到该项目（仍走保真解析 + 卡片确认）
+    status("正在导入剧本（保真解析，不重写不压缩）…");
+    setBusy(true);
+    try {
+      const payload = await api(`/api/novels/${current.id}/cards/import-files`, {
+        method: "POST",
+        body: JSON.stringify({ files, params: { project_type: "short_drama" } }),
+      });
+      const nid = payload.novel_id || current?.id;
+      if (!nid) throw new Error("导入后没有返回项目 ID");
+      await refreshBooks();
+      current = await api("/api/novels/" + nid);
+      cardExpandedEp = null;
+      cardState = payload;
+      await openCardMode({ syncHash: true, novelId: nid });
+      status(
+        "剧本已导入：原文保真保留；已生成全局导演风格卡 / 澄清确认卡 / 分集主卡 / 角色阶段卡。请先确认风格卡与澄清选项，再确认分集卡，之后才可集解析、逐场剧本与切片。",
+        "ok"
+      );
+    } catch (err) {
+      status(err.message || "导入失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderCardChat() {
+    const log = $("card-chat-log");
+    if (!log) return;
+    const messages = chat?.messages || [];
+    const frag = document.createDocumentFragment();
+    messages.forEach((m, i) => frag.appendChild(makeChatMsgEl(m, i)));
+    if (!messages.length) {
+      const hint = document.createElement("p");
+      hint.className = "muted";
+      hint.textContent = "这里与纯聊天共用同一会话；右侧卡片与聊天/书桌/视频工作台共用同一 project.json 数据。";
+      log.replaceChildren(hint);
+      return;
+    }
+    log.replaceChildren(frag);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function cmField(label, inner) {
+    return `<div class="cm-field"><span class="cm-label">${esc(label)}</span>${inner}</div>`;
+  }
+
+  function renderImportCard(c) {
+    const files = (c.files || [])
+      .map(
+        (f) =>
+          `<span class="cm-badge">${esc(f.filename)} · ${esc(f.ext)} · ${esc(f.chars)}字 · ${esc(f.bytes)}B</span>`
+      )
+      .join("");
+    const st = c.stats || {};
+    const val = c.parse_validation || {};
+    const errs = c.validation_errors || val.errors || [];
+    const parseOk = c.parse_ok !== false && !(val && val.ok === false);
+    return `<article class="cm-card cm-card--import" data-card-id="import">
+      <div class="cm-card-head">
+        <h3>📄 文件 / 剧本导入卡</h3>
+        <span class="cm-badge is-ok">原文保真 · 未压缩 · 未改写</span>
+        ${parseOk ? `<span class="cm-badge is-ok">解析完整校验通过</span>` : `<span class="cm-badge is-warn">⛔ 解析不完整：禁止进入下游</span>`}
+        <span class="spacer"></span>
+        <span class="cm-badge">${esc(st.episode_count ?? 0)} 集 · ${esc(st.scene_count ?? 0)} 场 · ${esc(st.non_empty_lines ?? 0)} 行</span>
+      </div>
+      <div class="cm-card-sub">${esc(c.title || "")} · ${esc(String(c.imported_at || "").replace("T", " ").slice(0, 19))}</div>
+      <div class="cm-chips">${files}</div>
+      ${(c.compliance_tags || []).length ? `<div class="cm-chips">${(c.compliance_tags || []).map((x) => `<span class="cm-badge">${esc(x)}</span>`).join("")}</div>` : ""}
+      ${
+        errs.length
+          ? `<div class="cm-note" style="color:#b42318;font-weight:600">标红项（${errs.length}）：<br/>${errs
+              .slice(0, 12)
+              .map((e) => `· ${esc(typeof e === "object" ? e.message || JSON.stringify(e) : e)}`)
+              .join("<br/>")}</div>`
+          : `<div class="cm-note">${esc(c.note || "原文原样落盘；先出结构化底稿等人工确认，不自动创建成功、不自动跑批量。")}</div>`
+      }
+    </article>`;
+  }
+
+  function collectStyleFromCard(card) {
+    const root = document.querySelector('[data-card-id="style"]');
+    const sb = JSON.parse(JSON.stringify(card?.style_bible || cardState?.style_bible || {}));
+    if (!root) return sb;
+    const activeTags = Array.from(root.querySelectorAll("[data-style-tag].is-on")).map((x) => x.dataset.styleTag);
+    const customTags = splitCardList(root.querySelector('[data-style-custom]')?.value || "");
+    sb.style_tags = Array.from(new Set([...activeTags, ...customTags]));
+    sb.custom_tags = customTags;
+    sb.reference_vibe = root.querySelector('[data-style-vibe]')?.value || "";
+    sb.performance_guide = splitCardList(root.querySelector('[data-style-guide]')?.value || "");
+    sb.camera_language = root.querySelector('[data-style-camera]')?.value || "";
+    const ac = { ...(sb.art_color || {}) };
+    ["summary", "rural", "classroom", "factory", "rental_room", "city"].forEach((k) => {
+      const el = root.querySelector(`[data-style-art="${k}"]`);
+      if (el) ac[k] = el.value || "";
+    });
+    sb.art_color = ac;
+    const sn = { ...(sb.sound_narration || {}) };
+    ["narration", "bgm", "ambient"].forEach((k) => {
+      const el = root.querySelector(`[data-style-sound="${k}"]`);
+      if (el) sn[k] = el.value || "";
+    });
+    sb.sound_narration = sn;
+    return sb;
+  }
+
+  function renderStyleCard(c) {
+    const sb = c.style_bible || cardState?.style_bible || {};
+    const allTags = Array.from(
+      new Set([
+        "草根荒诞悲喜剧",
+        "年代写实",
+        "温情克制",
+        "爽剧快节奏",
+        "小人物成长",
+        "生活流",
+        "冷幽默",
+        "怀旧质感",
+        ...(sb.style_tags || []),
+      ])
+    );
+    const tagsHtml = allTags
+      .map(
+        (t) =>
+          `<button type="button" class="cm-chip ${(sb.style_tags || []).includes(t) ? "is-on" : ""}" data-style-tag="${esc(
+            t
+          )}" aria-pressed="${(sb.style_tags || []).includes(t) ? "true" : "false"}">${esc(t)}</button>`
+      )
+      .join("");
+    const art = sb.art_color || {};
+    const sn = sb.sound_narration || {};
+    const reds = (sb.red_lines || []).map((r) => `<span class="cm-chip is-red">🚫 ${esc(r)}</span>`).join("");
+    const ex = sb.exec || {};
+    const exText = JSON.stringify(
+      {
+        flux: ex.flux || "",
+        h3: ex.h3 || "",
+        negative: ex.negative || "",
+        voice: ex.voice || {},
+        bgm: ex.bgm || {},
+        ambient: ex.ambient || {},
+        edit: ex.edit || {},
+      },
+      null,
+      2
+    );
+    const statusBadge = sb.frozen
+      ? `<span class="cm-badge is-ok">已确认冻结</span>`
+      : sb.confirmed
+      ? `<span class="cm-badge is-ok">已确认</span>`
+      : `<span class="cm-badge is-warn">待确认（下游闸门锁定）</span>`;
+    const leak = c.director_name_leak
+      ? `<div class="cm-error">⚠ 检测到可执行字段里残留导演/电影名，请保存或重新确认以自动擦除。</div>`
+      : "";
+    return `<article class="cm-card ${sb.frozen ? "is-frozen" : "is-blocked"}" data-card-id="style">
+      <div class="cm-card-head">
+        <h3>🎬 全局导演风格卡（项目级 style_bible）</h3>
+        ${statusBadge}
+        <span class="spacer"></span>
+        <span class="cm-badge">下游：集解析 / 逐场 / Flux / H3 / CosyVoice2 / BGM / 剪辑 全部继承</span>
+      </div>
+      <div class="cm-note">${esc(c.note || "")} <strong>参考气质仅内部理解，不进入生图/视频/语音 prompt。</strong></div>
+      ${leak}
+      <div class="cm-grid">
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">1. 风格标签（可多选/自定义）</span>
+          <div class="cm-chips" data-style-tags>${tagsHtml}</div>
+          <input data-style-custom type="text" placeholder="自定义标签，逗号分隔" value="${esc((sb.custom_tags || []).join("，"))}" />
+        </div>
+        ${cmField(
+          "2. 参考气质（仅内部理解，不进 prompt）",
+          `<textarea data-style-vibe rows="2">${esc(sb.reference_vibe || "")}</textarea>`
+        )}
+        ${cmField(
+          "3. 表演指导（顿号/逗号分隔）",
+          `<textarea data-style-guide rows="2">${esc((sb.performance_guide || []).join("、"))}</textarea>`
+        )}
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">4. 镜头语言</span>
+          <textarea data-style-camera rows="2">${esc(sb.camera_language || "")}</textarea>
+        </div>
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">5. 美术色彩</span>
+          <textarea data-style-art="summary" rows="2">${esc(art.summary || "")}</textarea>
+        </div>
+        ${cmField("乡村/年代", `<input data-style-art="rural" value="${esc(art.rural || "")}" />`)}
+        ${cmField("教室", `<input data-style-art="classroom" value="${esc(art.classroom || "")}" />`)}
+        ${cmField("工厂", `<input data-style-art="factory" value="${esc(art.factory || "")}" />`)}
+        ${cmField("出租屋", `<input data-style-art="rental_room" value="${esc(art.rental_room || "")}" />`)}
+        ${cmField("城市", `<input data-style-art="city" value="${esc(art.city || "")}" />`)}
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">6. 声音旁白</span>
+          <textarea data-style-sound="narration" rows="2">${esc(sn.narration || "")}</textarea>
+        </div>
+        ${cmField("BGM（人声 ducking）", `<textarea data-style-sound="bgm" rows="2">${esc(sn.bgm || "")}</textarea>`)}
+        ${cmField("环境音", `<textarea data-style-sound="ambient" rows="2">${esc(sn.ambient || "")}</textarea>`)}
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">7. 红线（不可被分集微调覆盖）</span>
+          <div class="cm-chips">${reds}</div>
+        </div>
+      </div>
+      <details>
+        <summary class="cm-card-sub">已翻译为可执行字段（Flux / H3 / CosyVoice2 / BGM / 剪辑；不含导演名）</summary>
+        <pre class="cm-readonly">${esc(exText)}</pre>
+      </details>
+      <div class="cm-actions">
+        <button type="button" class="primary" data-style-confirm>${sb.confirmed ? "重新确认并冻结风格" : "确认并冻结导演风格"}</button>
+        <button type="button" class="ghost" data-style-save>保存调整</button>
+        ${sb.frozen ? `<button type="button" class="ghost" data-style-unfreeze>解冻以修改</button>` : ""}
+        <span class="cm-note">确认后未冻结的分集卡可微调语气/节奏/镜头/色彩/声音；全局标签与红线锁定。</span>
+      </div>
+    </article>`;
+  }
+
+  function renderClarificationCard(c) {
+    const tabs = c.tabs || [];
+    const rows = tabs
+      .map((t) => {
+        const cur = cardClarDraft[t.id] ?? t.value ?? "";
+        const opts = (t.options || [])
+          .map(
+            (o) =>
+              `<button type="button" class="cm-chip ${String(o.id) === String(cur) ? "is-on" : ""}" data-clar-tab="${esc(
+                t.id
+              )}" data-clar-value="${esc(o.id)}">${esc(o.label)}</button>`
+          )
+          .join("");
+        return `<div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">${esc(t.label || t.id)}${t.required ? "（必选）" : ""} · ${esc(t.question || "")}</span>
+          <div class="cm-chips">${opts}</div>
+        </div>`;
+      })
+      .join("");
+    return `<article class="cm-card ${c.confirmed ? "is-frozen" : "is-blocked"}" data-card-id="clarification">
+      <div class="cm-card-head">
+        <h3>❓ 澄清确认卡（后端硬闸门）</h3>
+        ${c.confirmed ? `<span class="cm-badge is-ok">已确认</span>` : `<span class="cm-badge is-warn">未确认：禁止集解析/逐场/切片/生图</span>`}
+        <span class="spacer"></span>
+        <span class="cm-badge">年龄段拆分 · 每集时长 · 画幅 · 旁白音色</span>
+      </div>
+      <div class="cm-grid">${rows}</div>
+      <div class="cm-actions">
+        <button type="button" class="primary" data-clar-confirm>确认澄清选项 → 解锁下游闸门</button>
+        <span class="cm-note">${esc(c.note || "")}</span>
+      </div>
+    </article>`;
+  }
+
+  function renderEpisodeCard(c) {
+    const ep = Number(c.episode);
+    const frozen = !!c.frozen;
+    const dis = frozen ? " disabled" : "";
+    const sb = cardState?.style_bible || {};
+    const styleOk = !!sb.confirmed;
+    const expanded = Number(cardExpandedEp) === ep;
+    const ov = c.episode_style || {};
+    const badges = [
+      frozen
+        ? `<span class="cm-badge is-ok">已确认冻结</span>`
+        : c.confirmed
+        ? `<span class="cm-badge is-ok">已确认</span>`
+        : `<span class="cm-badge is-warn">待确认</span>`,
+      c.stale ? `<span class="cm-badge is-warn">下游 stale 待重算</span>` : "",
+      `<span class="cm-badge">${esc(c.scenes_count ?? (c.scenes || []).length)} 场</span>`,
+      `<span class="cm-badge">${esc(c.duration ?? c.target_sec ?? 0)}s</span>`,
+      c.validation && c.validation.ok === false
+        ? `<span class="cm-badge is-warn">⛔ 本集校验标红：${esc((c.validation.errors || []).length)} 项</span>`
+        : "",
+      `<span class="cm-badge of-characters">角色：${esc((c.characters || []).join("、") || "—")}</span>`,
+    ].join("");
+
+    let scenesHtml = "";
+    if (!expanded || c.lazy_scenes) {
+      scenesHtml = `<div class="cm-note">${expanded ? "正在加载场次…" : "折叠中：点「展开场次」懒加载本集场次卡（场次、画面、动作、旁白、短句可编辑/排序/增删）。"}</div>`;
+    } else if (!(c.scenes || []).length) {
+      scenesHtml = `<div class="cm-note">本集还没有场次，可在下方「新增场次」或导入完整剧本。</div>`;
+    } else {
+      scenesHtml = (c.scenes || [])
+        .map((sc) => {
+          const dlgList = sc.dialogue || sc.dialogues || [];
+          const voList = sc.voiceover || [];
+          const dlgText = dlgList
+            .map((d) => (typeof d === "string" ? d : d.speaker ? `${d.speaker}：${d.text || ""}` : d.text || ""))
+            .join("\n");
+          const voText = voList.length
+            ? voList.map((d) => (typeof d === "string" ? d : d.text || "")).filter(Boolean).join("\n")
+            : (sc.narration || []).join("\n");
+          const actList = sc.actions || sc.action || [];
+          const visText = Array.isArray(sc.visual) ? sc.visual.join("\n") : sc.visual || "";
+          return `<details class="cm-scene-card" data-scene-card data-scene-no="${esc(sc.scene_no)}">
+            <summary>
+              <span>场 ${esc(sc.scene_no)} · ${esc(sc.scene_title || sc.title || "场景")}</span>
+              <span class="cm-badge">${esc(sc.location || "未定地点")}</span>
+              <span class="cm-badge">${esc(sc.time || sc.time_of_day || "时段未定")}</span>
+              ${sc.emotion ? `<span class="cm-badge">${esc(sc.emotion)}</span>` : ""}
+              <span class="cm-badge">旁白 ${esc(voText ? voText.split("\n").length : 0)} · 对白 ${esc(dlgList.length)} · 道具 ${esc((sc.props || []).length)}</span>
+              <span class="spacer" style="flex:1"></span>
+              <button type="button" class="ghost" data-scene-up ${dis} title="上移">↑</button>
+              <button type="button" class="ghost" data-scene-down ${dis} title="下移">↓</button>
+              <button type="button" class="ghost" data-scene-del ${dis} title="删除本场">删除</button>
+            </summary>
+            <div class="cm-scene-body">
+              <div class="cm-grid">
+                ${cmField("场名 scene_title", `<input data-scene-field="scene_title" value="${esc(sc.scene_title || sc.title || "")}"${dis} />`)}
+                ${cmField("地点 location", `<input data-scene-field="location" value="${esc(sc.location || "")}"${dis} />`)}
+                ${cmField("时段 time", `<input data-scene-field="time" value="${esc(sc.time || sc.time_of_day || "")}"${dis} />`)}
+                ${cmField("情绪", `<input data-scene-field="emotion" value="${esc(sc.emotion || "")}"${dis} />`)}
+              </div>
+              <div class="cm-field">
+                <span class="cm-label">画面 visual（原文画面描述，不压缩）</span>
+                <textarea data-scene-field="visual" rows="3"${dis}>${esc(visText)}</textarea>
+              </div>
+              <div class="cm-field">
+                <span class="cm-label">动作 actions（每行一条，逐行保真）</span>
+                <textarea data-scene-field="actions" rows="3"${dis}>${esc(actList.join("\n"))}</textarea>
+              </div>
+              <div class="cm-field">
+                <span class="cm-label">旁白 voiceover（每行一条 → offscreen_voiceover / needs_lipsync=false / 统一成年陈默 voice_id）</span>
+                <textarea data-scene-field="voiceover" rows="2"${dis}>${esc(voText)}</textarea>
+              </div>
+              <div class="cm-field">
+                <span class="cm-label">同屏短句 dialogue（每行「角色：台词」→ onscreen_dialogue / needs_lipsync=true / 钉扎 fitted.wav）</span>
+                <textarea data-scene-field="dialogue" rows="3"${dis}>${esc(dlgText)}</textarea>
+              </div>
+              <div class="cm-grid">
+                ${cmField("道具 props（每行/逗号分隔）", `<input data-scene-field="props" value="${esc((sc.props || []).join("、"))}"${dis} />`)}
+                ${cmField("连续性 continuity", `<input data-scene-field="continuity" value="${esc((sc.continuity || []).join("；"))}"${dis} />`)}
+                ${cmField("合规边界 compliance_notes", `<input data-scene-field="compliance_notes" value="${esc((sc.compliance_notes || sc.compliance || []).join("；"))}"${dis} />`)}
+              </div>
+              ${
+                (sc.raw_lines || []).length
+                  ? `<details><summary class="cm-card-sub">原文保真行（${esc((sc.raw_lines || []).length)} 行）</summary><pre class="cm-raw-lines">${esc(
+                      (sc.raw_lines || []).join("\n")
+                    )}</pre></details>`
+                  : ""
+              }
+              <div class="cm-actions">
+                <button type="button" class="primary" data-scene-save ${dis}>保存本场修改</button>
+                <span class="cm-note">保存后写回同一 project.json / novel.json；逐场剧本页同步显示，下游切片与首帧标 stale。</span>
+              </div>
+            </div>
+          </details>`;
+        })
+        .join("");
+    }
+
+    const styleFields = `
+      <div class="cm-field" style="grid-column:1/-1;margin-top:4px">
+        <span class="cm-label">本集风格微调卡（继承全局风格卡与红线，只允许改语气/节奏/镜头/色彩/声音）</span>
+      </div>
+      ${cmField("语气微调 tone_tweak", `<input data-ep-style="tone_tweak" value="${esc(ov.tone_tweak || "")}" placeholder="如：更轻快 / 更克制沉重"${styleOk ? "" : " disabled"} />`)}
+      ${cmField("节奏微调 pace_tweak", `<input data-ep-style="pace_tweak" value="${esc(ov.pace_tweak || "")}" placeholder="如：开场更快 / 停顿更长"${styleOk ? "" : " disabled"} />`)}
+      ${cmField("镜头微调 camera_tweak", `<input data-ep-style="camera_tweak" value="${esc(ov.camera_tweak || "")}"${styleOk ? "" : " disabled"} />`)}
+      ${cmField("色彩微调 color_tweak", `<input data-ep-style="color_tweak" value="${esc(ov.color_tweak || "")}" placeholder="英文视觉词，如 summer golden light"${styleOk ? "" : " disabled"} />`)}
+      ${cmField("声音微调 sound_tweak", `<input data-ep-style="sound_tweak" value="${esc(ov.sound_tweak || "")}"${styleOk ? "" : " disabled"} />`)}
+      <div class="cm-field" style="grid-column:1/-1">
+        <div class="cm-actions">
+          <button type="button" class="ghost" data-ep-style-save data-ep="${ep}"${styleOk ? "" : " disabled"}>保存本集微调</button>
+          <span class="cm-note">${
+            styleOk
+              ? `全局锁定：${esc((sb.style_tags || []).join(" / "))} · 红线 ${esc((sb.red_lines || []).length)} 条不可改`
+              : "请先确认并冻结全局导演风格卡，才能保存/派生分集微调。"
+          }</span>
+        </div>
+      </div>`;
+
+    return `<article class="cm-card ${frozen ? "is-frozen" : ""}" data-card-id="ep_${ep}" data-ep-card="${ep}">
+      <div class="cm-card-head">
+        <h3>📚 第 ${ep} 集主卡 · ${esc(c.title || "")}</h3>
+        ${badges}
+        <span class="spacer"></span>
+        <button type="button" class="ghost" data-ep-toggle data-ep="${ep}">${expanded ? "收起场次" : "展开场次"}</button>
+      </div>
+      <div class="cm-grid">
+        ${cmField("标题 title", `<input data-ep-field="title" value="${esc(c.title || "")}"${dis} />`)}
+        ${cmField("时长 duration(秒)", `<input type="number" min="2" max="600" data-ep-field="duration" value="${esc(c.duration ?? c.target_sec ?? 0)}"${dis} />`)}
+        ${cmField("情绪基调", `<input data-ep-field="emotion" value="${esc(c.emotion || "")}"${dis} />`)}
+        ${cmField("钩子 hook", `<input data-ep-field="hook" value="${esc(c.hook || "")}"${dis} />`)}
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">本集核心 core（保留原文核心，不压成摘要）</span>
+          <textarea data-ep-field="core" rows="2"${dis}>${esc(c.core || c.core_conflict || "")}</textarea>
+        </div>
+        <div class="cm-field" style="grid-column:1/-1">
+          <span class="cm-label">本集概要 summary（仅作索引；逐场以 scenes 为准）</span>
+          <textarea data-ep-field="summary" rows="2"${dis}>${esc(c.summary || "")}</textarea>
+        </div>
+      </div>
+      ${
+        c.validation && c.validation.ok === false
+          ? `<div class="cm-note" style="color:#b42318;font-weight:600">⛔ 第 ${ep} 集解析标红：${(c.validation.errors || [])
+              .map((x) => esc(typeof x === "object" ? x.message || JSON.stringify(x) : x))
+              .join("；")}</div>`
+          : ""
+      }
+      <div class="cm-ep-summary">
+        <span><strong>道具：</strong>${esc((c.props || []).join("、") || "—")}</span>
+        <span><strong>动作：</strong>${esc((c.core_actions || []).slice(0, 3).join(" / ") || "—")}</span>
+      </div>
+      <div class="cm-grid">${styleFields}</div>
+      <div class="cm-actions">
+        <button type="button" class="ghost" data-ep-save data-ep="${ep}"${dis}>保存本集修改</button>
+        ${
+          frozen
+            ? `<button type="button" class="ghost" data-ep-unfreeze data-ep="${ep}">解冻修改</button>`
+            : `<button type="button" class="primary" data-ep-confirm data-ep="${ep}">确认并冻结第 ${ep} 集</button>`
+        }
+        ${frozen ? "" : `<button type="button" class="ghost" data-ep-delete data-ep="${ep}">删除本集</button>`}
+        <span class="cm-note">确认冻结后写回 project.json / novel.json；未冻结的分集卡才可编辑排序。</span>
+      </div>
+      <div class="cm-scenes">${scenesHtml}</div>
+      ${
+        expanded && !frozen
+          ? `<details class="cm-scene-card" data-add-scene-box="${ep}">
+              <summary>＋ 新增场次</summary>
+              <div class="cm-scene-body">
+                <div class="cm-grid">
+                  ${cmField("场名", `<input data-new-scene="title" placeholder="如：村口浅滩" />`)}
+                  ${cmField("地点", `<input data-new-scene="location" placeholder="如：村口浅滩" />`)}
+                  ${cmField("时段", `<input data-new-scene="time_of_day" placeholder="日 / 夜 / 傍晚" />`)}
+                  ${cmField("情绪", `<input data-new-scene="emotion" placeholder="如：荒诞自嘲" />`)}
+                </div>
+                <div class="cm-field">
+                  <span class="cm-label">画面 / 动作（每行一条）</span>
+                  <textarea data-new-scene="action" rows="2"></textarea>
+                </div>
+                <div class="cm-actions">
+                  <button type="button" class="ghost" data-scene-add data-ep="${ep}">新增到第 ${ep} 集</button>
+                </div>
+              </div>
+            </details>`
+          : ""
+      }
+    </article>`;
+  }
+
+  function renderCharacterCard(c) {
+    const nid = current?.id;
+    const imgs = (c.ref_images || [])
+      .map(
+        (rel) =>
+          `<div><img class="cm-thumb" src="${esc(assetUrl(nid, rel))}" alt="${esc(c.stage_label || c.name || "")}" onerror="this.hidden=true" /><div class="cm-thumb-path">${esc(rel)}</div></div>`
+      )
+      .join("");
+    const vers = (c.image_versions || []).length;
+    return `<article class="cm-card" data-card-id="char_${esc(c.stage_key || c.name || "")}">
+      <div class="cm-card-head">
+        <h3>🧑 ${esc(c.stage_label || c.name || "角色")}</h3>
+        ${c.stage ? `<span class="cm-badge is-warn">${esc(c.stage)}</span>` : ""}
+        ${c.role ? `<span class="cm-badge">${esc(c.role)}</span>` : ""}
+        ${c.locked ? `<span class="cm-badge is-ok">已锁定参考图</span>` : `<span class="cm-badge">待上传参考图</span>`}
+        <span class="spacer"></span>
+        ${vers ? `<span class="cm-badge">${esc(vers)} 个图片版本</span>` : ""}
+      </div>
+      <div class="cm-ep-summary">
+        <span><strong>face_id：</strong><code>${esc(c.face_id || "—")}</code></span>
+        <span><strong>voice_id：</strong><code>${esc(c.voice_id || "—")}</code></span>
+        ${c.narration_voice_id ? `<span><strong>旁白统一声线：</strong><code>${esc(c.narration_voice_id)}</code></span>` : ""}
+        ${c.age_range ? `<span><strong>年龄：</strong>${esc(c.age_range)}</span>` : ""}
+      </div>
+      <div class="cm-note"><strong>服装：</strong>${esc(c.clothing || "—")}</div>
+      <div class="cm-thumb-row">${imgs || `<span class="cm-note">暂无参考图</span>`}</div>
+      <div class="cm-actions">
+        <label class="ghost file-btn">🖼 上传/更换参考图（带版本+Diff）
+          <input class="cm-img-input" type="file" accept="image/*" multiple hidden data-img-kind="character" data-img-name="${esc(c.stage_label || c.name || "")}" />
+        </label>
+        <span class="cm-note">旧图不自动覆盖；上传后在上方黄色 Diff 区确认采用/丢弃。</span>
+      </div>
+    </article>`;
+  }
+
+  function renderSceneCard(c) {
+    const nid = current?.id;
+    if (c.kind === "props_era") {
+      return `<article class="cm-card" data-card-id="props_era">
+        <div class="cm-card-head">
+          <h3>🗓 道具 / 年代 / 画风参考卡</h3>
+          <span class="cm-badge">${esc(c.era || "")}</span>
+          <span class="spacer"></span>
+          <span class="cm-badge">${esc((c.ref_images || []).length)} 张参考图</span>
+        </div>
+        <div class="cm-note"><strong>道具：</strong>${esc((c.props || []).join("、") || "—")}</div>
+        <div class="cm-note"><strong>合规边界：</strong>${esc((c.compliance_rules || []).join("；") || "—")}</div>
+        <div class="cm-note"><strong>美术色彩：</strong>${esc((c.art_color || {}).summary || "")}</div>
+        <div class="cm-thumb-row">${(c.ref_images || [])
+          .map(
+            (rel) =>
+              `<div><img class="cm-thumb" src="${esc(assetUrl(nid, rel))}" alt="" onerror="this.hidden=true" /><div class="cm-thumb-path">${esc(rel)}</div></div>`
+          )
+          .join("")}</div>
+        <div class="cm-actions">
+          <label class="ghost file-btn">🖼 上传年代/画风参考图
+            <input class="cm-img-input" type="file" accept="image/*" multiple hidden data-img-kind="style" data-img-name="global" />
+          </label>
+        </div>
+      </article>`;
+    }
+    const imgs = (c.ref_images || [])
+      .map(
+        (rel) =>
+          `<div><img class="cm-thumb" src="${esc(assetUrl(nid, rel))}" alt="${esc(c.name || "")}" onerror="this.hidden=true" /><div class="cm-thumb-path">${esc(rel)}</div></div>`
+      )
+      .join("");
+    return `<article class="cm-card" data-card-id="scene_${esc(c.scene_id || c.name || "")}">
+      <div class="cm-card-head">
+        <h3>🏞 ${esc(c.name || "场景")}</h3>
+        <span class="cm-badge">scene_id：${esc(c.scene_id || "—")}</span>
+        ${c.time_of_day ? `<span class="cm-badge">${esc(c.time_of_day)}</span>` : ""}
+        <span class="spacer"></span>
+        <span class="cm-badge">${esc((c.image_versions || []).length)} 个图片版本</span>
+      </div>
+      <div class="cm-note"><strong>画面：</strong>${esc(c.visual || "—")}</div>
+      <div class="cm-note"><strong>光线：</strong>${esc(c.lighting || "—")}${c.note ? ` · ${esc(c.note)}` : ""}</div>
+      <div class="cm-thumb-row">${imgs || `<span class="cm-note">暂无参考图</span>`}</div>
+      <div class="cm-actions">
+        <label class="ghost file-btn">🖼 上传/更换场景图（带版本+Diff）
+          <input class="cm-img-input" type="file" accept="image/*" multiple hidden data-img-kind="scene" data-img-name="${esc(c.name || "")}" />
+        </label>
+        <span class="cm-note">本地场景资产可先在「视频工作台」生成；上传图需 Diff 确认后才写入 scene 卡。</span>
+      </div>
+    </article>`;
+  }
+
+  function renderDialogueSection(cards) {
+    const list = cards.filter((c) => c.type === "dialogue_card");
+    if (!list.length) return "";
+    const filters = [
+      ["all", "全部"],
+      ["offscreen_voiceover", "旁白·画外（嘴不动）"],
+      ["onscreen_dialogue", "同屏对白（需口型）"],
+      ["action_no_dialogue", "纯动作/空镜"],
+    ];
+    const counts = { all: list.length, offscreen_voiceover: 0, onscreen_dialogue: 0, action_no_dialogue: 0 };
+    list.forEach((d) => {
+      counts[d.dialogue_mode || "action_no_dialogue"] = (counts[d.dialogue_mode || "action_no_dialogue"] || 0) + 1;
+    });
+    const filterHtml = filters
+      .map(
+        ([k, label]) =>
+          `<button type="button" class="cm-chip ${cardDialogueFilter === k ? "is-on" : ""}" data-dlg-filter="${k}">${esc(label)} ${esc(counts[k] || 0)}</button>`
+      )
+      .join("");
+    const shown = list.filter((d) => cardDialogueFilter === "all" || (d.dialogue_mode || "action_no_dialogue") === cardDialogueFilter);
+    const byEp = {};
+    shown.forEach((d) => {
+      const ep = Number(d.episode || 0);
+      (byEp[ep] = byEp[ep] || []).push(d);
+    });
+    const groups = Object.keys(byEp)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((ep) => {
+        const rows = byEp[ep]
+          .map((d) => {
+            const mode = d.dialogue_mode || "action_no_dialogue";
+            const badge =
+              mode === "offscreen_voiceover"
+                ? `<span class="cm-badge is-kind-vo">旁白·画外 offscreen_voiceover</span>`
+                : mode === "onscreen_dialogue"
+                ? `<span class="cm-badge is-kind-on">同屏对白 onscreen_dialogue</span>`
+                : `<span class="cm-badge is-kind-act">纯动作/空镜 action_no_dialogue</span>`;
+            const lip = d.needs_lipsync
+              ? `<span class="cm-badge is-kind-on">needs_lipsync=true · pin=true</span>`
+              : `<span class="cm-badge is-kind-vo">needs_lipsync=false · pin=false · 嘴闭合</span>`;
+            const txt =
+              mode === "action_no_dialogue"
+                ? esc(d.action || "（动作镜头，无台词）")
+                : esc(d.text || "");
+            return `<div class="cm-dialogue-row">
+              <div class="cm-card-head" style="gap:6px">${badge}${lip}
+                <span class="spacer"></span>
+                <span class="cm-badge">场 ${esc(d.scene_no ?? "—")}</span>
+                ${d.speaker ? `<span class="cm-badge">说话人：${esc(d.speaker)}</span>` : ""}
+                ${d.voice_id ? `<span class="cm-badge">voice_id：${esc(d.voice_id)}</span>` : ""}
+              </div>
+              <div class="cm-dlg-text">${txt}</div>
+              <div class="cm-dlg-policy">H3 音频策略：${esc(d.h3_audio_policy || d.audio_policy || "")}</div>
+            </div>`;
+          })
+          .join("");
+        return `<div><div class="cm-card-sub" style="margin:6px 0 4px"><strong>第 ${esc(ep)} 集</strong> · ${esc(
+          byEp[ep].length
+        )} 张旁白/对白卡</div>${rows}</div>`;
+      })
+      .join("");
+    return `<article class="cm-card" data-card-id="dialogue">
+      <div class="cm-card-head">
+        <h3>🎙 旁白 / 对白卡</h3>
+        <span class="cm-badge">旁白→等长静音参考+闭口约束</span>
+        <span class="cm-badge is-kind-on">同屏对白→fitted.wav 钉扎</span>
+        <span class="spacer"></span>
+        <span class="cm-badge">共 ${esc(list.length)} 张</span>
+      </div>
+      <div class="cm-chips">${filterHtml}</div>
+      <div class="cm-dialogue-scroll">${groups || `<div class="cm-note">当前筛选下没有卡片</div>`}</div>
+    </article>`;
+  }
+
+  function renderAudienceCard(c) {
+    const pending = c.pending || {};
+    const versions = Array.isArray(c.versions) ? c.versions : [];
+    const verOpts = versions
+      .map((v) => {
+        const id = v.id || v.version_id || v.version || "";
+        return `<option value="${esc(id)}">${esc(id || "版本")} ${esc(v.label || v.summary || "")}</option>`;
+      })
+      .join("");
+    const poison = (c.poison_points || [])
+      .map((p) => `<li>${esc(typeof p === "string" ? p : p.text || p.point || JSON.stringify(p))}</li>`)
+      .join("");
+    const sweet = (c.sweet_points || [])
+      .map((p) => `<li>${esc(typeof p === "string" ? p : p.text || p.point || JSON.stringify(p))}</li>`)
+      .join("");
+    return `<article class="cm-card" data-card-id="audience">
+      <div class="cm-card-head">
+        <h3>👥 200 观众 / 改写建议卡</h3>
+        ${c.total_score != null || c.score != null ? `<span class="cm-badge is-ok">总分 ${esc(c.total_score ?? c.score)}</span>` : `<span class="cm-badge">尚未跑观众审查</span>`}
+        <span class="cm-badge">版本 ${esc(c.active_version || "v1")} · ${esc(versions.length)} 个历史版本</span>
+        <span class="spacer"></span>
+        <span class="cm-badge">文本旁路 · 不占 H3/Flux 显存</span>
+      </div>
+      ${poison ? `<div class="cm-note"><strong>毒点：</strong><ul class="aud-list aud-poison">${poison}</ul></div>` : ""}
+      ${sweet ? `<div class="cm-note"><strong>爽点：</strong><ul class="aud-list aud-highlight">${sweet}</ul></div>` : ""}
+      ${
+        pending.proposal_id
+          ? `<div class="cm-readonly">待确认改写建议：${esc(pending.summary || "")}
+Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版本，不覆盖原稿；下游切片/首帧标 stale）</div>`
+          : `<div class="cm-note">${esc(c.note || "")}</div>`
+      }
+      <div class="cm-actions">
+        ${pending.proposal_id ? `<button type="button" class="primary" data-aud-adopt="${esc(pending.proposal_id)}">采用改写（生成新版本，下游标 stale）</button>` : ""}
+        ${
+          versions.length
+            ? `<select data-aud-version style="width:auto;min-width:140px">${verOpts}</select><button type="button" class="ghost" data-aud-rollback>回滚到所选版本</button>`
+            : ""
+        }
+        <button type="button" class="ghost" data-aud-recheck>抽样复检</button>
+        <span class="cm-note">${esc(c.note || "")}</span>
+      </div>
+    </article>`;
+  }
+
+  function renderQueueCard(c) {
+    const items = (c.items || [])
+      .slice(0, 12)
+      .map(
+        (it) =>
+          `<span class="cm-badge">${esc(it.state || "")} · E${esc(it.ep ?? "?")} · ${esc(it.clip || "")} · ${esc(it.step || "")}</span>`
+      )
+      .join("");
+    return `<article class="cm-card" data-card-id="queue">
+      <div class="cm-card-head">
+        <h3>🧾 任务队列卡</h3>
+        <span class="cm-badge">${esc(c.status || "idle")}</span>
+        <span class="cm-badge">进度 ${esc(c.done ?? 0)}/${esc(c.total ?? 0)}</span>
+        ${c.running ? `<span class="cm-badge is-warn">运行中</span>` : `<span class="cm-badge">未在跑批量</span>`}
+        <span class="spacer"></span>
+        <span class="cm-badge">auto_batch=${c.auto_batch ? "true" : "false"}</span>
+      </div>
+      <div class="cm-note">${esc(c.note || "")}</div>
+      <div class="cm-chips">${items || `<span class="cm-note">队列为空（不会自动批量生成）</span>`}</div>
+    </article>`;
+  }
+
+  function renderCardDeck() {
+    const deck = $("card-deck");
+    if (!deck) return;
+    if (!current?.id || !cardState) {
+      deck.innerHTML = `<article class="cm-card">
+        <div class="cm-card-head"><h3>📄 上传剧本开始「对话开书」</h3><span class="cm-badge">保真导入</span></div>
+        <div class="cm-note">支持 <strong>txt / md / docx / pdf / json</strong>。导入后：原文一字不改落盘 → 自动生成「全局导演风格卡 + 澄清确认卡 + 4 集主卡 + 角色阶段卡」→ 人工确认后才进入集解析、逐场剧本、切片对白、Flux/H3 生成。<br/>不会自动创建成功、不会直接跑批量，也不会把长剧压缩成番茄短篇。</div>
+        <div class="cm-actions">
+          <label class="ghost file-btn">📄 选择剧本文件导入
+            <input id="card-landing-file" type="file" accept=".txt,.md,.docx,.pdf,.json" multiple hidden />
+          </label>
+        </div>
+      </article>`;
+      const inp = $("card-landing-file");
+      if (inp) {
+        inp.onchange = async (e) => {
+          const fs = Array.from(e.target.files || []);
+          e.target.value = "";
+          await importScriptFiles(fs);
+        };
+      }
+      return;
+    }
+    const cards = cardState.cards || [];
+    const importCards = cards.filter((c) => c.type === "import_card");
+    const styleCard = cards.find((c) => c.type === "style_card");
+    const clarCard = cards.find((c) => c.type === "clarification_card");
+    const epCards = cards.filter((c) => c.type === "episode_card");
+    const charCards = cards.filter((c) => c.type === "character_stage_card");
+    const sceneCards = cards.filter((c) => c.type === "scene_card" && c.kind !== "props_era");
+    const propsCard = cards.find((c) => c.type === "scene_card" && c.kind === "props_era");
+    const audienceCard = cards.find((c) => c.type === "audience_card");
+    const queueCard = cards.find((c) => c.type === "task_queue_card");
+    const html = [
+      ...importCards.map(renderImportCard),
+      styleCard ? renderStyleCard(styleCard) : "",
+      clarCard ? renderClarificationCard(clarCard) : "",
+      `<div class="cm-section-title">分集主卡（折叠摘要 / 展开可编辑场次 · 可排序 · 可确认冻结）</div>`,
+      `<div class="cm-grid" style="grid-template-columns:1fr">${epCards.map(renderEpisodeCard).join("")}</div>`,
+      `<div class="cm-section-title">角色阶段卡（童年 / 少年 / 青年 / 成年各自独立 face_id、服装、参考图；旁白统一成年主角 voice_id）</div>`,
+      `<div class="cm-grid">${charCards.map(renderCharacterCard).join("")}</div>`,
+      `<div class="cm-section-title">场景 / 道具 / 年代风格卡</div>`,
+      `<div class="cm-grid">${sceneCards.map(renderSceneCard).join("")}${propsCard ? renderSceneCard(propsCard) : ""}</div>`,
+      renderDialogueSection(cards),
+      audienceCard ? renderAudienceCard(audienceCard) : "",
+      queueCard ? renderQueueCard(queueCard) : "",
+    ]
+      .filter(Boolean)
+      .join("");
+    deck.innerHTML = html;
+    bindCardDeckEvents(deck);
+  }
+
+  function bindCardDeckEvents(deck) {
+    const nid = current?.id;
+    if (!nid) return;
+    const runAction = async (action, payload, okMsg) => {
+      status("保存卡片到项目…");
+      const data = await api(`/api/novels/${nid}/cards/action`, {
+        method: "POST",
+        body: JSON.stringify({ action, payload: payload || {} }),
+      });
+      cardClarDraft = {};
+      applyCardsPayload(data);
+      if (okMsg) status(okMsg, "ok");
+    };
+    const guard = (fn) => async (ev) => {
+      try {
+        await fn(ev);
+      } catch (err) {
+        status(err.message || "操作失败", "err");
+      }
+    };
+
+    // —— 风格卡 ——
+    const styleCard = cardState?.cards?.find((c) => c.type === "style_card");
+    deck.querySelectorAll("[data-style-tag]").forEach((chip) => {
+      chip.onclick = () => {
+        chip.classList.toggle("is-on");
+        chip.setAttribute("aria-pressed", chip.classList.contains("is-on") ? "true" : "false");
+      };
+    });
+    deck.querySelectorAll("[data-style-save]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const sb = collectStyleFromCard(styleCard);
+        await runAction("edit_style", { style_bible: sb }, "风格卡调整已保存（未确认前仍锁定下游）");
+      });
+    });
+    deck.querySelectorAll("[data-style-confirm]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const sb = collectStyleFromCard(styleCard);
+        status("确认并冻结全局导演风格卡…");
+        const data = await api(`/api/novels/${nid}/style-bible/confirm`, {
+          method: "POST",
+          body: JSON.stringify({ style_bible: sb }),
+        });
+        applyCardsPayload(data);
+        status("全局导演风格卡已确认并冻结：字段已同步到 Flux/H3/CosyVoice2/BGM/剪辑；导演名已从可执行 prompt 中擦除。", "ok");
+      });
+    });
+    deck.querySelectorAll("[data-style-unfreeze]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        await runAction("unfreeze_style", {}, "风格卡已解冻，可调整后重新确认");
+      });
+    });
+
+    // —— 澄清卡 ——
+    deck.querySelectorAll("[data-clar-tab]").forEach((chip) => {
+      chip.onclick = () => {
+        const tid = chip.dataset.clarTab;
+        const val = chip.dataset.clarValue;
+        cardClarDraft[tid] = val;
+        deck
+          .querySelectorAll(`[data-clar-tab="${CSS.escape(tid)}"]`)
+          .forEach((x) => x.classList.toggle("is-on", x.dataset.clarValue === val));
+      };
+    });
+    deck.querySelectorAll("[data-clar-confirm]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const values = { ...cardClarDraft };
+        await runAction("confirm_clarifications", { values }, "澄清选项已确认并写回项目参数");
+      });
+    });
+
+    // —— 分集主卡操作 ——
+    deck.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        cardExpandedEp = Number(cardExpandedEp) === ep ? null : ep;
+        await refreshCards(cardExpandedEp);
+      });
+    });
+    deck.querySelectorAll("[data-ep-save]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        const root = deck.querySelector(`[data-card-id="ep_${ep}"]`);
+        const fields = {};
+        root.querySelectorAll("[data-ep-field]").forEach((el) => {
+          fields[el.dataset.epField] = el.value;
+        });
+        await runAction("edit_episode", { episode: ep, fields }, `第 ${ep} 集主卡已保存（下游标 stale）`);
+      });
+    });
+    deck.querySelectorAll("[data-ep-confirm]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        await runAction("confirm_episode", { episode: ep }, `第 ${ep} 集已确认并冻结`);
+      });
+    });
+    deck.querySelectorAll("[data-ep-unfreeze]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        await runAction("unfreeze_episode", { episode: ep }, `第 ${ep} 集已解冻`);
+      });
+    });
+    deck.querySelectorAll("[data-ep-delete]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        if (!confirm(`确认删除第 ${ep} 集主卡？（仅删除底稿卡，不影响已导出文件）`)) return;
+        await runAction("delete_episode", { episode: ep }, `第 ${ep} 集已删除`);
+      });
+    });
+    deck.querySelectorAll("[data-ep-style-save]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        const root = deck.querySelector(`[data-card-id="ep_${ep}"]`);
+        const tweak = {};
+        root.querySelectorAll("[data-ep-style]").forEach((el) => {
+          if (el.value.trim()) tweak[el.dataset.epStyle] = el.value.trim();
+        });
+        status("保存本集风格微调…");
+        const data = await api(`/api/novels/${nid}/style-bible/episode`, {
+          method: "POST",
+          body: JSON.stringify({ episode: ep, tweak }),
+        });
+        cardState = data;
+        cardExpandedEp = ep;
+        applyCardsPayload(data);
+        status(`第 ${ep} 集微调已保存：继承全局风格与红线，下游已标 stale。`, "ok");
+      });
+    });
+
+    // —— 场次卡操作 ——
+    const sceneOrderFromDom = (ep) => {
+      const root = deck.querySelector(`[data-card-id="ep_${ep}"]`);
+      if (!root) return [];
+      return Array.from(root.querySelectorAll("[data-scene-card]")).map((el) => Number(el.dataset.sceneNo));
+    };
+    deck.querySelectorAll("[data-scene-save]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const scEl = btn.closest("[data-scene-card]");
+        const ep = Number(scEl.closest("[data-ep-card]")?.dataset.epCard || 0);
+        const scNo = Number(scEl.dataset.sceneNo);
+        const fields = {};
+        scEl.querySelectorAll("[data-scene-field]").forEach((el) => {
+          fields[el.dataset.sceneField] = el.value;
+        });
+        await runAction("edit_scene", { episode: ep, scene_no: scNo, fields }, `第 ${ep} 集第 ${scNo} 场已保存`);
+      });
+    });
+    deck.querySelectorAll("[data-scene-del]").forEach((btn) => {
+      btn.onclick = guard(async (ev) => {
+        ev.preventDefault();
+        const scEl = btn.closest("[data-scene-card]");
+        const ep = Number(scEl.closest("[data-ep-card]")?.dataset.epCard || 0);
+        const scNo = Number(scEl.dataset.sceneNo);
+        if (!confirm(`删除第 ${ep} 集第 ${scNo} 场？`)) return;
+        await runAction("delete_scene", { episode: ep, scene_no: scNo }, `已删除第 ${scNo} 场`);
+      });
+    });
+    deck.querySelectorAll("[data-scene-up], [data-scene-down]").forEach((btn) => {
+      btn.onclick = guard(async (ev) => {
+        ev.preventDefault();
+        const scEl = btn.closest("[data-scene-card]");
+        const ep = Number(scEl.closest("[data-ep-card]")?.dataset.epCard || 0);
+        const order = sceneOrderFromDom(ep);
+        const idx = order.indexOf(Number(scEl.dataset.sceneNo));
+        const to = btn.hasAttribute("data-scene-up") ? idx - 1 : idx + 1;
+        if (idx < 0 || to < 0 || to >= order.length) return;
+        [order[idx], order[to]] = [order[to], order[idx]];
+        await runAction("reorder_scenes", { episode: ep, order }, "场次顺序已调整");
+      });
+    });
+    deck.querySelectorAll("[data-scene-add]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const ep = Number(btn.dataset.ep);
+        const box = deck.querySelector(`[data-add-scene-box="${ep}"]`);
+        const get = (k) => box?.querySelector(`[data-new-scene="${k}"]`)?.value || "";
+        const action = get("action").split("\n").map((x) => x.trim()).filter(Boolean);
+        await runAction(
+          "add_scene",
+          {
+            episode: ep,
+            title: get("title"),
+            location: get("location"),
+            time_of_day: get("time_of_day"),
+            emotion: get("emotion"),
+            action,
+          },
+          `第 ${ep} 集已新增一场`
+        );
+      });
+    });
+
+    // —— 图片上传输入 ——
+    deck.querySelectorAll(".cm-img-input").forEach((inp) => {
+      inp.onchange = async (e) => {
+        const fs = Array.from(e.target.files || []);
+        e.target.value = "";
+        await uploadImagesToCard(inp.dataset.imgKind || "character", inp.dataset.imgName || "", fs);
+      };
+    });
+
+    // —— 旁白/对白筛选 ——
+    deck.querySelectorAll("[data-dlg-filter]").forEach((btn) => {
+      btn.onclick = () => {
+        cardDialogueFilter = btn.dataset.dlgFilter || "all";
+        renderCardDeck();
+      };
+    });
+
+    // —— 200 观众卡 ——
+    deck.querySelectorAll("[data-aud-adopt]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        status("采用改写，生成新版本并标记下游 stale…");
+        await api(`/api/novels/${nid}/audience/rewrite/confirm`, {
+          method: "POST",
+          body: JSON.stringify({ proposal_id: btn.dataset.audAdopt, accepted: true }),
+        });
+        await refreshCards(cardExpandedEp);
+        status("改写已采用：生成新版本（原稿保留），下游切片/首帧已标 stale。", "ok");
+      });
+    });
+    deck.querySelectorAll("[data-aud-rollback]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        const sel = deck.querySelector("[data-aud-version]");
+        const vid = sel?.value || "";
+        if (!vid) return status("请选择要回滚的版本", "err");
+        await api(`/api/novels/${nid}/audience/rewrite/rollback`, {
+          method: "POST",
+          body: JSON.stringify({ version_id: vid, note: "卡片模式回滚" }),
+        });
+        await refreshCards(cardExpandedEp);
+        status(`已回滚到版本 ${vid}`, "ok");
+      });
+    });
+    deck.querySelectorAll("[data-aud-recheck]").forEach((btn) => {
+      btn.onclick = guard(async () => {
+        status("抽样复检中…");
+        await api(`/api/novels/${nid}/audience/recheck`, {
+          method: "POST",
+          body: JSON.stringify({ sample_n: 40 }),
+        });
+        await refreshCards(cardExpandedEp);
+        status("复检完成", "ok");
+      });
+    });
+  }
+
+  async function handleCardActionSafe(fn) {
+    try {
+      await fn();
+    } catch (err) {
+      status(err.message || "操作失败", "err");
+    }
+  }
+
+  if ($("card-back")) {
+    $("card-back").onclick = () => {
+      showHome();
+      status("回到对话开书");
+    };
+  }
+  if ($("card-refresh")) {
+    $("card-refresh").onclick = () =>
+      handleCardActionSafe(async () => {
+        await refreshBooks();
+        if (current?.id) {
+          current = await api("/api/novels/" + current.id);
+          await refreshCards(cardExpandedEp);
+        } else {
+          await openCardMode({ syncHash: true });
+        }
+        status("卡片已刷新（同一 project.json 真源）", "ok");
+      });
+  }
+  if ($("card-open-video")) {
+    $("card-open-video").onclick = () =>
+      handleCardActionSafe(async () => {
+        if (!current?.id) return status("请先打开或导入一个短剧项目", "err");
+        if (formatKey(current.meta?.format) !== "short_drama") {
+          return status("仅短剧项目可进入视频工作台；短篇/长篇请先在书桌显式改编为短剧。", "err");
+        }
+        await openVideoStudio({ page: "draft" });
+      });
+  }
+  if ($("card-file-input")) {
+    $("card-file-input").onchange = async (e) => {
+      const fs = Array.from(e.target.files || []);
+      e.target.value = "";
+      await importScriptFiles(fs);
+    };
+  }
+  if ($("card-image-input")) {
+    $("card-image-input").onchange = async (e) => {
+      const fs = Array.from(e.target.files || []);
+      e.target.value = "";
+      const kind = cardImageTarget?.card_kind || "character";
+      const name = cardImageTarget?.card_name || "*";
+      await uploadImagesToCard(kind, name, fs);
+    };
+  }
+  if ($("chat-script-file")) {
+    $("chat-script-file").onchange = async (e) => {
+      const fs = Array.from(e.target.files || []);
+      e.target.value = "";
+      await importScriptFiles(fs);
+    };
+  }
+  if ($("chat-image-file")) {
+    $("chat-image-file").onchange = async (e) => {
+      const fs = Array.from(e.target.files || []);
+      e.target.value = "";
+      if (!fs.length) return;
+      const images = await readFilesBase64(fs);
+      await previewProjectProposal([], images);
+    };
+  }
+  if ($("card-chat-send")) {
+    $("card-chat-send").onclick = async () => {
+      const ta = $("card-chat-text");
+      const message = (ta?.value || "").trim();
+      if (!message) return status("先输入想法", "err");
+      if (ta) ta.value = "";
+      await sendChatStreaming(message, "short_drama", "@短剧编剧");
+    };
+  }
+  if ($("card-chat-text")) {
+    $("card-chat-text").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        $("card-chat-send")?.click();
+      }
+    });
+  }
+  document.querySelectorAll("#mode-switch [data-mode]").forEach((btn) => {
+    btn.onclick = () =>
+      handleCardActionSafe(async () => {
+        const mode = btn.dataset.mode;
+        if (mode === "chat") {
+          showHome();
+          return;
+        }
+        if (mode === "cards") {
+          // 若刚从某部作品切到「对话」，再点卡片会续接该作品；在书架/冷启动无作品时仍是“上传剧本开书”落地页
+          if (!current?.id) await restoreLastOpenedNovel();
+          await openCardMode({ syncHash: true });
+          return;
+        }
+        if (mode === "desk") {
+          if (!current?.id) await restoreLastOpenedNovel();
+          if (!current?.id) {
+            showShelf();
+            return status("请先在书架点开一部作品，再进书桌", "err");
+          }
+          if (formatKey(current.meta?.format) === "short_drama") {
+            await openCardMode({ syncHash: true });
+            return status("短剧项目不进传统书桌：已切到对话卡片模式（与视频工作台共用同一 project）。", "ok");
+          }
+          showDesk({ syncHash: true });
+          syncModeSwitch("desk");
+          return;
+        }
+        if (mode === "video") {
+          if (!current?.id) await restoreLastOpenedNovel();
+          if (!current?.id) {
+            showShelf();
+            return status("请先在书架点开一部短剧作品，再进视频工作台", "err");
+          }
+          if (formatKey(current.meta?.format) !== "short_drama") {
+            // 与 video 入口闸门保持一致：短篇/长篇不能直达视频流水线，弹显式改编确认框（原作品保留）
+            showDesk({ syncHash: true });
+            syncModeSwitch("desk");
+            status("短篇/长篇不直接进入视频流水线：请先确认「改编为短剧」（原作品保留，新建 short_drama 改编项目）。");
+            openAdaptModal();
+            return;
+          }
+          await openVideoStudio({ page: "draft" });
+        }
+      });
+  });
+
   async function routeFromHash() {
     // 书架：#/shelf
     if (/^#\/shelf\/?$/.test(location.hash)) {
@@ -8045,6 +11404,20 @@
         return;
       }
       showShelf();
+      return;
+    }
+    // 对话卡片模式（独立落地 / 项目卡片）
+    if (/^#\/cards\/?$/.test(location.hash)) {
+      if (inCardMode && !current && !$("card-mode")?.hidden) return;
+      await openCardMode({ syncHash: false });
+      return;
+    }
+    const cardMatch = location.hash.match(/^#\/book\/([a-zA-Z0-9]+)\/cards\/?$/);
+    if (cardMatch) {
+      const id = cardMatch[1];
+      if (inCardMode && current?.id === id && !$("card-mode")?.hidden) return;
+      if (!current || current.id !== id) await openNovel(id, { syncHash: false, autoRoute: false });
+      await openCardMode({ syncHash: false });
       return;
     }
     const videoRoute = parseVideoHash(location.hash);
@@ -8172,7 +11545,8 @@
       await refreshBooks();
       await refreshChat();
       await routeFromHash();
-      status("先对话，再创建书");
+      const atHome = !location.hash || location.hash === "#" || location.hash === "#/";
+      if (atHome) status("先对话，再创建书");
     } catch (err) {
       status(err.message, "err");
     }

@@ -252,6 +252,10 @@ def generate_ref2va(
     shot_size: str = "",
     end_pose_en: str = "",
     steps: int | None = None,
+    needs_lipsync: bool | None = None,
+    style_bible: dict | None = None,
+    style_exec: dict | None = None,
+    episode: int | None = None,
 ) -> dict:
     """Run Ref2VA (image + audio → lip-synced video). Clear error if weights incomplete.
 
@@ -288,18 +292,32 @@ def generate_ref2va(
         meta["error"] = "h3_audio_missing"
         meta["error_message"] = "H3 Ref2VA 需要 edge-tts 音频（对口型由 TTS 控声）"
         return meta
-    # 静音配音直接拒：出片只会得到「对着空气说话」，还白烧一次完整去噪。
-    # 无口型动作/走位镜头音轨不钉口型（decode 后丢弃 H3 音轨），允许静音占位。
-    _no_lip_ptype = str(performance_type or "") in (
+    # —— 口型分流：needs_lipsync=true → fitted + pin；false → 静音驱动音频 + 不钉扎 ——
+    # 走位/起坐/画外音镜头一律不钉口型、且不能把带人声的配音喂给 H3 音频参考
+    # （否则 H3 会按人声驱动口型，和最终混入的画外音对不上）。
+    from app.video.performance import DEFAULT_STEPS, LIPSYNC_TYPES
+
+    ptype = str(performance_type or "").strip()
+    eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 4))
+    _no_lip_ptype = ptype in (
         "action_no_dialogue",
         "action_walk_no_dialogue",
         "action_turn_no_dialogue",
         "action_stand_sit_no_dialogue",
     )
+    if needs_lipsync is None:
+        needs_lipsync = bool(ptype in LIPSYNC_TYPES) if ptype else bool(has_dialogue)
+    if _no_lip_ptype:
+        needs_lipsync = False
+    pin_audio = bool(needs_lipsync)
+    meta["needs_lipsync"] = bool(needs_lipsync)
+
+    # 静音配音直接拒：出片只会得到「对着空气说话」，还白烧一次完整去噪。
+    # 无口型镜头音轨不钉口型（decode 后丢弃 H3 音轨），允许静音占位。
     try:
         from app.video.h3_frames import is_silent
 
-        if not _no_lip_ptype and is_silent(audio):
+        if needs_lipsync and is_silent(audio):
             meta["error"] = "h3_audio_silent"
             meta["error_message"] = (
                 "配音整段静音（edge-tts 回落占位），无法对口型；请先重录 TTS 再出片"
@@ -314,12 +332,14 @@ def generate_ref2va(
     if has_dialogue is None:
         # 没显式传就按内容判断：note 里带 Dialogue/台词 说明这条有人说话
         has_dialogue = bool(__import__("re").search(r"(dialogue|台词|：)", prompt or "", __import__("re").IGNORECASE))
+    # 无口型镜头：台词不进文本条件，并强制闭口约束
+    has_dialogue = bool(has_dialogue) and bool(needs_lipsync)
     clean = sanitize_h3_prompt(
         prompt,
-        has_dialogue=bool(has_dialogue),
+        has_dialogue=has_dialogue,
         framing=framing,
         emotion=emotion,
-        dialogue=dialogue,
+        dialogue=dialogue if needs_lipsync else "",
         performance_type=performance_type or None,
         body_motion_en=body_motion_en,
         camera_motion_en=camera_motion_en,
@@ -327,6 +347,9 @@ def generate_ref2va(
         gesture_level=gesture_level,
         shot_size=shot_size,
         end_pose_en=end_pose_en,
+        style_bible=style_bible,
+        style_exec=style_exec,
+        episode=episode,
     )
     prompt = clean["prompt"]
     meta.update(sanitize_meta(clean))
@@ -380,24 +403,22 @@ def generate_ref2va(
             meta["audio_fit_error"] = f"{type(exc).__name__}: {exc}"[:200]
     audio_in = audio_fitted or audio
 
-    # —— 步数与口型钉扎按表演分级—— ——
-    # closeup 用 4 步 turbo；small_action/multi 用 8 步（4 步对大动作不稳）；
-    # action_no_dialogue 不钉口型（画外音不对口型）。
-    from app.video.performance import DEFAULT_STEPS, LIPSYNC_TYPES
+    # —— 音频参考分流 ——
+    # needs_lipsync=true：fitted.wav 直接作音频参考（配合钉扎）；
+    # needs_lipsync=false：生成等长低底噪 drive_audio.wav 喂 H3，绝不喂带人声的
+    #   audio_in；decode/封装阶段仍用 audio_in（画外音/环境音）覆盖 H3 自生成音轨。
+    from app.video.h3_audio_policy import resolve_h3_audio_ref
 
-    ptype = str(performance_type or "").strip()
-    eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 4))
-    # 走位/无台词动作镜头一律不钉口型：decode 后由 h3_audio_policy 丢弃 H3 自生成音轨
-    pin_audio = bool(ptype in LIPSYNC_TYPES) if ptype else bool(has_dialogue)
-    if ptype in (
-        "action_no_dialogue",
-        "action_walk_no_dialogue",
-        "action_turn_no_dialogue",
-        "action_stand_sit_no_dialogue",
-    ):
-        pin_audio = False
+    audio_ref, ref_info = resolve_h3_audio_ref(
+        audio_in,
+        needs_lipsync=bool(needs_lipsync),
+        drive_path=out_mp4.with_name("drive_audio.wav"),
+    )
+    meta.update(ref_info)
     meta["performance_steps"] = eff_steps
     meta["pin_audio"] = pin_audio
+    meta["audio_in"] = str(audio_in)
+    meta["audio_ref"] = str(audio_ref)
 
     # —— 优先走 ComfyUI 量化路径 ——
     # 全精度 diffusers 要 87G 主机内存，本机 47G 必死；量化路径由 ComfyUI
@@ -410,6 +431,7 @@ def generate_ref2va(
                 image,
                 audio_in,
                 out_mp4,
+                audio_ref=audio_ref,
                 prompt=prompt,
                 seconds=float(plan["seconds"]),
                 seed=seed,
@@ -482,7 +504,7 @@ def generate_ref2va(
         "--image",
         str(image),
         "--audio",
-        str(audio_in),
+        str(audio_ref),
         "--out",
         str(out_mp4),
         "--prompt",

@@ -81,15 +81,27 @@ VIDEO_LIVENESS_WALK = (
     "after stopping hold a natural still standing pose without sway, no lip movement"
 )
 
-# 起坐镜头：只做一次自然的原地坐下或起身，不是走路。
-VIDEO_LIVENESS_SIT_STAND = (
-    "保持与首帧相同的膝上中全景构图和人物大小，从准备起坐的姿势小幅完成坐下或起身动作，"
-    "头顶全程留在画面内，不要大幅上下移动，重心转移和手脚配合连贯自然，不要滑步，不对口型。"
+# 坐姿状态镜头：已坐稳的稳定姿态 + 小幅自然微动作（肯定式描述，不出现起坐过渡词）。
+VIDEO_LIVENESS_SIT_STAND_SEAT = (
+    "保持与首帧相同的膝上中全景构图和人物大小，人物已坐稳在椅子上，全程保持当前坐姿和同一身体高度，"
+    "只做轻微前倾、手部小幅调整、肩部放松和自然呼吸等微动作，双脚保持不动，头顶全程留在画面内，不对口型。"
     "| framing and subject scale match the first frame, knees-up medium-full framing, subject size unchanged, "
-    "starts already close to the chair or already seated and completes only the last small controlled sit-down or stand-up movement, "
-    "head stays inside the frame below the top edge the whole time, no large vertical motion, "
-    "natural weight shift and limb movement, no sliding, no lip movement"
+    "the character is already seated steadily on a chair and holds the same seated posture and body height throughout, "
+    "only small natural micro movements such as a slight lean, small hand adjustment, relaxed shoulders and breathing, "
+    "feet stay still, head stays inside the frame below the top edge the whole time, no lip movement"
 )
+
+# 站姿状态镜头：已站定的稳定姿态 + 小幅自然微动作。
+VIDEO_LIVENESS_SIT_STAND_STAND = (
+    "保持与首帧相同的膝上中全景构图和人物大小，人物已站定在原地，全程保持当前站姿和同一身体高度，"
+    "只做重心轻微调整、肩膀放松、手部小幅动作和自然呼吸等微动作，双脚站稳，头顶全程留在画面内，不对口型。"
+    "| framing and subject scale match the first frame, knees-up medium-full framing, subject size unchanged, "
+    "the character is already standing settled upright and holds the same standing posture and body height throughout, "
+    "only small natural micro movements such as a slight weight shift, relaxed shoulders, small hand adjustment and breathing, "
+    "feet stay planted, head stays inside the frame below the top edge the whole time, no lip movement"
+)
+
+VIDEO_LIVENESS_SIT_STAND = VIDEO_LIVENESS_SIT_STAND_SEAT
 
 # —— 图像侧：静帧要「像活人」，不是「在眨眼」 ——
 IMAGE_LIVENESS = (
@@ -260,7 +272,12 @@ def video_liveness(
         if body_motion_en:
             extra.append(body_motion_en)
     elif ptype in ("action_walk_no_dialogue", "action_turn_no_dialogue", "action_stand_sit_no_dialogue"):
-        base = VIDEO_LIVENESS_SIT_STAND if ptype == "action_stand_sit_no_dialogue" else VIDEO_LIVENESS_WALK
+        if ptype == "action_stand_sit_no_dialogue":
+            _probe = f"{prompt} {end_pose_en} {body_motion_en}".lower()
+            _seated = ("坐" in _probe) or ("seated" in _probe) or ("sitting" in _probe) or ("sit " in _probe)
+            base = VIDEO_LIVENESS_SIT_STAND_SEAT if _seated else VIDEO_LIVENESS_SIT_STAND_STAND
+        else:
+            base = VIDEO_LIVENESS_WALK
         if body_motion_en:
             extra.append(body_motion_en)
         if end_pose_en:

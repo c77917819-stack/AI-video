@@ -174,13 +174,14 @@ def _shot_walk_out() -> dict:
 
 
 def _shot_sit_down() -> dict:
+    # 改版：H3 无法稳定完成完整站→坐垂直位移，改为“已坐稳的坐姿状态镜头”
+    # （首帧直接坐好，只做坐姿小幅微动作 + 画外音，不做坐下过渡）。
     ade = (
-        "medium full shot, knees-up framing, small figure in the lower center with lots of empty wall space "
-        "above his head, a young man with glasses in a dark gray suit is already half crouched close to an "
-        "office chair in a dim office, knees bent and hips already low just above the seat, torso leaning "
-        "slightly forward, hands reaching toward the chair arms, about to lower himself the last short distance "
-        "onto the seat, face small about fifteen to seventeen percent of frame height, top of head well below "
-        "the top of the frame, chair visible beneath him, single person, one face only"
+        "wide medium-full shot, sitting on an office chair, full body and feet visible, subject small in the frame, "
+        "a young man with glasses in a dark gray suit is already seated upright on the chair in a dim office, "
+        "hands resting on his thighs, relaxed settled posture, centered with office floor and background space around him, "
+        "head and feet fully inside the frame, face height about sixteen to eighteen percent of frame height, "
+        "top margin about seventeen percent so the top of head is well below the top of the frame, single person, one face only"
     )
     return {
         "shot_id": "SIT_DOWN",
@@ -196,7 +197,7 @@ def _shot_sit_down() -> dict:
         "shot_size": "medium_full",
         "dialogue_mode": "offscreen_voiceover",
         "audio_policy": "discard_h3_mux_fitted_voiceover",
-        "gesture_level": "full_body",
+        "gesture_level": "medium",
         "needs_lipsync": False,
         "lipsync_target": None,
         "composition_layout": "center:林修",
@@ -204,36 +205,35 @@ def _shot_sit_down() -> dict:
             "screen_direction": "in_place",
             "from_shot": "",
             "to_shot": "",
-            "position_match": "starts standing at center mark, sits down on the chair and stays centered",
+            "position_match": "already seated at center mark, holds seated posture and stays centered",
         },
         "start_pose_en": (
-            "medium full shot, knees-up framing, small figure in the lower center with lots of empty wall space "
-            "above his head, face about sixteen percent of frame height, top of head well below the top of the frame, "
-            "a young man with glasses in a dark gray suit is already half crouched close to an office chair in a dim office, "
-            "knees bent and hips already low just above the seat, torso leaning slightly forward, hands reaching toward "
-            "the chair arms, about to lower himself the last short distance onto the seat, chair visible beneath him"
+            "wide medium-full shot, sitting on an office chair, full body and feet visible, subject small in the frame, "
+            "face height about sixteen to eighteen percent of frame height, top margin about seventeen percent so the top of "
+            "head is well below the top of the frame, a young man with glasses in a dark gray suit is already seated upright "
+            "on the chair, hands resting on his thighs, shoulders relaxed, settled posture"
         ),
         "end_pose_en": (
-            "the man is seated on the chair, body upright, hands resting on the thighs, top of head still well inside "
-            "the frame, face about fifteen to twenty percent of frame height, framing and subject scale match the "
-            "first frame, subject size unchanged"
+            "the man holds the same comfortable seated posture on the chair, body upright, hands still resting on the thighs, "
+            "top of head well inside the frame, face about fifteen to twenty percent of frame height, framing and subject "
+            "scale match the first frame, subject size unchanged"
         ),
         "body_motion_en": (
-            "0-2.5s the man is already half crouched close to the chair and only lowers himself the last short distance "
-            "onto the seat, then settles upright with hands resting on the thighs, head stays well below the top of the "
-            "frame and fully inside the frame the whole time, no standing up, no stepping, no big vertical drop, "
-            "framing and subject scale match the first frame, anatomically correct limbs, no lip movement"
+            "0-2.5s the man stays seated in the chair at the same mark and the same distance from the camera, keeps the same "
+            "posture and the same body height, relaxes his shoulders, leans slightly forward and makes a small adjustment of "
+            "his hands on the thighs, natural breathing, subtle eye movement, feet stay still; "
+            "head stays inside the frame, framing and subject scale match the first frame, anatomically correct limbs, no lip movement"
         ),
         "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
         "action_desc_en": ade,
         "visual": (
-            "中全景，膝上入画：林修已在昏暗办公室的椅子前半蹲，双膝弯曲、臀部已很接近椅面，上身前倾，"
-            "双手伸向扶手，准备再向下小幅坐稳；人物位于画面中下方，头顶上方留出大片墙面空白，"
-            "脸部约占画面高度百分之十六，穿深灰色西装，椅子在身下可见，冷色吊灯，办公室背景可见。"
+            "中全景偏宽，林修坐在昏暗办公室的椅子上，全身与双脚入画，人物较小位于画面中央，周围可见办公室地面与背景，"
+            "身体保持直立，双手自然放在大腿上，肩膀放松，头脚都在画面内，头顶留白约百分之十七，"
+            "脸部约占画面高度百分之十六到十八，穿深灰色西装，椅子可见，冷色吊灯，办公室背景可见。"
         ),
         "prompt": (
-            "中全景，林修已在昏暗办公室的椅子前半蹲，正准备坐下，只向下小幅落座并坐稳，身体保持直立，"
-            "双手放在大腿上，全程头顶留在画面内、构图与首帧一致、人物大小不变，人物嘴唇不动。"
+            "中全景，林修已经坐稳在昏暗办公室的椅子上，身体保持直立，双手放在大腿上，保持坐姿，"
+            "只做轻微前倾、肩膀放松和手部小幅调整，构图与首帧一致、人物大小不变，人物嘴唇不动。"
         ),
         "dialogue": "",
         "voiceover_text": "我需要冷静一下。",
@@ -246,11 +246,14 @@ def _shot_sit_down() -> dict:
 
 
 def _shot_stand_up() -> dict:
+    # 改版：不再生成坐→站完整起身位移，改为“已站定的站姿状态镜头”
+    # （首帧直接站好，只做站姿小幅微动作 + 画外音，不做起身过渡）。
     ade = (
-        "medium full shot, knees-up framing with feet visible, full figure in frame with floor space, "
-        "a young man with glasses in a dark gray suit sits on a chair in a dim office, hands resting on his thighs, "
-        "torso leaning slightly forward about to stand up, face about fifteen to twenty percent of frame height, "
-        "feet planted on the floor, office background visible, not a close-up, single person, one face only"
+        "wide medium-full shot, standing upright beside an office chair, full body and feet visible, subject small in the frame, "
+        "a young man with glasses in a dark gray suit is already standing upright on the spot in a dim office, "
+        "weight balanced, hands relaxed at his sides, settled posture, centered with office floor and background space around him, "
+        "head and feet fully inside the frame, face height about sixteen to eighteen percent of frame height, "
+        "top margin about seventeen percent so the top of head is well below the top of the frame, single person, one face only"
     )
     return {
         "shot_id": "STAND_UP",
@@ -266,7 +269,7 @@ def _shot_stand_up() -> dict:
         "shot_size": "medium_full",
         "dialogue_mode": "offscreen_voiceover",
         "audio_policy": "discard_h3_mux_fitted_voiceover",
-        "gesture_level": "full_body",
+        "gesture_level": "medium",
         "needs_lipsync": False,
         "lipsync_target": None,
         "composition_layout": "center:林修",
@@ -274,37 +277,41 @@ def _shot_stand_up() -> dict:
             "screen_direction": "in_place",
             "from_shot": "",
             "to_shot": "",
-            "position_match": "starts seated at center mark, rises to standing and stays centered",
+            "position_match": "already standing at center mark, holds standing posture and stays centered",
         },
         "start_pose_en": (
-            "medium full shot, knees-up framing with feet visible, face about fifteen to twenty percent of frame height, "
-            "a young man with glasses in a dark gray suit sits on a chair in a dim office, hands resting on his thighs, "
-            "torso leaning slightly forward ready to rise, feet planted on the floor, full figure in frame"
+            "wide medium-full shot, standing upright beside an office chair, full body and feet visible, subject small in the frame, "
+            "face height about sixteen to eighteen percent of frame height, top margin about seventeen percent so the top of "
+            "head is well below the top of the frame, a young man with glasses in a dark gray suit is already standing upright "
+            "on the spot, weight balanced, hands relaxed at his sides, settled posture"
         ),
         "end_pose_en": (
-            "the man has risen to standing upright at the same center mark, arms relaxed at his sides, "
-            "face about fifteen to twenty-five percent of frame height, full body remains in frame, not a close-up"
+            "the man holds the same upright standing posture at the center mark, arms relaxed at his sides, "
+            "top of head well inside the frame, face about fifteen to twenty percent of frame height, framing and subject "
+            "scale match the first frame, subject size unchanged"
         ),
         "body_motion_en": (
-            "0-1s the man leans forward from the chair, hands pressing on the knees; "
-            "1-2.5s pushes up smoothly to standing upright at the same distance from the camera, arms relaxed, full body remains in frame, "
-            "anatomically correct hands and limbs, no lip movement"
+            "0-2.5s the man stays standing on the spot at the same mark and the same distance from the camera, keeps the same "
+            "posture and the same body height, shifts his weight slightly, relaxes his shoulders and adjusts one hand at his side, "
+            "natural breathing, subtle eye movement, feet stay planted; "
+            "head stays inside the frame, framing and subject scale match the first frame, anatomically correct limbs, no lip movement"
         ),
         "camera_motion_en": "static locked-off camera, fixed shot, no camera movement",
         "action_desc_en": ade,
         "visual": (
-            "中全景：林修坐在昏暗办公室的椅子上，双手放在大腿上，身体微微前倾准备起身，全身入画，"
-            "穿深灰色西装，双脚踩地，冷色吊灯，办公室背景可见。"
+            "中全景偏宽，林修已经站定在昏暗办公室的椅子旁，全身与双脚入画，人物较小位于画面中央，周围可见办公室地面与背景，"
+            "身体直立，重心平稳，双手自然垂放身侧，头脚都在画面内，头顶留白约百分之十七，"
+            "脸部约占画面高度百分之十六到十八，穿深灰色西装，椅子在旁边可见，冷色吊灯，办公室背景可见。"
         ),
         "prompt": (
-            "中全景，林修从昏暗办公室的椅子上起身，身体前倾双手撑膝，随后站直，全身留在画面内，"
-            "人物嘴唇不动。"
+            "中全景，林修已经站定在昏暗办公室的椅子旁，身体直立，双手自然垂放身侧，保持站姿，"
+            "只做重心轻微调整、肩膀放松和手部小幅动作，构图与首帧一致、人物大小不变，人物嘴唇不动。"
         ),
         "dialogue": "",
         "voiceover_text": "不能再等了。",
         "emotion": "决绝",
         "target_sec": 3.0,
-        "ambient_sfx": "椅子摩擦声、办公室空调低鸣",
+        "ambient_sfx": "椅子轻响、办公室空调低鸣",
         "tts_emotion": "决绝",
         "tts_text": "不能再等了。",
     }
@@ -452,14 +459,27 @@ WALK_SHOTS = {
 def _flux_prompt_walk(shot: dict) -> str:
     from app.video.prompt_guard import sanitize_visual_prompt
 
+    blob = " ".join(str(shot.get(k) or "") for k in ("action_desc_en", "start_pose_en", "visual", "prompt")).lower()
     parts = [
         shot["action_desc_en"],
         shot.get("start_pose_en", ""),
         f"cast look: {CAST_LOOK[shot['cast'][0]]}",
         "lifelike eyes with catchlights, natural blinking, subtle micro-expressions, tense determined expression: "
         "steady composed gaze, tightened brow, lips pressed thin",
-        "medium full shot with full figure and floor space visible, face about fifteen to twenty percent of frame height, "
-        "not a close-up, camera fixed, clear space for one or two steps",
+        (
+            (
+                "wide medium-full shot, sitting on an office chair, full body and feet visible, subject small in the frame, "
+                "face height about sixteen to eighteen percent of frame height, top margin about seventeen percent so the top "
+                "of head is well below the top of the frame, not a close-up, camera fixed, settled seated posture"
+                if ("sit" in blob or "坐" in blob or "seated" in blob)
+                else "wide medium-full shot, standing upright beside an office chair, full body and feet visible, subject small "
+                "in the frame, face height about sixteen to eighteen percent of frame height, top margin about seventeen percent "
+                "so the top of head is well below the top of the frame, not a close-up, camera fixed, settled standing posture"
+            )
+            if str(shot.get("scene_need") or "") == "stand_up_sit_down"
+            else "medium full shot with full figure and floor space visible, face about fifteen to twenty percent of frame height, "
+            "not a close-up, camera fixed, clear space for one or two steps"
+        ),
         "match the locked scene environment and lighting, one continuous real location, only one person in frame, one face only",
     ]
     from performance_ab_test import STYLE_SUFFIX
@@ -524,11 +544,12 @@ def prepare_case(case: str, *, force: bool = False, tts_engine: str = "") -> dic
             # （实测首帧头贴画顶时 H3 会把人物缩小成远景，脸高掉到 7%）。
             assigned = idgate.get("assigned") or []
             face_ratios = [float(a.get("face_height_ratio") or 0.0) for a in assigned]
-            # 起坐镜头需要更大的头顶留白和更小的首帧脸高：H3 会让人物再下沉约 20-30% 画面高度，
-            # 留白不足就会头顶出画；首帧脸高偏大则坐下后超出 21% 上限。
+            # 坐姿/站姿状态镜头（已坐稳/已站定，无垂直位移过渡）仍要求较大头顶留白和适中脸高，
+            # 避免 H3 自行放大人物/把头顶推到画外。
+            # 放宽档（2026-12-17 确认）：脸高 0.155–0.195、头顶留白 ≥0.16，避免无限抽卡。
             fh_min = 0.155 if case in ("sit_down", "stand_up") else 0.15
-            fh_max = 0.18 if case in ("sit_down", "stand_up") else 0.21
-            top_min = 0.20 if case in ("sit_down", "stand_up") else 0.13
+            fh_max = 0.195 if case in ("sit_down", "stand_up") else 0.21
+            top_min = 0.16 if case in ("sit_down", "stand_up") else 0.13
             if face_ratios and max(face_ratios) < fh_min:
                 print(
                     f"[{case}] face too small attempt {attempt+1}: face_h_ratio={max(face_ratios):.3f} < {fh_min}",

@@ -85,6 +85,22 @@ class CostumePromptEnglishTests(unittest.TestCase):
         self.assertFalse(has_cjk(visual_en("稀奇古怪的词，黑色长发")))
         self.assertIn("long black hair", visual_en("稀奇古怪的词，黑色长发"))
 
+    def test_scene_prompt_has_no_camera_equipment_triggers(self):
+        banned = ("film still", "production still", "24mm", "35mm", "lens", "wide angle", "camera", "tripod")
+        for name in ("河边游泳与玩闹", "上山找西瓜", "回家", "卷子与纸飞机", "流水线", "村里院落"):
+            base = scene_prompt_for_location(name, {})
+            p = compose_image_prompt(base, style="live", aspect="16:9", video_kind="short_drama")
+            low = p.lower()
+            for w in banned:
+                self.assertNotIn(w, low, f"{name}: {w} in {p}")
+            self.assertIn("empty scene", low)
+            self.assertIn("no humans", low)
+        # 旧数据里的镜头词污染必须被规则 Prompt 覆盖
+        stale = {"name": "上山找西瓜", "prompt_en": "empty scene, no humans, photorealistic cinematic film still, shot on 35mm anamorphic lens, woods, evening"}
+        fresh = scene_prompt_for_location("上山找西瓜", stale)
+        self.assertIn("watermelon", fresh.lower())
+        self.assertNotIn("anamorphic", fresh.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

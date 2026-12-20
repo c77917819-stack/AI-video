@@ -1,37 +1,79 @@
-"""BGM / SFX mix for episode assemble (MoneyPrinter / auto_video_maker gap fill)."""
+"""BGM / 环境床 / 人声 ducking / 统一 LUFS（EBU R128）自动混音。
 
+资源：
+  assets/bgm/nostalgic_rural.wav     预生成怀旧乡村 BGM（scripts/build_audio_beds.py）
+  assets/ambient/<kind>.wav          场景环境床（院落/河边/村巷/教室/工厂/办公室/出租屋/餐馆）
+若资源缺失则用纯 ffmpeg 生成低配铺底，保证链路不断。
+"""
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
+BGM_ASSET = ROOT / "assets" / "bgm" / "nostalgic_rural.wav"
+AMBIENT_DIR = ROOT / "assets" / "ambient"
+
+AMBIENT_KINDS = ("rural_courtyard", "riverside", "village_day", "classroom", "factory", "office", "rented_room", "restaurant")
+
+
+def ambient_kind_for_location(location: str = "", time_of_day: str = "") -> str:
+    s = f"{location or ''} {time_of_day or ''}"
+    if any(k in s for k in ("河", "溪", "水", "桥", "滩", "塘")):
+        return "riverside"
+    if any(k in s for k in ("厂", "车间", "工地", "仓库")):
+        return "factory"
+    if any(k in s for k in ("教室", "学校", "课堂")):
+        return "classroom"
+    if any(k in s for k in ("办公室", "公司", "会议室", "写字楼")):
+        return "office"
+    if any(k in s for k in ("出租屋", "出租房", "宿舍", "卧室", "房间")):
+        return "rented_room"
+    if any(k in s for k in ("饭馆", "饭店", "餐馆", "面馆", "食堂", "小卖部", "街")):
+        return "restaurant"
+    if any(k in s for k in ("村口", "村巷", "村道", "巷", "集市", "晒场")):
+        return "village_day"
+    return "rural_courtyard"
+
 
 def ensure_soft_bgm(ffmpeg: str, out_path: Path, *, duration_sec: float = 60.0) -> Path:
-    """Generate a soft ambient bed (no external asset required)."""
+    """优先使用预生成怀旧 BGM；缺失时用 ffmpeg 合成柔和铺底。"""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if BGM_ASSET.is_file():
+        try:
+            shutil.copy2(BGM_ASSET, out_path)
+            return out_path
+        except Exception:
+            pass
     dur = max(5.0, min(600.0, float(duration_sec) or 60.0))
-    # gentle low sine + light noise, faded
     cmd = [
-        ffmpeg,
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        f"sine=frequency=110:sample_rate=44100:duration={dur}",
-        "-f",
-        "lavfi",
-        "-i",
-        f"anoisesrc=color=pink:amplitude=0.015:sample_rate=44100:duration={dur}",
+        ffmpeg, "-y",
+        "-f", "lavfi", "-i", f"sine=frequency=110:sample_rate=44100:duration={dur}",
+        "-f", "lavfi", "-i", f"anoisesrc=color=pink:amplitude=0.015:sample_rate=44100:duration={dur}",
         "-filter_complex",
         "[0:a]volume=0.12[a0];[1:a]volume=0.35[a1];[a0][a1]amix=inputs=2:duration=longest,"
         "afade=t=in:st=0:d=1.2,afade=t=out:st={:.1f}:d=1.5".format(max(0.5, dur - 1.5)),
-        "-ac",
-        "2",
-        str(out_path),
+        "-ac", "2", str(out_path),
     ]
     subprocess.run(cmd, check=True, capture_output=True, timeout=120)
     return out_path
+
+
+def ensure_scene_ambient(out_path: Path, *, kind: str = "rural_courtyard") -> Path | None:
+    """取预生成场景环境床；返回 None 表示无可用环境床。"""
+    out_path = Path(out_path)
+    kind = kind if kind in AMBIENT_KINDS else "rural_courtyard"
+    src = AMBIENT_DIR / f"{kind}.wav"
+    if not src.is_file():
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(src, out_path)
+        return out_path
+    except Exception:
+        return None
 
 
 def mix_bgm_onto_video(
@@ -41,22 +83,27 @@ def mix_bgm_onto_video(
     *,
     bgm_path: Path | None = None,
     bgm_volume: float = 0.22,
+    ambient_path: Path | None = None,
+    ambient_volume: float = 0.16,
     sfx_enabled: bool = False,
     sfx_volume: float = 0.35,
     duration_hint: float | None = None,
+    ducking: bool = True,
+    ducking_db: float = -9.0,
+    target_lufs: float = -16.0,
 ) -> dict:
-    """Mix BGM (and optional boundary SFX bed) under existing video audio."""
+    """混入 BGM / 环境床（sidechain ducking 到人声下）+ 最终 EBU R128 响度标准化。"""
     video_in = Path(video_in)
     video_out = Path(video_out)
     video_out.parent.mkdir(parents=True, exist_ok=True)
     vol = max(0.0, min(1.0, float(bgm_volume)))
+    amb_vol = max(0.0, min(1.0, float(ambient_volume)))
     sfx_vol = max(0.0, min(1.0, float(sfx_volume)))
-    meta: dict = {"ok": False, "bgm": False, "sfx": bool(sfx_enabled)}
+    meta: dict = {"ok": False, "bgm": False, "ambient": False, "sfx": bool(sfx_enabled), "target_lufs": target_lufs}
 
     work_bgm = bgm_path
     if work_bgm is None or not Path(work_bgm).is_file():
-        # auto soft bed
-        soft = video_out.with_name(video_out.stem + ".soft_bgm.mp3")
+        soft = video_out.with_name(video_out.stem + ".soft_bgm.wav")
         try:
             ensure_soft_bgm(ffmpeg, soft, duration_sec=float(duration_hint or 90))
             work_bgm = soft
@@ -64,62 +111,94 @@ def mix_bgm_onto_video(
         except Exception as exc:
             meta["error"] = f"bgm_gen:{exc}"[:200]
             try:
-                import shutil
-
                 shutil.copy2(video_in, video_out)
             except Exception:
                 pass
             return meta
-
     work_bgm = Path(work_bgm)
-    # [0:v][0:a] video+voice ; [1:a] bgm ; optional sfx as short sine at 0s
-    filters = [
-        f"[1:a]volume={vol:.3f},aloop=loop=-1:size=2e+09[bg]",
-        "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-    ]
-    inputs = ["-i", str(video_in), "-i", str(work_bgm)]
-    if sfx_enabled:
-        # one soft whoosh-ish blip at start (transition marker)
-        inputs += [
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=480:sample_rate=44100:duration=0.18",
-        ]
-        filters = [
-            f"[1:a]volume={vol:.3f},aloop=loop=-1:size=2e+09[bg]",
-            f"[2:a]volume={sfx_vol:.3f},afade=t=out:st=0.05:d=0.13[sfx]",
-            "[0:a][bg][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]",
-        ]
-        meta["sfx"] = True
 
-    cmd = [
-        ffmpeg,
-        "-y",
-        *inputs,
-        "-filter_complex",
-        ";".join(filters),
-        "-map",
-        "0:v",
-        "-map",
-        "[aout]",
-        "-c:v",
-        "copy",
-        "-shortest",
-        str(video_out),
-    ]
-    try:
+    work_amb = ambient_path if (ambient_path and Path(ambient_path).is_file()) else None
+    if work_amb is not None:
+        work_amb = Path(work_amb)
+
+    inputs = ["-i", str(video_in), "-i", str(work_bgm)]
+    next_idx = 2
+    amb_idx = None
+    if work_amb is not None:
+        inputs += ["-i", str(work_amb)]
+        amb_idx = next_idx
+        next_idx += 1
+    sfx_idx = None
+    if sfx_enabled:
+        inputs += ["-f", "lavfi", "-i", "sine=frequency=480:sample_rate=44100:duration=0.18"]
+        sfx_idx = next_idx
+        next_idx += 1
+
+    def _build_filters(use_duck: bool) -> list[str]:
+        chains: list[str] = []
+        chains.append(f"[1:a]aloop=loop=-1:size=2e+09,volume={vol:.3f},lowpass=f=6800[bgm0]")
+        beds = ["[bgm0]"]
+        if amb_idx is not None:
+            chains.append(f"[{amb_idx}:a]aloop=loop=-1:size=2e+09,volume={amb_vol:.3f},lowpass=f=4800[amb0]")
+            beds.append("[amb0]")
+        if len(beds) > 1:
+            chains.append(f"{''.join(beds)}amix=inputs=2:duration=longest:normalize=0[bg]")
+        else:
+            chains.append("[bgm0]anull[bg]")
+        if sfx_idx is not None:
+            chains.append(f"[{sfx_idx}:a]volume={sfx_vol:.3f},afade=t=out:st=0.05:d=0.13[sfx]")
+            chains.append("[bg][sfx]amix=inputs=2:duration=longest:normalize=0[bg2]")
+            bg_label = "[bg2]"
+        else:
+            bg_label = "[bg]"
+        norm = f"loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=11"
+        if use_duck:
+            ratio = max(2.0, min(20.0, abs(float(ducking_db or -9.0)) / 2.0))
+            chains.append(
+                "[0:a]asplit=2[voice][sc];"
+                f"{bg_label}[sc]sidechaincompress=threshold=0.02:ratio={ratio:.1f}:attack=25:release=350:makeup=1[bgduck];"
+                f"[voice][bgduck]amix=inputs=2:duration=first:dropout_transition=2,{norm}[aout]"
+            )
+        else:
+            chains.append(f"[0:a]{bg_label}amix=inputs=2:duration=first:dropout_transition=2,{norm}[aout]")
+        return chains
+
+    def _run(use_duck: bool) -> None:
+        cmd = [
+            ffmpeg, "-y", *inputs,
+            "-filter_complex", ";".join(_build_filters(use_duck)),
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", str(video_out),
+        ]
         subprocess.run(cmd, check=True, capture_output=True, timeout=300)
-        meta["ok"] = True
-        meta["bgm"] = True
-        meta["bgm_path"] = str(work_bgm)
-        meta["bgm_volume"] = vol
-        meta["provider"] = "ffmpeg_amix_bgm"
+
+    try:
+        _run(bool(ducking))
+        meta.update({
+            "ok": True, "bgm": True, "bgm_path": str(work_bgm), "bgm_volume": vol,
+            "ambient": bool(work_amb), "ambient_path": str(work_amb) if work_amb else "",
+            "ambient_volume": amb_vol if work_amb else 0.0,
+            "ducking": bool(ducking),
+            "ducking_db": float(ducking_db or 0) if ducking else 0.0,
+            "sfx": bool(sfx_enabled),
+            "provider": "ffmpeg_amix_bgm_ambient" + ("_ducked" if ducking else "") + "_loudnorm",
+        })
     except Exception as exc:
+        if ducking:
+            try:
+                _run(False)
+                meta.update({
+                    "ok": True, "bgm": True, "bgm_path": str(work_bgm), "bgm_volume": vol,
+                    "ambient": bool(work_amb), "ducking": False,
+                    "ducking_fallback": str(exc)[:160],
+                    "provider": "ffmpeg_amix_bgm_ambient_loudnorm",
+                })
+                return meta
+            except Exception as exc2:
+                exc = exc2
         meta["error"] = str(exc)[:300]
         try:
-            import shutil
-
             shutil.copy2(video_in, video_out)
         except Exception:
             pass

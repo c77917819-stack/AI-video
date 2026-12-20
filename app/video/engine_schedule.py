@@ -205,8 +205,21 @@ def choose_engine(shot: dict | None, *, h3_runnable: bool | None = None) -> dict
         engine = ENGINE_H3
         reason = "dialogue_or_closeup"
     else:
-        engine = ENGINE_LTX
-        reason = "ltx_default"
+        # LTX 只适合有可运行本地模型时的空镜提速；本机 ltx_runnable=False 时
+        # 不能把反应/过渡镜头派给跑不起来的引擎（会整步失败），改派 H3 闭嘴静默驱动。
+        ltx_ok = False
+        try:
+            from app.video.ltx_worker import ltx_runnable as _ltx_runnable
+
+            ltx_ok = bool(_ltx_runnable())
+        except Exception:
+            ltx_ok = False
+        if ltx_ok:
+            engine = ENGINE_LTX
+            reason = "ltx_default"
+        else:
+            engine = ENGINE_H3
+            reason = "ltx_unavailable_h3"
     out: dict[str, Any] = {
         "engine": engine,
         "engine_label": ENGINE_H3_LABEL if engine == ENGINE_H3 else ENGINE_LTX_LABEL,

@@ -273,41 +273,20 @@ def render_still_motion_clip(
             meta["error_message"] = "H3 成片缺少 Flux 首帧"
             path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             return meta
-        _ptype0 = str((camera or {}).get("performance_type") or "")
+        _cam0 = camera or {}
+        _ptype0 = str(_cam0.get("performance_type") or "")
         _no_lip_ptypes = (
             "action_no_dialogue",
             "action_walk_no_dialogue",
             "action_turn_no_dialogue",
             "action_stand_sit_no_dialogue",
         )
-        if _ptype0 in _no_lip_ptypes and (not audio or not Path(audio).exists() or Path(audio).stat().st_size <= 44):
-            # 无口型动作/走位镜头：无画外音也允许出片，用等长静音占位喂 H3；
-            # decode 后按 audio_policy 丢弃 H3 自生成音轨（混静音/环境/画外音）。
-            import subprocess as _sp
-            import tempfile as _tf
-
-            _sil = Path(_tf.mkdtemp(prefix="h3_nolipsync_")) / "silence.wav"
-            try:
-                _sp.run(
-                    [
-                        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-                        "-i", "anullsrc=r=32000:cl=stereo", "-t", f"{float(sec):.3f}", str(_sil),
-                    ],
-                    check=True, capture_output=True, timeout=60,
-                )
-                audio = _sil
-            except Exception as exc:
-                meta["error"] = "h3_audio_missing"
-                meta["error_message"] = f"无口型动作镜头缺少音频且静音占位失败：{type(exc).__name__}: {exc}"[:300]
-                path.with_suffix(".json").write_text(__import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                return meta
-        _ptype0 = str((camera or {}).get("performance_type") or "")
-        _no_lip_ptypes = (
-            "action_no_dialogue",
-            "action_walk_no_dialogue",
-            "action_turn_no_dialogue",
-            "action_stand_sit_no_dialogue",
-        )
+        if isinstance(_cam0.get("needs_lipsync"), bool):
+            _needs_lipsync = bool(_cam0.get("needs_lipsync"))
+        else:
+            _needs_lipsync = bool(str(_cam0.get("dialogue") or "").strip() or _cam0.get("speaker"))
+        if _ptype0 in _no_lip_ptypes:
+            _needs_lipsync = False
         if _ptype0 in _no_lip_ptypes and (not audio or not Path(audio).exists() or Path(audio).stat().st_size <= 44):
             # 无口型动作/走位镜头：无画外音也允许出片，用等长静音占位喂 H3；
             # decode 后按 audio_policy 丢弃 H3 自生成音轨（混静音/环境/画外音）。
@@ -343,12 +322,10 @@ def render_still_motion_clip(
             prompt=str((camera or {}).get("note") or title or ""),
             seconds=h3_sec,
             seed=seed_i,
-            # 有没有台词决定景别必须锁近景：脸小了就做不出口型
-            has_dialogue=bool(
-                str((camera or {}).get("dialogue") or "").strip()
-                or cam.get("speaker")
-                or cam.get("mouth_constraint")
-            ),
+            # 只有同屏说话镜头（needs_lipsync=true）才锁口型；走位/起坐/画外音镜头
+            # 强制闭嘴（worker 会生成静音驱动音频喂 H3，成片再混回配音）。
+            needs_lipsync=bool(_needs_lipsync),
+            has_dialogue=bool(_needs_lipsync),
             framing=str((camera or {}).get("framing") or ""),
             # 情绪决定眼睛怎么演：焦虑要收、愤怒要硬、恐惧要睁——不传就只能出蜡像脸
             emotion=str((camera or {}).get("emotion") or ""),
@@ -360,6 +337,8 @@ def render_still_motion_clip(
             gesture_level=str((camera or {}).get("gesture_level") or ""),
             shot_size=str((camera or {}).get("shot_size") or ""),
             end_pose_en=str((camera or {}).get("end_pose_en") or ""),
+            style_bible=(camera or {}).get("style_bible") if isinstance((camera or {}).get("style_bible"), dict) else None,
+            episode=(camera or {}).get("episode"),
         )
         meta.update(h3_meta)
         meta["video_engine"] = ENGINE_H3

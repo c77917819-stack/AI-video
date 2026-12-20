@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import threading
+import uuid
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -16,6 +19,9 @@ from app.store import Store
 from app.formats import FORMAT_SERIAL, FORMAT_SHORT_DRAMA, FORMAT_SHORT_STORY, normalize_format
 from app.video import crew as crew_mod
 from app.video import story_bible as bible_mod
+from app.video import audience as aud_mod
+from app.video import cards as cards_mod
+from app.video import style_bible as style_mod
 from app.video.project import (
     clip_dir,
     ensure_project,
@@ -74,7 +80,7 @@ CLIP_STEP_LABEL = {
     "assemble": "合集",
     "episode_review": "集审",
 }
-REVIEW_FAIL_LIMIT = 2
+REVIEW_FAIL_LIMIT = 4
 
 
 
@@ -157,9 +163,12 @@ def costume_view_project(proj: dict) -> dict:
     for loc in locks.get("locations") or []:
         if isinstance(loc, dict):
             cur = str(loc.get("prompt_en") or "")
-            if not cur or has_cjk(cur):
+            # 旧数据里空间描述可能被翻成单个 riverside/woods，或把「奶奶」翻进空镜；
+            # 展示前统一过场景规则归一化，保证界面里的英文 Prompt 可直接重绘。
+            fresh = scene_prompt_for_location(loc.get("name") or "", loc)
+            if not cur or has_cjk(cur) or fresh != cur:
                 loc = dict(loc)
-                loc["prompt_en"] = scene_prompt_for_location(loc.get("name") or "", loc)
+                loc["prompt_en"] = fresh
                 locs_changed = True
         locs.append(loc)
     if not hidden and not locs_changed:
@@ -179,6 +188,36 @@ def costume_view_project(proj: dict) -> dict:
 PLACEHOLDER_BG_PROVIDERS = {"placeholder", "flux-first-placeholder", "sdxl-placeholder"}
 # 真图 1280x720 一般远大于此；纯色占位 PNG 只有几 KB
 PLACEHOLDER_BG_MAX_BYTES = 16000
+# 定妆失败兜底图（纯色 PNG + 一行报错）只有 ~8KB；真定妆图通常 300KB+
+CAST_REF_MIN_BYTES = 12000
+
+
+def cast_ref_is_valid(vroot: Path, rel: str) -> bool:
+    """定妆图体检：排除「生成失败兜底纯色图」/占位图，避免被当成有效定妆或锁脸参考。"""
+    if not rel:
+        return False
+    path = vroot / rel
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_size < CAST_REF_MIN_BYTES:
+            return False
+    except OSError:
+        return False
+    meta_path = path.with_suffix(".meta.json")
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        prov = str(meta.get("provider") or "").lower()
+        if "placeholder" in prov or "fallback" in prov or "error" in prov:
+            return False
+        if meta.get("error"):
+            return False
+        if meta.get("cast_gate_ok") is False:
+            return False
+    return True
 
 
 def bg_asset_info(vroot: Path, rel: str) -> dict:
@@ -403,6 +442,409 @@ def _source_story_episodes(novel: dict, ep_n: int) -> list[dict]:
     return ep_list
 
 
+def _heal_episode_timing(proj: dict, novel: dict | None = None) -> bool:
+    """统一集数/每集时长/总时长到同一套值。
+
+    历史数据可能同时存在 ``proj.episode_sec`` / ``episode_plan.episode_sec`` /
+    ``duration.episode_sec`` / ``short_drama.episode_sec`` / ``novel.meta.episode_sec``
+    五份互不一致的值（提纯页显示一套、卡片与集壳另一套）。
+    权威优先级：short_drama（剧本/改编底稿） > episode_outline > episode_plan > proj > meta。
+    修复时直接调用 ``VideoPipeline._sync_episode_count_fields`` 回写全部字段。
+    """
+    if not isinstance(proj, dict):
+        return False
+    sd = proj.get("short_drama") if isinstance(proj.get("short_drama"), dict) else {}
+    outline = proj.get("episode_outline") if isinstance(proj.get("episode_outline"), dict) else {}
+    plan = proj.get("episode_plan") if isinstance(proj.get("episode_plan"), dict) else {}
+    dur = proj.get("duration") if isinstance(proj.get("duration"), dict) else {}
+    meta = ((novel or {}).get("meta") or {}) if isinstance(novel, dict) else {}
+
+    def _first_int(*vals: Any) -> int:
+        for v in vals:
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        return 0
+
+    ep_n = _first_int(
+        sd.get("episode_count"),
+        outline.get("episode_count"),
+        plan.get("episode_count"),
+        proj.get("episode_count_target"),
+        proj.get("episode_count"),
+        len(sd.get("episodes") or []),
+        len(proj.get("episodes") or []),
+        meta.get("episode_count"),
+    )
+    ep_sec = _first_int(
+        sd.get("episode_sec"),
+        outline.get("episode_sec"),
+        plan.get("episode_sec"),
+        proj.get("episode_sec"),
+        dur.get("episode_sec"),
+        meta.get("episode_sec"),
+    )
+    if not ep_n:
+        return False
+    ep_n = max(1, min(crew_mod.MAX_EPISODES, ep_n))
+    if ep_sec:
+        ep_sec = max(30, min(600, ep_sec))
+    else:
+        ep_sec = max(30, min(600, int(proj.get("episode_sec") or 60)))
+
+    want_total = ep_n * ep_sec
+    cur = (
+        int(proj.get("episode_count") or 0),
+        int(proj.get("episode_count_target") or 0),
+        int(proj.get("episode_sec") or 0),
+        int(sd.get("episode_count") or 0),
+        int(sd.get("episode_sec") or 0),
+        int(plan.get("episode_count") or 0),
+        int(plan.get("episode_sec") or 0),
+        int(plan.get("total_sec") or 0),
+        int(dur.get("episode_sec") or 0),
+        int(dur.get("total_sec") or 0),
+        int(meta.get("episode_count") or 0),
+        int(meta.get("episode_sec") or 0),
+    )
+    target = (ep_n, ep_n, ep_sec, ep_n, ep_sec, ep_n, ep_sec, want_total, ep_sec, want_total, ep_n, ep_sec)
+    changed = cur != target
+    if not changed:
+        return False
+
+    lock = bool(proj.get("episode_count_locked") or plan.get("user_locked"))
+    # 避免静态方法依赖实例：就地复制同一套回写逻辑（字段集合保持一致）
+    proj["episode_count"] = ep_n
+    proj["episode_count_target"] = ep_n
+    proj["episode_sec"] = ep_sec
+    if lock:
+        proj["episode_count_locked"] = True
+    plan = dict(plan)
+    plan["episode_count"] = ep_n
+    plan["episode_sec"] = ep_sec
+    plan["total_sec"] = want_total
+    clip_sec = int(plan.get("clip_sec") or 5)
+    plan["clips_per_episode"] = max(3, min(20, round(ep_sec / max(4, min(8, clip_sec)))))
+    proj["episode_plan"] = plan
+    dur = dict(dur)
+    dur["episode_sec"] = ep_sec
+    dur["total_sec"] = want_total
+    sug = dict(dur.get("suggest") or {})
+    sug["episode_sec"] = ep_sec
+    sug["episode_count"] = ep_n
+    sug["total_sec_suggest"] = want_total
+    dur["suggest"] = sug
+    proj["duration"] = dur
+    purify = dict(proj.get("purify") or {})
+    if purify or lock:
+        purify["episode_count_suggest"] = ep_n
+        purify["episode_count_target"] = ep_n
+        proj["purify"] = purify
+    if sd:
+        sd["episode_count"] = ep_n
+        sd["episode_sec"] = ep_sec
+        for ep in sd.get("episodes") or []:
+            if not isinstance(ep, dict) or ep.get("frozen"):
+                continue
+            if "target_sec" in ep:
+                ep["target_sec"] = ep_sec
+            if "duration" in ep:
+                ep["duration"] = ep_sec
+    sp = dict(proj.get("screenplay") or {})
+    if sp:
+        sp["episode_count"] = ep_n
+        sp["episode_sec"] = ep_sec
+        proj["screenplay"] = sp
+    if isinstance(novel, dict):
+        m = novel.setdefault("meta", {})
+        m["episode_count"] = ep_n
+        m["episode_sec"] = ep_sec
+    return True
+
+
+_PROP_LEXICON = (
+    "电脑", "笔记本", "手机", "键盘", "工牌", "胸牌", "简历", "咖啡", "文件袋",
+    "合同", "代码", "服务器", "方案", "需求文档", "外卖", "会议桌", "投影仪",
+    "账单", "账本", "计划本", "书包", "试卷", "书包", "工服", "旧外套", "摊位布",
+    "行李箱", "行李袋", "行李", "车票", "茶杯", "酒杯", "药", "照片", "录音笔",
+)
+
+
+def _infer_key_props(text: str, limit: int = 8) -> list[str]:
+    """从原文/集摘要中抽取出现频次最高的高置信道具词（不凭空编造）。"""
+    s = str(text or "")
+    hits: list[tuple[int, str]] = []
+    for w in _PROP_LEXICON:
+        n = s.count(w)
+        if n > 0:
+            hits.append((n, w))
+    hits.sort(key=lambda x: (-x[0], -len(x[1])))
+    return [w for _, w in hits[:limit]]
+
+
+def _sync_projection_from_parsed(proj: dict, novel: dict | None = None) -> bool:
+    """把集解析/提纯得到的真数据同步到卡片投影（short_drama + story_bible）。
+
+    历史 bug：集解析写入 ``purify / episode_outline / episode_ledger / episodes``，
+    但卡片页读的是 ``short_drama.episodes / characters`` 与 ``story_bible``，
+    导致已解析数据在卡片里显示为空白（0 场、核心/钩子空、服装/场景空）。
+    本函数按字段补全、不覆盖已有非空值，可幂等重复执行。
+    """
+    if not isinstance(proj, dict):
+        return False
+    changed = False
+    sd = proj.get("short_drama")
+    if not isinstance(sd, dict):
+        sd = {}
+        proj["short_drama"] = sd
+        changed = True
+    purify = proj.get("purify") if isinstance(proj.get("purify"), dict) else {}
+    pchars = {
+        str(c.get("name") or "").strip(): c
+        for c in (purify.get("characters") or [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    }
+    plocs = {
+        str(l.get("name") or "").strip(): l
+        for l in (purify.get("locations") or [])
+        if isinstance(l, dict) and str(l.get("name") or "").strip()
+    }
+
+    # ── 1) 剧集：episode_outline / episode_ledger / proj.episodes → short_drama.episodes ──
+    outline = proj.get("episode_outline") if isinstance(proj.get("episode_outline"), dict) else {}
+    outline_eps = {
+        int(e.get("index") or 0): e
+        for e in (outline.get("episodes") or [])
+        if isinstance(e, dict) and int(e.get("index") or 0) > 0
+    }
+    ledger = {
+        int(e.get("index") or 0): e
+        for e in (proj.get("episode_ledger") or [])
+        if isinstance(e, dict) and int(e.get("index") or 0) > 0
+    }
+    prod_eps = {
+        int(e.get("index") or 0): e
+        for e in (proj.get("episodes") or [])
+        if isinstance(e, dict) and int(e.get("index") or 0) > 0
+    }
+    sd_eps = {
+        int(e.get("index") or 0): e
+        for e in (sd.get("episodes") or [])
+        if isinstance(e, dict) and int(e.get("index") or 0) > 0
+    }
+    chapter_texts: dict[int, str] = {}
+    if isinstance(novel, dict):
+        for ch in novel.get("chapters") or []:
+            if isinstance(ch, dict) and int(ch.get("number") or 0) > 0:
+                chapter_texts[int(ch["number"])] = str(ch.get("text") or ch.get("draft") or "")
+    ep_sec_default = int(
+        outline.get("episode_sec")
+        or (proj.get("episode_plan") or {}).get("episode_sec")
+        or sd.get("episode_sec")
+        or 0
+    )
+    all_idx = sorted(set(sd_eps) | set(outline_eps) | set(ledger) | set(prod_eps))
+    if all_idx:
+        merged_eps: list[dict] = []
+        props_acc: list[str] = []
+        for idx in all_idx:
+            base = dict(sd_eps.get(idx) or {})
+            o = outline_eps.get(idx) or {}
+            l = ledger.get(idx) or {}
+            p = prod_eps.get(idx) or {}
+            epi_text = (
+                str(o.get("source_text") or p.get("source_text") or base.get("source_text") or "")
+                or "\n".join(chapter_texts.get(int(n), "") for n in (l.get("chapters") or o.get("chapters") or []))
+            )
+            summary = (
+                str(o.get("summary") or "").strip()
+                or str(l.get("summary") or "").strip()
+                or str(p.get("summary") or "").strip()
+                or str(base.get("summary") or "").strip()
+            )
+            core = (
+                str(o.get("core_conflict") or "").strip()
+                or str(l.get("goal") or "").strip()
+                or str(p.get("goal") or "").strip()
+                or str(base.get("core_conflict") or base.get("core") or "").strip()
+            )
+            hook = (
+                str(o.get("hook") or "").strip()
+                or str(l.get("hook") or "").strip()
+                or str(p.get("hook") or "").strip()
+                or str(base.get("hook") or "").strip()
+            )
+            target_sec = int(
+                o.get("target_sec")
+                or l.get("target_sec")
+                or p.get("target_sec")
+                or base.get("target_sec")
+                or ep_sec_default
+                or 0
+            )
+            ep_chars = list(base.get("characters") or [])
+            if not ep_chars and pchars and epi_text:
+                ep_chars = [nm for nm in pchars if nm and nm in epi_text][:8]
+            ep_props = list(base.get("key_props") or o.get("key_props") or l.get("key_props") or [])
+            if not ep_props and epi_text:
+                ep_props = _infer_key_props(epi_text, limit=6)
+            props_acc.extend([str(x) for x in ep_props if x])
+            merged = {
+                **base,
+                "index": idx,
+                "title": str(o.get("title") or l.get("title") or p.get("title") or base.get("title") or f"第{idx}集"),
+                "summary": summary,
+                "core": str(base.get("core") or core),
+                "core_conflict": core,
+                "hook": hook,
+                "emotion": str(base.get("emotion") or o.get("emotion") or p.get("emotion") or ""),
+                "target_sec": target_sec,
+                "duration": int(target_sec or base.get("duration") or 0),
+                "characters": ep_chars,
+                "key_props": ep_props,
+                "core_actions": list(base.get("core_actions") or o.get("core_actions") or []),
+                "visual_anchor": str(base.get("visual_anchor") or o.get("visual_anchor") or ""),
+            }
+            for k in ("chapters", "source_text", "source_char_count", "confirmed", "frozen", "stale", "scenes", "validation", "episode_style"):
+                if k in base and base[k] not in (None, "", []):
+                    merged.setdefault(k, base[k])
+            merged_eps.append(merged)
+        if merged_eps != (sd.get("episodes") or []):
+            sd["episodes"] = merged_eps
+            changed = True
+        # 全局道具汇总（按出现顺序去重）
+        if not sd.get("key_props") and props_acc:
+            seen_p: list[str] = []
+            for x in props_acc:
+                if x not in seen_p:
+                    seen_p.append(x)
+            sd["key_props"] = seen_p[:12]
+            changed = True
+
+    # ── 2) 角色：purify.characters → short_drama.characters ──
+    if pchars:
+        merged_chars: list[dict] = []
+        seen_c: set[str] = set()
+        for c in sd.get("characters") or []:
+            if not isinstance(c, dict):
+                continue
+            nm = str(c.get("name") or "").strip()
+            if not nm:
+                continue
+            out_c = dict(c)
+            src = pchars.get(nm) or {}
+            for k in ("role", "gender", "age_range", "appearance", "clothing", "voice_hint", "voice_id"):
+                if not out_c.get(k) and src.get(k):
+                    out_c[k] = src[k]
+            if not out_c.get("personality"):
+                out_c["personality"] = "；".join(
+                    [str(src.get(k) or "").strip() for k in ("identity", "desire", "flaw") if str(src.get(k) or "").strip()]
+                )
+            if not out_c.get("contrast"):
+                out_c["contrast"] = str(src.get("flaw") or src.get("arc") or "").strip()
+            if not out_c.get("face_id") and src.get("face_id"):
+                out_c["face_id"] = src["face_id"]
+            if not out_c.get("ref_images") and src.get("ref_images"):
+                out_c["ref_images"] = list(src.get("ref_images") or [])
+            merged_chars.append(out_c)
+            seen_c.add(nm)
+        for nm, src in pchars.items():
+            if nm in seen_c:
+                continue
+            merged_chars.append(
+                {
+                    "name": nm,
+                    "role": src.get("role") or "角色",
+                    "gender": src.get("gender") or "",
+                    "age_range": src.get("age_range") or "",
+                    "appearance": src.get("appearance") or "",
+                    "clothing": src.get("clothing") or "",
+                    "personality": src.get("identity") or src.get("desire") or "",
+                    "voice_hint": src.get("voice_hint") or "",
+                    "contrast": src.get("flaw") or src.get("arc") or "",
+                    "face_id": src.get("face_id") or "",
+                    "voice_id": src.get("voice_id") or "",
+                    "ref_images": list(src.get("ref_images") or []),
+                }
+            )
+        if merged_chars != (sd.get("characters") or []):
+            sd["characters"] = merged_chars
+            changed = True
+
+    # ── 3) 场景：purify.locations → short_drama.locations ──
+    if plocs and not (sd.get("locations") or []):
+        out_locs: list[dict] = []
+        for nm, l in plocs.items():
+            out_locs.append(
+                {
+                    "name": nm,
+                    "visual": l.get("visual") or l.get("note") or l.get("action") or "",
+                    "lighting": l.get("lighting") or "",
+                    "time_of_day": l.get("time_of_day") or "",
+                    "note": l.get("note") or "",
+                    "scene_id": l.get("scene_id") or l.get("id") or "",
+                    "bg_key": l.get("bg_key") or l.get("scene_key") or nm,
+                    "ref_images": list(l.get("ref_images") or []),
+                }
+            )
+        if out_locs:
+            sd["locations"] = out_locs
+            changed = True
+
+    # ── 4) 年代 / 时长同步 ──
+    if ep_sec_default and int(sd.get("episode_sec") or 0) != ep_sec_default:
+        sd["episode_sec"] = ep_sec_default
+        changed = True
+    era = str(sd.get("era") or purify.get("era") or (outline.get("era") if isinstance(outline, dict) else "") or "").strip()
+    if not era:
+        brief = str(purify.get("style_brief") or outline.get("style_brief") or "").strip()
+        if brief:
+            era = brief.split("，")[0].split("。")[0][:40]
+    if era and sd.get("era") != era:
+        sd["era"] = era
+        changed = True
+
+    # ── 5) 故事设定库回填：purify 里更完整的人设/场景补进 story_bible ──
+    bible = bible_mod.normalize_story_bible(proj.get("story_bible") or (novel or {}).get("story_bible") or {})
+    bible_changed = False
+    for card in bible.get("characters") or []:
+        nm = str(card.get("name") or "").strip()
+        src = pchars.get(nm)
+        if not src:
+            continue
+        for f in ("role", "gender", "age_range", "appearance", "clothing", "voice_hint"):
+            if not bible_mod.get_field(card, f) and src.get(f):
+                bible_mod.set_field(card, f, src.get(f))
+                bible_changed = True
+        if not bible_mod.get_field(card, "face_id") and src.get("face_id"):
+            bible_mod.set_field(card, "face_id", src.get("face_id"))
+            bible_changed = True
+        if not bible_mod.get_field(card, "voice_id") and src.get("voice_id"):
+            bible_mod.set_field(card, "voice_id", src.get("voice_id"))
+            bible_changed = True
+    for card in bible.get("scenes") or []:
+        nm = str(card.get("name") or "").strip()
+        src = plocs.get(nm)
+        if not src:
+            continue
+        for f in ("visual", "lighting", "time_of_day", "note"):
+            if not bible_mod.get_field(card, f) and src.get(f):
+                bible_mod.set_field(card, f, src.get(f))
+                bible_changed = True
+    if bible_changed:
+        bible["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        bible["source"] = bible.get("source") or "purify_backfill"
+        proj["story_bible"] = bible
+        if isinstance(novel, dict):
+            novel["story_bible"] = copy.deepcopy(bible)
+        changed = True
+
+    return changed
+
+
 class VideoPipeline:
     def __init__(self, store: Store, llm_factory: Callable[[str], Any]) -> None:
         self.store = store
@@ -413,6 +855,9 @@ class VideoPipeline:
         self._cast_jobs: dict[str, dict[str, dict[str, Any]]] = {}  # novel_id -> name -> job
         self._cast_queues: dict[str, deque[dict[str, Any]]] = {}
         self._cast_workers: dict[str, threading.Thread] = {}
+        self._audience_job_lock = threading.Lock()
+        self._audience_jobs: dict[str, dict[str, Any]] = {}
+        self._audience_threads: dict[str, threading.Thread] = {}
 
     def _lock(self, novel_id: str) -> threading.Lock:
         if novel_id not in self._locks:
@@ -482,6 +927,13 @@ class VideoPipeline:
         type_changed = _apply_type_metadata(proj, _fmt, _novel_for_type)
         self._ensure_screenplay(proj, save=True, novel_id=novel_id)
         healed = self._heal_ready_status(proj) or type_changed
+        if _heal_episode_timing(proj, _novel_for_type):
+            healed = True
+            if isinstance(_novel_for_type, dict):
+                try:
+                    self.store.save_novel(_novel_for_type)
+                except Exception:
+                    pass
         if self._heal_inflated_episode_count(proj):
             healed = True
         if self._heal_clip_assets_from_disk(proj, novel_id):
@@ -609,6 +1061,133 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id) if self._has_project(novel_id) else {}
         bible = bible_mod.load_bible(novel, proj)
         return {"ok": True, "story_bible": bible, "summary": self._bible_summary(bible)}
+
+    # ───────────────────────── 对话卡片模式 / 全局导演风格卡 ─────────────────────────
+
+    def cards_get(self, novel_id: str, *, ep: int | None = None, include_dialogue: bool = True) -> dict:
+        """读取对话卡片模式（与纯聊天/书桌/视频工作台共用同一 project.json 真源）。"""
+        novel = self.store.load_novel(novel_id)
+        if self._has_project(novel_id):
+            proj = load_project(self._root(), novel_id)
+        else:
+            proj = ensure_project(self._root(), novel_id, title=str((novel.get("meta") or {}).get("title") or ""))
+            save_project(self._root(), proj)
+        # 卡片读取前自愈：把集解析/提纯后的真数据回填到 short_drama / story_bible，
+        # 并统一集数/每集时长（修复旧项目「已解析但卡片空白」与时长不一致问题）。
+        try:
+            synced = _heal_episode_timing(proj, novel)
+            synced = _sync_projection_from_parsed(proj, novel) or synced
+            if synced:
+                save_project(self._root(), proj)
+                self.store.save_novel(novel)
+        except Exception as exc:
+            runlog.log(f"卡片投影同步跳过：{exc}", kind="video")
+        audience: dict = {}
+        try:
+            audience = self.audience_get(novel_id)
+        except Exception:
+            audience = {}
+        payload = cards_mod.cards_payload(
+            proj, novel, ep_full=ep, include_dialogue=include_dialogue, audience=audience
+        )
+        payload["novel"] = {
+            "id": novel_id,
+            "title": (novel.get("meta") or {}).get("title") or proj.get("title") or "",
+            "format": (novel.get("meta") or {}).get("format") or "short_drama",
+            "project_type": (novel.get("meta") or {}).get("project_type") or "short_drama",
+        }
+        return payload
+
+    def cards_import_files(self, novel_id: str, files: list[dict], params: dict | None = None) -> dict:
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            if normalize_format((novel.get("meta") or {}).get("format")) != FORMAT_SHORT_DRAMA:
+                raise RuntimeError("文件导入只用于 short_drama 短剧项目；请先创建短剧或从对话导入创建新项目。")
+            res = cards_mod.import_documents(
+                self._root(), novel_id, files=files, params=params or {}, store=self.store
+            )
+            payload = cards_mod.cards_payload(res["project"], self.store.load_novel(novel_id))
+            payload["import"] = res.get("import") or {}
+            return payload
+
+    def chat_import_drama(self, files: list[dict], params: dict | None = None, chat_id: str = "") -> dict:
+        """对话开书：上传文档直接建 short_drama 项目 + 卡片（不自动批量生成）。"""
+        return cards_mod.create_imported_drama(
+            self._root(), files=files, params=params or {}, store=self.store, chat_id=chat_id
+        )
+
+    def cards_import_images(self, novel_id: str, files: list[dict], bindings: list[dict] | None = None) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.import_images(
+                self._root(), novel_id, files=files, bindings=bindings, store=self.store
+            )
+            payload = self.cards_get(novel_id)
+            payload["import_images"] = {"saved": res.get("saved") or [], "diffs": res.get("diffs") or []}
+            return payload
+
+    def cards_confirm_image_diff(self, novel_id: str, diff_id: str, *, accepted: bool = True) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.confirm_image_diff(
+                self._root(), novel_id, diff_id, accepted=accepted, store=self.store
+            )
+            payload = self.cards_get(novel_id)
+            payload["diff_result"] = res.get("diff") or {}
+            return payload
+
+    def cards_action(self, novel_id: str, action: str, payload: dict | None = None) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.apply_card_action(
+                self._root(), novel_id, action, payload or {}, store=self.store
+            )
+            out = self.cards_get(novel_id, ep=(payload or {}).get("episode"))
+            out["action_result"] = res
+            return out
+
+    def style_bible_get(self, novel_id: str) -> dict:
+        novel = self.store.load_novel(novel_id)
+        proj = load_project(self._root(), novel_id) if self._has_project(novel_id) else {}
+        sb = style_mod.style_from_project(proj, novel)
+        return {
+            "ok": True,
+            "style_bible": sb,
+            "confirmed": bool(sb.get("confirmed")),
+            "frozen": bool(sb.get("frozen")),
+            "director_name_leak": style_mod.contains_director_name(str(sb.get("exec") or "")),
+            "gate": cards_mod.gate_status(proj) if proj else {},
+        }
+
+    def style_bible_save(self, novel_id: str, style_bible: dict, *, confirm: bool = False) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.save_style_bible(
+                self._root(), novel_id, style_bible, confirm=confirm, store=self.store
+            )
+            out = self.cards_get(novel_id)
+            sb_out = res.get("style_bible") or out.get("style_bible") or {}
+            out["style_bible"] = sb_out
+            out["director_name_leak"] = style_mod.contains_director_name(str(sb_out.get("exec") or ""))
+            out["gate"] = res.get("gate") or out.get("gate")
+            return out
+
+    def style_bible_confirm(self, novel_id: str, style_bible: dict | None = None) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.confirm_style_bible(
+                self._root(), novel_id, style_bible, store=self.store
+            )
+            out = self.cards_get(novel_id)
+            sb_out = res.get("style_bible") or out.get("style_bible") or {}
+            out["style_bible"] = sb_out
+            out["director_name_leak"] = style_mod.contains_director_name(str(sb_out.get("exec") or ""))
+            out["gate"] = res.get("gate") or out.get("gate")
+            return out
+
+    def style_bible_episode(self, novel_id: str, ep: int, tweak: dict | None = None) -> dict:
+        with self._lock(novel_id):
+            res = cards_mod.derive_episode_style(
+                self._root(), novel_id, ep, tweak, store=self.store
+            )
+            out = self.cards_get(novel_id, ep=ep)
+            out["episode_style_result"] = res
+            return out
 
     def story_bible_save(
         self,
@@ -829,6 +1408,27 @@ class VideoPipeline:
                 if json.dumps(ch, ensure_ascii=False, sort_keys=True) != before_c:
                     changed = True
             if ch.get("traits_locked") and ch.get("gender") and ch.get("hair") and ch.get("face_id"):
+                # 真人定妆统一补「中国人/东亚五官」锚点（旧项目里 prompt_en 没有族裔锚点，
+                # 不补的话 SDXL/Flux 容易出成欧美脸）。只对缺少锚点的角色重写 prompt，不动其它字段。
+                try:
+                    from app.video.novel_cast import cast_ethnicity_anchor
+                    from app.video.render_spec import normalize_style
+
+                    if normalize_style(style_label) == "live":
+                        ctx = " ".join(
+                            str(ch.get(k) or "")
+                            for k in ("name", "appearance", "identity", "role", "clothing", "description_en", "prompt_en")
+                        )
+                        pe = str(ch.get("prompt_en") or "")
+                        anchor = cast_ethnicity_anchor(ctx)
+                        if anchor and anchor.lower() not in pe.lower() and "east asian" not in pe.lower() and "chinese person" not in pe.lower():
+                            chars[i] = prepare_character_lock(
+                                ch, novel, style_label=style_label, aspect=aspect, note=ch.get("rework_note") or ""
+                            )
+                            changed = True
+                            continue
+                except Exception:
+                    pass
                 chars[i] = ch
                 continue
             chars[i] = prepare_character_lock(
@@ -975,32 +1575,44 @@ class VideoPipeline:
                 )
                 ch["ip_adapter"]["ref_only_weight"] = ch["ip_adapter"]["weight"]
                 continue
-            # 缺图 → 现画定妆
-            from app.video.novel_cast import ref_prompt_for_character
+            # 缺图 → 现画定妆：必须复用 1:1 单人正脸母版 + 单脸硬闸，禁止走 16:9 旧路径
+            from app.video.novel_cast import face_seed_key, ref_prompt_for_character
 
+            render_p = proj.get("render") or {}
+            style_p = render_p.get("style_label") or (proj.get("locks") or {}).get("style", {}).get("medium") or "真人"
             face_id = ch.get("face_id") or f"face_{name or 'char'}"
             safe = "".join(c for c in (name or "char") if c.isalnum() or c in "_-") or "char"
             ref_path = refs_dir / f"{safe}_face.png"
-            gender = ch.get("gender") or "男"
-            hair = ch.get("hair") or "短发"
-            from app.video.prompt_en import english_only, gender_en, visual_en
-
-            img.generate(
-                ref_path,
-                title=name or safe,
-                subtitle=(
-                    ref_prompt_for_character(ch)
-                    or english_only(
-                        f"portrait face reference, {gender_en(gender)} "
-                        f"{'woman' if gender_en(gender) == 'female' else 'man'}, "
-                        f"hairstyle {visual_en(hair)}, front view"
-                    )
-                )[:400],
-                seed=ch.get("seed") or face_id,
-                face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
-                ip_adapter={"enabled": False},
-                video_root=vroot,
-            )
+            ref_prompt = ref_prompt_for_character(ch, style_label=style_p, aspect="1:1")
+            seed_p = ch.get("seed") or face_seed_key(ch)
+            neg_p = "multiple people, two faces, twin, duplicate head, cropped head, cut face, out of frame, reference sheet, side view, full body"
+            if str(ch.get("role_type") or "") == "elder":
+                neg_p += ", young woman, young man, smooth youthful skin, teenager, child, makeup, dyed hair"
+            if str(ch.get("role_type") or "") == "child":
+                neg_p += ", adult man, teenager, old man, mature face, beard"
+            for attempt in range(5):
+                seed_try = seed_p if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
+                img.generate(
+                    ref_path,
+                    title=name or safe,
+                    subtitle=ref_prompt,
+                    seed=seed_try,
+                    face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
+                    ip_adapter={"enabled": False, "cast_ref": True},
+                    video_root=vroot,
+                    width=768,
+                    height=768,
+                    negative=neg_p,
+                )
+                if self._cast_image_gate(ref_path).get("ok"):
+                    break
+                try:
+                    ref_path.unlink(missing_ok=True)
+                    ref_path.with_suffix(".meta.json").unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if not ref_path.is_file():
+                raise RuntimeError(f"分镜补定妆失败：{name} 未通过单脸硬闸")
             ch["ref_images"] = [str(ref_path.relative_to(vroot))]
             from app.video.face_weights import REF_ONLY_WEIGHT_DEFAULT, clamp_ref_only
 
@@ -1164,7 +1776,24 @@ class VideoPipeline:
         vroot = video_dir(self._root(), novel_id)
         locks = proj.get("locks") or {}
         for ch in locks.get("characters") or []:
-            ready = [r for r in (ch.get("ref_images") or []) if r and (vroot / r).is_file()]
+            raw_refs = [r for r in (ch.get("ref_images") or []) if r]
+            ready = [r for r in raw_refs if cast_ref_is_valid(vroot, r)]
+            # 以前出图 OOM 时会把纯色报错图写进 ref_images 并标成「定妆完成」，
+            # 这里统一清掉无效图（保留可用的），让它们回到「缺定妆」可重绘。
+            bad = [r for r in raw_refs if r not in ready]
+            if bad:
+                ch["ref_images"] = ready
+                for r in bad:
+                    try:
+                        p = vroot / r
+                        if p.is_file() and (
+                            p.stat().st_size < CAST_REF_MIN_BYTES
+                            or not cast_ref_is_valid(vroot, r)
+                        ):
+                            p.unlink(missing_ok=True)
+                            p.with_suffix(".meta.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
             ch["ref_ready"] = bool(ready)
             ch["ref_images_ready"] = ready
         for loc in locks.get("locations") or []:
@@ -1235,7 +1864,20 @@ class VideoPipeline:
         sp = dict(proj.get("screenplay") or {})
         if sp:
             sp["episode_count"] = ep_n
+            sp["episode_sec"] = ep_sec
             proj["screenplay"] = sp
+        sd = proj.get("short_drama")
+        if isinstance(sd, dict) and sd:
+            sd["episode_count"] = ep_n
+            sd["episode_sec"] = ep_sec
+            for ep in sd.get("episodes") or []:
+                if not isinstance(ep, dict) or ep.get("frozen"):
+                    continue
+                if "target_sec" in ep:
+                    ep["target_sec"] = ep_sec
+                if "duration" in ep:
+                    ep["duration"] = ep_sec
+        # 同步 novel.meta 由调用方（_sync_novel_pointer / status / cards_get 保存 novel 时）完成
 
     @staticmethod
     def _rebuild_episode_shells(proj: dict, ep_n: int, *, strict: bool | None = None) -> None:
@@ -1370,6 +2012,7 @@ class VideoPipeline:
                     "tts_rejected",
                     "clip_rejected",
                     "episode_paused",
+                    "stale",
                 }
 
                 sb = folder / "storyboard.png"
@@ -1479,6 +2122,7 @@ class VideoPipeline:
             novel = self.store.load_novel(novel_id)
             proj = self.create_or_open(novel_id)
             sync_workflow(proj)
+            cards_mod.assert_gate(proj, "purify")
             existing = proj.get("novel_analysis") or {}
             if existing.get("done") and not force:
                 mark_completed(proj, "analyze_novel")
@@ -1835,6 +2479,11 @@ class VideoPipeline:
             if bible.get("scenes"):
                 # 场景入库：以故事设定库的场景卡英文锚点为准
                 purify = bible_mod.apply_bible_to_purify(purify, bible)
+                for _pl in purify.get("locations") or []:
+                    if isinstance(_pl, dict) and str(_pl.get("name") or "").strip():
+                        _pn = scene_prompt_for_location(str(_pl["name"]), _pl)
+                        _pl["prompt_en"] = _pn
+                        _pl["ref_prompt"] = _pn
                 _smap = bible_mod.bible_index(bible, "scene")
                 for _loc in list(locks.get("locations") or []):
                     _card = _smap.get(str(_loc.get("name") or "").strip())
@@ -2496,6 +3145,21 @@ class VideoPipeline:
                 user_bits=[str(cur.get("source_text") or "")],
                 fallback_title=str(cur.get("title") or meta.get("title") or ""),
             )
+            # 有解析校验或厚剧本时，编辑保存后重算完整性（场次/旁白/短句/道具/合规标红）
+            if cur.get("parse_validation") or draft.get("parse_validation") or draft.get("scenes") or any(
+                isinstance(e, dict) and e.get("scenes") for e in (draft.get("episodes") or [])
+            ):
+                from app.video.screenplay_parse import validate_screenplay
+
+                try:
+                    val = validate_screenplay(
+                        draft,
+                        text=str(draft.get("source_text") or ""),
+                        params={"protagonist": str((draft.get("project_params") or {}).get("protagonist") or "")},
+                    )
+                    draft["parse_validation"] = val
+                except Exception:
+                    pass
 
             ep_n = int(draft.get("episode_count") or len(draft.get("episodes") or []) or 1)
             ep_n = max(1, min(sd.MAX_EPISODES, ep_n))
@@ -2605,6 +3269,8 @@ class VideoPipeline:
             out_project = None
             if proj is not None:
                 proj["short_drama"] = draft
+                if draft.get("parse_validation"):
+                    proj["parse_validation"] = copy.deepcopy(draft.get("parse_validation") or {})
                 proj["story_bible"] = bible
                 proj["aspect"] = aspect
                 render = dict(proj.get("render") or {})
@@ -2768,14 +3434,17 @@ class VideoPipeline:
                     shell.update(
                         {
                             "index": i,
+                            "episode_id": de.get("episode_id") or f"EP{i:02d}",
                             "title": de.get("title") or old.get("title") or f"第{i}集",
                             "summary": de.get("summary") or "",
-                            "goal": de.get("core_conflict") or "",
+                            "core": de.get("core") or de.get("core_conflict") or "",
+                            "goal": de.get("core_conflict") or de.get("core") or "",
                             "hook": de.get("hook") or "",
-                            "target_sec": ep_sec,
+                            "target_sec": int(de.get("duration") or de.get("target_sec") or ep_sec),
                             "chapters": [i],
                             "source_text": src_text,
                             "source_char_count": len(src_text),
+                            "scenes_count": int(de.get("scenes_count") or len(de.get("scenes") or [])),
                             "clips": list(old.get("clips") or []),
                             "status": old.get("status") or ("planned" if not old.get("clips") else old.get("status")),
                             "assemble": old.get("assemble") or "",
@@ -2951,6 +3620,7 @@ class VideoPipeline:
             ep = int(ep or 0)
             if ep < 1:
                 raise ValueError("集号必须大于 0")
+            cards_mod.assert_gate(proj, "script", ep=ep)
             outline = proj.get("episode_outline") or (proj.get("purify") or {}).get("episode_outline") or {}
             wf = proj.get("workflow") or {}
             parse_done = bool((wf.get("completed") or {}).get("episode_parse")) or bool(
@@ -2987,6 +3657,11 @@ class VideoPipeline:
                 purify = bible_mod.apply_bible_to_purify(purify, bible)
                 proj["story_bible"] = bible
             render = proj.get("render") or {}
+            sb_script = style_mod.style_from_project(proj, novel)
+            if sb_script.get("confirmed"):
+                purify = dict(purify)
+                purify["style_bible"] = sb_script
+                purify["style_bible_block"] = style_mod.style_prompt_block(sb_script, ep)
             self._set_run(
                 novel_id,
                 status="running",
@@ -2997,7 +3672,20 @@ class VideoPipeline:
             crew = self._crew()
             crew.agent_name = "shot_director"
             runlog.bind(novel_id)
-            runlog.log(f"🎬 逐场编剧：第 {ep} 集生成 120 秒逐场剧本（待人工确认后再切片）", kind="video")
+            ep_script_sec = int(episode.get("target_sec") or proj.get("episode_sec") or 120)
+            runlog.log(f"🎬 逐场编剧：第 {ep} 集生成 {ep_script_sec} 秒逐场剧本（待人工确认后再切片）", kind="video")
+
+            def _script_progress(done: int, total: int, msg: str) -> None:
+                pct = 34 + int(8 * (done / max(1, total)))
+                self._set_run(
+                    novel_id,
+                    status="running",
+                    step="episode_script",
+                    message=msg,
+                    progress=min(42, pct),
+                )
+                runlog.log(f"逐场剧本 {done}/{total}：{msg}", kind="video")
+
             script = crew_mod.write_episode_screenplay(
                 crew,
                 novel,
@@ -3005,6 +3693,7 @@ class VideoPipeline:
                 episode,
                 render=render,
                 note=note,
+                progress_cb=_script_progress,
             )
             now = self._now_iso()
             entry = {
@@ -3058,6 +3747,7 @@ class VideoPipeline:
                     "单集逐场剧本只用于 short_drama 短剧项目；短篇/长篇请先显式「改编为短剧」。"
                 )
             proj = load_project(self._root(), novel_id)
+            cards_mod.assert_gate(proj, "script", ep=None)
             ep = int(ep or 0)
             if ep < 1:
                 raise ValueError("集号必须大于 0")
@@ -3104,6 +3794,20 @@ class VideoPipeline:
             scripts[idx] = entry
             scripts.sort(key=lambda s: int(s.get("episode") or 0))
             proj["episode_scripts"] = scripts
+            # 剧本阶段：若已有角色锁，Qwen 抽声线字段并锁定 Voice Bible（旁白独立预设、陈默四阶段独立、爷奶老年预设）
+            try:
+                if (proj.get("locks") or {}).get("characters"):
+                    from app.video.voice_bible import ensure_project_voice_bible
+
+                    vb = ensure_project_voice_bible(proj, novel, use_llm=True)
+                    runlog.log(
+                        f"🎙 Voice Bible 已锁定：{len(vb.get('characters') or {})} 个角色声线（旁白={vb.get('narrator_voice_id')}）",
+                        kind="video",
+                    )
+            except Exception as exc:
+                runlog.log(f"⚠ Voice Bible 生成失败（将用启发式兜底）：{str(exc)[:120]}", kind="error")
+            if accepted:
+                self._audience_on_script_confirmed(proj, ep)
             save_project(self._root(), proj)
             runlog.bind(novel_id)
             runlog.log(
@@ -3118,6 +3822,271 @@ class VideoPipeline:
                 "project": costume_view_project(proj),
             }
 
+    def _parse_episodes_from_draft(self, novel_id: str, novel: dict, proj: dict, *, force: bool = False) -> dict | None:
+        """原生短剧底稿已带 4 集×场次×原文：集解析直接投影底稿，不调模型、不压缩、不改写。
+
+        返回 None 表示当前项目不是带场次的短剧底稿，继续走大模型集解析。
+        """
+        from app.video import short_drama_seed as sd
+
+        draft = proj.get("short_drama") if isinstance(proj.get("short_drama"), dict) else {}
+        if not draft:
+            draft = novel.get("short_drama") if isinstance(novel.get("short_drama"), dict) else {}
+        eps = [e for e in (draft.get("episodes") or []) if isinstance(e, dict)]
+        if not eps or not any((e.get("scenes") or []) for e in eps):
+            return None
+
+        existing = proj.get("episode_outline") or {}
+        if (
+            existing.get("done")
+            and existing.get("episodes")
+            and existing.get("source") == "short_drama_draft"
+            and not force
+            and len(existing.get("episodes") or []) == len(eps)
+        ):
+            ep_n = max(1, min(crew_mod.MAX_EPISODES, len(eps)))
+            self._rebuild_episode_shells(proj, ep_n, strict=True)
+            save_project(self._root(), proj)
+            return {
+                "ok": True,
+                "skipped": True,
+                "episode_outline": existing,
+                "characters": (proj.get("purify") or {}).get("characters") or [],
+                "locations": (proj.get("purify") or {}).get("locations") or [],
+                "awaiting_setting_confirm": True,
+                "workflow": workflow_status_payload(proj),
+                "project": costume_view_project(proj),
+            }
+
+        def _norm_bg(name: str) -> str:
+            try:
+                return str(crew_mod.normalize_bg_key(name or "") or name or "")
+            except Exception:
+                return str(name or "")
+
+        episodes_out: list[dict] = []
+        scenes_flat: list[dict] = []
+        for i, e in enumerate(eps, start=1):
+            epi = int(e.get("index") or i)
+            scenes_in = [s for s in (e.get("scenes") or []) if isinstance(s, dict)]
+            labels: list[str] = []
+            scene_rows: list[dict] = []
+            for si, sc in enumerate(scenes_in, start=1):
+                sno = sc.get("scene_no") or si
+                try:
+                    sno_int = int(sno)
+                except Exception:
+                    sno_int = si
+                stitle = str(sc.get("scene_title") or sc.get("title") or "").strip()
+                loc = str(sc.get("location") or "").strip()
+                sid = str(sc.get("scene_id") or f"EP{epi:02d}_S{sno_int:02d}")
+                labels.append(f"场{sno_int} {stitle}".strip())
+                row = {
+                    "scene_no": sno_int,
+                    "scene_id": sid,
+                    "title": stitle,
+                    "location": loc,
+                    "time_of_day": str(sc.get("time_of_day") or sc.get("time") or "").strip(),
+                    "emotion": str(sc.get("emotion") or "").strip(),
+                    "visual": str(sc.get("visual") or "").strip(),
+                    "characters": list(sc.get("characters") or []),
+                    "narration_count": len(sc.get("narration") or []),
+                    "dialogue_count": len(sc.get("dialogues") or []),
+                    "props": list(sc.get("props") or []),
+                    "compliance_notes": list(sc.get("compliance_notes") or []),
+                }
+                scene_rows.append(row)
+                beats = []
+                for d in sc.get("dialogues") or []:
+                    if not isinstance(d, dict):
+                        continue
+                    beats.append(
+                        {
+                            "speaker": str(d.get("speaker") or ""),
+                            "text": str(d.get("text") or ""),
+                            "dialogue_mode": d.get("dialogue_mode") or "onscreen_dialogue",
+                            "needs_lipsync": bool(d.get("needs_lipsync", True)),
+                            "voice_id": d.get("voice_id") or "",
+                        }
+                    )
+                for vo in sc.get("voiceover") or []:
+                    if not isinstance(vo, dict):
+                        continue
+                    beats.append(
+                        {
+                            "speaker": "旁白",
+                            "text": str(vo.get("text") or ""),
+                            "dialogue_mode": vo.get("dialogue_mode") or "offscreen_voiceover",
+                            "needs_lipsync": bool(vo.get("needs_lipsync", False)),
+                            "voice_id": vo.get("voice_id") or "",
+                        }
+                    )
+                actions = [str(a).strip() for a in (sc.get("action") or sc.get("actions") or []) if str(a).strip()]
+                scenes_flat.append(
+                    {
+                        "id": sid,
+                        "episode": epi,
+                        "scene_no": sno_int,
+                        "title": stitle,
+                        "location": loc,
+                        "bg_key": _norm_bg(loc),
+                        "cast": list(dict.fromkeys([*row["characters"], *(b.get("speaker") for b in beats if b.get("speaker") and b.get("speaker") != "旁白")])),
+                        "action": "\n".join(actions) or row["visual"],
+                        "dialogue_beats": beats,
+                        "narration": list(sc.get("narration") or []),
+                        "props": list(sc.get("props") or []),
+                        "compliance_notes": list(sc.get("compliance_notes") or []),
+                        "emotion": row["emotion"],
+                        "framing": "全景",
+                        "suggested_move": "static",
+                        "shot_count": 0,
+                        "target_sec": 0,
+                        "visual": row["visual"],
+                        "lighting": str(sc.get("time_of_day") or sc.get("time") or "").strip(),
+                        "time_of_day": row["time_of_day"],
+                        "prompt_en": "",
+                        "source_refs": [],
+                    }
+                )
+
+            source_text = sd.episode_source_text(e)
+            if not source_text:
+                source_text = "\n\n".join(
+                    "\n".join(str(x) for x in (sc.get("raw_lines") or []) if str(x).strip())
+                    for sc in scenes_in
+                ).strip()
+            try:
+                t_sec = int(e.get("target_sec") or e.get("duration_sec") or draft.get("episode_sec") or proj.get("episode_sec") or 180)
+            except Exception:
+                t_sec = int(proj.get("episode_sec") or 180)
+            episodes_out.append(
+                {
+                    "index": epi,
+                    "title": str(e.get("title") or f"第{epi}集"),
+                    "target_sec": t_sec,
+                    "core_conflict": str(e.get("core_conflict") or e.get("core") or "").strip(),
+                    "hook": str(e.get("hook") or "").strip(),
+                    "chapters": labels,
+                    "summary": str(e.get("summary") or "").strip(),
+                    "source_text": source_text,
+                    "source_char_count": len(source_text),
+                    "scenes_count": len(scenes_in),
+                    "scenes": scene_rows,
+                    "closing_empty_shot": bool(e.get("closing_empty_shot")),
+                }
+            )
+
+        ep_n = max(1, min(crew_mod.MAX_EPISODES, len(episodes_out)))
+        ep_sec = max(30, min(600, int(episodes_out[0].get("target_sec") or proj.get("episode_sec") or 180)))
+        outline = {
+            "done": True,
+            "agent": "script_extractor",
+            "source": "short_drama_draft",
+            "llm_used": False,
+            "episode_count": ep_n,
+            "episode_sec": ep_sec,
+            "episodes": episodes_out,
+            "logline": str(draft.get("logline") or (proj.get("purify") or {}).get("logline") or ""),
+            "style_brief": "",
+            "by": "short_drama_seed",
+            "generated_at": self._now_iso(),
+        }
+        ledger = [
+            {
+                "index": e.get("index"),
+                "title": e.get("title"),
+                "goal": e.get("core_conflict") or e.get("summary") or "",
+                "hook": e.get("hook") or "",
+                "chapters": list(e.get("chapters") or []),
+                "target_sec": int(e.get("target_sec") or ep_sec),
+                "clips_suggest": 20,
+                "clip_sec": 5,
+                "summary": e.get("summary") or "",
+                "source_char_count": int(e.get("source_char_count") or 0),
+            }
+            for e in episodes_out
+        ]
+
+        purify = dict(proj.get("purify") or {})
+        if not (purify.get("characters") or []):
+            purify["characters"] = [c for c in (draft.get("characters") or []) if isinstance(c, dict)]
+        if not (purify.get("locations") or []):
+            purify["locations"] = [l for l in (draft.get("locations") or []) if isinstance(l, dict)]
+        purify.update(
+            {
+                "logline": purify.get("logline") or draft.get("logline") or "",
+                "characters": purify.get("characters") or [],
+                "locations": purify.get("locations") or [],
+                "scenes": scenes_flat,
+                "episodes": episodes_out,
+                "episode_outline": outline,
+                "episode_ledger": ledger,
+                "purify_steps": {
+                    **(purify.get("purify_steps") or {}),
+                    "plan_saved": True,
+                    "outline": True,
+                    "assets_from_outline": True,
+                    "source_text_split": True,
+                    "outline_llm": False,
+                    "assets_llm": False,
+                    "outline_source": "short_drama_draft",
+                },
+            }
+        )
+        proj["purify"] = purify
+        proj["episode_outline"] = outline
+        proj["episode_ledger"] = ledger
+        self._sync_episode_count_fields(proj, ep_n, ep_sec=ep_sec, lock=True)
+        self._rebuild_episode_shells(proj, ep_n, strict=True)
+        proj["screenplay"] = {
+            "logline": purify.get("logline") or "",
+            "episode_count": ep_n,
+            "episode_sec": ep_sec,
+            "clip_count": 0,
+            "episodes": [
+                {
+                    "index": e.get("index"),
+                    "title": e.get("title"),
+                    "summary": e.get("summary"),
+                    "hook": e.get("hook"),
+                    "core_conflict": e.get("core_conflict"),
+                    "target_sec": e.get("target_sec") or ep_sec,
+                    "chapters": list(e.get("chapters") or []),
+                    "clips": [],
+                }
+                for e in episodes_out
+            ],
+        }
+        proj["status"] = "awaiting_setting_confirm"
+        proj["phase"] = "episode_parse_review"
+        sync_workflow(proj)
+        save_project(self._root(), proj)
+        runlog.bind(novel_id)
+        runlog.log(
+            f"集解析完成（原生短剧底稿直出，不调模型）：大纲 {ep_n} 集 · 场次 {len(scenes_flat)} · "
+            f"原文 {sum(int(e.get('source_char_count') or 0) for e in episodes_out)} 字 · 待确认冻结",
+            kind="video",
+        )
+        self._set_run(
+            novel_id,
+            status="idle",
+            step="awaiting_setting_confirm",
+            message="请确认角色/场景清单后冻结设定，进入定妆",
+            progress=28,
+        )
+        return {
+            "ok": True,
+            "skipped": False,
+            "from_draft": True,
+            "llm_used": False,
+            "episode_outline": outline,
+            "characters": purify.get("characters") or [],
+            "locations": purify.get("locations") or [],
+            "awaiting_setting_confirm": True,
+            "workflow": workflow_status_payload(proj),
+            "project": costume_view_project(proj),
+        }
+
     def parse_episodes(self, novel_id: str, *, force: bool = False) -> dict:
         """集解析（提纯之后）：①大纲 ②主角色/主场景 ③原文切 N 份。不拆镜头。"""
         from app.video.workflow import require_stage
@@ -3127,7 +4096,11 @@ class VideoPipeline:
             self._require_short_drama_novel(novel, "集解析（分集底稿流程）")
             proj = load_project(self._root(), novel_id)
             sync_workflow(proj)
+            cards_mod.assert_gate(proj, "episode_parse")
             require_stage(proj, "episode_parse")
+            draft_res = self._parse_episodes_from_draft(novel_id, novel, proj, force=force)
+            if draft_res is not None:
+                return draft_res
             existing = proj.get("episode_outline") or {}
             # 旧版无模型时按章节账本兜底生成的大纲（llm_used=False）不算完成，必须重新由大模型生成
             existing_from_llm = existing.get("llm_used") is not False
@@ -3409,6 +4382,7 @@ class VideoPipeline:
         with self._lock(novel_id):
             self._require_short_drama_novel(self.store.load_novel(novel_id), "切片对镜")
             proj0 = load_project(self._root(), novel_id)
+            cards_mod.assert_gate(proj0, "slice")
             require_stage(proj0, "analyze_episodes")
             require_completed(proj0, "episode_parse")
             require_completed(proj0, "scene_refs")
@@ -3430,6 +4404,9 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id)
         render = proj.get("render") or {}
         purify = dict(proj.get("purify") or {})
+        sb_slice = style_mod.style_from_project(proj, novel)
+        if sb_slice.get("confirmed"):
+            purify["style_bible"] = sb_slice
         bible = bible_mod.load_bible(novel, proj)
         if bible.get("characters") or bible.get("scenes"):
             # 切片统一继承故事设定库（核心设定 / 锁 / 动态状态版本）
@@ -3988,6 +4965,9 @@ class VideoPipeline:
         proj = load_project(self._root(), novel_id)
         render = proj.get("render") or {}
         purify = crew_mod.normalize_purify_scenes(proj.get("purify") or {})
+        sb_crew = style_mod.style_from_project(proj, novel)
+        if sb_crew.get("confirmed"):
+            purify["style_bible"] = sb_crew
         proj["purify"] = purify
         n_scenes = len(purify.get("scenes") or purify.get("beats") or [])
         runlog.log("💡 创意 Agent：卖点/钩子/片种包装", kind="video")
@@ -4034,7 +5014,7 @@ class VideoPipeline:
         from app.video.look_bind import stamp_look_on_shot
 
         for sh in pack.get("shots") or []:
-            stamp_look_on_shot(sh, proj={"purify": purify, "crew_pack": pack}, force=True)
+            stamp_look_on_shot(sh, proj={"purify": purify, "crew_pack": pack, "style_bible": purify.get("style_bible")}, force=True)
         pr = dict((aesthetic or {}).get("prompt_review") or {})
         proj["prompt_review"] = pr
         if pr.get("auto_expanded"):
@@ -4077,6 +5057,24 @@ class VideoPipeline:
         if locks.get("_auto_cast_added"):
             runlog.log(f"补全锁脸角色：{locks['_auto_cast_added']}", kind="video")
         locks = harden_locks(locks)  # 含一人一声 tts_voice / voice_map
+        # 定妆阶段：Qwen 抽 role_type/age_range/gender/personality/era/region/dialect/is_narrator，
+        # 自动匹配全局 Voice Library 并锁定到项目 Voice Bible + 素材库（跨集稳定，项目内可覆盖）
+        try:
+            from app.video.voice_bible import ensure_project_voice_bible
+
+            proj["locks"] = locks
+            vb = ensure_project_voice_bible(proj, novel, use_llm=True)
+            locks = harden_locks(proj.get("locks") or locks)
+            proj["locks"] = locks
+            vchars = vb.get("characters") or {}
+            runlog.log(
+                "🎙 Voice Bible 锁定："
+                + "；".join(f"{n}→{e.get('voice_id')}" for n, e in list(vchars.items())[:10])
+                + f"（引擎={vb.get('engine')}，旁白={vb.get('narrator_voice_id')}，混音 LUFS={((vb.get('mix') or {}).get('dialogue_lufs'))}）",
+                kind="video",
+            )
+        except Exception as exc:
+            runlog.log(f"⚠ Voice Bible 锁定失败（采用启发式兜底）：{str(exc)[:160]}", kind="error")
         vm = locks.get("voice_map") or {}
         if vm:
             runlog.log(
@@ -4099,36 +5097,56 @@ class VideoPipeline:
         novel_for_cast = novel
         for ch in locks.get("characters") or []:
             ch.update(
-                prepare_character_lock(ch, novel_for_cast, style_label=style_label, aspect=aspect)
+                prepare_character_lock(ch, novel_for_cast, style_label=style_label, aspect="1:1")
             )
             name = ch.get("name") or "char"
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
             safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
             path = refs_dir / f"{safe}_face.png"
-            ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
-                ch, style_label=style_label, aspect=aspect
-            )
-            for attempt in range(3):
+            ref_prompt = ref_prompt_for_character(ch, style_label=style_label, aspect="1:1")
+            neg_cast = "multiple people, two faces, twin, duplicate head, cropped head, cut face, out of frame, reference sheet, side view, full body"
+            if str(ch.get("role_type") or "") == "elder":
+                neg_cast += ", young woman, young man, smooth youthful skin, teenager, child, makeup, dyed hair"
+            if str(ch.get("role_type") or "") == "child":
+                neg_cast += ", adult man, teenager, old man, mature face, beard"
+            accepted = False
+            for attempt in range(5):
                 seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
                 img.generate(
                     path,
                     title=name,
-                    subtitle=compose_image_prompt(
-                        ref_prompt,
-                        style=render.get("style"),
-                        aspect=aspect,
-                        video_kind=render.get("video_kind"),
-                    ),
+                    subtitle=ref_prompt,
                     seed=seed_try,
                     face_refs=[{"face_id": face_id, "name": name, "ref_images": []}],
-                    ip_adapter={"enabled": False},
+                    ip_adapter={"enabled": False, "cast_ref": True},
                     video_root=vroot,
+                    width=768,
+                    height=768,
+                    negative=neg_cast,
                 )
+                gate = self._cast_image_gate(path)
+                if not gate.get("ok"):
+                    runlog.log(f"定妆硬闸拦截：{name} 第 {attempt + 1} 次 · {'/'.join(gate.get('reasons') or [])} · 丢弃重抽", kind="video")
+                    try:
+                        path.unlink(missing_ok=True)
+                        path.with_suffix(".meta.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    continue
                 dup, other = face_file_is_duplicate(path, refs_dir)
-                if not dup:
-                    break
-                runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
+                if dup:
+                    runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
+                    try:
+                        path.unlink(missing_ok=True)
+                        path.with_suffix(".meta.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    continue
+                accepted = True
+                break
+            if not accepted:
+                raise RuntimeError(f"定妆入库硬闸未通过：{name}")
             ch["ref_images"] = [str(path.relative_to(vroot))]
             ch["face_id"] = face_id
             ch["seed"] = seed_key
@@ -4365,7 +5383,9 @@ class VideoPipeline:
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
+            cards_mod.assert_gate(proj, "images")
             sync_workflow(proj)
+            self._audience_gate_check(proj, ep)
             # 必须先：模块一→二→三冻结后，才能模块四生成
             require_stage(proj, "generate_images")
             from app.video.workflow import require_completed, require_freeze
@@ -4548,6 +5568,7 @@ class VideoPipeline:
                     proj["phase"] = "done"
                     break
                 item = queue[cursor]
+                self._audience_gate_check(proj, item.get("ep"))
                 step_name = str(item.get("step") or "")
                 step_label = CLIP_STEP_LABEL.get(step_name, step_name)
                 # —— 每步前做一次内存体检：紧张就等，不硬上把机器拖死 ——
@@ -4817,6 +5838,7 @@ class VideoPipeline:
         ep = int(item["ep"])
         step = item["step"]
         clip_id = item.get("clip")
+        self._audience_gate_check(proj, ep)
         if step == "assemble":
             self._assemble_episode(proj, ep, vid)
             return
@@ -4912,8 +5934,12 @@ class VideoPipeline:
             from app.video.performance import normalize_performance, start_pose_clause
 
             normalize_performance(shot)
-            # force same face_id seed so redraw stays on-identity
+            # force same face_id seed so redraw stays on-identity；
+            # 但每次审查回修必须换 seed 后缀，否则重跑会生成与上次完全相同的废图。
             seed = (face_refs[0].get("face_id") if face_refs else None) or (locks.get("style") or {}).get("seed", "")
+            _retry_n = int(cl.get("review_fail_count") or 0)
+            if _retry_n > 0:
+                seed = f"{seed}:r{_retry_n}"
             from app.video.face_weights import (
                 REF_ONLY_WEIGHT_DEFAULT,
                 bump_weights_on_retry,
@@ -4976,7 +6002,7 @@ class VideoPipeline:
                 )
             bg_hint = " | match the locked scene environment and lighting, one continuous real location"
             if len(face_refs) == 1:
-                bg_hint += "; only one person in frame, one face only"
+                bg_hint += "; solo shot, only one person in frame, one face only, all other people off-screen"
             # 眼神与面部肌肉：不写这一句，Flux 会出一张「有五官但不认识任何事」的脸，
             # 演员再会眨眼也只是蜡像在眨眼。情绪从分镜 emotion/台词里取（见 liveness.py）。
             from app.video.liveness import image_expression_suffix
@@ -5270,18 +6296,35 @@ class VideoPipeline:
             cl["status"] = "image_approved"
         elif step == "tts":
             from app.video.voice_cast import voice_for_shot
+            from app.video.voice_direction import annotate_shot_voice
 
+            # 确保项目 Voice Bible / 声线锁定存在（跨集稳定；已有锁定不会被重分配）
+            try:
+                from app.video.voice_bible import ensure_project_voice_bible
+
+                ensure_project_voice_bible(proj, None, use_llm=False)
+                locks = proj.get("locks") or locks
+            except Exception:
+                pass
+            # 逐镜自动标注 speaker / dialogue_mode / emotion / intensity / rate / pause
+            annotate_shot_voice(shot)
+            cl["shot"] = shot
             path = folder / "voice.wav"
-            lines = "。".join((shot.get("dialogue_beats") if isinstance(shot.get("dialogue_beats"), list) else []) or [])
+            lines = ""
+            if str(shot.get("dialogue_mode") or "") == "offscreen_voiceover" or shot.get("is_narration"):
+                lines = str(shot.get("voiceover_text") or shot.get("dialogue") or "").strip()
+            else:
+                beats = shot.get("dialogue_beats") if isinstance(shot.get("dialogue_beats"), list) else []
+                lines = "".join(str(b) for b in beats) if beats else str(shot.get("dialogue") or "").strip()
             if not lines:
                 for b in (proj.get("purify") or {}).get("scenes") or (proj.get("purify") or {}).get("beats") or []:
                     if b.get("id") in {shot.get("beat_id"), shot.get("scene_id")}:
-                        lines = "。".join(b.get("dialogue_beats") or []) or (b.get("action") or "")
+                        lines = "".join(b.get("dialogue_beats") or []) or (b.get("action") or "")
                         break
             if feedback:
                 lines = f"{lines}（{feedback}）" if lines else feedback
             # 走位/无台词动作镜头：不锁口型，台词（若有）只作为画外音 voiceover_text；
-            # 无台词的走位镜头生成等长静音占位（decode 丢弃 H3 音轨，按 audio_policy 混静音/环境）。
+            # 无台词的走位/反应镜头生成等长静音占位（decode 丢弃 H3 音轨，按 audio_policy 混静音/环境）。
             from app.video.performance import ACTION_TYPES, normalize_performance as _norm_perf
 
             _norm_perf(shot)
@@ -5291,14 +6334,14 @@ class VideoPipeline:
                 # 走位/动作镜头的台词只认 shot 自己的画外音，不继承场次 beat 的同屏台词
                 lines = str(shot.get("voiceover_text") or shot.get("dialogue") or "").strip()
             sec = normalize_clip_sec(shot.get("target_sec") or DEFAULT_CLIP_SEC)
-            # 配音时长要对齐「合法帧数」，不是原始秒数：
-            # 6.0s = 144 帧非法 → 实际成片是 141 帧（5.875s）。若配音按 6.0s 录，
-            # 到出片时会被再裁 0.125s，正好切掉尾音。这里直接按帧数对齐。
             from app.video.h3_frames import plan_frames
 
             sec_tts = float(plan_frames(sec)["seconds"])
-            if _is_action and not lines:
-                # 纯动作/走位无画外音：等长静音占位（不进入 H3 成片音轨，decode 丢弃 H3 自生成音）
+            is_narration_shot = bool(
+                str(shot.get("dialogue_mode") or "") == "offscreen_voiceover" or shot.get("is_narration")
+            )
+            if not lines and not is_narration_shot:
+                # 纯动作/走位/反应无台词：等长静音占位（不进入 H3 成片音轨，decode 丢弃 H3 自生成音）
                 vinfo = {"speaker": None, "source": "silence", "voice": (locks.get("narrator_voice") or "")}
                 try:
                     subprocess.run(
@@ -5308,36 +6351,75 @@ class VideoPipeline:
                         ],
                         check=True, capture_output=True, timeout=60,
                     )
-                    tts_meta = {"provider": "silence", "seconds": sec_tts}
+                    tts_meta = {"provider": "silence", "seconds": sec_tts, "intentional_silent": True}
                 except Exception as exc:
-                    tts_meta = {"provider": "silence", "error": str(exc)[:120]}
+                    tts_meta = {"provider": "silence", "error": str(exc)[:120], "intentional_silent": True}
             else:
-                vshot = shot
-                if _is_action and not shot.get("speakers") and (shot.get("cast") or []):
-                    # 画外音优先用同框角色声线，保持全片同角色同声
-                    vshot = {**shot, "speaker": str((shot.get("cast") or [""])[0])}
+                vshot = dict(shot)
+                if is_narration_shot:
+                    vshot["dialogue_mode"] = "offscreen_voiceover"
+                    vshot["speaker"] = None
                 vinfo = voice_for_shot(vshot, locks)
                 # persist speaker binding on shot so redraw/TTS 重录仍同声
-                if vinfo.get("speaker") and not _is_action:
+                if vinfo.get("speaker") and not _is_action and not is_narration_shot:
                     shot["speaker"] = vinfo["speaker"]
                 shot["tts_voice"] = vinfo["voice"]
                 cl["shot"] = shot
                 tts_meta = {}
                 emo = str(shot.get("emotion") or "")
+                sb_tts = style_mod.style_from_project(proj)
+                voice_style = {}
+                if sb_tts.get("confirmed"):
+                    voice_style = style_mod.style_voice_params(
+                        sb_tts, ep, voice_id=vinfo["voice"] or ""
+                    )
+                    voice_style["speaker"] = vinfo.get("speaker") or ""
+                mode = "offscreen_voiceover" if is_narration_shot else "onscreen_dialogue"
+                voice_style.update({
+                    "voice_preset": vinfo.get("preset") or {},
+                    "dialogue_mode": mode,
+                    "emotion_key": shot.get("emotion_key") or "",
+                    "intensity": shot.get("intensity", 0.5),
+                    "pause_ms": shot.get("pause_ms"),
+                    "engine": (proj.get("voice_bible") or {}).get("engine") or "",
+                    "mix": (proj.get("voice_bible") or {}).get("mix") or {},
+                })
                 try:
-                    # EdgeTTSProvider.synthesize 只返回 Path；底层写 .tts.json
-                    out = tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"], emotion=emo)
+                    try:
+                        out = tts.synthesize(
+                            path,
+                            text=lines or clip_id,
+                            seconds=sec_tts,
+                            voice=vinfo["voice"],
+                            emotion=emo,
+                            style=voice_style,
+                        )
+                    except TypeError:
+                        try:
+                            out = tts.synthesize(
+                                path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"], emotion=emo
+                            )
+                        except TypeError:
+                            out = tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"])
                     side = Path(out).with_suffix(".tts.json") if out else path.with_suffix(".tts.json")
                     if side.exists():
                         tts_meta = json.loads(side.read_text(encoding="utf-8"))
                 except TypeError:
-                    # 老 provider 没有 emotion 参数：退回原签名，别让整集配音卡住
                     tts.synthesize(path, text=lines or clip_id, seconds=sec_tts, voice=vinfo["voice"])
+                # 硬质检闸门：Voice Library 配音必须 QC 通过才允许进入成片
+                if str(vinfo.get("voice") or "").startswith("vl_") and tts_meta:
+                    if tts_meta.get("qc_pass") is not True:
+                        raise RuntimeError(
+                            f"配音硬质检未通过（{clip_id}）：{tts_meta.get('error') or tts_meta.get('qc_attempts')}"
+                        )
+                    shot["tts_qc"] = tts_meta.get("qc") or {}
+                    shot["tts_qc_pass"] = True
             cl.setdefault("assets", {})["tts"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["tts_meta"] = {
                 "voice": vinfo["voice"],
                 "speaker": vinfo.get("speaker"),
                 "source": vinfo.get("source"),
+                "dialogue_mode": "offscreen_voiceover" if is_narration_shot else ("silence" if tts_meta.get("provider") == "silence" else "onscreen_dialogue"),
                 **{
                     k: tts_meta[k]
                     for k in (
@@ -5348,6 +6430,7 @@ class VideoPipeline:
                         "prosody",
                         "break_mode",
                         "ref_voice",
+                        "ref_audio",
                         "emotion",
                         "instruct",
                         "device",
@@ -5355,6 +6438,17 @@ class VideoPipeline:
                         "fit",
                         "fallback_from",
                         "cosyvoice_error",
+                        "qc_pass",
+                        "qc",
+                        "qc_attempts",
+                        "preset",
+                        "postprocess",
+                        "beats",
+                        "voice_name",
+                        "backup_used",
+                        "engine",
+                        "engine_requested",
+                        "engine_fallback",
                     )
                     if k in tts_meta
                 },
@@ -5369,7 +6463,24 @@ class VideoPipeline:
             tts_prov = (proj.get("providers") or {}).get("tts") or "auto"
             tts_path = video_dir(self._root(), novel_id) / (cl.get("assets") or {}).get("tts", "")
             tts_meta = (cl.get("assets") or {}).get("tts_meta") or {}
-            voice_ok = bool(tts_meta.get("voice") or shot.get("tts_voice"))
+            # 无台词动作/反应/走位镜头按设计生成等长静音占位（H3 闭嘴驱动），不能当「TTS 失败静音」驳回
+            try:
+                from app.video.performance import ACTION_TYPES as _ACT, normalize_performance as _np
+
+                _shot_rev = _np(dict(shot or {}))
+                _ptype_rev = str(_shot_rev.get("performance_type") or "")
+                _intentional_silent = bool(
+                    tts_meta.get("provider") == "silence"
+                    or tts_meta.get("intentional_silent")
+                    or (
+                        not _shot_rev.get("needs_lipsync")
+                        and not str(_shot_rev.get("dialogue") or "").strip()
+                        and _ptype_rev in (tuple(_ACT) + ("reaction_silent",))
+                    )
+                )
+            except Exception:
+                _intentional_silent = bool(tts_meta.get("provider") == "silence")
+            voice_ok = bool(tts_meta.get("voice") or shot.get("tts_voice") or _intentional_silent)
             file_ok = tts_path.exists() and tts_path.stat().st_size > 44
             # 静音配音必须硬驳：文件存在、时长为 6 秒，但一个采样点都没声音时，
             # 出片只会得到「对着空气说话」的镜头，还白白烧掉一次 7 分钟的 H3。
@@ -5381,6 +6492,10 @@ class VideoPipeline:
                     silent = is_silent(tts_path)
                 except Exception:
                     silent = False
+            if silent and _intentional_silent:
+                silent = False
+                review["intentional_silence"] = True
+                review["notes"] = ((review.get("notes") or "") + " · 无台词动作/反应镜头静音占位按设计通过").strip(" ·")
             if silent:
                 review["pass"] = False
                 review["notes"] = "配音整段静音（edge-tts 回落占位），必须重录 TTS"
@@ -5390,6 +6505,18 @@ class VideoPipeline:
                     f"❌ TTS 集{ep} 片{clip_id} 静音：{tts_meta.get('error') or '未知原因'}，已驳回重录",
                     kind="video",
                 )
+            # 硬质检闸门：Voice Library 配音（vl_*）必须 qc_pass=true，否则驳回重录，绝不放行
+            if str(tts_meta.get("voice") or "").startswith("vl_") and not _intentional_silent:
+                if tts_meta.get("qc_pass") is not True:
+                    review["pass"] = False
+                    review["qc_pass"] = False
+                    review["notes"] = f"配音硬质检未通过：{tts_meta.get('error') or tts_meta.get('qc_attempts') or '无QC记录'}"
+                    cl.setdefault("assets", {})["tts_meta"] = {**tts_meta, "qc_pass": False}
+                    runlog.log(f"❌ TTS 硬质检未通过 {clip_id}：{review['notes'][:160]}", kind="video")
+                elif not review.get("pass"):
+                    review["pass"] = True
+                    review["soft_pass"] = True
+                    review["notes"] = ((review.get("notes") or "") + " · 声学/声纹硬质检通过").strip(" ·")
             # edge-tts：时长/情绪类 LLM 挑剔不挡片；无声线或无文件才硬驳
             if tts_prov == "placeholder":
                 review["pass"] = True
@@ -5538,6 +6665,15 @@ class VideoPipeline:
             from app.video.performance import normalize_performance
 
             normalize_performance(shot)
+            shot["episode"] = ep
+            sb_render = style_mod.style_from_project(proj)
+            if sb_render.get("confirmed"):
+                shot["style_bible"] = {
+                    "confirmed": True,
+                    "exec": sb_render.get("exec") or {},
+                    "red_lines": sb_render.get("red_lines") or [],
+                    "episode_overrides": sb_render.get("episode_overrides") or {},
+                }
             cam, i2v_prompt = i2v_prompt_for_shot(
                 shot,
                 feedback=feedback,
@@ -5709,7 +6845,12 @@ class VideoPipeline:
             runlog.log(f"片 {clip_id} 连续失败 {fails} 次，已暂停", kind="error")
             return
         start = CLIP_STEPS.index(from_step)
-        extra = [{"ep": ep, "clip": clip_id, "step": s} for s in CLIP_STEPS[start:]]
+        _steps = list(CLIP_STEPS[start:])
+        # 批量只做首帧阶段时，回修只重跑首帧+审图，不重复 TTS/成片（成片由 H3 常驻批处理负责）
+        if str(os.environ.get("AI_VIDEO_REWORK_STORYBOARD_ONLY") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            if from_step in {"storyboard", "image_review"}:
+                _steps = [s for s in _steps if s in {"storyboard", "image_review"}]
+        extra = [{"ep": ep, "clip": clip_id, "step": s} for s in _steps]
         proj.setdefault("queue", []).extend(extra)
         cl["status"] = "requeued_face" if is_face else "requeued_review"
         proj["status"] = "queued"
@@ -5729,6 +6870,7 @@ class VideoPipeline:
         self._handle_review_reject(proj, ep, cl, review=review, default_step=from_step)
 
     def _assemble_episode(self, proj: dict, ep: int, vid) -> None:
+        self._audience_gate_check(proj, ep)
         episode = next((e for e in proj.get("episodes") or [] if int(e.get("index") or 0) == ep), None)
         if not episode:
             raise RuntimeError(f"没有第{ep}集")
@@ -5762,6 +6904,14 @@ class VideoPipeline:
             return
         out = root / "episodes" / f"E{ep:02d}" / "episode.mp4"
         polish = dict((proj.get("render") or {}).get("polish") or proj.get("polish") or {})
+        sb_bgm = style_mod.style_from_project(proj)
+        if sb_bgm.get("confirmed"):
+            bgm_style = style_mod.style_bgm_params(sb_bgm, ep)
+            polish["bgm_volume"] = bgm_style["volume"]
+            polish["bgm_ducking"] = bool(bgm_style.get("ducking", True))
+            polish["bgm_ducking_db"] = float(bgm_style.get("ducking_db") or -9)
+            polish["bgm_style"] = bgm_style.get("style") or ""
+            polish["ambient_style"] = bgm_style.get("ambient_style") or ""
         sub_style = dict(polish.get("subtitle") or {"preset": polish.get("subtitle_preset") or "plain"})
         # P2: dialogue → SRT/ASS → burn-in + optional BGM
         srt_path = root / "episodes" / f"E{ep:02d}" / "episode.srt"
@@ -5772,13 +6922,28 @@ class VideoPipeline:
         except Exception as exc:
             srt_meta = {"ok": False, "error": str(exc)[:200]}
             srt_path = None  # type: ignore
+        # 自动环境床：按本集首场地点选（院落/河边/村巷/教室/工厂/办公室/出租屋/餐馆）
+        amb_kind = "rural_courtyard"
+        try:
+            from app.video.audio_mix import ambient_kind_for_location
+
+            sc0 = ((next((s for s in (proj.get("episode_scripts") or []) if int(s.get("episode") or 0) == int(ep)), {}) or {}).get("scenes") or [{}])[0]
+            amb_kind = ambient_kind_for_location(str(sc0.get("location") or ""), str(sc0.get("time_of_day") or ""))
+        except Exception:
+            pass
+        vb_mix = dict((proj.get("voice_bible") or {}).get("mix") or {})
         assemble_kw = {
             "srt_path": srt_path if srt_path and Path(srt_path).is_file() else None,
             "subtitle_style": sub_style,
             "polish": {
                 "bgm_enabled": polish.get("bgm_enabled", True),
-                "bgm_volume": float(polish.get("bgm_volume") or 0.22),
+                "bgm_volume": float(polish.get("bgm_volume") or vb_mix.get("bgm_db") and 0.22 or 0.22),
                 "bgm_path": polish.get("bgm_path") or "",
+                "bgm_ducking": bool(polish.get("bgm_ducking", vb_mix.get("ducking", True))),
+                "bgm_ducking_db": float(polish.get("bgm_ducking_db") or -9),
+                "ambient_kind": polish.get("ambient_kind") or amb_kind,
+                "ambient_volume": float(polish.get("ambient_volume") or 0.16),
+                "target_lufs": float(vb_mix.get("target_lufs") or -16.0),
                 "sfx_enabled": bool(polish.get("sfx_enabled")),
                 "sfx_volume": float(polish.get("sfx_volume") or 0.35),
             },
@@ -5873,6 +7038,2164 @@ class VideoPipeline:
         episode["status"] = "requeued_episode"
         proj["status"] = "queued"
         runlog.log(f"合集回修入队：第{ep}集 · clips={rework_clips or ['assemble-only']}", kind="video")
+
+    # ── 200人观众模拟 + 审查后改写（文本旁路，不占视频显存）────────────────
+
+    _AUD_VIDEO_BUSY_STATUSES = {
+        "queued", "running", "running_queue", "generating", "rendering",
+        "assembling", "processing", "episode_review", "requeued_review", "requeued_episode",
+    }
+
+    def _audience_paths(self, novel_id: str) -> dict[str, Path]:
+        base = video_dir(self._root(), novel_id) / "audience"
+        paths = {
+            "base": base,
+            "profiles": base / "profiles.json",
+            "runs": base / "runs",
+            "versions": base / "versions",
+            "proposals": base / "proposals",
+            "job": base / "job.json",
+        }
+        for k in ("base", "runs", "versions", "proposals"):
+            paths[k].mkdir(parents=True, exist_ok=True)
+        return paths
+
+    @staticmethod
+    def _audience_new_state() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "profiles": {},
+            "latest_run": {},
+            "runs": [],
+            "versions": [],
+            "active_version": "v1",
+            "proposals": [],
+            "pending_proposal_id": "",
+            "gate": {},
+            "iteration": 0,
+            "last_recheck": {},
+        }
+
+    def _audience_ctx(self, novel_id: str, *, create_proj: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None, str, dict[str, Any]]:
+        novel = self.store.load_novel(novel_id)
+        fmt = normalize_format((novel.get("meta") or {}).get("format"))
+        proj = None
+        if fmt == FORMAT_SHORT_DRAMA:
+            if (self._root() / "novels" / novel_id / "video" / "project.json").exists():
+                proj = load_project(self._root(), novel_id)
+            elif create_proj:
+                proj = ensure_project(self._root(), novel_id, title=str(novel.get("title") or ""))
+        holder = proj if (fmt == FORMAT_SHORT_DRAMA and proj is not None) else novel
+        state = holder.get("audience")
+        if not isinstance(state, dict):
+            state = self._audience_new_state()
+            holder["audience"] = state
+        else:
+            for k, v in self._audience_new_state().items():
+                state.setdefault(k, v)
+        return novel, proj, fmt, state
+
+    def _audience_save_ctx(self, novel: dict[str, Any], proj: dict[str, Any] | None, fmt: str, state: dict[str, Any]) -> None:
+        if fmt == FORMAT_SHORT_DRAMA and proj is not None:
+            proj["audience"] = state
+            save_project(self._root(), proj)
+        else:
+            novel["audience"] = state
+            self.store.save_novel(novel)
+
+    def _audience_video_busy(self, proj: dict[str, Any] | None) -> str:
+        if not proj:
+            return ""
+        status = str(proj.get("status") or "").lower()
+        if status in self._AUD_VIDEO_BUSY_STATUSES:
+            return f"视频流水线状态为 {status}，H3/Flux 可能正在占用显存。观众模拟是文本旁路，请等视频任务结束后再跑（避免抢显存/磁盘竞争）。"
+        queue = proj.get("queue") or []
+        cursor = int(proj.get("queue_cursor") or 0)
+        if cursor < len(queue):
+            return f"视频队列仍有 {len(queue) - cursor} 个待执行步骤，H3/Flux 可能正在运行；请等队列清空后再跑观众审查/改写（文本旁路不抢显存）。"
+        for ep in proj.get("episodes") or []:
+            if not isinstance(ep, dict):
+                continue
+            if str(ep.get("status") or "").lower() in {"generating", "rendering", "running", "queued"}:
+                return f"第{ep.get('index') or '?'}集视频状态为 {ep.get('status')}，请等视频任务结束后再跑观众审查/改写。"
+        return ""
+
+    def _audience_job_set(self, novel_id: str, job: dict[str, Any]) -> None:
+        paths = self._audience_paths(novel_id)
+        payload = dict(job)
+        payload.pop("thread", None)
+        payload["updated_at"] = aud_mod._iso_now() if hasattr(aud_mod, "_iso_now") else datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._audience_job_lock:
+            self._audience_jobs[novel_id] = payload
+        try:
+            paths["job"].write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _audience_job_get(self, novel_id: str) -> dict[str, Any]:
+        with self._audience_job_lock:
+            job = self._audience_jobs.get(novel_id)
+            if job:
+                return dict(job)
+        paths = self._audience_paths(novel_id)
+        if paths["job"].exists():
+            try:
+                return json.loads(paths["job"].read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+    @staticmethod
+    def _audience_compact_run(run: dict[str, Any]) -> dict[str, Any]:
+        out = copy.deepcopy(run)
+        for k in ("groups_raw", "raw_director", "manifest"):
+            out.pop(k, None)
+        return out
+
+    def _audience_enrich_versions(self, paths: dict[str, Path], versions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """给历史版本补齐 diff（旧版本因 diff_structures 跳过 shots 导致 change_count=0）。
+
+        版本快照文件保存的是该版本应用后的内容；用上一版快照对比当前快照即可还原改前/改后字段。
+        """
+        out: list[dict[str, Any]] = []
+        prev_snap: dict[str, Any] | None = None
+        for raw in versions:
+            vv = copy.deepcopy(raw) if isinstance(raw, dict) else raw
+            cur_snap: dict[str, Any] | None = None
+            if isinstance(vv, dict):
+                vid = str(vv.get("version_id") or "")
+                vfile = paths["versions"] / f"{vid}.json"
+                if vid and vfile.exists():
+                    try:
+                        cur_snap = (json.loads(vfile.read_text(encoding="utf-8")).get("snapshot") or {})
+                    except Exception:
+                        cur_snap = None
+                diff = vv.get("diff") if isinstance(vv.get("diff"), dict) else {}
+                has_diff = bool(diff.get("text")) or int(diff.get("change_count") or 0) > 0 or bool(diff.get("changes"))
+                if vv.get("kind") == "rewrite" and not has_diff and prev_snap is not None and cur_snap is not None:
+                    changes: list[dict[str, Any]] = []
+                    for key in ("episode_scripts", "short_drama_episodes", "chapters", "outline_fields"):
+                        a = prev_snap.get(key)
+                        b = cur_snap.get(key)
+                        if a == b or (a is None and b is None):
+                            continue
+                        changes = aud_mod.diff_structures(a if a is not None else [], b if b is not None else [], prefix=key)
+                        if changes:
+                            break
+                    if changes:
+                        vv["diff"] = {"changes": changes[:80], "text": "", "change_count": len(changes)}
+                    else:
+                        # 即使快照对比看起来完全相同，也标出“无字段变化”，避免统计误导
+                        vv["diff"] = {**diff, "changes": [], "text": diff.get("text") or "", "change_count": int(diff.get("change_count") or 0)}
+            out.append(vv)
+            if cur_snap is not None:
+                prev_snap = cur_snap
+        return out
+
+    @staticmethod
+    def _audience_compact_proposal(prop: dict[str, Any]) -> dict[str, Any]:
+        out = copy.deepcopy(prop)
+        out.pop("patch", None)
+        diff = out.get("diff") or {}
+        if isinstance(diff, dict) and isinstance(diff.get("changes"), list):
+            diff["changes"] = diff["changes"][:80]
+            out["diff"] = diff
+        return out
+
+    @staticmethod
+    def _audience_stale_summary(proj: dict[str, Any] | None) -> dict[str, Any]:
+        if not proj:
+            return {"clips_stale": 0, "clips_total": 0, "episodes_stale": 0, "episodes": []}
+        clips_stale = 0
+        clips_total = 0
+        stale_eps: list[int] = []
+        for ep in proj.get("episodes") or []:
+            if not isinstance(ep, dict):
+                continue
+            idx = int(ep.get("index") or 0)
+            ep_stale = bool(ep.get("stale") or ep.get("assemble_stale"))
+            if ep_stale and idx:
+                stale_eps.append(idx)
+            for cl in ep.get("clips") or []:
+                if not isinstance(cl, dict):
+                    continue
+                clips_total += 1
+                if cl.get("stale"):
+                    clips_stale += 1
+        return {
+            "clips_stale": clips_stale,
+            "clips_total": clips_total,
+            "episodes_stale": len(stale_eps),
+            "episodes": sorted(set(stale_eps)),
+        }
+
+    @staticmethod
+    def _audience_manifest_scope(manifest: dict[str, Any]) -> dict[str, Any]:
+        scope = manifest.get("scope") or {}
+        fmt = manifest.get("project_type")
+        if fmt == FORMAT_SHORT_DRAMA:
+            eps = [int(x) for x in (scope.get("episodes") or []) if str(x).isdigit()]
+            return {
+                "episode": eps[0] if len(eps) == 1 else None,
+                "episodes": eps,
+                "chapters": [],
+                "outline": False,
+            }
+        chs = [int(x) for x in (scope.get("chapters") or []) if str(x).isdigit()]
+        return {
+            "episode": None,
+            "episodes": [],
+            "chapters": chs,
+            "outline": bool(manifest.get("outline")),
+        }
+
+    @staticmethod
+    def _audience_manifest_targets(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for meta in aud_mod.target_index(manifest).values():
+            out.append({
+                "target_id": str(meta.get("target_id") or ""),
+                "type": str(meta.get("level") or ""),
+                "label": str(meta.get("title") or meta.get("target_id") or ""),
+                "episode": meta.get("episode"),
+                "scene_id": meta.get("scene_id"),
+                "shot_id": meta.get("shot_id"),
+                "chapter": meta.get("chapter"),
+            })
+        return out
+
+    def _audience_scope_options(self, novel: dict[str, Any], proj: dict[str, Any] | None, fmt: str) -> dict[str, Any]:
+        if fmt == FORMAT_SHORT_DRAMA:
+            eps: list[dict[str, Any]] = []
+            scripts_by_ep: dict[int, dict[str, Any]] = {}
+            for s in (proj or {}).get("episode_scripts") or []:
+                if isinstance(s, dict) and int(s.get("episode") or 0) > 0:
+                    scripts_by_ep[int(s["episode"])] = s
+            draft_eps = ((novel.get("short_drama") or {}).get("episodes") or []) if isinstance(novel.get("short_drama"), dict) else []
+            nums: list[int] = []
+            for e in draft_eps:
+                if isinstance(e, dict) and int(e.get("index") or 0) > 0:
+                    nums.append(int(e["index"]))
+            for n in scripts_by_ep:
+                if n not in nums:
+                    nums.append(n)
+            if not nums:
+                nums = list(range(1, max(1, int((novel.get("short_drama") or {}).get("episode_count") or 1)) + 1))
+            for n in sorted(set(nums)):
+                sc = scripts_by_ep.get(n) or {}
+                scenes = []
+                for s in sc.get("scenes") or []:
+                    if isinstance(s, dict):
+                        scenes.append({
+                            "scene_id": str(s.get("scene_id") or f"E{n:02d}_S{int(s.get('scene_no') or 0):02d}"),
+                            "scene_no": int(s.get("scene_no") or 0),
+                            "location": str(s.get("location") or ""),
+                            "shots": len(s.get("shots") or []),
+                        })
+                eps.append({
+                    "episode": n,
+                    "has_script": bool(sc),
+                    "script_confirmed": bool(sc.get("confirmed")),
+                    "script_stale": bool(sc.get("stale")),
+                    "script_stale_reason": str(sc.get("stale_reason") or ""),
+                    "scene_count": len(scenes),
+                    "shot_count": sum(x["shots"] for x in scenes),
+                    "scenes": scenes,
+                })
+            return {"project_type": fmt, "episodes": eps}
+        chapters = []
+        for ch in novel.get("chapters") or []:
+            if not isinstance(ch, dict):
+                continue
+            chapters.append({
+                "number": int(ch.get("number") or 0),
+                "title": str(ch.get("title") or ""),
+                "has_text": bool(str(ch.get("text") or ch.get("draft") or "").strip()),
+                "chars": int(ch.get("chars") or len(str(ch.get("text") or ch.get("draft") or ""))),
+                "stale": bool(ch.get("stale")),
+            })
+        chapters = [c for c in chapters if c["number"] > 0]
+        return {
+            "project_type": fmt,
+            "chapters": chapters,
+            "outline_available": bool(
+                (novel.get("short_story") or {}).get("chapter_plan")
+                or (novel.get("architecture") or {}).get("chapter_plan")
+                or any((c.get("outline") or {}) for c in (novel.get("chapters") or []) if isinstance(c, dict))
+            ),
+        }
+
+    def audience_get(self, novel_id: str) -> dict[str, Any]:
+        novel, proj, fmt, state = self._audience_ctx(novel_id)
+        paths = self._audience_paths(novel_id)
+        pending = {}
+        pid = str(state.get("pending_proposal_id") or "")
+        if pid:
+            pfile = paths["proposals"] / f"{pid}.json"
+            if pfile.exists():
+                try:
+                    pending = self._audience_compact_proposal(json.loads(pfile.read_text(encoding="utf-8")))
+                except Exception:
+                    pending = {}
+            else:
+                state["pending_proposal_id"] = ""
+        gate = state.get("gate") or {}
+        latest_run = state.get("latest_run") or {}
+        iterations_used = int(gate.get("iteration") if gate else (state.get("iteration") or 0) or 0)
+        return {
+            "ok": True,
+            "novel_id": novel_id,
+            "project_type": fmt,
+            "project_type_label": aud_mod.format_label(fmt),
+            "title": str(novel.get("title") or ""),
+            "profiles": state.get("profiles") or {},
+            "profiles_file": str(paths["profiles"]),
+            "latest_run": latest_run,
+            "runs": state.get("runs") or [],
+            "versions": self._audience_enrich_versions(paths, state.get("versions") or []),
+            "active_version": state.get("active_version") or "v1",
+            "proposals": state.get("proposals") or [],
+            "pending_proposal": pending,
+            "gate": gate,
+            "iteration": iterations_used,
+            "max_auto_iterations": aud_mod.MAX_AUTO_ITERATIONS,
+            "last_recheck": state.get("last_recheck") or {},
+            "last_oneclick": state.get("last_oneclick") or {},
+            "job": self._audience_job_get(novel_id),
+            "scope_options": self._audience_scope_options(novel, proj, fmt),
+            "stale_summary": self._audience_stale_summary(proj),
+            "video_busy": self._audience_video_busy(proj),
+            "llm_concurrency_note": (
+                f"文本旁路：{aud_mod.AUDIENCE_TOTAL} 观众 = 10组×20人，每组按 {10} 人分批调用本地模型，最多 5 并发；"
+                "不占用 H3/Flux 显存，建议与视频生成错峰运行。"
+            ),
+        }
+
+    def audience_profiles(self, novel_id: str, *, seed: int | None = None, force: bool = False) -> dict[str, Any]:
+        paths = self._audience_paths(novel_id)
+        data = aud_mod.ensure_profiles(paths["base"], seed=seed, force=force)
+        summary = aud_mod.profiles_summary(data)
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id)
+            state["profiles"] = {**summary, "seed": int(data.get("seed") or aud_mod.DEFAULT_SEED)}
+            self._audience_save_ctx(novel, proj, fmt, state)
+        return {"ok": True, "profiles": state["profiles"], "profiles_file": str(paths["profiles"])}
+
+    def audience_start_review(
+        self,
+        novel_id: str,
+        *,
+        ep: int | None = None,
+        chapters: list[int] | None = None,
+        seed: int | None = None,
+        concurrency: int = 5,
+        batch_size: int = 10,
+        groups: list[str] | None = None,
+        leader_only: bool = False,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id, create_proj=True)
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            cur_job = self._audience_job_get(novel_id)
+            if cur_job.get("running"):
+                raise RuntimeError("已有观众模拟任务在跑，请等待完成（文本旁路，避免重复占 CPU）。")
+            seed_val = int(seed if seed is not None else (state.get("profiles") or {}).get("seed") or aud_mod.DEFAULT_SEED)
+            paths = self._audience_paths(novel_id)
+            if fmt == FORMAT_SHORT_DRAMA and ep is None:
+                opts = self._audience_scope_options(novel, proj, fmt)
+                eps_with = [e["episode"] for e in opts.get("episodes") or [] if e.get("has_script")]
+                if int(state.get("iteration") or 0) == 0 and not state.get("gate"):
+                    ep = eps_with[0] if eps_with else 1
+                else:
+                    latest_scope = ((state.get("latest_run") or {}).get("scope") or {})
+                    ep = int(latest_scope.get("episode") or (eps_with[0] if eps_with else 1))
+            manifest = aud_mod.build_manifest(novel, proj, ep=ep, chapters=chapters)
+            if not aud_mod.target_index(manifest):
+                raise RuntimeError("待审目录为空：短剧需要逐场剧本；短篇/长篇需要章节或大纲。")
+            # previous raw results for resume / group rerun / leader-only
+            prev_raw: dict[str, Any] = {}
+            prev_run_id = str((state.get("latest_run") or {}).get("run_id") or (state.get("gate") or {}).get("baseline_run_id") or "")
+            if prev_run_id:
+                pfile = paths["runs"] / f"{prev_run_id}.json"
+                if pfile.exists():
+                    try:
+                        prev_raw = dict((json.loads(pfile.read_text(encoding="utf-8")).get("groups_raw") or {}))
+                    except Exception:
+                        prev_raw = {}
+            if leader_only and not prev_raw:
+                raise RuntimeError("找不到上一次完整观众结果，无法只让组长复核；请先跑一次完整审查。")
+            if groups:
+                wanted = [str(g) for g in groups if str(g)]
+                if leader_only:
+                    prev_raw = {g: v for g, v in prev_raw.items() if g in wanted}
+                else:
+                    for g in wanted:
+                        prev_raw.pop(g, None)
+            run_id = f"aud_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:5]}"
+            kind = "leader_review" if leader_only else ("group_rerun" if groups else "full")
+            job = {
+                "novel_id": novel_id,
+                "running": True,
+                "phase": "starting",
+                "run_id": run_id,
+                "kind": kind,
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "progress": {"done": 0, "total": 0, "percent": 0, "message": "准备观众画像与文本旁路提示词…"},
+                "message": "准备观众画像与文本旁路提示词…",
+            }
+            self._audience_job_set(novel_id, job)
+            # ensure profiles exist before launching
+            prof_data = aud_mod.ensure_profiles(paths["base"], seed=seed_val)
+            state["profiles"] = {**aud_mod.profiles_summary(prof_data), "seed": seed_val}
+            self._audience_save_ctx(novel, proj, fmt, state)
+        t = threading.Thread(
+            target=self._audience_run_worker,
+            args=(novel_id, manifest, prof_data, prev_raw, paths, run_id, kind, seed_val, int(concurrency), int(batch_size), bool(groups or []), bool(leader_only), bool(use_llm)),
+            daemon=True,
+            name=f"audience-{novel_id}",
+        )
+        with self._audience_job_lock:
+            self._audience_threads[novel_id] = t
+        t.start()
+        return {"ok": True, "job": self._audience_job_get(novel_id)}
+
+    def _audience_run_worker(
+        self,
+        novel_id: str,
+        manifest: dict[str, Any],
+        prof_data: dict[str, Any],
+        prev_raw: dict[str, Any],
+        paths: dict[str, Path],
+        run_id: str,
+        kind: str,
+        seed_val: int,
+        concurrency: int,
+        batch_size: int,
+        rerun_groups: bool,
+        leader_only: bool,
+        use_llm: bool,
+    ) -> None:
+        job_base = self._audience_job_get(novel_id)
+
+        def progress(ev: dict[str, Any]) -> None:
+            j = self._audience_job_get(novel_id) or dict(job_base)
+            j["running"] = True
+            j["phase"] = str(ev.get("phase") or j.get("phase") or "running")
+            j["progress"] = {
+                "done": int(ev.get("done") or 0),
+                "total": int(ev.get("total") or 0),
+                "percent": int(ev.get("percent") or 0),
+                "message": str(ev.get("message") or ""),
+                "group_id": ev.get("group_id") or "",
+                "batch_ok": ev.get("batch_ok"),
+                "llm_ok": j.get("llm_ok"),
+            }
+            if ev.get("llm_ok") is not None:
+                j["llm_ok"] = ev.get("llm_ok")
+            j["message"] = j["progress"]["message"]
+            self._audience_job_set(novel_id, j)
+
+        try:
+            progress({"phase": "evaluating", "done": 0, "total": 0, "percent": 1, "message": "开始 200 观众分批评分（文本旁路）…"})
+            if leader_only:
+                eval_by_group = {}
+                for gid, raw in prev_raw.items():
+                    results = list((raw or {}).get("results") or [])
+                    batches = list((raw or {}).get("batches") or [])
+                    eval_by_group[gid] = {
+                        "group_id": gid,
+                        "group_name": (raw or {}).get("group_name") or next((g.get("name") for g in aud_mod.GROUPS if g.get("id") == gid), gid),
+                        "results": results,
+                        "stats": aud_mod._stats_from_results(results),
+                        "batches": batches,
+                    }
+            else:
+                all_by_group = aud_mod.group_profiles(prof_data)
+                if rerun_groups and prev_raw:
+                    # keep already completed groups cached, evaluate the rest
+                    keep = {}
+                    for gid, raw in prev_raw.items():
+                        results = list((raw or {}).get("results") or [])
+                        keep[gid] = {
+                            "group_id": gid,
+                            "group_name": (raw or {}).get("group_name") or next((g.get("name") for g in aud_mod.GROUPS if g.get("id") == gid), gid),
+                            "results": results,
+                            "stats": aud_mod._stats_from_results(results),
+                            "batches": list((raw or {}).get("batches") or []),
+                        }
+                    to_eval = {gid: plist for gid, plist in all_by_group.items() if gid not in keep}
+                    fresh = aud_mod.evaluate_groups(
+                        to_eval, manifest, llm_factory=self.llm_factory,
+                        batch_size=batch_size, concurrency=concurrency, seed=seed_val,
+                        use_llm=use_llm, progress=progress,
+                    )
+                    eval_by_group = {**keep, **fresh}
+                else:
+                    eval_by_group = aud_mod.evaluate_groups(
+                        all_by_group, manifest, llm_factory=self.llm_factory,
+                        batch_size=batch_size, concurrency=concurrency, seed=seed_val,
+                        use_llm=use_llm, progress=progress,
+                    )
+            leaders = aud_mod.summarize_leaders(
+                eval_by_group, manifest, llm_factory=self.llm_factory,
+                concurrency=concurrency, use_llm=use_llm, progress=progress,
+            )
+            director = aud_mod.synthesize_director(
+                leaders, eval_by_group, manifest, llm_factory=self.llm_factory, use_llm=use_llm,
+            )
+            progress({"phase": "finalizing", "done": 0, "total": 0, "percent": 99, "message": "总控终审完成，落盘结果…"})
+            all_results = [r for g in eval_by_group.values() for r in (g.get("results") or [])]
+            llm_ok = sum(1 for r in all_results if r.get("source") == "llm")
+            fallback = sum(1 for r in all_results if r.get("source") != "llm")
+            run = {
+                "run_id": run_id,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "kind": kind,
+                "project_type": manifest.get("project_type"),
+                "project_type_label": manifest.get("project_type_label"),
+                "seed": seed_val,
+                "scope": self._audience_manifest_scope(manifest),
+                "audience_count": len(all_results),
+                "group_count": len(eval_by_group),
+                "llm_ok_count": llm_ok,
+                "fallback_count": fallback,
+                "use_llm": use_llm,
+                "manifest_fingerprint": aud_mod.manifest_fingerprint(manifest),
+                "targets": self._audience_manifest_targets(manifest),
+                "groups": leaders,
+                "groups_raw": eval_by_group,
+                "director": director,
+                **{k: director.get(k) for k in (
+                    "overall_score", "continue_rate", "continue_watch_rate", "audience_avg_score", "director_score",
+                    "avg_hook", "avg_pacing", "avg_logic", "avg_hook_score", "avg_pacing_score", "avg_logic_score",
+                    "verdict", "verdict_label", "verdict_reason", "completion_tendency", "interaction_tendency",
+                    "priority_targets", "top_poisons", "top_highlights", "top_toxins", "issue_types",
+                    "global_suggestions", "keep_items", "preserve_items", "editable_items", "summary", "source",
+                )},
+            }
+            run.setdefault("top_toxins", run.get("top_poisons") or [])
+            if not run.get("avg_hook_score"):
+                run["avg_hook_score"] = run.get("avg_hook")
+            if not run.get("avg_pacing_score"):
+                run["avg_pacing_score"] = run.get("avg_pacing")
+            if not run.get("avg_logic_score"):
+                run["avg_logic_score"] = run.get("avg_logic")
+            (paths["runs"] / f"{run_id}.json").write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+            compact = self._audience_compact_run(run)
+            with self._lock(novel_id):
+                novel, proj, fmt, state = self._audience_ctx(novel_id)
+                state["latest_run"] = compact
+                runs_meta = list(state.get("runs") or [])
+                runs_meta.append({
+                    "run_id": run_id,
+                    "created_at": run["created_at"],
+                    "kind": kind,
+                    "project_type": run.get("project_type"),
+                    "overall_score": run.get("overall_score"),
+                    "continue_rate": run.get("continue_rate"),
+                    "verdict": run.get("verdict"),
+                    "verdict_label": run.get("verdict_label"),
+                    "audience_count": run.get("audience_count"),
+                    "llm_ok_count": llm_ok,
+                    "fallback_count": fallback,
+                    "scope": run.get("scope"),
+                })
+                state["runs"] = runs_meta[-20:]
+                if not state.get("gate"):
+                    state["iteration"] = int(state.get("iteration") or 0)
+                self._audience_save_ctx(novel, proj, fmt, state)
+            done_job = self._audience_job_get(novel_id) or dict(job_base)
+            done_job.update({
+                "running": False,
+                "phase": "done",
+                "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "progress": {"done": 1, "total": 1, "percent": 100, "message": f"完成：{run_id} 综合分 {run.get('overall_score')}（{run.get('verdict_label')}）"},
+                "message": f"完成：{run_id} 综合分 {run.get('overall_score')}（{run.get('verdict_label')}）",
+                "result": {
+                    "run_id": run_id,
+                    "kind": kind,
+                    "overall_score": run.get("overall_score"),
+                    "continue_rate": run.get("continue_rate"),
+                    "verdict": run.get("verdict"),
+                    "verdict_label": run.get("verdict_label"),
+                    "llm_ok_count": llm_ok,
+                    "fallback_count": fallback,
+                },
+            })
+            self._audience_job_set(novel_id, done_job)
+            try:
+                from app.video import runlog as _runlog
+                _runlog.log(f"🎬 观众审查完成 {run_id}：综合分 {run.get('overall_score')}（{run.get('verdict_label')}），LLM {llm_ok}/{len(all_results)}", kind="video")
+            except Exception:
+                pass
+        except Exception as exc:
+            err_job = self._audience_job_get(novel_id) or dict(job_base)
+            err_job.update({
+                "running": False,
+                "phase": "error",
+                "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "error": f"{type(exc).__name__}: {exc}",
+                "message": f"观众审查失败：{exc}",
+            })
+            self._audience_job_set(novel_id, err_job)
+            try:
+                from app.video import runlog as _runlog
+                _runlog.log(f"⛔ 观众审查失败：{exc}", kind="error")
+            except Exception:
+                pass
+
+    def audience_recheck(
+        self,
+        novel_id: str,
+        *,
+        sample_n: int = aud_mod.DEFAULT_RECHECK_SAMPLE,
+        seed: int | None = None,
+        groups: list[str] | None = None,
+        concurrency: int = 5,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id)
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            cur_job = self._audience_job_get(novel_id)
+            if cur_job.get("running"):
+                raise RuntimeError("已有观众模拟/复检任务在跑，请等待完成。")
+            gate = state.get("gate") or {}
+            if not gate:
+                raise RuntimeError("还没有审查后改写版本，无法复检；请先运行 200 人观众审查并生成、采用改写建议。")
+            latest = state.get("latest_run") or {}
+            scope = latest.get("scope") or gate.get("scope") or {}
+            ep = scope.get("episode")
+            chapters = scope.get("chapters") or None
+            manifest = aud_mod.build_manifest(novel, proj, ep=int(ep) if ep else None, chapters=[int(x) for x in chapters] if chapters else None)
+            if not aud_mod.target_index(manifest):
+                raise RuntimeError("待复检目录为空，请确认剧本/章节仍然存在。")
+            paths = self._audience_paths(novel_id)
+            seed_val = int(seed if seed is not None else (state.get("profiles") or {}).get("seed") or aud_mod.DEFAULT_SEED)
+            prof_data = aud_mod.ensure_profiles(paths["base"], seed=seed_val)
+            sample_n = max(aud_mod.MIN_RECHECK_SAMPLE, min(aud_mod.MAX_RECHECK_SAMPLE, int(sample_n or aud_mod.DEFAULT_RECHECK_SAMPLE)))
+            sample_by_group = aud_mod.sample_group_profiles(prof_data, sample_n, seed=seed_val, groups=groups)
+            sample_count = sum(len(v) for v in sample_by_group.values())
+            run_id = f"recheck_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:5]}"
+            baseline_run_id = str(gate.get("baseline_run_id") or latest.get("run_id") or "")
+            baseline_score = float(gate.get("baseline_score") if gate.get("baseline_score") is not None else (latest.get("overall_score") or 0) or 0)
+            baseline_verdict = str(gate.get("baseline_verdict") or latest.get("verdict") or "")
+            job = {
+                "novel_id": novel_id,
+                "running": True,
+                "phase": "starting",
+                "run_id": run_id,
+                "kind": "recheck",
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "progress": {"done": 0, "total": 0, "percent": 0, "message": f"抽样复检：10组长 + {sample_count} 观众…"},
+                "message": f"抽样复检：10组长 + {sample_count} 观众…",
+                "sample_count": sample_count,
+            }
+            self._audience_job_set(novel_id, job)
+        t = threading.Thread(
+            target=self._audience_recheck_worker,
+            args=(novel_id, manifest, sample_by_group, paths, run_id, baseline_run_id, baseline_score, baseline_verdict, sample_count, seed_val, int(concurrency), bool(use_llm)),
+            daemon=True,
+            name=f"audience-recheck-{novel_id}",
+        )
+        with self._audience_job_lock:
+            self._audience_threads[novel_id] = t
+        t.start()
+        return {"ok": True, "job": self._audience_job_get(novel_id)}
+
+    def _audience_recheck_worker(
+        self,
+        novel_id: str,
+        manifest: dict[str, Any],
+        sample_by_group: dict[str, list[dict[str, Any]]],
+        paths: dict[str, Path],
+        run_id: str,
+        baseline_run_id: str,
+        baseline_score: float,
+        baseline_verdict: str,
+        sample_count: int,
+        seed_val: int,
+        concurrency: int,
+        use_llm: bool,
+    ) -> None:
+        job_base = self._audience_job_get(novel_id)
+
+        def progress(ev: dict[str, Any]) -> None:
+            j = self._audience_job_get(novel_id) or dict(job_base)
+            j["running"] = True
+            j["phase"] = str(ev.get("phase") or j.get("phase") or "rechecking")
+            j["progress"] = {
+                "done": int(ev.get("done") or 0),
+                "total": int(ev.get("total") or 0),
+                "percent": int(ev.get("percent") or 0),
+                "message": str(ev.get("message") or ""),
+                "group_id": ev.get("group_id") or "",
+            }
+            j["message"] = j["progress"]["message"]
+            self._audience_job_set(novel_id, j)
+
+        try:
+            progress({"phase": "evaluating", "done": 0, "total": 10, "percent": 2, "message": f"抽样 {sample_count} 观众分批复检（不跑满 200 人）…"})
+            eval_by_group = aud_mod.evaluate_groups(
+                sample_by_group, manifest, llm_factory=self.llm_factory,
+                batch_size=10, concurrency=concurrency, seed=seed_val, use_llm=use_llm, progress=progress,
+            )
+            leaders = aud_mod.summarize_leaders(
+                eval_by_group, manifest, llm_factory=self.llm_factory,
+                concurrency=concurrency, use_llm=use_llm, progress=progress,
+            )
+            director = aud_mod.synthesize_director(
+                leaders, eval_by_group, manifest, llm_factory=self.llm_factory, use_llm=use_llm,
+            )
+            overall = float(director.get("overall_score") or 0)
+            delta = round(overall - baseline_score, 2) if baseline_score else round(overall, 2)
+            reasons: list[str] = []
+            if overall < 6.0:
+                reasons.append(f"综合分 {overall:.2f} 低于 6.0")
+            if director.get("verdict") == "回炉":
+                reasons.append("总控仍判定为「回炉」")
+            if baseline_score and overall < baseline_score - 0.2:
+                reasons.append(f"较改写前下降超过 0.2（{baseline_score:.2f} → {overall:.2f}）")
+            passed = len(reasons) == 0
+            all_results = [r for g in eval_by_group.values() for r in (g.get("results") or [])]
+            llm_ok = sum(1 for r in all_results if r.get("source") == "llm")
+            fallback = len(all_results) - llm_ok
+            with self._lock(novel_id):
+                novel, proj, fmt, state = self._audience_ctx(novel_id)
+                gate = dict(state.get("gate") or {})
+                iteration = int(gate.get("iteration") or state.get("iteration") or 1)
+                run = {
+                    "run_id": run_id,
+                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "kind": "recheck",
+                    "parent_run_id": baseline_run_id,
+                    "iteration": iteration,
+                    "project_type": manifest.get("project_type"),
+                    "project_type_label": manifest.get("project_type_label"),
+                    "seed": seed_val,
+                    "scope": self._audience_manifest_scope(manifest),
+                    "audience_count": len(all_results),
+                    "sample_count": len(all_results),
+                    "group_count": len(eval_by_group),
+                    "llm_ok_count": llm_ok,
+                    "fallback_count": fallback,
+                    "use_llm": use_llm,
+                    "baseline_run_id": baseline_run_id,
+                    "baseline_score": baseline_score,
+                    "score_delta": delta,
+                    "passed": passed,
+                    "pass_reasons": reasons or ["综合分达标，且较改写前未退步"],
+                    "groups": leaders,
+                    "groups_raw": eval_by_group,
+                    "director": director,
+                    **{k: director.get(k) for k in (
+                        "overall_score", "continue_rate", "continue_watch_rate", "audience_avg_score", "director_score",
+                        "avg_hook", "avg_pacing", "avg_logic", "avg_hook_score", "avg_pacing_score", "avg_logic_score",
+                        "verdict", "verdict_label", "verdict_reason", "completion_tendency", "interaction_tendency",
+                        "priority_targets", "top_poisons", "top_highlights", "top_toxins", "issue_types",
+                        "global_suggestions", "keep_items", "preserve_items", "editable_items", "summary", "source",
+                    )},
+                }
+                (paths["runs"] / f"{run_id}.json").write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+                compact = self._audience_compact_run(run)
+                state["latest_run"] = compact
+                state["last_recheck"] = {
+                    "run_id": run_id,
+                    "created_at": run["created_at"],
+                    "passed": passed,
+                    "pass_reasons": run["pass_reasons"],
+                    "overall_score": overall,
+                    "baseline_score": baseline_score,
+                    "score_delta": delta,
+                    "verdict": run.get("verdict"),
+                    "verdict_label": run.get("verdict_label"),
+                    "sample_count": len(all_results),
+                    "iteration": iteration,
+                }
+                runs_meta = list(state.get("runs") or [])
+                runs_meta.append({
+                    "run_id": run_id,
+                    "created_at": run["created_at"],
+                    "kind": "recheck",
+                    "overall_score": run.get("overall_score"),
+                    "continue_rate": run.get("continue_rate"),
+                    "verdict": run.get("verdict"),
+                    "verdict_label": run.get("verdict_label"),
+                    "audience_count": run.get("audience_count"),
+                    "passed": passed,
+                    "baseline_score": baseline_score,
+                    "score_delta": delta,
+                    "scope": run.get("scope"),
+                })
+                state["runs"] = runs_meta[-20:]
+                gate["total_iterations"] = int(gate.get("total_iterations") or 0) + 1
+                gate["requires_recheck"] = not passed
+                gate["recheck_passed"] = passed
+                gate["recheck_score"] = overall
+                gate["recheck_delta"] = delta
+                gate["last_recheck_run_id"] = run_id
+                gate["last_recheck_at"] = run["created_at"]
+                gate["blocked"] = True
+                if passed:
+                    gate["needs_human"] = False
+                    gate["max_iterations_reached"] = False
+                    conf = gate.get("confirmed_eps") or {}
+                    all_conf = bool(gate.get("confirm_passed"))
+                    if fmt == FORMAT_SHORT_DRAMA and gate.get("affected_episodes"):
+                        scripts = {int(s.get("episode") or 0): s for s in (proj or {}).get("episode_scripts") or [] if isinstance(s, dict)}
+                        all_conf = all(bool((scripts.get(int(e)) or {}).get("confirmed")) for e in gate.get("affected_episodes") or [])
+                    if all_conf:
+                        gate["blocked"] = False
+                        gate["requires_confirm"] = False
+                        gate["released_at"] = run["created_at"]
+                        gate["reason"] = "抽样复检通过 + 人工确认完成，已放行；下游切片/首帧/配音/视频仍为 stale，需重新生成并重审。"
+                    else:
+                        gate["reason"] = "抽样复检通过，等待人工确认改写稿后放行（下游切片/首帧/配音/视频为 stale）。"
+                    gate["requires_confirm"] = not all_conf
+                else:
+                    gate["needs_human"] = bool(iteration >= aud_mod.MAX_AUTO_ITERATIONS or int(gate.get("total_iterations") or 0) >= aud_mod.MAX_AUTO_ITERATIONS)
+                    gate["max_iterations_reached"] = gate["needs_human"]
+                    gate["reason"] = "抽样复检未通过：" + "；".join(reasons) + (
+                        "（自动迭代已达上限，请人工决定：再改一轮 / 强制通过 / 回滚）" if gate["needs_human"] else "（请人工确认后继续改写或回滚，禁止无限改写）"
+                    )
+                state["gate"] = gate
+                # mark version metadata recheck result
+                vers = list(state.get("versions") or [])
+                for v in vers:
+                    if v.get("version_id") == gate.get("version_id"):
+                        v["recheck_status"] = "passed" if passed else "failed"
+                        v["recheck_score"] = overall
+                        v["recheck_run_id"] = run_id
+                state["versions"] = vers
+                state["iteration"] = iteration
+                self._audience_save_ctx(novel, proj, fmt, state)
+            done_job = self._audience_job_get(novel_id) or dict(job_base)
+            done_job.update({
+                "running": False,
+                "phase": "done",
+                "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "progress": {"done": 1, "total": 1, "percent": 100, "message": f"复检完成：{'通过' if passed else '未通过'}（{overall:.2f}，{'+' if delta >= 0 else ''}{delta}）"},
+                "message": f"复检完成：{'通过' if passed else '未通过'}（{overall:.2f}，{'+' if delta >= 0 else ''}{delta}）",
+                "result": {
+                    "run_id": run_id,
+                    "kind": "recheck",
+                    "passed": passed,
+                    "overall_score": overall,
+                    "baseline_score": baseline_score,
+                    "score_delta": delta,
+                    "verdict": run.get("verdict"),
+                    "verdict_label": run.get("verdict_label"),
+                    "pass_reasons": run["pass_reasons"],
+                },
+            })
+            self._audience_job_set(novel_id, done_job)
+        except Exception as exc:
+            err_job = self._audience_job_get(novel_id) or dict(job_base)
+            err_job.update({
+                "running": False,
+                "phase": "error",
+                "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "error": f"{type(exc).__name__}: {exc}",
+                "message": f"抽样复检失败：{exc}",
+            })
+            self._audience_job_set(novel_id, err_job)
+
+    def audience_rewrite_propose(
+        self,
+        novel_id: str,
+        *,
+        target_id: str = "",
+        mode: str = "",
+        episode: int | None = None,
+        scene_ids: list[str] | None = None,
+        shot_id: str | None = None,
+        chapters: list[int] | None = None,
+        outline: bool = False,
+        instruction: str = "",
+        voice_only: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id, create_proj=True)
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            if self._audience_job_get(novel_id).get("running"):
+                raise RuntimeError("观众模拟/复检正在运行，请等完成后再生成改写建议。")
+            gate = state.get("gate") or {}
+            if gate.get("needs_human") or gate.get("max_iterations_reached"):
+                raise RuntimeError("自动迭代已达上限（最多 1–2 轮），禁止继续自动改写；请人工决定：强制通过 / 回滚 / 手动再生成。")
+            latest = state.get("latest_run") or {}
+            scope = latest.get("scope") or {}
+            req_ep = episode
+            if fmt == FORMAT_SHORT_DRAMA:
+                if req_ep is None and target_id:
+                    m = re.match(r"^E(\d+)(?:_|$)", str(target_id).strip(), re.I)
+                    if m:
+                        req_ep = int(m.group(1))
+                if req_ep is None:
+                    req_ep = int(scope.get("episode") or 0) or None
+                if req_ep is None:
+                    opts = self._audience_scope_options(novel, proj, fmt)
+                    eps = [e["episode"] for e in opts.get("episodes") or [] if e.get("has_script")]
+                    req_ep = eps[0] if eps else 1
+                target_ep = int(req_ep)
+                manifest = aud_mod.build_manifest(novel, proj, ep=target_ep)
+                idx_map = aud_mod.target_index(manifest)
+                tid = str(target_id or "").strip()
+                mode_val = str(mode or "").strip().lower()
+                req: dict[str, Any] = {
+                    "scope": "full" if mode_val in {"full", "full_drama", "all"} else "local",
+                    "target_id": "",
+                    "episode": target_ep,
+                    "scene_id": "",
+                    "scene_ids": [],
+                    "shot_id": "",
+                    "outline": False,
+                    "chapters": [],
+                    "instruction": instruction or "",
+                }
+                if tid and tid in idx_map:
+                    req["target_id"] = tid
+                    if idx_map[tid].get("level") == "scene" and str(scene_ids or "").strip():
+                        req["shot_id"] = str(shot_id or "")
+                elif scene_ids:
+                    sid0 = str(scene_ids[0] or "").strip()
+                    req["scene_id"] = sid0
+                    req["scene_ids"] = [str(x) for x in scene_ids if x]
+                    if shot_id:
+                        req["shot_id"] = str(shot_id)
+                        if str(shot_id) in idx_map:
+                            req["target_id"] = str(shot_id)
+                    elif sid0 in idx_map:
+                        req["target_id"] = sid0
+                elif shot_id:
+                    req["shot_id"] = str(shot_id)
+                    if str(shot_id) in idx_map:
+                        req["target_id"] = str(shot_id)
+                elif tid:
+                    m = re.match(r"^E(\d+)_S(\d+)_(\d+)$", tid, re.I)
+                    if m:
+                        req["episode"] = int(m.group(1))
+                        req["scene_id"] = f"E{int(m.group(1)):02d}_S{int(m.group(2)):02d}"
+                        req["scene_ids"] = [req["scene_id"]]
+                        req["shot_id"] = tid
+                    elif re.match(r"^E(\d+)_S(\d+)$", tid, re.I):
+                        req["episode"] = int(re.match(r"^E(\d+)", tid, re.I).group(1))
+                        req["scene_id"] = tid
+                        req["scene_ids"] = [tid]
+                    elif re.match(r"^E(\d+)$", tid, re.I):
+                        req["episode"] = int(re.match(r"^E(\d+)$", tid, re.I).group(1))
+                        req["target_id"] = f"E{req['episode']:02d}"
+            else:
+                manifest = aud_mod.build_manifest(novel, proj, ep=None, chapters=None)
+                tid = str(target_id or "").strip()
+                mode_val = str(mode or "").strip().lower()
+                req = {
+                    "scope": "full" if mode_val in {"full", "full_book", "all"} else "local",
+                    "target_id": "",
+                    "episode": None,
+                    "scene_ids": [],
+                    "shot_id": "",
+                    "outline": bool(outline) or mode_val == "outline",
+                    "chapters": [int(c) for c in (chapters or [])],
+                    "instruction": instruction or "",
+                }
+                if tid:
+                    if tid.upper() == "OUTLINE":
+                        req["outline"] = True
+                    elif tid.upper() == "FULL_BOOK":
+                        req["scope"] = "full"
+                    elif re.match(r"^CH\d+$", tid, re.I):
+                        if not req["chapters"]:
+                            req["chapters"] = [int(tid[2:])]
+                    else:
+                        req["target_id"] = tid
+            # enrich instruction from director priority target when user didn't supply one
+            suggestion = str(instruction or "").strip()
+            matched_director_targets: list[dict[str, Any]] = []
+            tid_match = str(target_id or "").strip()
+            for t in latest.get("priority_targets") or []:
+                if not isinstance(t, dict):
+                    continue
+                match = False
+                if tid_match and str(t.get("target_id") or "") == tid_match:
+                    match = True
+                if scene_ids and str(t.get("scene_id") or "") in set(scene_ids):
+                    match = True
+                if chapters and int(t.get("chapter") or 0) in set(int(c) for c in chapters):
+                    match = True
+                if match:
+                    matched_director_targets.append(t)
+            if not suggestion:
+                parts: list[str] = []
+                for t in matched_director_targets:
+                    labels = [str(t.get(k) or "") for k in ("issue_type", "issue", "suggestion", "instruction", "advice", "reason")]
+                    txt = "；".join(x for x in labels if x.strip())
+                    if txt:
+                        parts.append(txt[:500])
+                suggest = "；".join(parts)[:700]
+                if suggest:
+                    req["instruction"] = suggest
+                req["suggestion"] = suggest
+            else:
+                req["suggestion"] = suggestion
+            if not req.get("suggestion"):
+                req["suggestion"] = ""
+            # 声音类建议自动走「仅重生成配音/旁白/混音」提案，不误改剧本文字
+            auto_voice = voice_only
+            if not auto_voice:
+                for t in matched_director_targets:
+                    if (
+                        t.get("regenerate_scope") == "voice"
+                        or aud_mod._is_voice_issue_type(t.get("issue_type"))
+                    ) and (not instruction or any(k in instruction for k in ("配音", "旁白", "声音", "混音", "音色", "重录"))):
+                        auto_voice = True
+                        break
+            if not auto_voice and fmt == FORMAT_SHORT_DRAMA and instruction:
+                if any(k in instruction for k in ("重生成配音", "重录配音", "重生成旁白", "重新配音", "重新混音")):
+                    auto_voice = True
+            req["voice_only"] = bool(auto_voice)
+            if auto_voice:
+                req["suggestion"] = (req.get("suggestion") or "") + "（仅重生成声音，不改剧本画面；人工确认后产出新版本并标下游 stale）"
+            proposal_id = f"prop_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:5]}"
+            baseline_run_id = str(gate.get("baseline_run_id") or latest.get("run_id") or "")
+            paths = self._audience_paths(novel_id)
+            prop = aud_mod.build_rewrite_proposal(
+                novel, proj, manifest, req,
+                llm_factory=self.llm_factory, proposal_id=proposal_id, baseline_run_id=baseline_run_id,
+            )
+            prop["scope"] = self._audience_manifest_scope(manifest)
+            if prop.get("voice_only"):
+                prop.setdefault("kind", "voice_regeneration")
+                prop.setdefault("requires_human_confirm", True)
+                prop.setdefault("regenerate_scope", "voice")
+                prop.setdefault("stale_downstream", True)
+            (paths["proposals"] / f"{proposal_id}.json").write_text(json.dumps(prop, ensure_ascii=False, indent=2), encoding="utf-8")
+            state["pending_proposal_id"] = proposal_id
+            meta = {
+                "proposal_id": proposal_id,
+                "created_at": prop.get("created_at"),
+                "summary": prop.get("summary") or "",
+                "target": prop.get("target") or {},
+                "change_count": int((prop.get("diff") or {}).get("change_count") or 0),
+                "locks_preserved": bool(prop.get("locks_preserved")),
+                "warnings": prop.get("warnings") or [],
+                "voice_only": bool(prop.get("voice_only")),
+                "regenerate_scope": prop.get("regenerate_scope") or "",
+                "requires_human_confirm": bool(prop.get("requires_human_confirm")),
+                "stale_downstream": bool(prop.get("stale_downstream")),
+                "applied": False,
+                "rejected": False,
+            }
+            plist = list(state.get("proposals") or [])
+            plist.append(meta)
+            state["proposals"] = plist[-20:]
+            self._audience_save_ctx(novel, proj, fmt, state)
+        return {"ok": True, "proposal": self._audience_compact_proposal(prop)}
+
+    def audience_rewrite_oneclick(
+        self,
+        novel_id: str,
+        *,
+        max_targets: int = 5,
+        mode: str = "",
+        instruction: str = "",
+        note: str = "",
+        episode: int | None = None,
+        chapters: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """⚡ 一键改写：按总控优先级（高→中→低）逐条生成改写建议并直接采用。
+
+        每条生成一个新版本快照，下游切片/首帧/配音/视频标 stale；整个批次只计 1 轮自动迭代，
+        完成后仍受「抽样复检 + 人工确认」闸门管控（不自动放行）。
+        """
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id, create_proj=True)
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            if self._audience_job_get(novel_id).get("running"):
+                raise RuntimeError("观众模拟/复检正在运行，请等完成后再一键改写。")
+            gate = state.get("gate") or {}
+            if gate.get("needs_human") or gate.get("max_iterations_reached"):
+                raise RuntimeError("自动迭代已达上限（最多 1–2 轮），禁止继续自动改写；请人工决定：强制通过 / 回滚 / 手动再生成。")
+            latest = state.get("latest_run") or {}
+            raw_targets = [t for t in (latest.get("priority_targets") or []) if isinstance(t, dict)]
+            rank = {"high": 0, "medium": 1, "low": 2}
+            raw_targets.sort(key=lambda t: rank.get(str(t.get("severity") or "medium").lower(), 1))
+            seen: set[str] = set()
+            picked: list[dict[str, Any]] = []
+            for t in raw_targets:
+                tid = str(t.get("target_id") or "").strip()
+                if not tid or tid.upper() in seen:
+                    continue
+                seen.add(tid.upper())
+                picked.append(t)
+                if len(picked) >= max(1, min(10, int(max_targets or 5))):
+                    break
+            if not picked:
+                raise RuntimeError("暂无总控优先修改目标，请先跑 200 人观众审查。")
+            cur_job = self._audience_job_get(novel_id)
+            if cur_job.get("running"):
+                raise RuntimeError("已有观众任务在跑，请等待完成后再一键改写。")
+            run_id = f"oneclick_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:5]}"
+            total = len(picked)
+            steps = [
+                {
+                    "target_id": str(t.get("target_id") or ""),
+                    "severity": str(t.get("severity") or "medium").lower(),
+                    "issue_type": str(t.get("issue_type") or ""),
+                    "status": "pending",
+                    "message": "",
+                }
+                for t in picked
+            ]
+            job = {
+                "novel_id": novel_id,
+                "running": True,
+                "phase": "starting",
+                "run_id": run_id,
+                "kind": "oneclick",
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "progress": {"done": 0, "total": total, "percent": 0, "message": f"准备一键改写 {total} 项（按优先级依次生成并应用）…"},
+                "message": f"准备一键改写 {total} 项（按优先级依次生成并应用）…",
+                "steps": steps,
+                "result": {"applied": [], "errors": []},
+            }
+            self._audience_job_set(novel_id, job)
+            gate_iter_before = int(gate.get("iteration") or 0)
+            gate_total_before = int(gate.get("total_iterations") or 0)
+            gate_blocked_before = bool(gate.get("blocked"))
+        t = threading.Thread(
+            target=self._audience_oneclick_worker,
+            args=(
+                novel_id, picked, steps, run_id, str(mode or "").strip(), str(instruction or "").strip(),
+                str(note or "一键改写"), episode, chapters, gate_iter_before, gate_total_before, gate_blocked_before,
+            ),
+            daemon=True,
+            name=f"audience-oneclick-{novel_id}",
+        )
+        with self._audience_job_lock:
+            self._audience_threads[novel_id] = t
+        t.start()
+        return {"ok": True, "job": self._audience_job_get(novel_id)}
+
+    def _audience_oneclick_worker(
+        self,
+        novel_id: str,
+        picked: list[dict[str, Any]],
+        steps: list[dict[str, Any]],
+        run_id: str,
+        mode: str,
+        instruction: str,
+        note: str,
+        episode: int | None,
+        chapters: list[int] | None,
+        gate_iter_before: int = 0,
+        gate_total_before: int = 0,
+        gate_blocked_before: bool = False,
+    ) -> None:
+        job_base = self._audience_job_get(novel_id)
+        total = len(picked)
+        applied: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        user_inst = str(instruction or "").strip()
+
+        def upd(done: int, msg: str, *, running: bool = True, phase: str = "running") -> None:
+            job = dict(job_base)
+            job.update(
+                {
+                    "running": running,
+                    "phase": phase,
+                    "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "progress": {"done": done, "total": total, "percent": int(round(done * 100 / max(1, total))), "message": msg},
+                    "message": msg,
+                    "steps": copy.deepcopy(steps),
+                    "result": {"applied": copy.deepcopy(applied), "errors": copy.deepcopy(errors)},
+                }
+            )
+            if not running:
+                job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._audience_job_set(novel_id, job)
+
+        try:
+            for i, t in enumerate(picked):
+                tid = str(t.get("target_id") or "").strip()
+                steps[i]["status"] = "running"
+                upd(i, f"（{i + 1}/{total}）正在为 {tid} 生成改写建议（本地文本模型，约 1–2 分钟）…")
+                bits = [
+                    str(t.get(k) or "").strip()
+                    for k in ("issue_type", "issue", "reason", "suggestion", "instruction")
+                ]
+                own = "；".join(x for x in bits if x)
+                inst = f"{user_inst}；{own}" if (user_inst and own) else (own or user_inst)
+                inst = inst[:800]
+                try:
+                    res = self.audience_rewrite_propose(
+                        novel_id,
+                        target_id=tid,
+                        mode=str(mode or ""),
+                        episode=episode,
+                        chapters=chapters,
+                        instruction=inst,
+                    )
+                    prop = (res or {}).get("proposal") or {}
+                    pid = str(prop.get("proposal_id") or "").strip()
+                    if not pid:
+                        raise RuntimeError("改写建议缺少 proposal_id")
+                    conf = self.audience_rewrite_confirm(novel_id, pid, accepted=True, note=note)
+                    ver_id = str(conf.get("version_id") or "")
+                    diff = prop.get("diff") or {}
+                    row = {
+                        "target_id": tid,
+                        "severity": str(t.get("severity") or "medium").lower(),
+                        "issue_type": str(t.get("issue_type") or ""),
+                        "proposal_id": pid,
+                        "version_id": ver_id,
+                        "summary": str(prop.get("summary") or ""),
+                        "change_count": int(diff.get("change_count") or 0),
+                        "warnings": list(prop.get("warnings") or [])[:12],
+                        "diff": {
+                            "change_count": int(diff.get("change_count") or 0),
+                            "changes": list(diff.get("changes") or [])[:30],
+                            "text": str(diff.get("text") or "")[:6000],
+                        },
+                    }
+                    applied.append(row)
+                    steps[i].update(
+                        {
+                            "status": "done",
+                            "version_id": ver_id,
+                            "summary": row["summary"],
+                            "change_count": row["change_count"],
+                            "message": f"已应用 → {ver_id or '新版本'}（{row['change_count']} 处变更）",
+                        }
+                    )
+                    upd(i + 1, f"（{i + 1}/{total}）{tid} 已改写并应用 → {ver_id or '新版本'}")
+                except Exception as exc:  # noqa: BLE001 - 单目标失败不中断整批
+                    err = str(exc)
+                    errors.append({"target_id": tid, "error": err})
+                    steps[i].update({"status": "error", "message": err[:300]})
+                    upd(i + 1, f"（{i + 1}/{total}）{tid} 改写失败：{err[:160]}")
+            if applied:
+                with self._lock(novel_id):
+                    novel, proj, fmt, state = self._audience_ctx(novel_id, create_proj=True)
+                    gate2 = state.get("gate") or {}
+                    if isinstance(gate2, dict) and gate2:
+                        # 整批只计 1 轮自动迭代（confirm 时每条会各自 +1，这里按批次起始值回正，避免多目标提前触达上限）
+                        batch_iter = 1 if (not gate_blocked_before) else gate_iter_before + 1
+                        gate2["iteration"] = batch_iter
+                        gate2["total_iterations"] = gate_total_before + 1
+                        gate2["max_auto_iterations"] = aud_mod.MAX_AUTO_ITERATIONS
+                        gate2["oneclick_count"] = len(applied)
+                        state["gate"] = gate2
+                        state["iteration"] = batch_iter
+                    state["last_oneclick"] = {
+                        "run_id": run_id,
+                        "created_at": job_base.get("started_at") or "",
+                        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        "applied": applied,
+                        "errors": errors,
+                        "steps": steps,
+                        "version_ids": [x.get("version_id") for x in applied if x.get("version_id")],
+                    }
+                    self._audience_save_ctx(novel, proj, fmt, state)
+            ok_n = len(applied)
+            fail_n = len(errors)
+            if ok_n and not fail_n:
+                final_msg = f"⚡ 一键改写完成：已应用 {ok_n} 项改写，请点「一键抽样复检」并「人工确认」后放行。"
+            elif ok_n and fail_n:
+                final_msg = f"⚡ 一键改写部分完成：成功 {ok_n} 项、失败 {fail_n} 项（详见下方结果卡片），仍待抽样复检 + 人工确认。"
+            elif fail_n:
+                final_msg = f"一键改写未生效：{errors[0].get('error') or '模型未产出有效改写'}"
+            else:
+                final_msg = "一键改写未产生变更"
+            upd(total, final_msg, running=False, phase="done")
+        except Exception as exc:  # noqa: BLE001 - 兜底：任务不能一直挂 running
+            job = dict(job_base)
+            job.update(
+                {
+                    "running": False,
+                    "phase": "error",
+                    "error": str(exc),
+                    "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "progress": {"done": len(applied) + len(errors), "total": total, "percent": 100, "message": f"一键改写中断：{exc}"},
+                    "message": f"一键改写中断：{exc}",
+                    "steps": copy.deepcopy(steps),
+                    "result": {"applied": applied, "errors": errors},
+                }
+            )
+            self._audience_job_set(novel_id, job)
+
+    def _audience_capture_snapshot(self, novel: dict[str, Any], proj: dict[str, Any] | None, fmt: str, patch: dict[str, Any]) -> dict[str, Any]:
+        state = (proj if (fmt == FORMAT_SHORT_DRAMA and proj is not None) else novel).get("audience") or {}
+        gate_copy = copy.deepcopy(state.get("gate") or {})
+        if fmt == FORMAT_SHORT_DRAMA:
+            eps_scope = sorted({int(p.get("episode") or 0) for p in patch.get("episodes") or [] if int(p.get("episode") or 0) > 0})
+            draft_eps = ((novel.get("short_drama") or {}).get("episodes") or []) if isinstance(novel.get("short_drama"), dict) else []
+            draft_snap = []
+            for epn in eps_scope:
+                found = next((i for i, e in enumerate(draft_eps) if isinstance(e, dict) and int(e.get("index") or 0) == epn), None)
+                draft_snap.append({"episode": epn, "index": found, "data": copy.deepcopy(draft_eps[found]) if found is not None else None})
+            scripts = (proj or {}).get("episode_scripts") or []
+            script_snap = []
+            for epn in eps_scope:
+                found = next((i for i, s in enumerate(scripts) if isinstance(s, dict) and int(s.get("episode") or 0) == epn), None)
+                script_snap.append({"episode": epn, "index": found, "data": copy.deepcopy(scripts[found]) if found is not None else None})
+            prod = (proj or {}).get("episodes") or []
+            prod_snap = []
+            for epn in eps_scope:
+                found = next((i for i, e in enumerate(prod) if isinstance(e, dict) and int(e.get("index") or 0) == epn), None)
+                prod_snap.append({"episode": epn, "index": found, "data": copy.deepcopy(prod[found]) if found is not None else None})
+            crew_shots = copy.deepcopy(((proj or {}).get("crew_pack") or {}).get("shots")) if isinstance((proj or {}).get("crew_pack"), dict) else None
+            return {
+                "kind": fmt,
+                "episodes_scope": eps_scope,
+                "short_drama_episodes": draft_snap,
+                "episode_scripts": script_snap,
+                "production_episodes": prod_snap,
+                "crew_pack_shots": crew_shots,
+                "audience_gate": gate_copy,
+            }
+        patch_kind = str(patch.get("kind") or fmt)
+        snap: dict[str, Any] = {"kind": fmt, "audience_gate": gate_copy, "project_type": patch_kind}
+        if patch_kind == "chapters":
+            nums = sorted({int(c.get("number") or 0) for c in patch.get("chapters") or [] if int(c.get("number") or 0) > 0})
+            chs = novel.get("chapters") or []
+            items = []
+            for n in nums:
+                found = next((i for i, c in enumerate(chs) if isinstance(c, dict) and int(c.get("number") or 0) == n), None)
+                items.append({"number": n, "index": found, "data": copy.deepcopy(chs[found]) if found is not None else None})
+            snap["chapters"] = items
+            snap["chapters_scope"] = nums
+        else:
+            snap["outline_fields"] = {
+                k: copy.deepcopy(novel.get(k)) for k in ("short_story", "architecture", "idea", "compass") if novel.get(k) is not None
+            }
+            chs = novel.get("chapters") or []
+            # snapshot all chapter outlines since outline rewrite may touch all
+            snap["chapters"] = [
+                {"number": int(c.get("number") or 0), "index": i, "data": copy.deepcopy(c)}
+                for i, c in enumerate(chs) if isinstance(c, dict) and int(c.get("number") or 0) > 0
+            ]
+            snap["chapters_scope"] = [int(c.get("number") or 0) for c in chs if isinstance(c, dict) and int(c.get("number") or 0) > 0]
+        return snap
+
+    def _audience_restore_snapshot(self, novel: dict[str, Any], proj: dict[str, Any] | None, fmt: str, state: dict[str, Any], snap: dict[str, Any]) -> None:
+        if fmt == FORMAT_SHORT_DRAMA:
+            draft = novel.setdefault("short_drama", {}) if isinstance(novel.get("short_drama"), dict) or novel.get("short_drama") is None else novel.get("short_drama")
+            if not isinstance(draft, dict):
+                draft = {}
+                novel["short_drama"] = draft
+            eps_list = list(draft.get("episodes") or [])
+            for item in snap.get("short_drama_episodes") or []:
+                epn = int(item.get("episode") or 0)
+                data = item.get("data")
+                idx = next((i for i, e in enumerate(eps_list) if isinstance(e, dict) and int(e.get("index") or 0) == epn), None)
+                if data is None:
+                    if idx is not None:
+                        eps_list.pop(idx)
+                elif idx is not None:
+                    eps_list[idx] = copy.deepcopy(data)
+                else:
+                    eps_list.append(copy.deepcopy(data))
+            draft["episodes"] = eps_list
+            if proj is not None:
+                scripts = [copy.deepcopy(s) for s in (proj.get("episode_scripts") or [])]
+                for item in snap.get("episode_scripts") or []:
+                    epn = int(item.get("episode") or 0)
+                    data = item.get("data")
+                    idx = next((i for i, s in enumerate(scripts) if isinstance(s, dict) and int(s.get("episode") or 0) == epn), None)
+                    if data is None:
+                        if idx is not None:
+                            scripts.pop(idx)
+                    elif idx is not None:
+                        scripts[idx] = copy.deepcopy(data)
+                    else:
+                        scripts.append(copy.deepcopy(data))
+                proj["episode_scripts"] = scripts
+                prod = [copy.deepcopy(e) for e in (proj.get("episodes") or [])]
+                for item in snap.get("production_episodes") or []:
+                    epn = int(item.get("episode") or 0)
+                    data = item.get("data")
+                    idx = next((i for i, e in enumerate(prod) if isinstance(e, dict) and int(e.get("index") or 0) == epn), None)
+                    if data is None:
+                        if idx is not None:
+                            prod.pop(idx)
+                    elif idx is not None:
+                        prod[idx] = copy.deepcopy(data)
+                    else:
+                        prod.append(copy.deepcopy(data))
+                proj["episodes"] = prod
+                if snap.get("crew_pack_shots") is not None and isinstance(proj.get("crew_pack"), dict):
+                    proj["crew_pack"]["shots"] = copy.deepcopy(snap.get("crew_pack_shots"))
+                    proj["crew_pack"]["stale"] = False
+                proj["audience"] = state
+        else:
+            if "outline_fields" in snap:
+                for k, v in (snap.get("outline_fields") or {}).items():
+                    novel[k] = copy.deepcopy(v)
+            chs = [copy.deepcopy(c) for c in (novel.get("chapters") or [])]
+            for item in snap.get("chapters") or []:
+                num = int(item.get("number") or 0)
+                data = item.get("data")
+                idx = next((i for i, c in enumerate(chs) if isinstance(c, dict) and int(c.get("number") or 0) == num), None)
+                if data is None:
+                    if idx is not None:
+                        chs.pop(idx)
+                elif idx is not None:
+                    chs[idx] = copy.deepcopy(data)
+                else:
+                    chs.append(copy.deepcopy(data))
+            novel["chapters"] = chs
+            novel["audience"] = state
+        state["gate"] = copy.deepcopy(snap.get("audience_gate") or {})
+
+    @staticmethod
+    def _audience_clip_matches(cl: dict[str, Any], ep: int, scene_ids: list[str], shot_id: str | None) -> bool:
+        sh = cl.get("shot") if isinstance(cl.get("shot"), dict) else {}
+        cid = str(cl.get("id") or cl.get("clip_id") or "")
+        c_shid = str(sh.get("shot_id") or cl.get("shot_id") or cid)
+        c_sid = str(cl.get("scene_id") or sh.get("scene_id") or "")
+        if not c_sid:
+            m = re.search(r"E?\d*_?(S\d+)", c_shid, re.I)
+            if m:
+                c_sid = f"E{ep:02d}_{m.group(1).upper()}" if m.group(1).upper().startswith("S") else ""
+        if scene_ids:
+            matched_scene = (c_sid in scene_ids) or any(sid in c_shid for sid in scene_ids)
+            if not matched_scene:
+                return False
+        if shot_id:
+            return c_shid == shot_id or shot_id in c_shid or c_shid.endswith(shot_id)
+        return True
+
+    def audience_rewrite_confirm(self, novel_id: str, proposal_id: str, *, accepted: bool = True, note: str = "") -> dict[str, Any]:
+        with self._lock(novel_id):
+            paths = self._audience_paths(novel_id)
+            pfile = paths["proposals"] / f"{proposal_id}.json"
+            if not pfile.exists():
+                raise RuntimeError("找不到改写建议（可能已过期），请重新生成。")
+            prop = json.loads(pfile.read_text(encoding="utf-8"))
+            if prop.get("applied"):
+                raise RuntimeError("该改写建议已经应用过，不能重复应用；请重新生成建议或回滚版本。")
+            if prop.get("rejected"):
+                raise RuntimeError("该改写建议已驳回，请重新生成。")
+            novel, proj, fmt, state = self._audience_ctx(novel_id, create_proj=True)
+            if not accepted:
+                prop["rejected"] = True
+                prop["rejected_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                prop["reject_note"] = note or ""
+                pfile.write_text(json.dumps(prop, ensure_ascii=False, indent=2), encoding="utf-8")
+                if state.get("pending_proposal_id") == proposal_id:
+                    state["pending_proposal_id"] = ""
+                for m in state.get("proposals") or []:
+                    if m.get("proposal_id") == proposal_id:
+                        m["rejected"] = True
+                self._audience_save_ctx(novel, proj, fmt, state)
+                return {"ok": True, "rejected": True, "proposal_id": proposal_id}
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            patch = prop.get("patch") or {}
+            if not patch:
+                raise RuntimeError("改写建议缺少 patch，无法应用。")
+            voice_only = bool(patch.get("voice_only") or prop.get("voice_only") or prop.get("kind") == "voice_regeneration")
+            # ensure base v1 snapshot exists
+            versions = list(state.get("versions") or [])
+            if not versions:
+                base_snap = self._audience_capture_snapshot(novel, proj, fmt, patch)
+                ver_id = "v1"
+                base_meta = {
+                    "version_id": ver_id,
+                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "kind": "base",
+                    "label": "初始版本（改写前基线）",
+                    "summary": "改写前基线快照，可随时回滚",
+                    "target": {},
+                    "diff": {"changes": [], "text": "", "change_count": 0},
+                    "checks": {"errors": [], "locks_preserved": True},
+                    "warnings": [],
+                    "proposal_id": "",
+                    "parent_version": "",
+                    "affected_episodes": [],
+                    "affected_chapters": [],
+                    "status": "active",
+                    "recheck_status": "",
+                }
+                (paths["versions"] / f"{ver_id}.json").write_text(
+                    json.dumps({**base_meta, "snapshot": base_snap}, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                versions.append(base_meta)
+                state["versions"] = versions
+                state["active_version"] = ver_id
+            before_snap = self._audience_capture_snapshot(novel, proj, fmt, patch)
+            gate_prev = copy.deepcopy(state.get("gate") or {})
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            # compute next version id
+            max_num = 1
+            for v in versions:
+                m = re.match(r"^v(\d+)$", str(v.get("version_id") or ""))
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+            new_ver_num = max_num + 1
+            new_ver_id = f"v{new_ver_num}"
+            proposal_id_used = proposal_id
+            target = prop.get("target") or {}
+            affected_eps: list[int] = []
+            affected_chapters: list[int] = []
+            stale_marked = {"clips": 0, "episodes": [], "episodes_total": 0}
+            if fmt == FORMAT_SHORT_DRAMA:
+                if proj is None:
+                    raise RuntimeError("短剧项目缺少 video/project.json，无法应用改写。")
+                affected_eps = sorted({int(p.get("episode") or 0) for p in patch.get("episodes") or [] if int(p.get("episode") or 0) > 0})
+                draft_eps = ((novel.get("short_drama") or {}).get("episodes") or []) if isinstance(novel.get("short_drama"), dict) else []
+                scripts = [copy.deepcopy(s) for s in (proj.get("episode_scripts") or [])]
+                for p in patch.get("episodes") or []:
+                    epn = int(p.get("episode") or 0)
+                    new_entry = copy.deepcopy(p.get("script_entry") or {})
+                    if not new_entry:
+                        continue
+                    new_entry["episode"] = epn
+                    new_entry["confirmed"] = False
+                    new_entry["confirmed_at"] = ""
+                    new_entry["stale"] = True
+                    new_entry["stale_reason"] = "观众审查后改写，待人工重新确认 + 抽样复检"
+                    new_entry["stale_at"] = now
+                    new_entry["audience_rewrite"] = {
+                        "proposal_id": proposal_id_used,
+                        "version_id": new_ver_id,
+                        "rewritten_at": now,
+                        "note": str(note or ""),
+                        "summary": prop.get("summary") or "",
+                    }
+                    new_entry["strict_scene_bindings"] = True
+                    new_entry["duration_sec"] = p.get("script_entry", {}).get("duration_sec") or new_entry.get("duration_sec") or 0
+                    idx = next((i for i, s in enumerate(scripts) if isinstance(s, dict) and int(s.get("episode") or 0) == epn), None)
+                    if idx is not None:
+                        scripts[idx] = new_entry
+                    else:
+                        scripts.append(new_entry)
+                    # draft episode summary optional: mirror scene/beat info if draft has scenes? keep draft untouched (locks)
+                proj["episode_scripts"] = scripts
+                # Propagate rewritten editable shot fields into cached clip.shot bindings, then mark stale.
+                # Locked assets / ids / scene bindings stay immutable; only dialogue/visual/action/emotion/etc change.
+                new_shot_by_id: dict[str, dict[str, Any]] = {}
+                new_scene_by_shot: dict[str, str] = {}
+                for p in patch.get("episodes") or []:
+                    for sc in (p.get("script_entry") or {}).get("scenes") or []:
+                        if not isinstance(sc, dict):
+                            continue
+                        sid_sc = str(sc.get("scene_id") or "")
+                        for sh in sc.get("shots") or []:
+                            if not isinstance(sh, dict):
+                                continue
+                            shid = str(sh.get("shot_id") or "")
+                            if shid:
+                                new_shot_by_id[shid] = sh
+                                new_scene_by_shot[shid] = sid_sc
+                editable_shot_keys = (
+                    "dialogue", "visual", "action_desc_en", "prompt", "emotion", "emotion_state",
+                    "ambient_sfx", "body_motion_en", "camera_motion_en",
+                )
+                # mark downstream production clips / episodes stale
+                scene_ids_all = sorted({str(sid) for p in patch.get("episodes") or [] for sid in (p.get("scene_ids") or []) if sid})
+                shot_id_all = next((str(p.get("shot_id")) for p in patch.get("episodes") or [] if p.get("shot_id")), None)
+                for pe in proj.get("episodes") or []:
+                    if not isinstance(pe, dict):
+                        continue
+                    epn = int(pe.get("index") or 0)
+                    if epn not in affected_eps:
+                        continue
+                    is_whole_ep = any(
+                        int(p.get("episode") or 0) == epn and str(p.get("mode") or "") in {"episode", "full_drama"}
+                        for p in patch.get("episodes") or []
+                    )
+                    clips = pe.get("clips") or []
+                    matched: list[dict[str, Any]] = []
+                    for cl in clips:
+                        if not isinstance(cl, dict):
+                            continue
+                        if is_whole_ep:
+                            matched.append(cl)
+                        else:
+                            # per-episode scene_ids from patch entry
+                            p_entry = next((p for p in patch.get("episodes") or [] if int(p.get("episode") or 0) == epn), {})
+                            sids = [str(x) for x in (p_entry.get("scene_ids") or scene_ids_all) if x]
+                            sh = str(p_entry.get("shot_id") or shot_id_all or "")
+                            if self._audience_clip_matches(cl, epn, sids, sh or None):
+                                matched.append(cl)
+                    if not matched and clips:
+                        # cannot map clips to scene ids: conservatively mark every clip of this episode stale
+                        matched = [cl for cl in clips if isinstance(cl, dict)]
+                    for cl in matched:
+                        old_shot = cl.get("shot") if isinstance(cl.get("shot"), dict) else {}
+                        cid_cl = str(cl.get("id") or old_shot.get("shot_id") or "")
+                        new_sh = new_shot_by_id.get(cid_cl) or new_shot_by_id.get(str(cl.get("shot_id") or ""))
+                        if new_sh:
+                            merged_shot = copy.deepcopy(old_shot)
+                            for k in editable_shot_keys:
+                                if k in new_sh:
+                                    merged_shot[k] = copy.deepcopy(new_sh.get(k))
+                            if not merged_shot.get("shot_id") and new_sh.get("shot_id"):
+                                merged_shot["shot_id"] = new_sh.get("shot_id")
+                            if not merged_shot.get("scene_id") and new_scene_by_shot.get(cid_cl):
+                                merged_shot["scene_id"] = new_scene_by_shot[cid_cl]
+                            cl["shot"] = merged_shot
+                            if new_scene_by_shot.get(cid_cl):
+                                cl["scene_id"] = new_scene_by_shot[cid_cl]
+                                if cl.get("beat_id"):
+                                    cl["beat_id"] = new_scene_by_shot[cid_cl]
+                            for k in editable_shot_keys:
+                                if k in cl and k in merged_shot:
+                                    cl[k] = copy.deepcopy(merged_shot.get(k))
+                        cl["stale"] = True
+                        cl["stale_reason"] = (
+                            "人工确认声音重生成：仅重录配音/旁白/混音并硬质检，旧配音与下游标 stale"
+                            if voice_only else "观众审查后改写，需重新确认/重生成"
+                        )
+                        cl["stale_at"] = now
+                        cl["needs_review"] = True
+                        if voice_only:
+                            cl["voice_stale"] = True
+                            cl["status"] = "voice_stale"
+                            cl["asset_stale"] = {"storyboard": False, "tts": True, "first_frame": False, "clip": True}
+                            cl["voice_regeneration"] = {
+                                "proposal_id": proposal_id_used,
+                                "version_id": new_ver_id,
+                                "confirmed_at": now,
+                                "instruction": prop.get("instruction") or "",
+                                "note": str(note or ""),
+                            }
+                            try:
+                                tm = (cl.get("assets") or {}).get("tts_meta")
+                                if isinstance(tm, dict):
+                                    tm["stale"] = True
+                                    tm["stale_reason"] = "人工确认声音重生成"
+                                    cl["assets"]["tts_meta"] = tm
+                            except Exception:
+                                pass
+                        else:
+                            cl["status"] = "stale"
+                            cl["asset_stale"] = {"storyboard": True, "tts": True, "first_frame": True, "clip": True}
+                        stale_marked["clips"] += 1
+                    pe["stale"] = True
+                    pe["stale_reason"] = "观众审查后改写，本集相关切片/首帧/配音/视频需重新生成或重审"
+                    pe["stale_at"] = now
+                    pe["assemble_stale"] = True
+                    pe["needs_review"] = True
+                    pe["status"] = "stale"
+                    stale_marked["episodes"].append(epn)
+                    stale_marked["episodes_total"] += 1
+                # mark crew pack stale for affected episodes if present
+                cp = proj.get("crew_pack")
+                if isinstance(cp, dict):
+                    for sh in cp.get("shots") or []:
+                        if isinstance(sh, dict):
+                            shid_cp = str(sh.get("shot_id") or sh.get("id") or "")
+                            new_sh = new_shot_by_id.get(shid_cp)
+                            if new_sh:
+                                for k in editable_shot_keys:
+                                    if k in new_sh:
+                                        sh[k] = copy.deepcopy(new_sh.get(k))
+                            epn = int(sh.get("episode") or sh.get("ep") or 0)
+                            if not affected_eps or epn in affected_eps or new_sh:
+                                sh["stale"] = True
+                                sh["stale_reason"] = "观众审查后改写，需重新确认/重生成"
+                    for epn in affected_eps:
+                        epk = f"E{epn:02d}"
+                        if isinstance(cp.get("episodes"), dict) and epk in cp["episodes"]:
+                            cp["episodes"][epk]["stale"] = True
+                if voice_only:
+                    vb_regen = dict(proj.get("voice_bible") or {})
+                    plan_eps = patch.get("episodes") or []
+                    vb_regen["regenerate_requested"] = True
+                    vb_regen["regenerate_version"] = new_ver_id
+                    vb_regen["regenerate_requested_at"] = now
+                    vb_regen["regenerate_instruction"] = prop.get("instruction") or ""
+                    vb_regen["regenerate_plan"] = [
+                        {
+                            "episode": int(pe.get("episode") or 0),
+                            "scene_ids": list(pe.get("scene_ids") or []),
+                            "shot_id": str(pe.get("shot_id") or ""),
+                            "shots": list(pe.get("shots") or []),
+                            "instruction": str(pe.get("voice_instruction") or ""),
+                            "status": "pending_tts_regeneration",
+                        }
+                        for pe in plan_eps
+                    ]
+                    proj["voice_bible"] = vb_regen
+                proj["audience_rewrite_stale"] = {"at": now, "version_id": new_ver_id, "voice_only": voice_only}
+                proj["audience"] = state
+            else:
+                patch_kind = str(patch.get("kind") or fmt)
+                patch_mode = str(patch.get("mode") or "")
+                chs = [copy.deepcopy(c) for c in (novel.get("chapters") or [])]
+                if patch_mode == "chapters" or patch_kind == "chapters":
+                    affected_chapters = sorted({int(c.get("number") or 0) for c in patch.get("chapters") or [] if int(c.get("number") or 0) > 0})
+                    for nc in patch.get("chapters") or []:
+                        num = int(nc.get("number") or 0)
+                        idx = next((i for i, c in enumerate(chs) if isinstance(c, dict) and int(c.get("number") or 0) == num), None)
+                        if idx is None:
+                            raise RuntimeError(f"找不到第{num}章，无法应用改写。")
+                        ch = chs[idx]
+                        old_text = str(ch.get("text") or ch.get("draft") or "")
+                        new_text = str(nc.get("text") or "").strip()
+                        if not new_text:
+                            raise RuntimeError(f"第{num}章改写正文为空，已拦截。")
+                        ch["title"] = str(nc.get("title") or ch.get("title") or "")
+                        ch["text"] = new_text
+                        ch["draft"] = new_text
+                        ch["summary"] = str(nc.get("summary") or ch.get("summary") or "")
+                        ch["chars"] = len(new_text)
+                        ch["stale"] = True
+                        ch["stale_reason"] = "观众审查后改写，待人工确认 + 抽样复检"
+                        ch["stale_at"] = now
+                        ch["needs_review"] = True
+                        ch["audience_rewrite"] = {
+                            "proposal_id": proposal_id_used,
+                            "version_id": new_ver_id,
+                            "rewritten_at": now,
+                            "note": str(note or ""),
+                            "summary": prop.get("summary") or "",
+                            "previous_chars": len(old_text),
+                        }
+                        chs[idx] = ch
+                    novel["chapters"] = chs
+                else:
+                    out = patch.get("outline") or {}
+                    if fmt == FORMAT_SHORT_STORY:
+                        old_ss = copy.deepcopy(novel.get("short_story") or {}) if isinstance(novel.get("short_story"), dict) else {}
+                        new_ss = copy.deepcopy(old_ss)
+                        allowed_ss = {"premise", "positioning", "beats", "ending", "highlights", "chapter_plan", "chapter_note"}
+                        ss_out = out.get("outline") if isinstance(out.get("outline"), dict) else out
+                        for k, v in ss_out.items():
+                            if k not in allowed_ss or v in (None, "", [], {}):
+                                continue
+                            if k == "chapter_plan":
+                                if not isinstance(v, list):
+                                    continue
+                                old_plan = old_ss.get("chapter_plan") if isinstance(old_ss.get("chapter_plan"), list) else []
+                                if old_plan and len(v) != len(old_plan):
+                                    raise RuntimeError(f"大纲改写改变了章节数量（{len(old_plan)} → {len(v)}），已拦截；短篇必须保持章节数不变。")
+                                if not old_plan and old_ss.get("chapter_count") and len(v) != int(old_ss.get("chapter_count") or 0):
+                                    raise RuntimeError("大纲改写改变了章节数量，已拦截。")
+                                new_ss["chapter_plan"] = v
+                            elif k in {"positioning", "premise"} and isinstance(old_ss.get(k), dict) and isinstance(v, dict):
+                                merged = copy.deepcopy(old_ss[k])
+                                protected = {"chapter_count", "target_words", "format", "title"}
+                                for kk, vv in v.items():
+                                    if kk not in protected:
+                                        merged[kk] = vv
+                                new_ss[k] = merged
+                            else:
+                                new_ss[k] = v
+                        novel["short_story"] = new_ss
+                        affected_chapters = sorted({int(c.get("number") or 0) for c in chs if isinstance(c, dict) and int(c.get("number") or 0) > 0})
+                        plan_by_num = {}
+                        for item in new_ss.get("chapter_plan") or []:
+                            if isinstance(item, dict):
+                                try:
+                                    plan_by_num[int(item.get("number") or item.get("index") or 0)] = item
+                                except Exception:
+                                    pass
+                        for ch in chs:
+                            if not isinstance(ch, dict):
+                                continue
+                            num = int(ch.get("number") or 0)
+                            if not num:
+                                continue
+                            if num in plan_by_num:
+                                item = plan_by_num[num]
+                                ch["outline"] = {**(ch.get("outline") or {}), **{k: item.get(k) for k in ("title", "summary", "beats", "hook", "characters") if item.get(k) not in (None, "", [], {})}}
+                                if item.get("title"):
+                                    ch["title"] = str(item.get("title"))
+                            ch["stale"] = True
+                            ch["stale_reason"] = "观众审查后大纲改写，章节正文需按新大纲重新审校/重写"
+                            ch["stale_at"] = now
+                            ch["needs_review"] = True
+                            ch["audience_rewrite"] = {
+                                "proposal_id": proposal_id_used,
+                                "version_id": new_ver_id,
+                                "rewritten_at": now,
+                                "note": str(note or ""),
+                                "summary": prop.get("summary") or "",
+                                "kind": "outline",
+                            }
+                        novel["chapters"] = chs
+                    else:
+                        # long serial: patch chapter plan entries and/or architecture outline fields
+                        old_arch = copy.deepcopy(novel.get("architecture") or {}) if isinstance(novel.get("architecture"), dict) else {}
+                        new_arch = copy.deepcopy(old_arch)
+                        out_plan = out.get("chapter_plan") if isinstance(out, dict) else None
+                        if not out_plan:
+                            out_plan = out.get("plan") if isinstance(out, dict) and isinstance(out.get("plan"), list) else []
+                        if isinstance(out_plan, list) and out_plan:
+                            old_plan = old_arch.get("chapter_plan") if isinstance(old_arch.get("chapter_plan"), list) else []
+                            if old_plan and len(out_plan) != len(old_plan):
+                                raise RuntimeError(f"大纲改写改变了章节规划数量（{len(old_plan)} → {len(out_plan)}），已拦截；长篇必须保持集/章数不变。")
+                            allowed_plan_nums = {int(c.get("number") or 0) for c in chs if isinstance(c, dict)} | {
+                                int(x.get("number") or x.get("index") or 0) for x in old_plan if isinstance(x, dict)
+                            }
+                            clean_plan = []
+                            for item in out_plan:
+                                if not isinstance(item, dict):
+                                    continue
+                                num = int(item.get("number") or item.get("index") or 0)
+                                if not num:
+                                    m = re.match(r"^CH0*(\d+)$", str(item.get("chapter") or item.get("id") or ""), re.I)
+                                    if m:
+                                        num = int(m.group(1))
+                                if num and allowed_plan_nums and num not in allowed_plan_nums:
+                                    raise RuntimeError(f"大纲改写新增了不存在的章节 CH{num:03d}，已拦截（不允许改集/章数量）。")
+                                cp = copy.deepcopy(item)
+                                cp["number"] = num or item.get("number")
+                                clean_plan.append(cp)
+                            if clean_plan:
+                                new_arch["chapter_plan"] = clean_plan
+                        # preserve core architecture fields (ending, volumes, arcs)
+                        for k, v in (out or {}).items():
+                            if k in {"chapter_plan", "plan", "architecture_note", "change_summary"}:
+                                continue
+                            if k in {"ending", "scale", "premise", "world", "power_system", "core_conflict", "positioning"} and v not in (None, "", [], {}):
+                                new_arch[k] = v
+                        novel["architecture"] = new_arch
+                        # sync chapter outlines from plan
+                        plan_map: dict[int, dict[str, Any]] = {}
+                        for item in (new_arch.get("chapter_plan") or []):
+                            if isinstance(item, dict):
+                                num = int(item.get("number") or item.get("index") or 0)
+                                if num:
+                                    plan_map[num] = item
+                        for item in (out.get("chapter_updates") or []) if isinstance(out, dict) else []:
+                            if isinstance(item, dict):
+                                num = int(item.get("number") or item.get("chapter") or 0)
+                                if num:
+                                    plan_map[num] = {**plan_map.get(num, {}), **item}
+                        affected_chapters = sorted(plan_map.keys() or {int(c.get("number") or 0) for c in chs if isinstance(c, dict)})
+                        for ch in chs:
+                            if not isinstance(ch, dict):
+                                continue
+                            num = int(ch.get("number") or 0)
+                            if not num:
+                                continue
+                            if num in plan_map and affected_chapters and (not out.get("chapters") or num in {int(x) for x in (out.get("chapters") or []) if str(x).isdigit()}):
+                                item = plan_map[num]
+                                ch["outline"] = {**(ch.get("outline") or {}), **{k: item.get(k) for k in ("title", "summary", "beats", "hook", "characters", "foreshadow_plant", "foreshadow_payoff") if item.get(k) not in (None, "", [], {})}}
+                                if item.get("title"):
+                                    ch["title"] = str(item.get("title"))
+                            if not affected_chapters or num in affected_chapters:
+                                ch["stale"] = True
+                                ch["stale_reason"] = "观众审查后大纲改写，章节正文需按新大纲重新审校/重写"
+                                ch["stale_at"] = now
+                                ch["needs_review"] = True
+                                ch["audience_rewrite"] = {
+                                    "proposal_id": proposal_id_used,
+                                    "version_id": new_ver_id,
+                                    "rewritten_at": now,
+                                    "note": str(note or ""),
+                                    "summary": prop.get("summary") or "",
+                                    "kind": "outline",
+                                }
+                        novel["chapters"] = chs
+                novel["audience"] = state
+            # create gate
+            old_iter = int(gate_prev.get("iteration") or 0)
+            total_prev = int(gate_prev.get("total_iterations") or 0)
+            # new iteration = number of rewrites in current cycle; if previous gate released or no gate -> 1 else old+1
+            new_iteration = 1 if (not gate_prev or not gate_prev.get("blocked")) else old_iter + 1
+            gate = {
+                "blocked": True,
+                "version_id": new_ver_id,
+                "baseline_run_id": str(gate_prev.get("baseline_run_id") or prop.get("baseline_run_id") or ""),
+                "baseline_score": float(gate_prev.get("baseline_score") if gate_prev.get("baseline_score") is not None else ((state.get("latest_run") or {}).get("overall_score") or 0) or 0),
+                "baseline_verdict": str(gate_prev.get("baseline_verdict") or ((state.get("latest_run") or {}).get("verdict") or "")),
+                "iteration": new_iteration,
+                "total_iterations": total_prev + 1,
+                "max_auto_iterations": aud_mod.MAX_AUTO_ITERATIONS,
+                "requires_confirm": True,
+                "requires_recheck": True,
+                "recheck_passed": False,
+                "needs_human": False,
+                "reason": (
+                    "声音重生成建议已人工确认：已产出新版本，仅重生成配音/旁白/混音（锁声线+DSP后处理+硬质检），旧配音与下游成片已标记 stale；请重新跑配音/审声并复检。"
+                    if voice_only else
+                    "改写已应用，等待人工确认改写稿 + 抽样复检（10 组长 + 20–50 观众）；期间禁止进入首帧/配音/H3 批量生成与合片。下游切片/首帧/配音/视频已标记 stale。"
+                ),
+                "target": target,
+                "scope": prop.get("scope") or {},
+                "affected_episodes": affected_eps,
+                "affected_scenes": sorted({str(sid) for p in patch.get("episodes") or [] for sid in (p.get("scene_ids") or []) if sid}),
+                "affected_chapters": affected_chapters,
+                "confirmed_eps": {},
+                "confirm_passed": False,
+                "force_passed": False,
+                "created_at": now,
+                "proposal_id": proposal_id_used,
+            }
+            state["gate"] = gate
+            state["iteration"] = new_iteration
+            # create new version snapshot (post-apply)
+            after_snap = self._audience_capture_snapshot(novel, proj, fmt, patch)
+            ver_meta = {
+                "version_id": new_ver_id,
+                "created_at": now,
+                "kind": "voice_regeneration" if voice_only else "rewrite",
+                "label": (
+                    f"人工确认声音重生成 · {aud_mod._target_label(target, {'project_type': fmt})}"
+                    if voice_only else (f"观众审查改写 · {aud_mod._target_label(target, {'project_type': fmt})}" if target else "观众审查改写")
+                ),
+                "voice_only": bool(voice_only),
+                "summary": prop.get("summary") or "",
+                "target": target,
+                "diff": {
+                    "changes": (prop.get("diff") or {}).get("changes", [])[:80],
+                    "text": (prop.get("diff") or {}).get("text", "")[:12000],
+                    "change_count": int((prop.get("diff") or {}).get("change_count") or 0),
+                },
+                "checks": prop.get("checks") or {"errors": [], "locks_preserved": True},
+                "warnings": prop.get("warnings") or [],
+                "proposal_id": proposal_id_used,
+                "parent_version": state.get("active_version") or "v1",
+                "affected_episodes": affected_eps,
+                "affected_chapters": affected_chapters,
+                "stale_marked": stale_marked,
+                "status": "active",
+                "recheck_status": "",
+            }
+            (paths["versions"] / f"{new_ver_id}.json").write_text(
+                json.dumps({**ver_meta, "snapshot": after_snap}, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            versions = list(state.get("versions") or [])
+            for v in versions:
+                if v.get("status") == "active":
+                    v["status"] = "superseded"
+            versions.append(ver_meta)
+            state["versions"] = versions
+            state["active_version"] = new_ver_id
+            prop["applied"] = True
+            prop["applied_at"] = now
+            prop["applied_version"] = new_ver_id
+            prop["apply_note"] = str(note or "")
+            pfile.write_text(json.dumps(prop, ensure_ascii=False, indent=2), encoding="utf-8")
+            state["pending_proposal_id"] = ""
+            for m in state.get("proposals") or []:
+                if m.get("proposal_id") == proposal_id:
+                    m["applied"] = True
+                    m["applied_version"] = new_ver_id
+            self._audience_save_ctx(novel, proj, fmt, state)
+            try:
+                from app.video import runlog as _runlog
+                _runlog.log(f"✍️ 已应用观众审查改写 {proposal_id} → {new_ver_id}（{prop.get('summary') or ''}）；下游 stale 切片 {stale_marked['clips']} / 集 {stale_marked['episodes_total']}", kind="video")
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "version_id": new_ver_id,
+            "proposal": self._audience_compact_proposal(prop),
+            "gate": gate,
+            "stale_marked": stale_marked,
+            "state": self.audience_get(novel_id),
+        }
+
+    def audience_rewrite_rollback(self, novel_id: str, version_id: str, *, note: str = "") -> dict[str, Any]:
+        with self._lock(novel_id):
+            paths = self._audience_paths(novel_id)
+            video = paths["versions"] / f"{version_id}.json"
+            if not video.exists():
+                raise RuntimeError("找不到目标版本快照，无法回滚。")
+            snap_data = json.loads(video.read_text(encoding="utf-8"))
+            snap = snap_data.get("snapshot") or {}
+            novel, proj, fmt, state = self._audience_ctx(novel_id)
+            if fmt == FORMAT_SHORT_DRAMA and proj is None:
+                raise RuntimeError("短剧项目缺少 project.json，无法回滚。")
+            busy = self._audience_video_busy(proj)
+            if busy:
+                raise RuntimeError(busy)
+            self._audience_restore_snapshot(novel, proj, fmt, state, snap)
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            versions = list(state.get("versions") or [])
+            target_idx = next((i for i, v in enumerate(versions) if v.get("version_id") == version_id), None)
+            if target_idx is None:
+                raise RuntimeError("版本元数据缺失，无法回滚。")
+            for i, v in enumerate(versions):
+                if i == target_idx:
+                    v["status"] = "active"
+                    v["rolled_back_at"] = now
+                    v["rollback_note"] = str(note or "")
+                elif i > target_idx:
+                    v["status"] = "rolled_back"
+                else:
+                    if v.get("status") == "active":
+                        v["status"] = "superseded"
+            state["versions"] = versions
+            state["active_version"] = version_id
+            state["pending_proposal_id"] = ""
+            self._audience_save_ctx(novel, proj, fmt, state)
+            try:
+                from app.video import runlog as _runlog
+                _runlog.log(f"↩️ 观众审查版本回滚：{version_id}（gate 已恢复为该版本状态）", kind="video")
+            except Exception:
+                pass
+        return {"ok": True, "active_version": version_id, "state": self.audience_get(novel_id)}
+
+    def _audience_release_gate(self, state: dict[str, Any], *, force: bool = False, note: str = "") -> None:
+        gate = dict(state.get("gate") or {})
+        if not gate:
+            raise RuntimeError("没有待放行的观众改写闸门。")
+        if not force:
+            if gate.get("requires_recheck") and not gate.get("recheck_passed"):
+                raise RuntimeError("改写后还未完成抽样复检（10 组长 + 20–50 观众）。请先跑抽样复检，或使用强制通过。")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        gate["blocked"] = False
+        gate["requires_confirm"] = False
+        gate["requires_recheck"] = False
+        gate["recheck_passed"] = True
+        gate["confirm_passed"] = True
+        gate["needs_human"] = False
+        gate["max_iterations_reached"] = False
+        gate["released_at"] = now
+        gate["release_note"] = str(note or "")
+        if force:
+            gate["force_passed"] = True
+            gate["force_passed_at"] = now
+            gate["reason"] = "人工强制通过：已放行（下游切片/首帧/配音/视频仍为 stale，需重新生成并重审）。"
+        else:
+            gate["reason"] = "人工确认 + 抽样复检通过，已放行（下游切片/首帧/配音/视频仍为 stale，需重新生成并重审）。"
+        state["gate"] = gate
+
+    def audience_confirm(self, novel_id: str, *, note: str = "") -> dict[str, Any]:
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id)
+            gate = dict(state.get("gate") or {})
+            if not gate:
+                raise RuntimeError("没有待确认的观众审查改写。")
+            if not gate.get("blocked"):
+                return {"ok": True, "already_released": True, "gate": gate, "state": self.audience_get(novel_id)}
+            if gate.get("requires_recheck") and not gate.get("recheck_passed"):
+                raise RuntimeError("请先完成抽样复检（10 组长 + 20–50 观众）并通过，再人工确认放行；或使用强制通过。")
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if fmt == FORMAT_SHORT_DRAMA and proj is not None:
+                affected = {int(e) for e in gate.get("affected_episodes") or []}
+                scripts = [copy.deepcopy(s) for s in (proj.get("episode_scripts") or [])]
+                for s in scripts:
+                    if not isinstance(s, dict):
+                        continue
+                    epn = int(s.get("episode") or 0)
+                    if not affected or epn in affected:
+                        s["confirmed"] = True
+                        s["confirmed_at"] = now
+                        s["stale"] = False
+                        s.pop("stale_reason", None)
+                        s["audience_confirmed_at"] = now
+                        if gate.get("version_id"):
+                            s["audience_version"] = gate.get("version_id")
+                proj["episode_scripts"] = scripts
+                proj["audience"] = state
+            else:
+                for ch in novel.get("chapters") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    ch["stale"] = False
+                    ch.pop("stale_reason", None)
+                    ch["audience_confirmed_at"] = now
+                    if gate.get("version_id"):
+                        ch["audience_version"] = gate.get("version_id")
+                novel["audience"] = state
+            self._audience_release_gate(state, force=False, note=note or "人工确认改写稿")
+            self._audience_save_ctx(novel, proj, fmt, state)
+            try:
+                from app.video import runlog as _runlog
+                _runlog.log("✅ 人工确认观众审查改写，闸门放行（下游 stale 切片/首帧/视频需重新确认/重生成）", kind="video")
+            except Exception:
+                pass
+            gate = state.get("gate") or {}
+        return {"ok": True, "gate": gate, "state": self.audience_get(novel_id)}
+
+    def audience_force_pass(self, novel_id: str, *, note: str = "") -> dict[str, Any]:
+        with self._lock(novel_id):
+            novel, proj, fmt, state = self._audience_ctx(novel_id)
+            gate = dict(state.get("gate") or {})
+            if not gate:
+                raise RuntimeError("没有待放行的观众改写闸门。")
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if fmt == FORMAT_SHORT_DRAMA and proj is not None:
+                affected = {int(e) for e in gate.get("affected_episodes") or []}
+                scripts = [copy.deepcopy(s) for s in (proj.get("episode_scripts") or [])]
+                for s in scripts:
+                    if not isinstance(s, dict):
+                        continue
+                    epn = int(s.get("episode") or 0)
+                    if not affected or epn in affected:
+                        s["confirmed"] = True
+                        s["confirmed_at"] = now
+                        s["stale"] = False
+                        s.pop("stale_reason", None)
+                        s["audience_confirmed_at"] = now
+                        s["audience_force_passed"] = True
+                proj["episode_scripts"] = scripts
+                proj["audience"] = state
+            else:
+                for ch in novel.get("chapters") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    ch["stale"] = False
+                    ch.pop("stale_reason", None)
+                    ch["audience_confirmed_at"] = now
+                    ch["audience_force_passed"] = True
+                novel["audience"] = state
+            self._audience_release_gate(state, force=True, note=note or "人工强制通过")
+            self._audience_save_ctx(novel, proj, fmt, state)
+            gate = state.get("gate") or {}
+        return {"ok": True, "gate": gate, "state": self.audience_get(novel_id)}
+
+    def _audience_gate_check(self, proj: dict[str, Any] | None, ep: int | None = None) -> None:
+        if not isinstance(proj, dict):
+            return
+        gate = ((proj.get("audience") or {}).get("gate") or {}) if isinstance(proj.get("audience"), dict) else {}
+        if not gate or not gate.get("blocked"):
+            return
+        affected = {int(x) for x in (gate.get("affected_episodes") or []) if str(x).isdigit()}
+        if ep is not None and affected and int(ep) not in affected:
+            return
+        reason = str(gate.get("reason") or "观众审查改写待复检/人工确认")
+        raise RuntimeError(
+            "观众审查改写闸门已锁定：" + reason
+            + "。请先在「观众市场校验 / 审查后改写」完成抽样复检（10组长 + 20–50观众）并人工确认放行，"
+            "再进入首帧/配音/H3 批量生成或合片；已标 stale 的切片/首帧/配音/视频需要重新确认或重生成。"
+        )
+
+    def _audience_on_script_confirmed(self, proj: dict[str, Any], ep: int) -> None:
+        aud = proj.get("audience")
+        if not isinstance(aud, dict):
+            return
+        gate = aud.get("gate")
+        if not isinstance(gate, dict) or not gate.get("blocked"):
+            return
+        affected = {int(x) for x in (gate.get("affected_episodes") or []) if str(x).isdigit()}
+        if affected and int(ep) not in affected:
+            return
+        conf = dict(gate.get("confirmed_eps") or {})
+        conf[str(int(ep))] = True
+        gate["confirmed_eps"] = conf
+        scripts = {int(s.get("episode") or 0): s for s in proj.get("episode_scripts") or [] if isinstance(s, dict)}
+        all_done = bool(affected) and all(bool((scripts.get(e) or {}).get("confirmed")) for e in affected)
+        gate["confirm_passed"] = all_done
+        if all_done and gate.get("recheck_passed"):
+            gate["blocked"] = False
+            gate["requires_confirm"] = False
+            gate["released_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            gate["reason"] = "人工确认改写稿 + 抽样复检通过，已放行（下游 stale 切片/首帧/配音/视频需重新生成或重审）。"
+        elif all_done:
+            gate["requires_confirm"] = False
+            gate["reason"] = "改写稿已人工确认，待抽样复检（10 组长 + 20–50 观众）通过后放行。"
+        aud["gate"] = gate
+        proj["audience"] = aud
+
 
     def load_project_public(self, novel_id: str) -> dict:
         """只读读取（启动自检等场景用，不加锁、不写盘）。"""
@@ -5984,6 +9307,8 @@ class VideoPipeline:
             ]
             if not eps:
                 raise RuntimeError(f"找不到第 {ep} 集" if ep else "还没有集列表")
+            for episode in eps:
+                self._audience_gate_check(proj, int(episode.get("index") or 0))
             q = list(proj.get("queue") or [])
             cur = int(proj.get("queue_cursor") or 0)
             pending = {
@@ -5999,7 +9324,7 @@ class VideoPipeline:
                     if not cid:
                         continue
                     has_sb = bool((cl.get("assets") or {}).get("storyboard"))
-                    if has_sb and not force:
+                    if has_sb and not force and not cl.get("stale"):
                         continue
                     if (ei, cid) in pending:
                         continue
@@ -6054,6 +9379,8 @@ class VideoPipeline:
             ]
             if not eps:
                 raise RuntimeError(f"找不到第 {ep} 集" if ep else "还没有集列表")
+            for episode in eps:
+                self._audience_gate_check(proj, int(episode.get("index") or 0))
             q = list(proj.get("queue") or [])
             cur = int(proj.get("queue_cursor") or 0)
             pending = {
@@ -6070,6 +9397,9 @@ class VideoPipeline:
                     if not cid:
                         continue
                     assets = cl.get("assets") or {}
+                    if cl.get("stale") and not force:
+                        skipped.append(cid)
+                        continue
                     if not assets.get("storyboard") and not force:
                         skipped.append(cid)
                         continue
@@ -6139,6 +9469,7 @@ class VideoPipeline:
     ) -> dict:
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
+            self._audience_gate_check(proj, ep)
             cl = self._find_clip(proj, ep, clip_id)
             if not cl:
                 raise RuntimeError("找不到该片")
@@ -6190,6 +9521,19 @@ class VideoPipeline:
             q[cur:cur] = extra
             proj["queue"] = q
             cl["status"] = "requeued"
+            if cl.get("stale"):
+                cl["stale"] = False
+                cl.pop("stale_reason", None)
+                cl.pop("stale_at", None)
+                cl.pop("asset_stale", None)
+                cl["audience_rework_requeued"] = True
+            for ep_obj in proj.get("episodes") or []:
+                if isinstance(ep_obj, dict) and int(ep_obj.get("index") or 0) == int(ep):
+                    if ep_obj.get("stale") or ep_obj.get("assemble_stale"):
+                        ep_obj["stale"] = False
+                        ep_obj.pop("stale_reason", None)
+                        ep_obj["assemble_stale"] = False
+                        ep_obj["audience_rework_requeued"] = True
             cl.pop("render_error", None)
             proj["error"] = ""
             proj["queue_failures"] = [
@@ -7093,6 +10437,7 @@ class VideoPipeline:
 
     def export(self, novel_id: str, *, force: bool = False) -> dict:
         proj = load_project(self._root(), novel_id)
+        self._audience_gate_check(proj, None)
         gate = proj.get("cover_gate") or {}
         if (
             not force
@@ -7110,27 +10455,86 @@ class VideoPipeline:
             "cover_gate": gate,
         }
 
+    def _cast_state_file(self, novel_id: str) -> Path:
+        return video_dir(self._root(), novel_id) / "cast_jobs.json"
+
+    def _save_cast_state_locked(self, novel_id: str) -> None:
+        """Persist cast queue/jobs so page refresh / server restart keeps status."""
+        try:
+            jobs = self._cast_jobs.get(novel_id) or {}
+            q = list(self._cast_queues.get(novel_id) or [])
+            data = {"jobs": jobs, "queue": q, "saved_at": time.time()}
+            path = self._cast_state_file(novel_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
+
+    def _ensure_cast_state_loaded_locked(self, novel_id: str) -> None:
+        """Load persisted cast jobs once; mark orphaned running/queued as interrupted."""
+        if novel_id in self._cast_jobs:
+            return
+        jobs: dict[str, dict[str, Any]] = {}
+        path = self._cast_state_file(novel_id)
+        loaded = False
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("jobs"), dict):
+                    jobs = {str(k): dict(v) for k, v in raw["jobs"].items() if isinstance(v, dict)}
+                    loaded = True
+            except Exception:
+                jobs = {}
+        # 没有存活 worker 时，持久化文件里的 running/queued 都是上次进程残留
+        worker = self._cast_workers.get(novel_id)
+        alive = bool(worker and worker.is_alive())
+        changed = False
+        if not alive:
+            for job in jobs.values():
+                if job.get("status") in {"queued", "running"}:
+                    job["status"] = "error"
+                    job["pct"] = 100
+                    job["message"] = "任务已中断"
+                    job["error"] = "服务重启/任务中断，请重新点击「补全缺失定妆」"
+                    job["updated_at"] = time.time()
+                    changed = True
+        self._cast_jobs[novel_id] = jobs
+        self._cast_queues.setdefault(novel_id, deque())
+        if changed:
+            self._save_cast_state_locked(novel_id)
+        elif not loaded and not jobs:
+            pass
+
     def cast_ref_jobs_snapshot(self, novel_id: str) -> dict[str, dict[str, Any]]:
         with self._cast_lock:
+            self._ensure_cast_state_loaded_locked(novel_id)
             jobs = dict(self._cast_jobs.get(novel_id) or {})
-        # drop stale done/error after a short window so UI can clear
+        # 保留最近一段时间的状态，刷新页面/切回定妆页还能在「任务流」里看到结果
+        # （之前 12 秒就把 done/error 丢弃，刷新后就什么都不知道了）
         now = time.time()
         out: dict[str, dict[str, Any]] = {}
         for name, job in jobs.items():
             st = job.get("status")
-            if st in {"done", "error", "skipped"} and now - float(job.get("updated_at") or 0) > 12:
+            age = now - float(job.get("updated_at") or 0)
+            if st in {"done", "skipped"} and age > 1800:
+                continue
+            if st == "error" and age > 7200:
                 continue
             out[name] = dict(job)
         return out
 
     def _set_cast_job(self, novel_id: str, name: str, **fields: Any) -> None:
         with self._cast_lock:
+            self._ensure_cast_state_loaded_locked(novel_id)
             bucket = self._cast_jobs.setdefault(novel_id, {})
             cur = dict(bucket.get(name) or {})
             cur.update(fields)
             cur["name"] = name
             cur["updated_at"] = time.time()
             bucket[name] = cur
+            self._save_cast_state_locked(novel_id)
 
     def add_character(
         self,
@@ -7448,6 +10852,7 @@ class VideoPipeline:
         queued: list[str] = []
         already: list[str] = []
         with self._cast_lock:
+            self._ensure_cast_state_loaded_locked(novel_id)
             q = self._cast_queues.setdefault(novel_id, deque())
             jobs = self._cast_jobs.setdefault(novel_id, {})
             for n in names:
@@ -7473,6 +10878,7 @@ class VideoPipeline:
                 }
                 q.append(item)
                 queued.append(n)
+            self._save_cast_state_locked(novel_id)
             worker = self._cast_workers.get(novel_id)
             need_start = queued and not (worker and worker.is_alive())
             if need_start:
@@ -7501,8 +10907,10 @@ class VideoPipeline:
                     q = self._cast_queues.get(novel_id) or deque()
                     if not q:
                         self._cast_workers.pop(novel_id, None)
+                        self._save_cast_state_locked(novel_id)
                         break
                     item = q.popleft()
+                    self._save_cast_state_locked(novel_id)
                 name = item["name"]
                 try:
                     self._set_cast_job(
@@ -7528,6 +10936,22 @@ class VideoPipeline:
                             pct=100,
                             message="已有定妆，已跳过",
                         )
+                    elif result.get("pending_review"):
+                        self._set_cast_job(
+                            novel_id,
+                            name,
+                            status="review",
+                            pct=100,
+                            message="待人工核对年龄/皱纹（通过入库 / 退回重抽）",
+                            rel="",
+                            pending_rel=result.get("pending_rel") or result.get("rel") or "",
+                            prompt=result.get("prompt") or "",
+                            seed=result.get("seed") or "",
+                            face_id=result.get("face_id") or "",
+                            age_stage=result.get("age_stage") or "",
+                            role_type=result.get("role_type") or "",
+                            age_range=result.get("age_range") or "",
+                        )
                     else:
                         self._set_cast_job(
                             novel_id,
@@ -7536,6 +10960,12 @@ class VideoPipeline:
                             pct=100,
                             message="定妆完成",
                             rel=result.get("rel") or "",
+                            prompt=result.get("prompt") or "",
+                            seed=result.get("seed") or "",
+                            face_id=result.get("face_id") or "",
+                            age_stage=result.get("age_stage") or "",
+                            role_type=result.get("role_type") or "",
+                            age_range=result.get("age_range") or "",
                         )
                         try:
                             with self._lock(novel_id):
@@ -7557,6 +10987,87 @@ class VideoPipeline:
         finally:
             runlog.unbind(token)
 
+    def _cast_image_gate(self, path: Path) -> dict:
+        """定妆入库硬闸：InsightFace 必须仅 1 张脸，且不能空图/边缘裁切/脸占比异常/双脸。"""
+        from app.video.vision_guard import inspect_image
+
+        p = Path(path)
+        res: dict = {"ok": False, "reasons": [], "notes": "", "probe": {}}
+        try:
+            if not p.is_file() or p.stat().st_size < CAST_REF_MIN_BYTES:
+                res["reasons"].append("empty_or_tiny_image")
+                return res
+        except OSError:
+            res["reasons"].append("unreadable_image")
+            return res
+        probe = inspect_image(p, expected_faces=1, timeout=120.0)
+        res["probe"] = probe
+        if not probe.get("checked"):
+            res["reasons"].append("vision_guard_unavailable")
+            res["notes"] = str(probe.get("note") or "")
+            return res
+        faces = int(probe.get("faces") or 0)
+        if faces != 1:
+            res["reasons"].append(f"face_count={faces}")
+        for r in probe.get("reasons") or []:
+            # 定妆特写皮肤/发丝细纹会让 garbled_text 误报，只保留双脸/叠脸硬伤
+            if r in {"duplicate_face", "ghosting"} and r not in res["reasons"]:
+                res["reasons"].append(r)
+        boxes = probe.get("face_boxes") or []
+        size = probe.get("size") or []
+        if faces == 1 and boxes and len(size) >= 2:
+            W, H = float(size[0]), float(size[1])
+            x1, y1, x2, y2 = [float(v) for v in boxes[0][:4]]
+            fw, fh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+            area_ratio = (fw * fh) / max(1.0, W * H)
+            cx, cy = (x1 + x2) / 2.0 / W, (y1 + y2) / 2.0 / H
+            res["metrics"] = {
+                "faces": faces,
+                "face_w_ratio": round(fw / W, 3),
+                "face_h_ratio": round(fh / H, 3),
+                "face_area_ratio": round(area_ratio, 4),
+                "face_cx": round(cx, 3),
+                "face_cy": round(cy, 3),
+                "size": [int(W), int(H)],
+            }
+            # 边缘裁切：脸框贴到画面边界（允许极窄余量）
+            if x1 <= W * 0.01 or y1 <= H * 0.01 or x2 >= W * 0.99 or y2 >= H * 0.99:
+                res["reasons"].append("face_edge_crop")
+            # 脸占比异常：太小=远景/空白，太大=只剩半张脸
+            if fw / W < 0.12 or fh / H < 0.12 or area_ratio < 0.015:
+                res["reasons"].append("face_too_small")
+            if area_ratio > 0.62:
+                res["reasons"].append("face_too_large")
+            if abs(cx - 0.5) > 0.22 or abs(cy - 0.5) > 0.32:
+                res["reasons"].append("face_off_center")
+        res["reasons"] = list(dict.fromkeys(res["reasons"]))
+        res["ok"] = not res["reasons"]
+        res["notes"] = "；".join(
+            [str(probe.get("notes") or "")] + [f"gate:{r}" for r in res["reasons"]]
+        ).strip("；")
+        return res
+
+    def _cast_llm_extra(self, proj: dict, ch: dict) -> str:
+        sd = proj.get("short_drama") or {}
+        pur = proj.get("purify") or {}
+        bits = []
+        if pur.get("logline"):
+            bits.append(f"故事梗概：{pur.get('logline')}")
+        if sd.get("era"):
+            bits.append(f"年代背景：{sd.get('era')}")
+        for sc in sd.get("stage_cards") or []:
+            if not isinstance(sc, dict):
+                continue
+            if sc.get("face_id") and sc.get("face_id") == ch.get("face_id"):
+                bits.append(
+                    f"阶段卡：{sc.get('stage') or ''}；服装：{sc.get('clothing') or ''}；"
+                    f"性格：{sc.get('personality') or ''}；剧情反差：{sc.get('contrast') or ''}"
+                )
+                break
+        if ch.get("personality"):
+            bits.append(f"性格：{ch.get('personality')}")
+        return "；".join(bits)
+
     def _generate_one_cast_ref(
         self,
         novel_id: str,
@@ -7566,10 +11077,11 @@ class VideoPipeline:
         missing_only: bool = True,
         note: str = "",
     ) -> dict:
-        """Generate one character ref; lock only around project IO, not GPU."""
+        """Generate one character ref; lock only around project IO, not GPU/LLM."""
         from app.video.novel_cast import (
             face_file_is_duplicate,
             face_seed_key,
+            llm_cast_prompt,
             note_changes_identity,
             prepare_character_lock,
             ref_prompt_for_character,
@@ -7577,9 +11089,11 @@ class VideoPipeline:
         from app.video.render_spec import compose_image_prompt
 
         suggestion = (note or "").strip()
+        proj_snapshot: dict = {}
         with self._lock(novel_id):
             novel = self.store.load_novel(novel_id)
             proj = load_project(self._root(), novel_id)
+            proj_snapshot = json.loads(json.dumps(proj, ensure_ascii=False, default=str))
             locks = proj.get("locks") or {}
             chars = list(locks.get("characters") or [])
             ch = next((c for c in chars if (c.get("name") or "") == name), None)
@@ -7594,8 +11108,9 @@ class VideoPipeline:
             card = bible_mod.find_card(bible, "character", name)
             if card:
                 ch = bible_mod.apply_bible_to_lock(ch, card, kind="character")
+            # 定妆一律 1:1 方图（避免 16:9 宽画幅引出双脸/双人）
             ch = prepare_character_lock(
-                ch, novel, style_label=style_label, aspect=aspect, note=suggestion
+                ch, novel, style_label=style_label, aspect="1:1", note=suggestion
             )
             if card:
                 _locked_fid = bible_mod.get_field(card, "face_id")
@@ -7604,16 +11119,20 @@ class VideoPipeline:
                     ch["face_id_locked"] = True
             face_id = ch.get("face_id") or f"face_{name}"
             seed_key = ch.get("seed") or face_seed_key(ch)
-            ref_prompt = ch.get("ref_prompt") or ref_prompt_for_character(
-                ch, style_label=style_label, aspect=aspect, note=suggestion
-            )
             vroot = video_dir(self._root(), novel_id)
             refs_dir = vroot / "locks" / "refs"
             refs_dir.mkdir(parents=True, exist_ok=True)
             safe = "".join(c for c in name if c.isalnum() or c in "_-") or "char"
             path = refs_dir / f"{safe}_face.png"
             rel = str(path.relative_to(vroot))
-            exists = path.is_file()
+            exists = cast_ref_is_valid(vroot, rel)
+            if not exists and path.is_file():
+                # 上次失败留下的纯色兜底图：删掉再重画，不能被 skip 或当成锁脸参考
+                try:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".meta.json").unlink(missing_ok=True)
+                except Exception:
+                    pass
             if exists and not force and missing_only:
                 ch["ref_images"] = [rel]
                 ch["face_id"] = face_id
@@ -7631,6 +11150,31 @@ class VideoPipeline:
                 save_project(self._root(), proj)
                 return {"skipped": True, "rel": rel, "name": name}
 
+        # ── Qwen 逐人生成自然英语定妆 Prompt（不再用中文词表直译堆标签） ──
+        need_llm_prompt = (
+            str(ch.get("prompt_source") or "") != "qwen_cast"
+            or not str(ch.get("prompt_en") or "").strip()
+            or ch.get("prompt_manual")
+        )
+        if need_llm_prompt:
+            self._set_cast_job(
+                novel_id, name, status="running", pct=16,
+                message="Qwen 生成自然英语定妆 Prompt…", note=suggestion,
+            )
+            extra = self._cast_llm_extra(proj_snapshot, ch)
+            llm_prompt = llm_cast_prompt(self._crew(), ch, novel, extra=extra)
+            ch["prompt_en"] = llm_prompt
+            ch["prompt_source"] = "qwen_cast"
+            ch["prompt_manual"] = False
+            # 同步中文描述结构（去掉旧默认锁行）
+            runlog.log(f"🧠 定妆 Prompt（Qwen · {name}）：{llm_prompt[:180]}", kind="video")
+        ref_prompt = ref_prompt_for_character(
+            ch, style_label=style_label, aspect="1:1", note=suggestion
+        )
+        ch["ref_prompt"] = ref_prompt
+        if suggestion:
+            ch["rework_note"] = suggestion
+
         self._set_cast_job(
             novel_id,
             name,
@@ -7638,16 +11182,45 @@ class VideoPipeline:
             pct=35,
             message="生图中…" + (f" · 建议：{suggestion[:36]}" if suggestion else ""),
             note=suggestion,
+            prompt=ref_prompt,
+            ref=rel,
+            seed=seed_key,
+            face_id=face_id,
+            age_stage=ch.get("age_stage"),
+            role_type=ch.get("role_type"),
+            age_range=ch.get("age_range"),
         )
         img, _, _ = get_providers(providers)
         tip = f" · 建议：{suggestion[:60]}" if suggestion else ""
         runlog.log(
-            f"🎨 定妆参考：{name} · {ch.get('gender')}/{ch.get('age')}岁/{ch.get('hair')}"
+            f"🎨 定妆参考：{name} · {ch.get('age_stage')}/{ch.get('role_type')}/{ch.get('gender')}/{ch.get('age')}岁"
             f"{'（重绘）' if exists and force else ''}{tip}",
             kind="video",
         )
+        # 旧图入库硬闸：双脸/裁切/空图的旧参考绝不拿来当 IP-Adapter 自锁参考
+        old_gate = self._cast_image_gate(path) if path.is_file() else {"ok": False, "reasons": ["missing"]}
+        old_ok = bool(exists and old_gate.get("ok"))
+        if exists and not old_ok:
+            runlog.log(
+                f"定妆旧图体检不合格（{'/'.join(old_gate.get('reasons') or [])}）：{name}，丢弃旧图并重抽",
+                kind="video",
+            )
         # identity-changing note → no self-IP (avoid locking wrong gender/hair)
-        use_self_ip = bool(exists and force and not note_changes_identity(suggestion))
+        use_self_ip = bool(old_ok and force and not note_changes_identity(suggestion))
+        if use_self_ip:
+            # 自锁旧参考图（Flux + IP-Adapter）必须走 ComfyUI；ComfyUI 不在线时
+            # 直接走纯文生图重绘，否则重绘必然报「ComfyUI 不在线」。
+            try:
+                import urllib.request
+
+                _comfy = (os.environ.get("COMFYUI_URL") or "http://127.0.0.1:8188").rstrip("/")
+                with urllib.request.urlopen(_comfy + "/system_stats", timeout=1.0) as _r:
+                    _comfy_ok = getattr(_r, "status", 0) == 200
+            except Exception:
+                _comfy_ok = False
+            if not _comfy_ok:
+                use_self_ip = False
+                runlog.log("定妆重绘：ComfyUI 不在线，本次不锁旧参考图（改走文生图）", kind="video")
         # 画风漂移保护：旧参考图若是别的画风（比如二次元），自锁会把画风一起带回来
         if use_self_ip:
             from app.video.render_spec import prompt_matches_style
@@ -7664,18 +11237,55 @@ class VideoPipeline:
                     f"定妆重绘：旧图不是「{style_label}」画风，本次不锁旧参考图（避免画风被带回）",
                     kind="video",
                 )
-        for attempt in range(3):
+        # 重绘失败时保留旧定妆，但只有「旧图通过硬闸」才保留；旧图不合格直接丢弃
+        backup_png = None
+        backup_meta = None
+        if exists and force and path.is_file():
+            if old_ok:
+                try:
+                    backup_png = path.read_bytes()
+                    meta_p = path.with_suffix(".meta.json")
+                    backup_meta = meta_p.read_bytes() if meta_p.is_file() else None
+                except Exception:
+                    backup_png = backup_meta = None
+            else:
+                try:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".meta.json").unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+        def _drop_generated() -> None:
+            try:
+                if backup_png is not None:
+                    path.write_bytes(backup_png)
+                    if backup_meta is not None:
+                        path.with_suffix(".meta.json").write_bytes(backup_meta)
+                    else:
+                        path.with_suffix(".meta.json").unlink(missing_ok=True)
+                else:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".meta.json").unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        last_err = ""
+        last_gate: dict = {}
+        accepted_gate: dict = {}
+        used_seed = seed_key
+        for attempt in range(5):
             seed_try = seed_key if attempt == 0 else face_seed_key(ch, nonce=f"r{attempt}")
             self_ip_on = use_self_ip and attempt == 0
+            self._set_cast_job(
+                novel_id, name, status="running", pct=40 + attempt * 10,
+                message=f"生图中（第 {attempt + 1}/5 次 · 1:1 方图）…",
+            )
             gen_meta = img.generate(
                 path,
                 title=name,
-                subtitle=compose_image_prompt(
-                    ref_prompt,
-                    style=render.get("style"),
-                    aspect=aspect,
-                    video_kind=render.get("video_kind"),
-                ),
+                # 定妆走紧凑 Prompt 直出：不能套 compose_image_prompt（重型风格前缀会把
+                # 年龄/构图挤出 CLIP 77-token 窗口；SDXL 方图会因此丢约束/出双脸）。
+                subtitle=ref_prompt,
                 seed=seed_try,
                 face_refs=[
                     {
@@ -7684,29 +11294,163 @@ class VideoPipeline:
                         "ref_images": [rel] if self_ip_on else [],
                     }
                 ],
-                # flux_weight 走 Flux IP-Adapter 自己的刻度（SDXL 的 weight 不通用）
+                # 定妆：1:1 + IP-Adapter 权重 0.65–0.75（只喂单脸裁剪图）
                 ip_adapter={
                     "enabled": self_ip_on,
-                    "weight": 0.60,
-                    "flux_weight": 0.55,
+                    "weight": 0.70,
+                    "flux_weight": 0.70,
+                    "cast_ref": True,
                 },
                 video_root=vroot,
+                width=768,
+                height=768,
+                negative=(
+                    "multiple people, two faces, twin, duplicate head, cropped head, cut face, out of frame"
+                    + (
+                        ", young woman, young man, smooth youthful skin, teenager, child, makeup, dyed hair"
+                        if str(ch.get("role_type") or "") == "elder"
+                        else ""
+                    )
+                    + (
+                        ", adult man, teenager, old man, mature face, beard"
+                        if str(ch.get("role_type") or "") == "child"
+                        else ""
+                    )
+                ),
             )
             provider_name = str((gen_meta or {}).get("provider") or "")
-            if "placeholder" in provider_name:
-                reason = (
-                    (gen_meta or {}).get("error")
-                    or (gen_meta or {}).get("flux_error")
-                    or (gen_meta or {}).get("comfy_error")
-                    or "生图引擎不可用（ComfyUI 未启动 / Flux 依赖缺失）"
-                )
+            gen_error = str((gen_meta or {}).get("error") or "")
+            provider_p = provider_name.lower()
+            failed = (
+                "placeholder" in provider_p
+                or provider_p.endswith("-fallback")
+                or "error-fallback" in provider_p
+                or bool(gen_error)
+                or (not path.is_file())
+                or path.stat().st_size < CAST_REF_MIN_BYTES
+            )
+            if failed:
+                reason = gen_error or provider_name or "生图引擎不可用（ComfyUI 未启动 / Flux 依赖缺失）"
+                if "out of memory" in reason.lower():
+                    reason = (
+                        "显存不足（GPU 被其它模型占用，例如 Qwen3-32B 文本模型；"
+                        "请先释放显存 / 停文本模型后再点「补全缺失定妆」）"
+                    )
+                _drop_generated()
                 raise RuntimeError(f"定妆出图失败：{reason}")
+            gate = self._cast_image_gate(path)
+            last_gate = gate
+            if not gate.get("ok"):
+                reasoning = "/".join(gate.get("reasons") or ["unknown"])
+                last_err = f"入库硬闸未通过：{reasoning}"
+                runlog.log(
+                    f"定妆入库硬闸拦截：{name} 第 {attempt + 1} 次 · {reasoning} · 丢弃重抽",
+                    kind="video",
+                )
+                _drop_generated()
+                use_self_ip = False
+                continue
             dup, other = face_file_is_duplicate(path, refs_dir)
-            if not dup:
-                break
-            runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
-            use_self_ip = False
-        self._set_cast_job(novel_id, name, status="running", pct=88, message="写入项目…")
+            if dup:
+                last_err = f"撞图：{other}"
+                runlog.log(f"定妆撞图重试：{name} ≈ {other}", kind="video")
+                _drop_generated()
+                use_self_ip = False
+                continue
+            accepted_gate = gate
+            used_seed = seed_try
+            break
+        if not accepted_gate.get("ok"):
+            self._set_cast_job(
+                novel_id, name, status="error", pct=100, message="入库硬闸拦截",
+                error=last_err or "入库硬闸未通过",
+                gate_reasons=last_gate.get("reasons") or [],
+                metrics=last_gate.get("metrics") or {},
+            )
+            raise RuntimeError(f"定妆入库硬闸未通过（已丢弃重抽 5 次）：{last_err}")
+        # 写入硬闸体检结果到侧车
+        try:
+            meta_p = path.with_suffix(".meta.json")
+            meta_obj = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+            meta_obj.update({
+                "cast_gate_ok": True,
+                "cast_gate": {
+                    "ok": True,
+                    "reasons": [],
+                    "metrics": accepted_gate.get("metrics") or {},
+                },
+                "prompt": ref_prompt,
+                "seed": used_seed,
+                "face_id": face_id,
+                "age_stage": ch.get("age_stage"),
+                "role_type": ch.get("role_type"),
+                "age_range": ch.get("age_range"),
+                "outfit": ch.get("outfit"),
+                "era": ch.get("era"),
+            })
+            meta_p.write_text(json.dumps(meta_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+        # 奶奶/爷爷等老年角色：机检通过后仍需人工确认年龄相符才入库
+        pending_review = str(ch.get("role_type") or "") == "elder"
+        if pending_review:
+            pending_dir = refs_dir / "_pending"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            pending_path = pending_dir / path.name
+            try:
+                if pending_path.exists():
+                    pending_path.unlink()
+                path.replace(pending_path)
+                mp = path.with_suffix(".meta.json")
+                if mp.is_file():
+                    mp.replace(pending_path.with_suffix(".meta.json"))
+            except Exception:
+                pass
+            pending_rel = str(pending_path.relative_to(vroot))
+            self._set_cast_job(
+                novel_id, name, status="review", pct=100,
+                message="待人工核对年龄/皱纹是否相符（通过入库 / 退回重抽）",
+                pending_rel=pending_rel,
+                prompt=ref_prompt, seed=used_seed, face_id=face_id,
+                age_stage=ch.get("age_stage"), role_type=ch.get("role_type"),
+                age_range=ch.get("age_range"),
+                metrics=accepted_gate.get("metrics") or {},
+            )
+            # 保存结构化字段/Qwen prompt 到 lock 与设定库，但先不写 ref_images
+            with self._lock(novel_id):
+                proj2 = load_project(self._root(), novel_id)
+                locks2 = proj2.get("locks") or {}
+                chars2 = list(locks2.get("characters") or [])
+                for i, c in enumerate(chars2):
+                    if (c.get("name") or "") == name:
+                        merged = dict(c)
+                        merged.update({k: ch.get(k) for k in (
+                            "age_stage", "role_type", "age_range", "gender", "age", "hair",
+                            "outfit", "era", "clothing", "appearance", "prompt_en",
+                            "prompt_source", "ref_prompt", "seed", "face_id", "rework_note",
+                        ) if ch.get(k) is not None})
+                        merged["face_id"] = face_id
+                        merged["ref_images"] = []
+                        chars2[i] = merged
+                        break
+                locks2["characters"] = chars2
+                proj2["locks"] = harden_locks(locks2)
+                save_project(self._root(), proj2)
+            return {
+                "skipped": False, "pending_review": True, "name": name,
+                "rel": pending_rel, "pending_rel": pending_rel,
+                "prompt": ref_prompt, "seed": used_seed, "face_id": face_id,
+                "gender": ch.get("gender"), "hair": ch.get("hair"),
+                "age_stage": ch.get("age_stage"), "role_type": ch.get("role_type"),
+                "age_range": ch.get("age_range"),
+            }
+
+        self._set_cast_job(
+            novel_id, name, status="running", pct=88, message="写入项目…",
+            prompt=ref_prompt, seed=used_seed, face_id=face_id,
+            metrics=accepted_gate.get("metrics") or {},
+        )
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
             locks = proj.get("locks") or {}
@@ -7716,8 +11460,9 @@ class VideoPipeline:
                     merged = dict(c)
                     merged.update(ch)
                     merged["ref_images"] = [rel]
+                    merged["ref_image"] = rel
                     merged["face_id"] = face_id
-                    merged["seed"] = seed_key
+                    merged["seed"] = used_seed
                     if suggestion:
                         merged["rework_note"] = suggestion
                     chars[i] = merged
@@ -7735,9 +11480,29 @@ class VideoPipeline:
                     face_id=face_id,
                     fill_visual_if_empty={
                         k: ch.get(k)
-                        for k in ("appearance", "clothing", "description_en", "prompt_en", "ref_prompt")
+                        for k in ("appearance", "clothing", "outfit", "era", "description_en", "prompt_en", "ref_prompt")
                     },
                 )
+                # 同步最新定妆 Prompt + 结构化字段回故事设定库，
+                # 否则设定库里的旧 Prompt 会在下次打开页面时覆盖 locks 的新 Prompt。
+                try:
+                    upd = {
+                        k: ch.get(k)
+                        for k in (
+                            "description_en", "prompt_en", "ref_prompt", "age_stage",
+                            "age_range", "role_type", "gender", "outfit", "era",
+                        )
+                        if ch.get(k)
+                    }
+                    if upd:
+                        cur_bible = bible_mod.load_bible(novel, proj)
+                        novel["story_bible"] = bible_mod.update_card_fields(
+                            cur_bible, kind="character", name=name, updates=upd
+                        )["bible"]
+                        self.store.save_novel(novel)
+                        proj["story_bible"] = novel["story_bible"]
+                except Exception as exc:
+                    runlog.log(f"定妆 Prompt 同步设定库跳过：{exc}", kind="video")
             save_project(self._root(), proj)
             self._annotate_cast_refs(novel_id, proj)
         return {
@@ -7748,8 +11513,14 @@ class VideoPipeline:
             "note": suggestion,
             "gender": ch.get("gender"),
             "hair": ch.get("hair"),
+            "prompt": ref_prompt,
+            "seed": used_seed,
+            "face_id": face_id,
+            "age_stage": ch.get("age_stage"),
+            "role_type": ch.get("role_type"),
+            "age_range": ch.get("age_range"),
+            "metrics": accepted_gate.get("metrics") or {},
         }
-
 
     def _maybe_mark_cast_stage(self, proj: dict) -> None:
         """If every locked character has ref_images, mark cast_characters completed."""
@@ -7831,13 +11602,104 @@ class VideoPipeline:
             raw = dict((self._cast_jobs.get(novel_id) or {}))
         generated = [n for n in watch if (raw.get(n) or {}).get("status") == "done"]
         skipped = [n for n in watch if (raw.get(n) or {}).get("status") == "skipped"]
+        review = [n for n in watch if (raw.get(n) or {}).get("status") == "review"]
         return {
             "accepted": True,
             "async": False,
             "project": costume_view_project(proj),
             "generated": generated,
             "skipped": skipped,
+            "review": review,
             "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
             "progress": progress_snapshot(proj),
             "workflow": workflow_status_payload(proj),
         }
+
+    def resolve_cast_review(self, novel_id: str, *, name: str, approve: bool = True) -> dict:
+        """奶奶/爷爷等老年定妆人工核对闸：approve=True 入库，False 退回删除待重抽。"""
+        from app.video.novel_cast import face_seed_key, prepare_character_lock
+
+        nm = (name or "").strip()
+        if not nm:
+            raise ValueError("缺少角色名")
+        with self._lock(novel_id):
+            novel = self.store.load_novel(novel_id)
+            proj = load_project(self._root(), novel_id)
+            vroot = video_dir(self._root(), novel_id)
+            refs_dir = vroot / "locks" / "refs"
+            safe = "".join(c for c in nm if c.isalnum() or c in "_-") or "char"
+            pending_path = refs_dir / "_pending" / f"{safe}_face.png"
+            pending_rel = str(pending_path.relative_to(vroot)) if pending_path.is_file() else ""
+            target_path = refs_dir / f"{safe}_face.png"
+            rel = str(target_path.relative_to(vroot))
+            if approve:
+                if not pending_path.is_file():
+                    # 幂等：上一次已通过入库（pending 已移到正式目录）时，重复点击不应报错
+                    with self._cast_lock:
+                        self._ensure_cast_state_loaded_locked(novel_id)
+                        _cur_job = dict(((self._cast_jobs.get(novel_id) or {}).get(nm)) or {})
+                    already_done = (
+                        (target_path.is_file() and _cur_job.get("status") == "done")
+                        or (_cur_job.get("status") == "done" and str(_cur_job.get("rel") or "").endswith(target_path.name))
+                    )
+                    if already_done:
+                        return {
+                            "ok": True, "approved": True, "name": nm, "rel": rel,
+                            "already_approved": True,
+                            "project": costume_view_project(proj),
+                            "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id),
+                        }
+                    raise RuntimeError(f"没有待人工确认的定妆图：{nm}")
+                refs_dir.mkdir(parents=True, exist_ok=True)
+                pending_path.replace(target_path)
+                mp = pending_path.with_suffix(".meta.json")
+                if mp.is_file():
+                    mp.replace(target_path.with_suffix(".meta.json"))
+                locks = proj.get("locks") or {}
+                chars = list(locks.get("characters") or [])
+                ch = next((c for c in chars if (c.get("name") or "") == nm), None)
+                if not ch:
+                    raise RuntimeError(f"locks 中找不到角色：{nm}")
+                card = bible_mod.find_card(bible_mod.load_bible(novel, proj), "character", nm)
+                if card:
+                    ch = bible_mod.apply_bible_to_lock(ch, card, kind="character")
+                ch = prepare_character_lock(ch, novel, style_label="真人", aspect="1:1")
+                ch["ref_images"] = [rel]
+                ch["ref_image"] = rel
+                ch["face_id"] = ch.get("face_id") or f"face_{nm}"
+                ch["seed"] = ch.get("seed") or face_seed_key(ch)
+                for i, c in enumerate(chars):
+                    if (c.get("name") or "") == nm:
+                        chars[i] = ch
+                        break
+                locks["characters"] = chars
+                proj["locks"] = harden_locks(locks)
+                self._record_bible_asset(
+                    novel_id, "character", nm, novel=novel, proj=proj,
+                    ref_images=[rel], face_id=ch.get("face_id"),
+                )
+                save_project(self._root(), proj)
+                self._annotate_cast_refs(novel_id, proj)
+                self._maybe_mark_cast_stage(proj)
+                save_project(self._root(), proj)
+                self._set_cast_job(
+                    novel_id, nm, status="done", pct=100,
+                    message="人工核对通过，已入库", rel=rel, pending_rel="", error="",
+                )
+                return {"ok": True, "approved": True, "name": nm, "rel": rel,
+                        "project": costume_view_project(proj),
+                        "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id)}
+            # reject
+            try:
+                pending_path.unlink(missing_ok=True)
+                pending_path.with_suffix(".meta.json").unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._set_cast_job(
+                novel_id, nm, status="error", pct=100,
+                message="人工退回：年龄/皱纹不符，请重绘",
+                error="人工退回：年龄/皱纹不符，请重绘", pending_rel="", rel="",
+            )
+            return {"ok": True, "approved": False, "name": nm,
+                    "project": costume_view_project(proj),
+                    "cast_ref_jobs": self.cast_ref_jobs_snapshot(novel_id)}

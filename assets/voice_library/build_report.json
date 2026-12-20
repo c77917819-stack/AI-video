@@ -1,0 +1,306 @@
+{
+  "index": "/home/vipuser/Projects/AI-video/assets/voice_library/index.json",
+  "prototypes": 27,
+  "ok": 27,
+  "voice_ids": [
+    "vl_child_boy_8_10_naughty",
+    "vl_child_boy_8_10_bold",
+    "vl_child_girl_8_10_bright",
+    "vl_teen_boy_15_17_rebel",
+    "vl_teen_girl_14_17",
+    "vl_youth_male_20_direct",
+    "vl_adult_male_30_weary",
+    "vl_narrator_adult_male_memory",
+    "vl_adult_female_25_workplace",
+    "vl_adult_male_40_rural_warm",
+    "vl_adult_female_42_rural_bright",
+    "vl_elder_male_68_75_rural",
+    "vl_elder_female_65_70_rural",
+    "vl_narrator_female_adult_warm",
+    "vl_adult_male_45_boss",
+    "vl_child_boy_8_10_sly",
+    "vl_teen_boy_15_17_quiet",
+    "vl_youth_male_22_worker",
+    "vl_adult_male_35_calm",
+    "vl_elder_male_60_villager",
+    "vl_teen_boy_15_17_cheerful",
+    "vl_youth_male_18_student",
+    "vl_adult_male_32_teacher",
+    "vl_adult_male_36_manager",
+    "vl_adult_male_48_owner",
+    "vl_adult_male_42_vendor",
+    "vl_adult_male_55_village"
+  ],
+  "refs": [
+    {
+      "voice_id": "vl_child_boy_8_10_naughty",
+      "ref_duration_sec": 5.402,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 172849,
+      "sec": 5.402
+    },
+    {
+      "voice_id": "vl_child_boy_8_10_bold",
+      "ref_duration_sec": 4.52,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 144642,
+      "sec": 4.52
+    },
+    {
+      "voice_id": "vl_child_girl_8_10_bright",
+      "ref_duration_sec": 5.078,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 162509,
+      "sec": 5.078
+    },
+    {
+      "voice_id": "vl_teen_boy_15_17_rebel",
+      "ref_duration_sec": 4.315,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 138069,
+      "sec": 4.315
+    },
+    {
+      "voice_id": "vl_teen_girl_14_17",
+      "ref_duration_sec": 5.061,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 161936,
+      "sec": 5.061
+    },
+    {
+      "voice_id": "vl_youth_male_20_direct",
+      "ref_duration_sec": 5.35,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 171206,
+      "sec": 5.35
+    },
+    {
+      "voice_id": "vl_adult_male_30_weary",
+      "ref_duration_sec": 5.8,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 185599,
+      "sec": 5.8
+    },
+    {
+      "voice_id": "vl_narrator_adult_male_memory",
+      "ref_duration_sec": 7.101,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 227224,
+      "sec": 7.101
+    },
+    {
+      "voice_id": "vl_adult_female_25_workplace",
+      "ref_duration_sec": 5.224,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 167184,
+      "sec": 5.224
+    },
+    {
+      "voice_id": "vl_adult_male_40_rural_warm",
+      "ref_duration_sec": 4.454,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 142528,
+      "sec": 4.454
+    },
+    {
+      "voice_id": "vl_adult_female_42_rural_bright",
+      "ref_duration_sec": 4.772,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 152698,
+      "sec": 4.772
+    },
+    {
+      "voice_id": "vl_elder_male_68_75_rural",
+      "ref_duration_sec": 4.089,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 130849,
+      "sec": 4.089
+    },
+    {
+      "voice_id": "vl_elder_female_65_70_rural",
+      "ref_duration_sec": 5.919,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 189423,
+      "sec": 5.919
+    },
+    {
+      "voice_id": "vl_narrator_female_adult_warm",
+      "ref_duration_sec": 6.574,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 210361,
+      "sec": 6.574
+    },
+    {
+      "voice_id": "vl_adult_male_45_boss",
+      "ref_duration_sec": 5.311,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 169960,
+      "sec": 5.311
+    },
+    {
+      "voice_id": "vl_child_boy_8_10_sly",
+      "ref_duration_sec": 5.84,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 186881,
+      "sec": 5.84
+    },
+    {
+      "voice_id": "vl_teen_boy_15_17_quiet",
+      "ref_duration_sec": 4.163,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 133224,
+      "sec": 4.163
+    },
+    {
+      "voice_id": "vl_youth_male_22_worker",
+      "ref_duration_sec": 3.251,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 104047,
+      "sec": 3.251
+    },
+    {
+      "voice_id": "vl_adult_male_35_calm",
+      "ref_duration_sec": 5.073,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 162351,
+      "sec": 5.073
+    },
+    {
+      "voice_id": "vl_elder_male_60_villager",
+      "ref_duration_sec": 5.377,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 172079,
+      "sec": 5.377
+    },
+    {
+      "voice_id": "vl_teen_boy_15_17_cheerful",
+      "ref_duration_sec": 4.18,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 133746,
+      "sec": 4.18
+    },
+    {
+      "voice_id": "vl_youth_male_18_student",
+      "ref_duration_sec": 3.538,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 113220,
+      "sec": 3.538
+    },
+    {
+      "voice_id": "vl_adult_male_32_teacher",
+      "ref_duration_sec": 4.102,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 131274,
+      "sec": 4.102
+    },
+    {
+      "voice_id": "vl_adult_male_36_manager",
+      "ref_duration_sec": 5.021,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 160679,
+      "sec": 5.021
+    },
+    {
+      "voice_id": "vl_adult_male_48_owner",
+      "ref_duration_sec": 4.213,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 134802,
+      "sec": 4.213
+    },
+    {
+      "voice_id": "vl_adult_male_42_vendor",
+      "ref_duration_sec": 3.88,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 124147,
+      "sec": 3.88
+    },
+    {
+      "voice_id": "vl_adult_male_55_village",
+      "ref_duration_sec": 4.174,
+      "skipped": true,
+      "channels": 1,
+      "rate": 32000,
+      "sampwidth": 2,
+      "frames": 133578,
+      "sec": 4.174
+    }
+  ]
+}

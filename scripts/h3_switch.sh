@@ -78,8 +78,10 @@ stop_comfy() {
 
 start_llama() {
   echo "→ 启动 llama-server（端口 11434）"
+  # -np 2：每个并行槽位分到 32768 tokens 上下文（此前 -np 4 时每槽仅 20480，
+  # 逐场剧本/切片 Prompt ~16-20k 必然顶爆上下文）。
   nohup "$LLAMA_BIN" -m "$LLAMA_MODEL" --alias Qwen3-32B-Q4_K_M \
-    --host 127.0.0.1 --port 11434 -ngl 99 -c 32768 -fa on -t 16 --jinja \
+    --host 127.0.0.1 --port 11434 -ngl 99 -c 65536 -np 2 -fa on -t 16 --jinja \
     >"$LLAMA_LOG" 2>&1 &
   if wait_http "http://127.0.0.1:11434/health" 240; then
     echo "✓ llama-server 就绪"

@@ -151,13 +151,21 @@ def build_h3_prompt(shot: dict) -> str:
     emotion = str(sh.get("emotion") or "").strip()
     location = str(sh.get("location") or sh.get("bg_key") or "").strip()
 
-    bits = [visual]
     needs_lipsync = bool(sh.get("needs_lipsync", bool(dialogue)))
     ptype = str(sh.get("performance_type") or "")
-    # 只有需要口型的镜头才把台词写进文本条件；无台词动作/走位镜头的画外音不写台词，
-    # 只提示「画外音、不对口型」，避免 H3 让画面里的人跟着张嘴。
-    if dialogue and needs_lipsync and "dialogue" not in visual.lower() and dialogue not in visual:
+    # needs_lipsync=false（画外音/走位/起坐状态）：画外音台词文本绝不拼进 H3 文本条件，
+    # 只保留闭口 + 不说话 + 微表情，避免 H3 让画面里的人跟着张嘴。
+    voiceover_text = str(sh.get("voiceover_text") or "").strip()
+    if not needs_lipsync:
+        for said in (dialogue, voiceover_text):
+            if said and said in visual:
+                visual = visual.replace(said, "").strip()
+    bits = [visual]
+    # 只有需要口型的镜头才把台词写进文本条件
+    if needs_lipsync and dialogue and "dialogue" not in visual.lower() and dialogue not in visual:
         bits.append(f"Dialogue: {dialogue}")
+    if not needs_lipsync:
+        bits.append("closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression")
     if ptype in (
         "action_no_dialogue",
         "action_walk_no_dialogue",
@@ -175,7 +183,7 @@ def build_h3_prompt(shot: dict) -> str:
         has_dialogue=bool(dialogue) and needs_lipsync,
         framing=framing,
         emotion=emotion,
-        dialogue=dialogue,
+        dialogue=dialogue if needs_lipsync else "",
         performance_type=ptype,
         body_motion_en=str(sh.get("body_motion_en") or ""),
         camera_motion_en=str(sh.get("camera_motion_en") or ""),
@@ -184,6 +192,8 @@ def build_h3_prompt(shot: dict) -> str:
         cast=list(sh.get("cast") or []),
         shot_size=str(sh.get("shot_size") or ""),
         end_pose_en=str(sh.get("end_pose_en") or ""),
+        style_bible=sh.get("style_bible") if isinstance(sh.get("style_bible"), dict) else None,
+        episode=sh.get("episode") or sh.get("episode_index") or sh.get("ep"),
     )
     return clean["prompt"]
 
@@ -206,7 +216,9 @@ def run(cmd: list[str], log_path: Path, tag: str) -> int:
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(f"\n===== {tag} =====\n{' '.join(cmd)}\n")
         fh.flush()
-        proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT))
+        env = dict(os.environ)
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT), env=env)
     return proc.returncode
 
 
@@ -253,10 +265,28 @@ def process_clip(
     if not fit_audio(wav, fitted, float(plan["seconds"])):
         return {"clip": clip_id, "ok": False, "error": "fit_audio_failed"}
 
+    # 音频参考分流：needs_lipsync=true → fitted.wav + pin；
+    # needs_lipsync=false → 等长低底噪 drive_audio.wav（不喂人声，decode 仍混 fitted 画外音）。
+    from app.video.h3_audio_policy import resolve_h3_audio_ref
+
+    needs_lipsync = bool(shot.get("needs_lipsync"))
+    audio_ref, ref_info = resolve_h3_audio_ref(
+        fitted, needs_lipsync=needs_lipsync, drive_path=out_dir / "drive_audio.wav"
+    )
+    log(
+        "audio_ref_check",
+        clip=clip_id,
+        shot_id=str(shot.get("shot_id") or clip_id),
+        dialogue_mode=str(shot.get("dialogue_mode") or ""),
+        needs_lipsync=needs_lipsync,
+        pin=bool(do_pin),
+        **ref_info,
+    )
+
     rc = run(
         [
             str(py), str(ROOT / "artifacts" / "h3-bare-test-20261211" / "run_h3_encode.py"),
-            "--image", str(sb), "--audio", str(fitted),
+            "--image", str(sb), "--audio", str(audio_ref),
             "--out", str(out_dir / "enc_dummy.mp4"),
             "--prompt", prompt,
             "--height", "768", "--width", "1344",
@@ -273,7 +303,7 @@ def process_clip(
 
     denoise_cmd = [
         str(py), str(ROOT / "scripts" / "h3_fast.py"),
-        "--image", str(sb), "--audio", str(fitted),
+        "--image", str(sb), "--audio", str(audio_ref),
         "--out", str(out_mp4), "--prompt", prompt,
         "--height", "768", "--width", "1344",
         "--num-frames", str(plan["num_frames"]),

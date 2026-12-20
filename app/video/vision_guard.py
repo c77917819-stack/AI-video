@@ -96,17 +96,53 @@ def _call_vision(mode: str, payload: dict[str, Any], timeout: float = 120.0) -> 
 
 # ───────────────────────── 本地执行（vision python 内） ─────────────────────────
 
+def _significant_faces(faces: list[dict[str, Any]], w: int, h: int) -> list[dict[str, Any]]:
+    """过滤低置信度/出画/极小的背景假阳性脸。
+
+    InsightFace 在 0.25 阈值 + 2x 上采样下会把远处树影/衣领/半截脸当成人脸；
+    多人和单人镜头里这些都不是 cast 角色，不能算作 duplicate_face 或身份对比对象。
+    规则：置信度 >=0.48、中心在画面内、bbox >=65% 在画面内、脸高 >=2.5% 画面高，
+    且相对最大脸不小于 1/4（真正同框角色/双脸套娃大小相近）。
+    """
+    out: list[dict[str, Any]] = []
+    for f in faces or []:
+        try:
+            x1, y1, x2, y2 = [float(v) for v in f.get("bbox")[:4]]
+        except Exception:
+            continue
+        bw, bh = x2 - x1, y2 - y1
+        if bw <= 0 or bh <= 0:
+            continue
+        if float(f.get("score") or 0.0) < 0.48:
+            continue
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        if not (0.0 <= cx <= w and 0.0 <= cy <= h):
+            continue
+        ix = max(0.0, min(float(w), x2) - max(0.0, x1))
+        iy = max(0.0, min(float(h), y2) - max(0.0, y1))
+        if ix * iy < 0.65 * bw * bh:
+            continue
+        if bh < 0.025 * h:
+            continue
+        out.append(f)
+    if len(out) <= 1:
+        return out
+    max_h = max(float(f["bbox"][3]) - float(f["bbox"][1]) for f in out)
+    return [f for f in out if (float(f["bbox"][3]) - float(f["bbox"][1])) >= 0.25 * max_h]
+
+
 def _detect_faces_local(img, *, use_insight: bool = True):
     """返回 [{'bbox': (x1,y1,x2,y2), 'score': float, 'frontal': float}]。"""
     h, w = img.shape[:2]
     faces: list[dict[str, Any]] = []
     if use_insight:
-        try:
+        def _collect(det_size: int, img_in):
             from insightface.app import FaceAnalysis  # type: ignore
 
             app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
-            app.prepare(ctx_id=-1, det_size=(640, 640))
-            for f in app.get(img) or []:
+            app.prepare(ctx_id=-1, det_size=(det_size, det_size))
+            found: list[dict[str, Any]] = []
+            for f in app.get(img_in) or []:
                 bbox = [float(x) for x in f.bbox[:4]]
                 frontal = 0.5
                 try:
@@ -116,7 +152,7 @@ def _detect_faces_local(img, *, use_insight: bool = True):
                         frontal = max(0.0, 1.0 - yaw / 70.0)
                 except Exception:
                     pass
-                faces.append(
+                found.append(
                     {
                         "bbox": bbox,
                         "score": float(getattr(f, "det_score", 0.0) or 0.0),
@@ -124,7 +160,50 @@ def _detect_faces_local(img, *, use_insight: bool = True):
                         "detector": "insightface",
                     }
                 )
-            return faces
+            return found
+
+        try:
+            # 先按 640 标准检测；老人（深皱纹/灰白头发）与儿童在默认 0.5 阈值下偶发漏检，
+            # 用 0.25 检测阈值 + 2x 上采样兜底，避免把正常定妆误判为 face_count=0。
+            from insightface.app import FaceAnalysis  # type: ignore
+
+            app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+            try:
+                app.det_model.det_thresh = 0.25
+            except Exception:
+                pass
+            for scale in (1.0, 2.0):
+                src_img = img
+                if scale != 1.0:
+                    src_img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                try:
+                    hit = []
+                    for f in app.get(src_img) or []:
+                        bbox = [float(x) for x in f.bbox[:4]]
+                        if scale != 1.0:
+                            bbox = [round(v / scale, 1) for v in bbox]
+                        frontal = 0.5
+                        try:
+                            pose = getattr(f, "pose", None)
+                            if pose is not None and len(pose) >= 3:
+                                yaw = abs(float(pose[1]))
+                                frontal = max(0.0, 1.0 - yaw / 70.0)
+                        except Exception:
+                            pass
+                        hit.append(
+                            {
+                                "bbox": bbox,
+                                "score": float(getattr(f, "det_score", 0.0) or 0.0),
+                                "frontal": float(frontal),
+                                "detector": "insightface",
+                            }
+                        )
+                    if hit:
+                        return _significant_faces(hit, img.shape[1], img.shape[0])
+                except Exception:
+                    continue
+            return _significant_faces(faces, img.shape[1], img.shape[0])
         except Exception:
             pass
     # fallback: OpenCV Haar
@@ -146,7 +225,7 @@ def _detect_faces_local(img, *, use_insight: bool = True):
             )
     except Exception:
         pass
-    return faces
+    return _significant_faces(faces, img.shape[1], img.shape[0])
 
 
 def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
@@ -257,9 +336,12 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
         or (blue_ui_ratio > 0.12)
         or (blue_ui_ratio > 0.0025 and blue_glyphs >= 40)
         or (blue_ui_ratio > 0.004 and blue_glyphs >= 24)
-        or text_lines >= 5
+        # 少量高对比背景边缘（树枝/栅栏/砖缝）会被误计成 text_lines，
+        # 必须同时满足行数与面积占比才判乱码；细碎连通域也只在伴随明显文字/UI 时计入。
+        or (text_lines >= 4 and line_ratio > 0.004)
         or line_ratio > 0.02
-        or small_density > 900
+        or (small_density > 1200 and (text_lines >= 4 or blue_glyphs >= 6))
+        or small_density > 2800
     )
     if garbled:
         reasons.append("garbled_text")
@@ -311,6 +393,10 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
 
         app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
         app.prepare(ctx_id=-1, det_size=(640, 640))
+        try:
+            app.det_model.det_thresh = 0.25
+        except Exception:
+            pass
     except Exception as exc:
         return {"checked": False, "ok": True, "reasons": [], "note": f"insightface_unavailable:{type(exc).__name__}"}
 
@@ -342,10 +428,12 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
         return {"checked": False, "ok": True, "reasons": [], "note": "no_ref_embedding"}
 
     faces = []
+    h, w = img.shape[:2]
     try:
         raw_faces = app.get(img) or []
     except Exception:
         raw_faces = []
+    cands = []
     for f in sorted(raw_faces, key=lambda x: float(x.bbox[0])):
         e = getattr(f, "normed_embedding", None)
         if e is None:
@@ -355,7 +443,14 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
         e = np.asarray(e, dtype=np.float32)
         e = e / (float(np.linalg.norm(e)) + 1e-8)
         sims = {name: round(float(e @ re_), 4) for name, re_ in ref_embs}
-        faces.append({"bbox": [round(float(v), 1) for v in f.bbox[:4]], "sims": sims})
+        cands.append(
+            {
+                "bbox": [round(float(v), 1) for v in f.bbox[:4]],
+                "score": float(getattr(f, "det_score", 0.0) or 0.0),
+                "sims": sims,
+            }
+        )
+    faces = _significant_faces(cands, w, h)
     if not faces:
         return {
             "checked": True,
@@ -369,7 +464,6 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     names = [n for n, _ in ref_embs]
-    h, w = img.shape[:2]
     if len(faces) == len(names):
         # 左到右一一对应：用排列取「最差一张脸相似度最高」的分配，避免把两人配到同一参考
         best_perm = None

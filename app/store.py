@@ -287,6 +287,19 @@ class Store:
         self.save_novel(novel)
         return novel
 
+    def set_active_chat(self, chat_id: str) -> bool:
+        """把某个已存在的会话设为当前活跃会话（切书时同步前端对话区）。"""
+        cid = (chat_id or "").strip()
+        if not cid:
+            return False
+        path = self.chats / f"{cid}.json"
+        if not path.exists():
+            return False
+        self.active_chat_path.write_text(
+            json.dumps({"id": cid}, ensure_ascii=False), encoding="utf-8"
+        )
+        return True
+
     def get_or_create_active_chat(self) -> dict:
         if self.active_chat_path.exists():
             chat_id = json.loads(self.active_chat_path.read_text(encoding="utf-8")).get("id")
@@ -305,9 +318,9 @@ class Store:
                 {
                     "role": "assistant",
                     "content": (
-                        "先聊你的小说想法——题材、人物、冲突、调性都可以说。"
-                        "对话会挂上创意技能（立意；提到人设/世界观/框架/番茄短篇时再加深）。"
-                        "聊稳后点「根据对话创建书」开连载，或「根据对话创建短篇」走番茄短篇。"
+                        "直接说你的想法，或上传剧本/文档/参考图。"
+                        "内容解析完成后，会在对话流里生成【项目创建确认卡】：推荐短剧/短篇/长篇，"
+                        "可先改集数、单集时长、画幅、风格与年龄段拆分，点卡片类型按钮直接创建并跳转。"
                     ),
                 }
             ],

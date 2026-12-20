@@ -84,8 +84,55 @@ _CJK_UI_RE = re.compile(
     r"|时钟|计时器|全息屏|全息界面|全息投影|会议通知|屏幕显示|显示着|显示“|显示\")"
 )
 
+# 场景空镜专用：摄影器材/镜头参数词会把 SDXL/Flux 带偏，直接在画面里画出
+# 摄影机、三脚架、片场灯具、胶片机等（实测「卷子与纸飞机」「流水线」「上山找西瓜」）。
+# 注意 SDXL-Turbo（guidance=0）与 Flux-schnell 都没有真正的 negative 生效，
+# 所以不能靠负面词兜底，必须从正向 Prompt 里删掉这些触发词。
+_SCENE_CAMERA_RE = re.compile(
+    r"(?i)(?:"
+    r"shot\s+on\s+[^,;.]+"
+    r"|\b\d{1,3}\s*mm\s+(?:anamorphic\s+|wide\s+|portrait\s+|dslr\s+|prime\s+|cinema\s+)?lens\b"
+    r"|\b(?:anamorphic|dslr|cinema|prime|camera|portrait|wide-angle)\s+lens\b"
+    r"|\blive-action\s+(?:film|production|cinematic)\s+still\b"
+    r"|\b(?:film|production|cinematic|movie)\s+still\b"
+    r"|\b(?:film|movie|video|digital|dslr|35mm|anamorphic)\s+camera\b"
+    r"|\bwide\s+angle\b"
+    r"|\bcameras?\b|\bcamcorders?\b|\btripods?\b|\bmonopods?\b|\bgimbals?\b"
+    r"|\bclapperboards?\b|\bboom\s+mic\b|\bmic\s+boom\b|\bfilm\s+crew\b"
+    r"|\bcamera\s+equipment\b|\bstudio\s+lights?\b|\blight\s+stands?\b"
+    r"|\btelephoto\b|\bfilm\s+equipment\b|\bproduction\s+equipment\b"
+    r")"
+)
+
+
+def sanitize_scene_camera_terms(prompt: str) -> str:
+    """删除场景空镜 Prompt 里的摄影器材/镜头参数触发词，防止画面里出现摄影机/三脚架。"""
+    t = str(prompt or "")
+    if not t:
+        return ""
+    t = _SCENE_CAMERA_RE.sub(" ", t)
+    t = re.sub(r"\s*,\s*,+", ", ", t)
+    t = re.sub(r"(?:,\s*){2,}", ", ", t)
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.strip(" ,;.")
+
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?<=[.;!?。！？])\s*|(?<=,)\s+|(?<=，)\s*|(?<=；)\s*"
+)
+
+
+# 年龄/年代/数量是画面描述，不是「屏幕上的数字 UI」：
+# 之前未屏蔽会把 "A 68-year-old Chinese rural grandmother" 整句当数字杂项删掉，
+# 导致定妆图丢失年龄→奶奶像年轻女性、少年像成年人、童年五官偏大。
+_AGE_YEAR_RE = re.compile(
+    r"(?i)\b(?:"
+    r"\d{1,2}\s*[- ]?\s*years?\s*[- ]?\s*old"
+    r"|\d{1,2}\s*(?:yo|y\.o\.)"
+    r"|(?:aged?|age)\s*\d{1,2}"
+    r"|(?:in\s+(?:his|her|their)\s+)?(?:early\s+|mid\s+|late\s+)?(?:tens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties)\b"
+    r"|(?:1[89]|20)\d{2}s?\b"
+    r"|\d{1,3}\s*(?:years?|yrs?|months?)\s*(?:old)?\b"
+    r")\s*"
 )
 
 
@@ -94,6 +141,8 @@ def _clause_is_dirty(clause: str) -> bool:
         return False
     # 画幅比例不是画面里的数字 UI，检查前先屏蔽掉
     probe = _ASPECT_RE.sub(" ratio ", clause)
+    # 年龄/年代不是数字 UI，先屏蔽，避免整句被删（定妆年龄锚点必需）
+    probe = _AGE_YEAR_RE.sub(" agepoint ", probe)
     if _TIME_RE.search(probe) or _PERCENT_RE.search(probe):
         return True
     if _NUMBER_RE.search(probe):

@@ -210,6 +210,14 @@ ACTION_NO_DIALOGUE_LOCK = (
     "static locked-off camera, fixed shot, no camera movement"
 )
 
+# 无口型镜头（needs_lipsync=false，如走位/起坐状态/画外音镜头）的闭口硬约束。
+# 必须独立成段放在句尾，确保清洗/h3_prompt 不会把它删掉：H3 对「no lip movement」
+# 单独出现时仍可能跟着音频参考张嘴，必须同时写闭口 + 不说话 + 只做微表情。
+NO_SPEAKING_LOCK = (
+    "全程闭口不说话，只做自然微表情。"
+    "| closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression"
+)
+
 # 走位镜头（walk / turn / stand_sit）：原地轻迈两步后站定，1.5s 起完全静止直到结束，膝上构图与首帧一致，固定机位。
 WALK_LOCK = (
     "一个清晰连贯的原地走步动作：面向镜头，0到1.5秒原地轻迈两步，左右脚依次微微抬脚再落地；"
@@ -225,16 +233,53 @@ WALK_LOCK = (
     "static locked-off medium-wide camera, no camera movement, no zoom"
 )
 
-# 起坐镜头：原地坐下/起身，不能用 WALK_LOCK（否则模型会“原地踏步”而不是坐下/起身）。
-SIT_STAND_LOCK = (
-    "一个清晰连贯的小幅原地起坐动作：面向镜头，从已靠近椅子的半蹲或已坐好的姿势开始，"
-    "双手与膝腿配合，小幅平稳地完成坐下或起身，动作幅度小、不要大幅上下移动，头顶全程留在画面内不出画；"
-    "全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十；"
+# 起坐状态镜头（改版）：实测 H3 无法在 3 秒内稳定完成“站→坐 / 坐→站”的整段垂直位移
+# （会头顶出画、脸高翻倍或把人拉成特写）。改成“已坐稳 / 已站定”的稳定状态镜头：
+# 保持坐姿或站姿，只做小幅自然微动作，不再生成完整的坐下/起身过渡。
+# 坐姿状态（sit_down）：首帧已坐稳，只做坐姿微动作，避免“坐或站”二义性触发起坐落差。
+SIT_STAND_LOCK_SEAT = (
+    "一个稳定自然的坐姿状态镜头：面向镜头，人物已经坐稳在办公室椅子上，保持坐姿，身体重心平稳、人物高度全程不变；"
+    "只做小幅自然的微动作（轻微前倾、手在大腿上小幅调整、肩膀放松、自然呼吸、轻微眼神变化）；"
+    "头顶全程留在画面内不出画；全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十；"
     "构图与首帧完全相同，保持膝上中全景和相同的人物大小，人物比例全程不变；"
     "手部与肢体比例正常不畸形；画面人物不对口型；固定中全景机位，不运镜，不变焦，从头到尾同一机位。"
-    "| faces the camera, starts already half crouched close to the chair or already seated and completes only the last "
-    "small controlled sit-down or stand-up movement, hands and knees working together, small smooth weight shift, "
-    "head stays inside the frame below the top edge the whole time, no large vertical motion; "
+    "| faces the camera, the character is already seated steadily on an office chair, keeps the same seated posture and the same body height the whole time, stable center of gravity, "
+    "with only small natural micro movements: slight upper-body lean, small hand adjustment on the thighs, relaxed shoulders, natural breathing, subtle eye movement; "
+    "feet stay still, head stays inside the frame below the top edge the whole time; "
+    "staying at the same spot and the same distance from the camera, face stays clearly facing the camera throughout, "
+    "framing matches the first frame exactly, same knees-up medium-full framing and same subject size as the first frame throughout, "
+    "face about fifteen to twenty percent of frame height, anatomically correct limbs and hands, no lip movement for narration; "
+    "static locked-off medium-wide camera, no camera movement, no zoom"
+)
+
+# 站姿状态（stand_up）：首帧已站定，只做站姿微动作。
+SIT_STAND_LOCK_STAND = (
+    "一个稳定自然的站姿状态镜头：面向镜头，人物已经站定在原地身边有办公室椅子，保持直立站姿，重心平衡、人物高度全程不变；"
+    "只做小幅自然的微动作（重心轻微调整、肩膀放松、手在身侧小幅调整、自然呼吸、轻微眼神变化）；"
+    "头顶全程留在画面内不出画；全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十；"
+    "构图与首帧完全相同，保持膝上中全景和相同的人物大小，人物比例全程不变；"
+    "手部与肢体比例正常不畸形；画面人物不对口型；固定中全景机位，不运镜，不变焦，从头到尾同一机位。"
+    "| faces the camera, the character is already standing settled upright near an office chair, keeps the same standing posture and the same body height the whole time, balanced weight, "
+    "with only small natural micro movements: slight weight shift, relaxed shoulders, small hand adjustment at the sides, natural breathing, subtle eye movement; "
+    "feet stay planted, head stays inside the frame below the top edge the whole time; "
+    "staying at the same spot and the same distance from the camera, face stays clearly facing the camera throughout, "
+    "framing matches the first frame exactly, same knees-up medium-full framing and same subject size as the first frame throughout, "
+    "face about fifteen to twenty percent of frame height, anatomically correct limbs and hands, no lip movement for narration; "
+    "static locked-off medium-wide camera, no camera movement, no zoom"
+)
+
+SIT_STAND_LOCK = (
+    "一个稳定自然的坐姿或站姿状态镜头：面向镜头，人物已经坐稳在椅子上或已经站定在原地，"
+    "全程保持同一个姿势，身体重心平稳、人物高度全程不变；"
+    "只做小幅自然的微动作（轻微前倾、手在大腿上或身侧小幅调整、肩膀放松、自然呼吸、轻微眼神变化）；"
+    "头顶全程留在画面内不出画；全程留在同一位置、与镜头保持同一距离，脸始终正对镜头清晰可见，占画面约百分之十五到二十；"
+    "构图与首帧完全相同，保持膝上中全景和相同的人物大小，人物比例全程不变；"
+    "手部与肢体比例正常不畸形；画面人物不对口型；固定中全景机位，不运镜，不变焦，从头到尾同一机位。"
+    "| faces the camera, the character is already seated steadily on a chair or already standing settled on the mark, "
+    "keeps the same posture and the same body height the whole time, stable center of gravity, "
+    "with only small natural micro movements: slight upper-body lean, small hand adjustment on the thighs or at the sides, "
+    "relaxed shoulders, natural breathing, subtle eye movement; "
+    "head stays inside the frame below the top edge the whole time; "
     "staying at the same spot and the same distance from the camera, face stays clearly facing the camera throughout, "
     "framing matches the first frame exactly, same knees-up medium-full framing and same subject size as the first frame throughout, "
     "face about fifteen to twenty percent of frame height, anatomically correct limbs and hands, no lip movement for narration; "
@@ -435,6 +480,9 @@ def sanitize_h3_prompt(
     cast: list[str] | None = None,
     shot_size: str = "",
     end_pose_en: str = "",
+    style_bible: dict | None = None,
+    style_exec: dict | None = None,
+    episode: int | None = None,
 ) -> dict:
     """清洗 H3 提示词（按 performance_type 分级），并把构图宣示放到最开头。
 
@@ -481,6 +529,11 @@ def sanitize_h3_prompt(
     from app.video.prompt_guard import sanitize_visual_prompt
 
     for clause in _clauses(original):
+        # 无口型镜头（has_dialogue=false，走位/起坐/画外音）：台词文本一律不进 H3
+        # 文本条件，否则模型会让画面里的人跟着张嘴。
+        if not has_dialogue and re.match(r"(?i)^\s*dialogue\b", clause):
+            dropped.append(clause)
+            continue
         # H3 只吃审核通过的首帧+音频；视觉描述里的数字/UI/文字/预警概念会让模型
         # 去画蓝色时钟和乱码界面，这里逐子句滤掉（台词子句保留）。
         if not re.match(r"(?i)^\s*dialogue\b", clause):
@@ -601,7 +654,12 @@ def sanitize_h3_prompt(
     elif small:
         lock = DIALOGUE_LOCK_SMALL_ACTION if has_dialogue else SILENT_LOCK
     elif walk_shot:
-        lock = SIT_STAND_LOCK if ptype == "action_stand_sit_no_dialogue" else WALK_LOCK
+        if ptype == "action_stand_sit_no_dialogue":
+            probe = f"{original} {end_pose_en} {body}".lower()
+            seated = ("坐" in probe) or ("seated" in probe) or ("sitting" in probe) or ("sit " in probe)
+            lock = SIT_STAND_LOCK_SEAT if seated else SIT_STAND_LOCK_STAND
+        else:
+            lock = WALK_LOCK
     elif action_only:
         lock = ACTION_NO_DIALOGUE_LOCK
     else:
@@ -663,13 +721,49 @@ def sanitize_h3_prompt(
     if multi_clause:
         sections.append(multi_clause)
     sections.append(lock)
+    if not has_dialogue:
+        # 无口型镜头：无论 profile，句尾都必须保留闭口约束（避免清洗/压缩后丢掉）
+        sections.append(NO_SPEAKING_LOCK)
     sections.append(alive)
+    # —— 项目级全局导演风格卡（style_bible）：只拼入翻译后的可执行字段，绝不带导演/电影名 ——
+    style_applied = False
+    style_clause = ""
+    if isinstance(style_bible, dict) or isinstance(style_exec, dict):
+        try:
+            from app.video import style_bible as style_mod
+
+            if isinstance(style_bible, dict) and style_bible:
+                sb = style_mod.normalize_style_bible(style_bible)
+                if sb.get("confirmed"):
+                    style_clause = style_mod.style_h3_bits(sb, episode)
+                    style_applied = True
+                    # 红线约束（只作为风格/合规约束附加，不替代闭口/口型 lock）
+                    reds = style_mod.sanitize_for_prompt("；".join(sb.get("red_lines") or []))
+                    if reds:
+                        style_clause = f"{style_clause}。style guard: {reds}"
+            elif isinstance(style_exec, dict) and style_exec.get("h3"):
+                style_clause = style_mod.sanitize_for_prompt(style_exec.get("h3") or "")
+                style_applied = bool(style_clause)
+            if style_clause:
+                style_clause = style_mod.sanitize_for_prompt(style_clause)
+                if style_clause.lower() not in (body or "").lower():
+                    sections.append(style_clause)
+        except Exception:
+            style_clause = ""
     fixed = sum(len(s) for s in sections if s != body) + len(sections) * 2
     budget = _MAX_CHARS - fixed
     if len(body) > budget > 20:
         body = body[: budget - 1].rstrip() + "…"
         sections[1] = body
     cleaned = "。".join(s for s in sections if s)
+    # 硬防泄漏：即使上游误传参考气质/导演名，出口统一擦除
+    try:
+        from app.video import style_bible as style_mod
+
+        if style_mod.contains_director_name(cleaned):
+            cleaned = style_mod.sanitize_for_prompt(cleaned)
+    except Exception:
+        pass
 
     return {
         "prompt": cleaned,
@@ -688,6 +782,8 @@ def sanitize_h3_prompt(
         "composition_clause": multi_clause,
         "len_in": len(original),
         "len_out": len(cleaned),
+        "style_bible_applied": bool(style_applied),
+        "style_bible_episode": episode,
     }
 
 
@@ -702,4 +798,5 @@ def sanitize_meta(result: dict) -> dict:
         "h3_framing_out": result.get("framing_out") or "",
         "h3_liveness": bool(result.get("liveness")),
         "performance_type": result.get("performance_type") or "",
+        "h3_style_bible_applied": bool(result.get("style_bible_applied")),
     }

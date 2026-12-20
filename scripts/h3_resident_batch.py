@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+import wave
 import traceback
 from pathlib import Path
 
@@ -69,15 +70,107 @@ def _sha1_bytes(p: Path) -> str:
 
 def _decode_cache_key(job: dict) -> str:
     sb = Path(job["storyboard"])
+    aud = str(job.get("audio_ref_path") or job.get("drive_audio") or job.get("fitted") or "")
     raw = "|".join(
         [
             str(job.get("prompt") or ""),
             _sha1_bytes(sb),
             str(int(job.get("width") or 1344)),
             str(int(job.get("height") or 768)),
+            "lipsync=" + ("1" if job.get("needs_lipsync") else "0"),
+            _sha1_bytes(Path(aud)) if aud else "no_audio",
         ]
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
+
+
+# ── 音频参考分流（needs_lipsync=false → 静音/低环境 drive_audio.wav）──────────
+# 共享实现见 app/video/h3_audio_policy.py（网页队列与批处理共用同一套分流/校验）。
+from app.video.h3_audio_policy import (  # noqa: E402
+    DRIVE_AUDIO_RMS_MAX,
+    DRIVE_AUDIO_SEC_TOL,
+    ensure_drive_audio,
+    wav_stats as _wav_stats,
+)
+
+
+def _audio_ref_for_job(job: dict, log=None) -> Path:
+    """返回该镜头应喂给 H3 的音频参考路径，并在 encode/denoise 前做硬校验与日志。"""
+    out_dir = Path(job.get("out_dir") or ".")
+    fitted = Path(job.get("fitted") or (out_dir / "fitted.wav"))
+    needs_lipsync = bool(job.get("needs_lipsync"))
+    pin = bool(job.get("pin"))
+    shot = job.get("shot") if isinstance(job.get("shot"), dict) else {}
+    shot_id = str((shot or {}).get("shot_id") or job.get("id") or "")
+    dlg_mode = str((shot or {}).get("dialogue_mode") or job.get("dialogue_mode") or "")
+    if not needs_lipsync:
+        ref = Path(job.get("drive_audio") or (out_dir / "drive_audio.wav"))
+        if not ref.is_file() or not fitted.is_file() or ref.resolve() == fitted.resolve():
+            if fitted.is_file():
+                ensure_drive_audio(fitted, ref)
+            else:
+                raise RuntimeError(f"missing_fitted_wav_for_drive_audio: {fitted}")
+        if ref.resolve() == fitted.resolve():
+            raise RuntimeError("needs_lipsync=false 时音频参考不能是 fitted.wav")
+        ref_st = _wav_stats(ref)
+        fit_st = _wav_stats(fitted)
+        if abs(ref_st["sec"] - fit_st["sec"]) > DRIVE_AUDIO_SEC_TOL or ref_st["frames"] != fit_st["frames"]:
+            raise RuntimeError(
+                f"drive_audio 长度与 fitted.wav 不一致: drive={ref_st['sec']}s/{ref_st['frames']}f "
+                f"fitted={fit_st['sec']}s/{fit_st['frames']}f"
+            )
+        if ref_st["rms"] > DRIVE_AUDIO_RMS_MAX:
+            raise RuntimeError(f"drive_audio RMS 过高: {ref_st['rms']} > {DRIVE_AUDIO_RMS_MAX}")
+        # offscreen_voiceover 必须无同屏说话人、不钉扎
+        if dlg_mode == "offscreen_voiceover":
+            if shot.get("speakers"):
+                raise RuntimeError(f"offscreen_voiceover speakers 必须为空: {shot.get('speakers')}")
+            if pin:
+                raise RuntimeError("offscreen_voiceover pin 必须为 false")
+        prompt_low = str(job.get("prompt") or "").lower()
+        vo_txt = str(shot.get("voiceover_text") or "").strip()
+        if vo_txt and vo_txt.lower() in prompt_low:
+            raise RuntimeError("needs_lipsync=false 的 prompt 不应包含画外音台词文本")
+        for tok in ("closed mouth", "lips sealed", "no speaking", "no lip movement"):
+            if tok not in prompt_low:
+                raise RuntimeError(f"needs_lipsync=false 的 prompt 缺少闭口约束: {tok}")
+        job["drive_audio"] = str(ref)
+        job["drive_audio_rms"] = ref_st["rms"]
+        job["audio_ref_path"] = str(ref)
+        if log:
+            log(
+                "encode_ref_check",
+                shot_id=shot_id,
+                clip=job.get("id"),
+                dialogue_mode=dlg_mode,
+                needs_lipsync=False,
+                pin=pin,
+                audio_ref_path=str(ref),
+                drive_audio_rms=ref_st["rms"],
+                drive_audio_sec=ref_st["sec"],
+                fitted_sec=fit_st["sec"],
+            )
+        return ref
+    # needs_lipsync=true：必须用 fitted.wav 且 pin=true
+    if not pin:
+        raise RuntimeError("needs_lipsync=true 时 pin 必须为 true")
+    if not fitted.is_file():
+        raise RuntimeError(f"missing_fitted_wav: {fitted}")
+    fit_st = _wav_stats(fitted)
+    job["audio_ref_path"] = str(fitted)
+    job["drive_audio_rms"] = fit_st["rms"]
+    if log:
+        log(
+            "encode_ref_check",
+            shot_id=shot_id,
+            clip=job.get("id"),
+            dialogue_mode=dlg_mode,
+            needs_lipsync=True,
+            pin=pin,
+            audio_ref_path=str(fitted),
+            drive_audio_rms=fit_st["rms"],
+        )
+    return fitted
 
 
 def prepare_jobs(args) -> tuple[list[dict], Path]:
@@ -168,6 +261,22 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             steps = int(args.steps or 4)
         if pin is None:
             pin = not bool(args.no_pin)
+        # 口型分流：needs_lipsync=true → fitted.wav + pin；false → drive_audio.wav + 不钉扎
+        needs_lipsync = bool((shot or {}).get("needs_lipsync")) if shot else bool(pin)
+        dialogue_mode = str((shot or {}).get("dialogue_mode") or "")
+        if dialogue_mode == "offscreen_voiceover" and isinstance(shot, dict):
+            shot["speakers"] = []
+            shot["listeners"] = []
+            pin = False
+        pin = bool(needs_lipsync)
+        if not needs_lipsync:
+            vo_txt = str((shot or {}).get("voiceover_text") or "").strip()
+            dlg_txt = str((shot or {}).get("dialogue") or "").strip()
+            for said in (vo_txt, dlg_txt):
+                if said:
+                    prompt = prompt.replace(said, "")
+            if "closed mouth" not in prompt.lower() or "lips sealed" not in prompt.lower():
+                prompt = prompt.rstrip("。") + "。closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression"
 
         out_mp4 = out_dir / "clip_h3.mp4"
         done = out_mp4.is_file() and out_mp4.stat().st_size > 1000 and not args.retry_failed and not args.force
@@ -181,6 +290,8 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             "shot": shot,
             "steps": int(steps),
             "pin": bool(pin),
+            "needs_lipsync": bool(needs_lipsync),
+            "dialogue_mode": dialogue_mode,
             "audio_policy": str((shot or {}).get("audio_policy") or ""),
             "target_sec": float(item.get("target_sec") or (shot or {}).get("target_sec") or 0),
             "ambient_audio": str(item.get("ambient_audio") or (shot or {}).get("ambient_audio") or ""),
@@ -211,6 +322,23 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             job["plan"] = plan
             job["num_frames"] = int(item.get("num_frames") or plan.get("num_frames") or 124)
             job["fit_done"] = fitted.is_file()
+            if job["fit_done"]:
+                if needs_lipsync:
+                    job["drive_audio"] = str(fitted)
+                    job["audio_ref_path"] = str(fitted)
+                else:
+                    drive_path = out_dir / "drive_audio.wav"
+                    st_drive = ensure_drive_audio(fitted, drive_path)
+                    job["drive_audio"] = str(drive_path)
+                    job["audio_ref_path"] = str(drive_path)
+                    job["drive_audio_rms"] = st_drive["rms"]
+                    job["drive_audio_sec"] = st_drive["sec"]
+                    fit_st = _wav_stats(fitted)
+                    job["fitted_sec"] = fit_st["sec"]
+                    if abs(st_drive["sec"] - fit_st["sec"]) > DRIVE_AUDIO_SEC_TOL or st_drive["frames"] != fit_st["frames"]:
+                        raise RuntimeError(f"drive_audio 与 fitted.wav 长度不一致: {st_drive} vs {fit_st}")
+                    if st_drive["rms"] > DRIVE_AUDIO_RMS_MAX:
+                        raise RuntimeError(f"drive_audio RMS 过高: {st_drive['rms']}")
         else:
             job["fitted"] = ""
             job["plan"] = {}
@@ -248,7 +376,19 @@ def run_driver(args) -> int:
         total=len(jobs),
         done=sum(1 for j in jobs if j.get("done")),
         active=len(active),
-        clips=[{"id": j["id"], "steps": j["steps"], "pin": j["pin"], "frames": j["num_frames"]} for j in active],
+        clips=[
+            {
+                "id": j["id"],
+                "steps": j["steps"],
+                "pin": j["pin"],
+                "needs_lipsync": bool(j.get("needs_lipsync")),
+                "dialogue_mode": j.get("dialogue_mode") or "",
+                "audio_ref": j.get("audio_ref_path") or "",
+                "drive_audio_rms": j.get("drive_audio_rms"),
+                "frames": j["num_frames"],
+            }
+            for j in active
+        ],
     )
     if not active:
         batch_log("persistent_nothing_to_do")
@@ -304,7 +444,9 @@ def run_driver(args) -> int:
                 fh.write(f"\n===== phase {phase} attempt {attempt + 1} @ {time.strftime('%F %T')} =====\n")
                 fh.flush()
                 try:
-                    p = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT))
+                    phase_env = dict(os.environ)
+                    phase_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                    p = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=str(ROOT), env=phase_env)
                     rc = p.returncode
                 except Exception as exc:
                     fh.write(f"phase spawn failed: {type(exc).__name__}: {exc}\n")
@@ -354,6 +496,7 @@ def run_driver(args) -> int:
 # ───────────────────────────── Phase 1: encode ─────────────────────────────
 
 def phase_encode(work: dict, args) -> int:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import gc
 
     import torch
@@ -397,55 +540,50 @@ def phase_encode(work: dict, args) -> int:
     # 不挂 ComponentsManager：它会在每轮结束后把组件搬回 CPU，导致循环第二条时
     # 文本编码器/embed 设备不一致（index_select cpu vs cuda）。这里手动编排设备。
     pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
-    pipe.load_components(names=["text_encoder", "tokenizer", "processor"], dtype=torch.bfloat16)
-    from diffusers.hooks.group_offloading import apply_group_offloading
+    # 63G 的 Qwen3-VL 文本编码器不能整块加载到 47G 主机内存（会吃满 21G swap 并拖死整机）。
+    # 这里用 accelerate device_map 把前 ~40G 层常驻 4090 显存、剩余 ~23G 层留 CPU 内存，
+    # 前向时 hidden states 只在 GPU/CPU 之间跨一次边界；主机内存峰值 <30G，不再触发 OOM/重启。
+    pipe.load_components(names=["tokenizer", "processor"])
+    from transformers import Qwen3VLForConditionalGeneration
 
-    for name in ("transformer_ref", "transformer", "vae", "audio_vae"):
-        mod = getattr(pipe, name, None)
-        if mod is not None and hasattr(mod, "to"):
-            try:
-                mod.to("cpu")
-            except Exception:
-                pass
-    te = getattr(pipe, "text_encoder", None)
+    te_dir = Path(args.model) / "text_encoder"
+    if not te_dir.exists():
+        te_dir = Path(args.model)
+    gpu_gib = float(os.environ.get("H3_ENCODE_GPU_GIB", "40"))
+    cpu_gib = float(os.environ.get("H3_ENCODE_CPU_GIB", "26"))
+    te = None
+    try:
+        te = Qwen3VLForConditionalGeneration.from_pretrained(
+            str(te_dir),
+            dtype=torch.bfloat16,
+            device_map="auto",
+            max_memory={0: f"{int(gpu_gib)}GiB", "cpu": f"{int(cpu_gib)}GiB"},
+            low_cpu_mem_usage=True,
+        )
+    except TypeError:
+        te = Qwen3VLForConditionalGeneration.from_pretrained(
+            str(te_dir),
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            max_memory={0: f"{int(gpu_gib)}GiB", "cpu": f"{int(cpu_gib)}GiB"},
+            low_cpu_mem_usage=True,
+        )
     if te is None:
         raise RuntimeError("text_encoder missing")
-    te.to("cpu")
-    apply_group_offloading(
-        te.model,
-        onload_device=torch.device("cuda"),
-        offload_device=torch.device("cpu"),
-        offload_type="block_level",
-        num_blocks_per_group=1,
-        block_modules=["language_model", "visual"],
-        use_stream=False,
-    )
+    pipe.update_components(text_encoder=te)
     pinned = []
-    for mod_name in (
-        "model.language_model.embed_tokens",
-        "model.language_model.norm",
-        "model.visual.patch_embed",
-        "model.visual.pos_embed",
-        "model.visual.merger",
-        "model.visual.deepstack_merger_list",
-        "lm_head",
-    ):
-        mod = te
-        ok = True
-        for part in mod_name.split("."):
-            if not hasattr(mod, part):
-                ok = False
-                break
-            mod = getattr(mod, part)
-        if not ok:
-            continue
-        mod.to("cuda")
-        pinned.append(mod_name)
-    # 文本编码器权重在 CPU（分块 offload 到卡），强制执行设备为 CUDA，避免输入张量落在 CPU
+    # 文本编码器由 accelerate device_map 调度，强制执行设备为 CUDA，避免输入张量落在 CPU
     from diffusers.modular_pipelines.modular_pipeline import ModularPipeline as _MP
 
     _MP._execution_device = property(lambda self: torch.device("cuda"))
-    log("encode_model_ready", pinned=len(pinned), pending=len(pending))
+    try:
+        _devs = {}
+        for _n, _p in te.named_parameters():
+            _d = str(_p.device)
+            _devs[_d] = _devs.get(_d, 0) + 1
+    except Exception:
+        _devs = {}
+    log("encode_model_ready", pinned=len(pinned), pending=len(pending), device_map=_devs, gpu_gib=gpu_gib, cpu_gib=cpu_gib)
 
     import diffusers.modular_pipelines.minimax_h3.encoders as enc
 
@@ -493,28 +631,10 @@ def phase_encode(work: dict, args) -> int:
             holder["out"] = str(tmp_path)
             if not Path(j["storyboard"]).is_file() or not Path(j["fitted"]).is_file():
                 raise RuntimeError("missing_storyboard_or_fitted_audio")
-            # 确保 pinned 子模块每轮都在卡上（防止上一条异常退出把状态留在 CPU）
-            for mod_name in (
-                "model.language_model.embed_tokens",
-                "model.language_model.norm",
-                "model.visual.patch_embed",
-                "model.visual.pos_embed",
-                "model.visual.merger",
-                "model.visual.deepstack_merger_list",
-                "lm_head",
-            ):
-                mod = te
-                ok = True
-                for part in mod_name.split("."):
-                    if not hasattr(mod, part):
-                        ok = False
-                        break
-                    mod = getattr(mod, part)
-                if ok and next(mod.parameters()).device.type != "cuda":
-                    mod.to("cuda")
+            audio_ref = _audio_ref_for_job(j, log=log)
             refs = [
                 MiniMaxH3ImageReference.from_file(j["storyboard"]),
-                MiniMaxH3AudioReference.from_file(j["fitted"]),
+                MiniMaxH3AudioReference.from_file(str(audio_ref)),
             ]
             gen = torch.Generator(device="cpu").manual_seed(int(j["seed"]))
             log("clip_encode_start", clip=j["id"], n=f"{idx}/{len(pending)}")
@@ -548,6 +668,10 @@ def phase_encode(work: dict, args) -> int:
                 "shape": holder.get("shape"),
                 "sec": round(time.time() - ts, 1),
                 "prompt_key": j["cache_key"],
+                "needs_lipsync": bool(j.get("needs_lipsync")),
+                "pin": bool(j.get("pin")),
+                "audio_ref_path": str(j.get("audio_ref_path") or ""),
+                "drive_audio_rms": j.get("drive_audio_rms"),
             }
             (out_dir / "encode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             log("clip_encode_done", **meta)
@@ -581,6 +705,7 @@ def phase_encode(work: dict, args) -> int:
 # ───────────────────────────── Phase 2: denoise ─────────────────────────────
 
 def phase_denoise(work: dict, args) -> int:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import gc
 
     import torch
@@ -623,10 +748,41 @@ def phase_denoise(work: dict, args) -> int:
     log("denoise_start", jobs=[j["id"] for j in pending], gpu_blocks=gpu_blocks, mem_gate=gate)
 
     pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
-    pipe.load_components(names=["vae", "audio_vae", "transformer_ref", "scheduler", "audio_scheduler"], dtype=torch.bfloat16)
-    log("components_loaded")
+    pipe.load_components(names=["vae", "audio_vae", "scheduler", "audio_scheduler"], dtype=torch.bfloat16)
+    # 62G DiT 不能先整块加载进 47G 主机内存（会吃满 swap 拖死整机）。
+    # 用 device_map 直接分布式加载：前 n_gpu 块 + 非块模块落 cuda，尾部块直接落 CPU 内存（~31G），
+    # 加载阶段不经过整模型 CPU 副本；随后移除 accelerate hooks，沿用本文件自带的
+    # pre_hook/post_hook 把 CPU 块逐块搬上卡计算再搬回。
+    from diffusers import MiniMaxH3Transformer3DModel
+    from accelerate import init_empty_weights
+    from accelerate.utils import set_module_tensor_to_device
+    from safetensors import safe_open
 
-    tr = pipe.transformer_ref
+    tr_dir = Path(args.model) / "transformer_ref"
+    cfg = MiniMaxH3Transformer3DModel.load_config(str(tr_dir))
+    with init_empty_weights():
+        tr = MiniMaxH3Transformer3DModel.from_config(cfg)
+    n_blocks = len(tr.transformer_blocks)
+    n_gpu = max(0, min(gpu_blocks, n_blocks))
+    idx_path = tr_dir / "diffusion_pytorch_model.safetensors.index.json"
+    weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+    shards = sorted(set(weight_map.values()))
+    loaded_dev: dict[str, int] = {}
+    for shard in shards:
+        with safe_open(str(tr_dir / shard), framework="pt", device="cpu") as fh:
+            for key in fh.keys():
+                parts = key.split(".")
+                if len(parts) > 2 and parts[0] == "transformer_blocks" and parts[1].isdigit():
+                    dev = "cuda" if int(parts[1]) < n_gpu else "cpu"
+                else:
+                    dev = "cuda"
+                tensor = fh.get_tensor(key)
+                set_module_tensor_to_device(tr, key, dev, value=tensor, dtype=torch.bfloat16)
+                loaded_dev[dev] = loaded_dev.get(dev, 0) + 1
+                del tensor
+    tr.eval()
+    pipe.update_components(transformer_ref=tr)
+    log("components_loaded", n_blocks=n_blocks, n_gpu=n_gpu, n_cpu=n_blocks - n_gpu, **loaded_dev)
     if not args.no_lora:
         lora_path = str(args.lora or LORA_SOURCE)
         try:
@@ -639,9 +795,6 @@ def phase_denoise(work: dict, args) -> int:
         getattr(pipe, name).to("cpu")
         log("moved_cpu", name=name)
 
-    tr.to("cpu")
-    n_blocks = len(tr.transformer_blocks)
-    n_gpu = max(0, min(gpu_blocks, n_blocks))
     log("transformer_layout", n_blocks=n_blocks, n_gpu=n_gpu, n_cpu=n_blocks - n_gpu)
     for name, child in tr.named_children():
         if name == "transformer_blocks":
@@ -776,15 +929,24 @@ def phase_denoise(work: dict, args) -> int:
         try:
             if not Path(j["storyboard"]).is_file() or not Path(j["fitted"]).is_file():
                 raise RuntimeError("missing_storyboard_or_fitted_audio")
+            audio_ref = _audio_ref_for_job(j, log=log)
             if j.get("pin"):
                 pinner = AudioPinner(j["fitted"], log=log)
                 holder["pinner"] = pinner
             else:
                 holder["pinner"] = None
-            log("clip_denoise_start", clip=j["id"], n=f"{idx}/{len(pending)}", steps=j["steps"], pin=bool(j.get("pin")))
+            log(
+                "clip_denoise_start",
+                clip=j["id"],
+                n=f"{idx}/{len(pending)}",
+                steps=j["steps"],
+                pin=bool(j.get("pin")),
+                needs_lipsync=bool(j.get("needs_lipsync")),
+                audio_ref_path=str(audio_ref),
+            )
             refs = [
                 MiniMaxH3ImageReference.from_file(j["storyboard"]),
-                MiniMaxH3AudioReference.from_file(j["fitted"]),
+                MiniMaxH3AudioReference.from_file(str(audio_ref)),
             ]
             gen = torch.Generator(device="cpu").manual_seed(int(j["seed"]))
             result = pipe(
@@ -923,6 +1085,7 @@ def _mux_audio(video_mp4: Path, audio_path: Path, out_mp4: Path) -> None:
 
 
 def phase_decode(work: dict, args) -> int:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import gc
 
     import numpy as np
@@ -1103,6 +1266,12 @@ def phase_decode(work: dict, args) -> int:
             env_corr_mux = _env_corr(mux_env, fitted_env) if fitted_env is not None else float("nan")
             if pin_flag and not (isinstance(env_corr_h3, float) and env_corr_h3 != env_corr_h3) and env_corr_h3 < 0.85:
                 log("pin_env_warning", clip=j["id"], env_corr_h3_vs_fitted=round(env_corr_h3, 4))
+            # 硬质检：同屏对白成片音轨必须与 TTS 包络显著相关（H3 音轨已丢弃，成片=tTS 钉扎音）
+            if pin_flag and isinstance(env_corr_mux, float) and env_corr_mux == env_corr_mux and env_corr_mux < 0.5:
+                raise RuntimeError(f"pinned_mux_env_corr_low: {env_corr_mux:.3f} < 0.5 (TTS/成片包络不一致)")
+            # 硬质检：旁白/无口型镜头必须已丢弃 H3 自生成音轨，成片音轨只能来自后期旁白或静音
+            if (not pin_flag) and not str(audio_policy).startswith("unpinned_discard_h3_mux"):
+                raise RuntimeError(f"offscreen_voiceover_must_discard_h3_audio: policy={audio_policy}")
 
             meta = {
                 "clip": j["id"],

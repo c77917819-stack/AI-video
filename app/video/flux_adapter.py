@@ -6,6 +6,7 @@ offline path so定妆/分镜 can prefer Flux when AI_VIDEO_IMAGE=flux and weight
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,8 @@ class LocalFluxImageProvider:
         ip_adapter=None,
         video_root=None,
         negative: str = "",
+        width: int = 1024,
+        height: int = 576,
     ) -> dict:
         import json
         import subprocess
@@ -76,7 +79,7 @@ class LocalFluxImageProvider:
         # —— 多人同框：Flux 只画动作，脸交给 ReActor 按位置替换 ——
         # 双 IP-Adapter 会把两张脸糊成双胞胎，这里刻意不走那条路。
         if (bool(ip_cfg.get("multi_person")) or len(all_refs) > 1) and all_refs:
-            seed_i = abs(hash(seed or title or "flux-mp")) % (2**31 - 1)
+            seed_i = int(hashlib.md5(str(seed or title or "flux-mp").encode()).hexdigest()[:8], 16) % (2**31 - 1)
             return generate_flux_multiperson_comfy(
                 path,
                 prompt=prompt_text,
@@ -88,7 +91,7 @@ class LocalFluxImageProvider:
         face_ref = resolve_face_ref_path(face_refs, video_root)
         ip_enabled = bool((ip_adapter or {}).get("enabled", True)) if ip_adapter is not None else True
         if face_ref is not None and ip_enabled:
-            seed_i = abs(hash(seed or title or "flux-ipa")) % (2**31 - 1)
+            seed_i = int(hashlib.md5(str(seed or title or "flux-ipa").encode()).hexdigest()[:8], 16) % (2**31 - 1)
             meta = generate_flux_ipadapter_comfy(
                 path,
                 prompt=prompt_text,
@@ -115,7 +118,7 @@ class LocalFluxImageProvider:
         # 本机 .venv 与 conda 都不一定装 diffusers，直调 Flux 常常只剩占位图，
         # 而 ComfyUI 里已经有 flux1-schnell.safetensors，直接借用最稳。
         prompt_text = sanitize_visual_prompt(subtitle or title or "cinematic still") or "cinematic still"
-        seed_i = abs(hash(seed or title or "flux")) % (2**31 - 1)
+        seed_i = int(hashlib.md5(str(seed or title or "flux").encode()).hexdigest()[:8], 16) % (2**31 - 1)
         comfy_err = ""
         try:
             meta = generate_flux_t2i_comfy(path, prompt=prompt_text, seed=seed_i, negative=negative)
@@ -165,9 +168,9 @@ class LocalFluxImageProvider:
             "--seed",
             str(seed_i),
             "--width",
-            "1024",
+            str(int(width or 1024)),
             "--height",
-            "576",
+            str(int(height or 576)),
             "--steps",
             "4",
             "--meta-out",
@@ -222,6 +225,8 @@ class LocalFluxImageProvider:
                         ip_adapter=ip_adapter or {"enabled": True, "weight": 0.60},
                         video_root=video_root,
                         negative=negative,
+                        width=width,
+                        height=height,
                     )
                     meta["provider"] = "flux→sdxl"
                     meta["flux_error"] = str(exc)[:300]
@@ -343,9 +348,26 @@ def resolve_flux_ipa_weight(ip_adapter: dict | None = None) -> float:
 
 def compose_flux_ipa_prompt(prompt: str, *, negative: str = "") -> str:
     """Flux 锁脸 Prompt：solo 前缀 + 纯视觉描述 + 强制 avoid 负面词尾巴。"""
-    from app.video.prompt_guard import flux_avoid_suffix, sanitize_visual_prompt
+    from app.video.prompt_guard import flux_avoid_suffix, sanitize_scene_camera_terms, sanitize_visual_prompt
 
     p = sanitize_visual_prompt(prompt) or "cinematic still"
+    if "empty scene" in p.lower() or "no humans" in p.lower():
+        p = sanitize_scene_camera_terms(p) or p
+    # 单脸镜头：把 prompt 里「朋友/旁人在旁边听」的字面描述删掉，
+    # 否则 Flux 会把听者画进画面，导致首帧多脸被硬闸拦死（镜外听者只保留画外音）。
+    p = re.sub(
+        r"(?i)(?:[,;.]?\s*)(?:while\s+|as\s+|and\s+)?(?:his\s+|her\s+|the\s+)?"
+        r"(?:friends|others|other characters|villagers|onlookers|companions|people)\s+"
+        r"(?:nearby\s+)?(?:listen|listening|watch|watching|gather|gathering|follow|following|surround|surrounding)\b[^.;]*[.;]?",
+        " ",
+        p,
+    )
+    p = re.sub(
+        r"(?i)(?:[,;.]?\s*)addressing\s+(?:a\s+)?group\s+of\s+(?:friends|people|children)[^.;]*[.;]?",
+        " ",
+        p,
+    )
+    p = re.sub(r"\s{2,}", " ", p).strip(" ,") or "cinematic still"
     low = p.lower()
     # 画幅词必须放在最前面：后面的主体/表演描述较长时，末尾的 16:9 会被长度裁剪吃掉，
     # 导致输出变成默认竖图 768x1024。
@@ -360,6 +382,8 @@ def compose_flux_ipa_prompt(prompt: str, *, negative: str = "") -> str:
     if not (low.startswith("solo") or "single person" in low or "1 character only" in low):
         p = FLUX_IPA_SOLO_PREFIX + p
     avoid = flux_avoid_suffix()
+    # 单脸镜头禁止任何背景路人/朋友群入画（单图 IP-Adapter 只锁得住一张脸）
+    avoid = avoid.rstrip(".") + ", other people, group of friends, crowd, onlookers, background people, extra person."
     if negative and negative.strip():
         avoid = avoid + " Extra avoid: " + negative.strip()
     # 控制总长（T5 512 token）：主体最多 ~1100 字符，负面尾巴必须完整保留
@@ -448,9 +472,17 @@ def compose_flux_multiperson_prompt(prompt: str, count: int = 2, *, negative: st
     # 会诱发 Flux 多画/少画人头，多人镜头从 Avoid 列表里剔除。
     if count > 1:
         avoid = re.sub(r",\s*multiple faces\b", "", avoid)
+        # 多人镜头额外禁止背景路人/多余头脸，避免 Face 数量超出 cast 被硬闸拦截
+        avoid = avoid.rstrip(".") + ", extra people, background people, crowd, onlookers, silhouettes."
     if negative and negative.strip():
         avoid += " Extra avoid: " + negative.strip()
-    return ((head + p)[:1100].rstrip(" ,") + " " + avoid)[:1600]
+    body = (head + p)[:960].rstrip(" ,")
+    if count > 1:
+        body += (
+            f", only {word} figures total in the entire frame, exactly {word} faces visible, "
+            "no other children or adults anywhere in the background"
+        )
+    return (body + " " + avoid)[:1600]
 
 
 def _multi_person_strict() -> bool:
@@ -702,11 +734,13 @@ def generate_flux_t2i_comfy(
         raise RuntimeError(f"Flux 工作流模板缺失：{FLUX_IPA_WORKFLOW}")
     if not _comfy_up(base):
         raise RuntimeError(f"ComfyUI 不在线（{base}）")
-    from app.video.prompt_guard import flux_avoid_suffix, sanitize_visual_prompt
+    from app.video.prompt_guard import flux_avoid_suffix, sanitize_scene_camera_terms, sanitize_visual_prompt
 
     full_prompt = (prompt or "").strip() or "cinematic still"
     if not already_guarded:
         full_prompt = sanitize_visual_prompt(full_prompt) or "cinematic still"
+        if "empty scene" in full_prompt.lower() or "no humans" in full_prompt.lower():
+            full_prompt = sanitize_scene_camera_terms(full_prompt) or full_prompt
         avoid = flux_avoid_suffix()
         if negative and negative.strip():
             avoid += " Extra avoid: " + negative.strip()

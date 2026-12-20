@@ -290,10 +290,10 @@ def _default_start_pose(ptype: str, cast: list[str], layout: str) -> str:
         )
     if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
         return (
-            "medium full shot, knees-up framing with feet visible, face about fifteen to twenty percent of frame height, "
-            "the character seated on a chair with hands resting on the thighs, "
-            "torso starting to lean forward ready to rise, feet planted on the floor, "
-            "clear space above the head for standing up, single person, one face only"
+            "medium full shot, knees-up framing matching the first frame, face about fifteen to twenty percent of frame height, "
+            "the character is already settled in a stable seated or standing pose at the center mark, "
+            "shoulders relaxed, hands resting naturally on the thighs or at the sides, "
+            "top of head well inside the frame, generous headroom, single person, one face only"
         )
     if ptype == PERF_REACTION_SILENT:
         return "head and shoulders, listener facing toward the speaker, attentive posture, lips gently closed"
@@ -318,8 +318,9 @@ def _default_end_pose(ptype: str, layout: str = "") -> str:
         )
     if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
         return (
-            "the character has completed the rise or sit motion, body upright or fully seated, arms relaxed, "
-            "staying at the same position in frame"
+            "the character holds the same seated or standing posture at the same mark, "
+            "only small natural upper-body and hand micro movements, arms relaxed, "
+            "framing and subject scale match the first frame, subject size unchanged"
         )
     return ""
 
@@ -366,8 +367,10 @@ def _default_body_motion(ptype: str) -> str:
         )
     if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
         return (
-            "0-1s the character leans forward, hands pressing on the knees; "
-            "1-2.5s pushes up smoothly and rises to standing upright (or lowers back into the seat), "
+            "0-2.5s the character is already seated steadily or already standing settled and holds the same posture and the same body height, "
+            "relaxes the shoulders, leans slightly forward, makes small hand adjustments on the thighs or at the sides, "
+            "subtle breathing and small natural eye movement, feet stay still; "
+            "head stays inside the frame, framing and subject scale match the first frame, "
             "anatomically correct hands and limbs; no lip movement"
         )
     if ptype == PERF_REACTION_SILENT:
@@ -704,8 +707,8 @@ def gesture_clause_en(shot: dict | None) -> str:
         )
     if ptype == PERF_ACTION_STAND_SIT_NO_DIALOGUE:
         return (
-            "one clear continuous stand-up or sit-down motion, natural weight shift from seat to feet, "
-            "anatomically correct hands and limbs, no lip movement"
+            "small natural seated or standing micro movements only, such as a slight lean forward, small hand adjustment, "
+            "relaxed shoulders, natural breathing and subtle eye movement, anatomically correct hands and limbs, no lip movement"
         )
     if ptype == PERF_DIALOGUE_CLOSEUP:
         return "only subtle micro-expressions, blinking, light nodding, slight head turn and breathing; no big body movement"
@@ -723,7 +726,7 @@ PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止�
   · action_no_dialogue：无台词动作镜头，允许起身、转身、递文件等；时长 2-4 秒，单一动作；可用画外音台词；不锁口型。
   · action_walk_no_dialogue：无台词走路/走位镜头（walk_in / walk_out / cross_screen / multi_blocking）；全身入画，只走 1-2 步，2-4 秒，固定机位。
   · action_turn_no_dialogue：无台词转身镜头（turn_around）；原地转身，2-4 秒，固定机位。
-  · action_stand_sit_no_dialogue：无台词起身/坐下镜头（stand_up_sit_down）；2-4 秒，固定机位。
+  · action_stand_sit_no_dialogue：无台词坐姿/站姿状态镜头（stand_up_sit_down）；人物已坐稳或已站定，只做小幅自然微动作（轻前倾、手部微调、呼吸），不做坐下/起身过渡；2-4 秒，固定机位，可用画外音。
 - scene_need：walk_in / walk_out / cross_screen / stand_up_sit_down / turn_around / multi_blocking（走位镜头必填，其余留空）
 - shot_size：full_body / medium_full（走路镜头固定中全景或全景：full_body=全景全身，medium_full=中全景膝上）
 - gesture_level：none / micro / medium / full_body
@@ -732,8 +735,8 @@ PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止�
 - lipsync_target：单人角色名或 null（多人镜头只填说话人；无口型镜头填 null）
 - speakers：说话人角色名列表；listeners：同框但闭嘴的角色名列表
 - composition_layout：多人左中右/前后站位，如 "left:老年男, center:青年男, right:女"
-- start_pose_en：纯英文，首帧起始姿态（走位镜头画起步姿态：准备迈步/侧身准备转/坐姿准备起身）
-- end_pose_en：纯英文，尾帧到达姿态（走位镜头必填：迈出两步后的站定姿态/转完身朝向/已站起或已坐下）
+- start_pose_en：纯英文，首帧起始姿态（走位镜头画起步姿态：准备迈步/侧身准备转；坐姿/站姿状态镜头直接画已坐稳或已站定的稳定姿态）
+- end_pose_en：纯英文，尾帧到达姿态（走位镜头必填：迈出两步后的站定姿态/转完身朝向；坐姿/站姿状态镜头保持同一姿态与景别，不做起身/坐下过渡）
 - body_motion_en：纯英文，带时间轴的人物连续动作，如 "0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly"
 - camera_motion_en：纯英文，全镜头统一写 "static locked-off camera, fixed shot, no camera movement"；禁止 push-in / slow push-in / zoom / pan / dolly / camera move
 - continuity：走位镜头必填对象 {{"screen_direction":"left_to_right|right_to_left|toward_center|away_from_center|in_place","from_shot":"上一镜 id 或空","to_shot":"下一镜 id 或空","position_match":"与上/下镜的站位衔接说明"}}
@@ -744,7 +747,8 @@ PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止�
 硬规则：
 - dialogue_walk 默认拆镜：禁止「长台词 + 全身走远」同镜；台词另拆说话近景/中景，走位镜头用画外音或环境音。
 - 走位默认拆镜：中全景走 1-2 步停住（脸占屏 15-25%）→ 中景到达/停住 → 特写说话/反应（有台词才 4 步 + 钉扎）。禁止一条长镜头从全景一路走到大特写。
-- 走路/转身/起坐镜头固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow，也禁 walk toward camera / continuous approach；时长 2-4 秒，只走 1-2 步或转身/起身。
+- 走路/转身/坐站状态镜头固定中全景/全景、static locked-off，禁 push-in/zoom/pan/dolly/follow，也禁 walk toward camera / continuous approach；时长 2-4 秒。
+- 实测 H3 在 3 秒内无法稳定完成完整“站→坐 / 坐→站”垂直位移（会头顶出画、脸高翻倍或拉成特写）：action_stand_sit_no_dialogue 一律按“已坐稳/已站定”的稳定状态镜头设计，只做小幅自然微动作 + 画外音，禁止写俯身撑膝后站起、从站立缓缓坐下等整段起坐过渡。
 - 走位 prompt 必须写清：takes two short steps sideways toward screen-left while keeping the same distance from the camera, stops at mid-ground, full body remains in frame, static locked-off medium-wide camera, no camera movement, no zoom；并给出 start_pose_en / end_pose_en 约束起终点。禁止写 takes two steps forward / 向前走（会被 H3 理解成朝镜头推近）。
 - Flux 首帧按起步姿态画：脸占屏 ≥15-20%，全身/中全景留步行动空间；同场景固定 BG/光位，face_id/服装锁定。
 - 禁止生成没有台词也无新动作推进的冗余过渡镜头。
@@ -772,6 +776,9 @@ def split_walk_progression(shot: dict | None) -> list[dict]:
     if ptype and ptype not in WALK_TYPES:
         # 显式非走位类型（如对话镜）不强行拆
         return [sh]
+    # 起坐状态镜头按“已坐稳/已站定”稳定构图出片，不再套走路拆镜/走路动作模板
+    if scene_need == "stand_up_sit_down":
+        return [sh]
     if ptype not in WALK_TYPES:
         ptype = {
             "walk_in": PERF_ACTION_WALK_NO_DIALOGUE,
@@ -796,7 +803,7 @@ def split_walk_progression(shot: dict | None) -> list[dict]:
         "cross_screen": "in place on the spot facing the camera",
         "multi_blocking": "in place on the spot facing the camera",
         "turn_around": "turning in place",
-        "stand_up_sit_down": "rising or sitting in place",
+        "stand_up_sit_down": "holding a steady seated or standing posture in place",
     }.get(scene_need, "in place")
     try:
         sec = float(sh.get("target_sec") or 3.0)

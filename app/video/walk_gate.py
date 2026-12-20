@@ -17,6 +17,8 @@ MAX_FACE_SCALE_DRIFT = 2.0
 MAX_FACE_H_RATIO_END = 0.45
 MAX_BG_DIFF = 3.0
 MIN_LOWER_BODY_FLOW = 0.25
+# stand_up_sit_down 状态镜头（已坐稳/已站定）：允许下半身静止，但拦截大幅位移（如整段起坐）。
+MAX_STATE_LOWER_BODY_FLOW = 1.5
 
 
 def walk_acceptance(metrics: dict | None, *, scene_need: str = "") -> dict[str, Any]:
@@ -59,7 +61,12 @@ def walk_acceptance(metrics: dict | None, *, scene_need: str = "") -> dict[str, 
         reasons.append(f"identity_mean_below_{IDENTITY_MEAN_MIN}:{mean_sim}")
     if isinstance(bg, (int, float)) and bg > MAX_BG_DIFF:
         reasons.append(f"background_unstable:{bg}")
-    if isinstance(flow_lower, (int, float)) and flow_lower < MIN_LOWER_BODY_FLOW:
+    # 坐姿/站姿状态镜头（stand_up_sit_down）按新设计是“已坐稳/已站定”+小幅微动作，
+    # 下半身本就应基本静止，不再要求走位镜头的下半身最小光流；只拦异常大幅上下位移。
+    if scene_need == "stand_up_sit_down":
+        if isinstance(flow_lower, (int, float)) and flow_lower > MAX_STATE_LOWER_BODY_FLOW:
+            reasons.append(f"lower_body_motion_excessive:{flow_lower}")
+    elif isinstance(flow_lower, (int, float)) and flow_lower < MIN_LOWER_BODY_FLOW:
         reasons.append(f"lower_body_flow_low:{flow_lower}")
     if isinstance(change, (int, float)) and change > MAX_FACE_SCALE_DRIFT:
         reasons.append(f"face_scale_drift_closeup:{change}")

@@ -193,20 +193,34 @@ def assemble_episode(
             # BGM / SFX polish
             if polish.get("bgm_enabled", True):
                 try:
-                    from app.video.audio_mix import mix_bgm_onto_video
+                    from app.video.audio_mix import ensure_scene_ambient, mix_bgm_onto_video
 
                     mixed = out_path.with_name(out_path.stem + ".mix.mp4")
                     bgm_file = polish.get("bgm_path") or None
                     if bgm_file and not Path(bgm_file).is_file():
                         bgm_file = None
+                    amb_file = polish.get("ambient_path") or None
+                    if amb_file and not Path(amb_file).is_file():
+                        amb_file = None
+                    if not amb_file and polish.get("ambient_kind", True):
+                        kind = str(polish.get("ambient_kind") or "rural_courtyard")
+                        amb_tmp = out_path.with_name(out_path.stem + f".amb_{kind}.wav")
+                        got_amb = ensure_scene_ambient(amb_tmp, kind=kind)
+                        if got_amb is not None:
+                            amb_file = str(got_amb)
                     mix_meta = mix_bgm_onto_video(
                         ffmpeg,
                         work,
                         mixed,
                         bgm_path=Path(bgm_file) if bgm_file else None,
                         bgm_volume=float(polish.get("bgm_volume") or 0.22),
+                        ambient_path=Path(amb_file) if amb_file else None,
+                        ambient_volume=float(polish.get("ambient_volume") or 0.16),
                         sfx_enabled=bool(polish.get("sfx_enabled")),
                         sfx_volume=float(polish.get("sfx_volume") or 0.35),
+                        ducking=bool(polish.get("bgm_ducking", True)),
+                        ducking_db=float(polish.get("bgm_ducking_db") or -9),
+                        target_lufs=float(polish.get("target_lufs") or -16.0),
                     )
                     meta["audio_mix"] = mix_meta
                     if mix_meta.get("ok"):
@@ -221,11 +235,11 @@ def assemble_episode(
                     shutil.move(str(work), str(out_path))
                 except Exception:
                     pass
-            for tmp in (
+            for tmp in [
                 out_path.with_name(out_path.stem + ".raw.mp4"),
                 out_path.with_name(out_path.stem + ".sub.mp4"),
                 out_path.with_name(out_path.stem + ".mix.mp4"),
-            ):
+            ] + list(out_path.parent.glob(out_path.stem + ".amb_*.wav")):
                 try:
                     if tmp != out_path and tmp.is_file():
                         tmp.unlink(missing_ok=True)
@@ -353,6 +367,8 @@ class PreferFluxImageProvider(ImageProvider):
         ip_adapter=None,
         video_root=None,
         negative: str = "",
+        width: int | None = None,
+        height: int | None = None,
     ) -> dict:
         has_face = bool(face_refs) and any((f.get("ref_images") or []) for f in (face_refs or []))
         ip = ip_adapter if ip_adapter is not None else ({"enabled": True, "weight": 0.60} if has_face else None)
@@ -360,6 +376,24 @@ class PreferFluxImageProvider(ImageProvider):
         errs: dict = {}
 
         ip_required = bool((ip or {}).get("required"))
+        # 定妆母版（cast_ref）：固定 1:1 SDXL 768 方图直出，不走 Flux（Flux 在 32B 占卡下会先跑失败再回退，浪费 20s+ 且易报错）
+        if (ip or {}).get("cast_ref"):
+            from app.video.local_image import LocalSDXLImageProvider
+
+            meta = LocalSDXLImageProvider().generate(
+                path,
+                title=title,
+                subtitle=subtitle,
+                seed=seed,
+                face_refs=face_refs,
+                ip_adapter=ip,
+                video_root=video_root,
+                negative=negative,
+                width=int(width or 768),
+                height=int(height or 768),
+            )
+            meta["route"] = "cast-sdxl-1:1"
+            return meta
         # Face-locked shots: ComfyUI Flux + IP-Adapter（proven t43u workflow）。失败不改道 SDXL。
         if has_face and ip_on:
             from app.video.flux_adapter import LocalFluxImageProvider
@@ -397,6 +431,8 @@ class PreferFluxImageProvider(ImageProvider):
                         ip_adapter=ip_adapter,
                         video_root=video_root,
                         negative=negative,
+                        width=int(width or 1024),
+                        height=int(height or 576),
                     )
                     meta["route"] = "flux-direct"
                     if errs:
@@ -427,6 +463,8 @@ class PreferFluxImageProvider(ImageProvider):
                     ip_adapter=ip or {"enabled": bool(has_face), "weight": 0.60},
                     video_root=video_root,
                     negative=negative,
+                    width=int(width or 1280),
+                    height=int(height or 720),
                 )
                 meta["route"] = "sdxl-fallback"
                 meta["fallback_notes"] = errs

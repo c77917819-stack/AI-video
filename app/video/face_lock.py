@@ -5,10 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 
-# 单镜 4–8 秒（H3 主力；长镜易脸崩/动作发软）。不再使用 8–12 秒。
-DEFAULT_CLIP_SEC = 6.0
-CLIP_SEC_MIN = 4.0
-CLIP_SEC_MAX = 8.0
+# 单镜 3–5 秒（2 分钟一集约 20–40 条；不硬做长镜头，H3 长镜易脸崩/动作发软）。
+DEFAULT_CLIP_SEC = 4.0
+CLIP_SEC_MIN = 3.0
+CLIP_SEC_MAX = 5.0
 FACE_FAIL_LIMIT = 2  # consecutive face fails → pause that clip (red)
 
 
@@ -19,7 +19,7 @@ def normalize_clip_sec(value: Any, default: float = DEFAULT_CLIP_SEC) -> float:
         sec = default
     if sec <= 0:
         sec = default
-    # 单镜强制夹在 4–8 秒；旧数据里的 10–12 秒镜头压到 8 秒
+    # 单镜强制夹在 3–5 秒；旧数据里的长镜头压到 5 秒
     return max(CLIP_SEC_MIN, min(CLIP_SEC_MAX, sec))
 
 

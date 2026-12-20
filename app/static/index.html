@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261216-routing" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261219-river-slice2" />
   <link rel="stylesheet" href="/static/css/liquid-glass.css?v=20261216-liquid-glass" />
   <script>
     // 首帧前定主题，避免亮色闪一下
@@ -36,13 +36,19 @@
     <nav class="top-nav" aria-label="主导航">
       <button id="open-shelf" class="ghost" type="button" aria-label="打开书架">书架</button>
     </nav>
+    <nav class="mode-switch" id="mode-switch" aria-label="工作模式">
+      <button type="button" class="ghost" data-mode="chat" title="纯聊天开书">对话</button>
+      <button type="button" class="ghost" data-mode="cards" title="对话卡片模式：与聊天/书桌/视频共用同一 project 数据">卡片</button>
+      <button type="button" class="ghost" data-mode="desk" title="写作书桌">书桌</button>
+      <button type="button" class="ghost" data-mode="video" title="视频工作台">视频</button>
+    </nav>
     <div class="top-actions">
       <span class="model-chip" id="model-chip">模型未连接</span>
       <button id="theme-toggle" class="ghost" type="button" aria-pressed="false" title="切换暗黑模式">暗色</button>
       <button id="open-settings" class="ghost">模型设置</button>
-      <div id="status">加载中</div>
     </div>
   </header>
+  <div id="status" role="status" aria-live="polite"></div>
 
   <div id="app">
     <div id="home">
@@ -51,12 +57,17 @@
           <div>
             <p class="eyebrow">妙笔生影 · 从想法到书与影像</p>
             <h2 class="hero-line">先对话，再开书生影</h2>
-            <p class="lede">在妙笔生影里把题材、人物、冲突聊清楚。聊稳了，再「根据对话创建书」或「根据对话创建短篇」，需要时一键生影。</p>
+            <p class="lede">直接聊想法，或上传剧本/文档/参考图；解析完成后会在对话流里生成【项目创建确认卡】，点卡片里的类型即可直接创建并进入短剧台或书桌。右上角仅保留兜底手动创建。</p>
           </div>
           <div class="chat-header-actions">
             <button id="new-chat" class="ghost">新开对话</button>
-            <button id="create-from-chat" class="primary">根据对话创建书</button>
-            <button id="create-short-from-chat" class="ghost">根据对话创建短篇</button>
+            <details class="fallback-create" id="fallback-create">
+              <summary class="ghost" title="兜底入口：不经过内容解析，直接按当前 Agent 手动创建">手动创建（兜底）</summary>
+              <div class="fallback-create-menu">
+                <button id="create-from-chat" class="ghost">根据对话创建</button>
+                <button id="create-short-from-chat" class="ghost">根据对话创建短篇</button>
+              </div>
+            </details>
           </div>
         </div>
         <div class="chat-toolbar">
@@ -81,8 +92,17 @@
         </div>
         <div id="chat-input-wrap" class="chat-input-wrap">
           <div id="chat-mention-menu" class="chat-mention-menu" role="listbox" aria-label="Agent 候选" hidden></div>
+          <div class="chat-upload-row">
+            <label class="ghost file-btn">📄 上传剧本/文档（txt/md/docx/pdf/json）
+              <input id="chat-script-file" type="file" accept=".txt,.md,.docx,.pdf,.json" multiple hidden />
+            </label>
+            <label class="ghost file-btn">🖼 上传图片/参考图
+              <input id="chat-image-file" type="file" accept="image/*" multiple hidden />
+            </label>
+            <span class="muted chat-upload-hint">解析后先在对话流生成【项目创建确认卡】（推荐类型/判断依据/元数据可改），点卡片类型按钮直接创建并跳转；不自动批量生成。</span>
+          </div>
           <div class="chat-input">
-            <textarea id="chat-text" placeholder="先说你的想法；输入 @ 选择 Agent（如 @短剧编剧 / @番茄短篇），↑↓ + 回车选择，回车发送……"></textarea>
+            <textarea id="chat-text" placeholder="说想法、粘贴剧本或上传文件/图片；解析后会在对话流生成【项目创建确认卡】。输入 @ 选择 Agent，↑↓ + 回车选择，回车发送……"></textarea>
             <button id="chat-send">发送</button>
           </div>
         </div>
@@ -154,6 +174,7 @@
             <button data-tab="plan">大纲</button>
             <button data-tab="text">写作</button>
             <button data-tab="memory">记忆</button>
+            <button data-tab="audience">观众校验</button>
           </div>
           <div class="toolbar" id="toolbar"></div>
           <!-- 紧凑折叠条：绝不占满设定/大纲/写作正文区 -->
@@ -247,6 +268,7 @@
             <button type="button" class="ghost" data-vpage="purify">提纯</button>
             <button type="button" class="ghost" data-vpage="episode_parse">集解析</button>
             <button type="button" class="ghost" data-vpage="scripts">逐场剧本</button>
+            <button type="button" class="ghost" data-vpage="audience">观众校验</button>
             <button type="button" class="ghost" data-vpage="cast">定妆</button>
             <button type="button" class="ghost" data-vpage="assets">素材库</button>
             <button type="button" class="ghost" data-vpage="episodes">集列表</button>
@@ -277,6 +299,41 @@
         </div>
         <div id="video-panel" class="panel-scroll"></div>
       </section>
+    </div>
+
+    <div id="card-mode" class="card-mode" hidden>
+      <header class="card-mode-head">
+        <button id="card-back" class="ghost back-btn" type="button">← 回对话</button>
+        <div class="card-mode-title">
+          <p class="eyebrow">对话卡片模式 · 与纯聊天 / 书桌 / 视频工作台共用同一 project.json 数据</p>
+          <h2 id="card-title">对话卡片</h2>
+          <div id="card-gate" class="card-gate muted"></div>
+        </div>
+        <div class="card-mode-actions">
+          <label class="ghost file-btn">📄 导入剧本
+            <input id="card-file-input" type="file" accept=".txt,.md,.docx,.pdf,.json" multiple hidden />
+          </label>
+          <label class="ghost file-btn">🖼 上传图片
+            <input id="card-image-input" type="file" accept="image/*" multiple hidden />
+          </label>
+          <button id="card-refresh" class="ghost" type="button">刷新</button>
+          <button id="card-open-video" class="ghost" type="button">视频工作台 →</button>
+        </div>
+      </header>
+      <div id="card-pending" class="card-pending" hidden></div>
+      <div class="card-layout">
+        <section class="card-chat-col" aria-label="对话">
+          <div class="panel-title">对话 · @短剧编剧</div>
+          <div id="card-chat-log" class="card-chat-log" role="log" aria-live="polite"></div>
+          <div class="card-chat-input">
+            <textarea id="card-chat-text" placeholder="继续和 @短剧编剧 对话；回车发送，Shift+回车换行…"></textarea>
+            <button id="card-chat-send" type="button" class="primary">发送</button>
+          </div>
+        </section>
+        <section id="card-deck" class="card-deck" aria-label="对话卡片">
+          <p class="muted">加载卡片中…</p>
+        </section>
+      </div>
     </div>
   </div>
 
@@ -439,7 +496,7 @@
     </div>
   </div>
 
-  <script src="/static/js/app.js?v=20261216-routing"></script>
+  <script src="/static/js/app.js?v=20261219-river-slice2"></script>
   <script src="/static/js/liquid-glass.js?v=20261216-liquid-glass"></script>
 </body>
 </html>

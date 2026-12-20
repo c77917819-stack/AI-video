@@ -25,7 +25,7 @@
 | `listeners` | 同框但闭嘴的角色名列表 |
 | `composition_layout` | 多人左中右/前后站位，如 `left:老年男, center:青年男, right:女` |
 | `start_pose_en` | 纯英文，首帧动作起始姿态（手半抬、身体微前倾、侧身准备转、走位镜头画起步姿态），不要双手插兜站桩证件照；动作镜头给手臂/身体留空间 |
-| `end_pose_en` | 纯英文，尾帧到达姿态（走位镜头必填：走两步后站定/转完身朝向/已站起或已坐下） |
+| `end_pose_en` | 纯英文，尾帧到达姿态（走位镜头必填：走两步后站定/转完身朝向；坐姿/站姿状态镜头保持同一姿态与景别） |
 | `body_motion_en` | 纯英文，带时间轴的连续动作，如 `0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly` |
 | `camera_motion_en` | 纯英文，统一写 `static locked-off camera, fixed shot, no camera movement`；禁止 push-in / zoom / pan / dolly / camera move |
 | `continuity` | 走位镜头必填：`{"screen_direction":"left_to_right|right_to_left|toward_center|away_from_center|in_place","from_shot":"","to_shot":"","position_match":""}` |
@@ -50,24 +50,27 @@
    固定中全景/全景（`shot_size=full_body|medium_full`）、static locked-off，禁 push-in/pan/zoom；
    时长 **2–4 秒**，只走 **1–2 步**；Flux 首帧画起步姿态、尾帧画到达姿态，同场景固定 BG、face_id/服装锁定。
 7. **`action_turn_no_dialogue`**：无台词转身镜头（turn_around）；原地转身，2–4 秒，固定机位。
-8. **`action_stand_sit_no_dialogue`**：无台词起身/坐下镜头（stand_up_sit_down）；2–4 秒，固定机位。
+8. **`action_stand_sit_no_dialogue`**：无台词坐姿/站姿状态镜头（stand_up_sit_down）；人物**已坐稳**在椅子上或**已站定**在原地，只做轻微前倾、手部微调、肩部放松、呼吸等小幅自然微动作；**禁止**写“俯身撑膝后站起 / 从站立缓缓坐下”这类完整起坐过渡（实测 H3 在 3 秒内会头顶出画、脸高翻倍或拉成特写）；2–4 秒，固定机位，可用画外音，不锁口型。
 
 ### 走位镜头规则（强制）
 - **`dialogue_walk` 默认拆镜**：禁止「长台词 + 全身走远」同镜；说话另拆说话近景/中景镜头，
   走位镜头只做无口型动作，台词用画外音（`dialogue_mode=offscreen_voiceover`）或环境音。
 - **走位默认三段拆镜**：中全景走 1–2 步停住（全身/大半身，脸占屏 15–25%）→ 中景到达/停住 →
   特写说话/反应（有台词才 4 步 + 钉扎）。禁止一条长镜头从全景一路走到大特写；
-  `walk_out` / `turn_around` / `stand_up_sit_down` 同理，2–4 秒单一动作。
+  `walk_out` / `turn_around` 同理，2–4 秒单一动作。
+- **`stand_up_sit_down` 不套走路拆镜，也不做完整起坐过渡**：直接出「已坐稳的坐姿状态镜头」（sit_down）或
+  「已站定的站姿状态镜头」（stand_up），首帧就画好最终坐姿/站姿，只给小幅自然微动作 + 画外音；
+  需要表现“坐下去/站起来”的过程时用切镜或留到后期/专项试验，不要在 H3 3 秒镜头里硬演。
 - 走路镜头固定中全景/全景，static locked-off，禁 push-in / zoom / pan / dolly / follow，
   也禁 `walk toward camera` / `continuous approach`；prompt 必须写清：
   `takes two steps forward and stops at mid-ground, full body remains in frame, static locked-off medium-wide camera, no camera movement, no zoom`。
 - 走位镜头必须给 `start_pose_en` / `end_pose_en` 约束起终点，时长压 2–4 秒。
-- Flux 首帧按起步姿态画：脸占屏 ≥15–20%，全身/中全景留步行动空间；同场景固定 BG/光位，face_id/服装锁定；
+- Flux 首帧按起步姿态画：脸占屏 ≥15–20%，全身/中全景留步行动空间；坐姿/站姿状态镜头首帧直接画**已坐好/已站定**+ 充足头顶留白；同场景固定 BG/光位，face_id/服装锁定；
   ReActor/Kontext 只修脸够大的失败段，小脸/侧脸不强换。
 - 成片身份均值 <0.55 的走位镜头不直接入批量：先拆镜或 ReActor 仅对脸够大的失败段修脸。
 - 无口型走路镜头丢弃 H3 自生成音轨，混脚步/开门/环境底噪/BGM/CosyVoice2 画外音。
-- 验收：先单条测 walk_in（中全景、2–4 秒、走两步停住）、turn_around、medium_full 起身走一步；
-  看手脚畸形、脸/服装一致、背景稳、起终点连续。通过后再各 1 条 4 步对比，再测 walk_out / sit_down / stand_up，最后再进 E01 批量。
+- 验收：先单条测 walk_in（中全景、2–4 秒、走两步停住）、turn_around；
+  看手脚畸形、脸/服装一致、背景稳、起终点连续。通过后再各 1 条 4 步对比，再测 walk_out 与 sit_down（坐稳状态）/ stand_up（站定状态），最后再进 E01 批量。
 
 ### 拆镜与禁止项
 - **长台词 + 大动作必须拆镜**：说话近景 + 无台词动作/反应镜头 + 画外音。

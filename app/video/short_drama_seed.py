@@ -67,43 +67,97 @@ def _as_str_list(v: Any) -> list[str]:
 
 
 def _normalize_episode(row: dict, index: int, ep_sec: int) -> dict:
-    return {
-        "index": index,
-        "title": _s(row.get("title")) or f"第{index}集",
-        "summary": _s(row.get("summary") or row.get("description") or row.get("content"), 240),
-        "core_conflict": _s(row.get("core_conflict") or row.get("conflict") or row.get("goal"), 160),
-        "hook": _s(row.get("hook") or row.get("ending_hook") or row.get("cliffhanger"), 160),
-        "target_sec": max(30, min(600, _as_int(row.get("target_sec"), ep_sec) or ep_sec)),
-        "visual_anchor": _s(row.get("visual_anchor") or row.get("visual") or row.get("anchor"), 240),
-        "key_props": _as_str_list(row.get("key_props") or row.get("props")),
-        "core_actions": _as_str_list(row.get("core_actions") or row.get("actions")),
-    }
+    """归一化单集，但**保留分场厚剧本字段**（scenes/closing_empty_shot/core 等不丢）。
+
+    早期版本只保留摘要/冲突/钩子，保存底稿时会把导入的逐场剧本压成 4 句摘要；
+    这里改为以原始 row 为底，只归一化已知字段，未知/扩展字段原样保留。
+    """
+    import copy as _copy
+
+    out = dict(row or {})
+    target_sec = max(30, min(600, _as_int(row.get("target_sec") or row.get("duration"), ep_sec) or ep_sec))
+    core = _s(row.get("core")) or _s(row.get("core_conflict") or row.get("conflict") or row.get("goal"))
+    hook = _s(row.get("hook") or row.get("ending_hook") or row.get("cliffhanger"))
+    summary = _s(row.get("summary") or row.get("description") or row.get("content"))
+    out.update(
+        {
+            "index": index,
+            "episode_id": _s(row.get("episode_id")) or f"EP{index:02d}",
+            "title": _s(row.get("title")) or f"第{index}集",
+            "summary": summary[:240] if summary else (core[:240] if core else ""),
+            "core": core,
+            "core_conflict": _s(row.get("core_conflict") or row.get("conflict") or row.get("goal") or core),
+            "hook": hook,
+            "duration": target_sec,
+            "duration_sec": target_sec,
+            "target_sec": target_sec,
+            "visual_anchor": _s(row.get("visual_anchor") or row.get("visual") or row.get("anchor"), 240),
+            "key_props": _as_str_list(row.get("key_props") or row.get("props")),
+            "core_actions": _as_str_list(row.get("core_actions") or row.get("actions")),
+        }
+    )
+    # 逐场剧本 / 旁白对白 / 收尾空镜 / 校验结果等扩展字段整段保留
+    for k in (
+        "scenes",
+        "scenes_count",
+        "closing_empty_shot",
+        "hook_detail",
+        "motifs",
+        "compliance_notes",
+        "raw_lines",
+        "source_text",
+        "source_char_count",
+        "characters",
+        "dialogue_cards",
+        "validation",
+        "confirmed",
+        "frozen",
+        "stale",
+        "emotion",
+        "core_lines",
+    ):
+        if k in row:
+            out[k] = _copy.deepcopy(row[k]) if k in {"scenes", "closing_empty_shot", "hook_detail", "dialogue_cards", "validation"} else row[k]
+    if not out.get("scenes_count") and isinstance(out.get("scenes"), list):
+        out["scenes_count"] = len(out["scenes"])
+    return out
 
 
 def _normalize_character(row: dict) -> dict:
     name = _s(row.get("name") or row.get("character"))
-    return {
-        "name": name,
-        "role": _s(row.get("role") or row.get("position")) or "配角",
-        "gender": _s(row.get("gender") or row.get("sex")),
-        "age_range": _s(row.get("age_range") or row.get("age")),
-        "appearance": _s(row.get("appearance") or row.get("look") or row.get("description"), 800),
-        "clothing": _s(row.get("clothing") or row.get("costume") or row.get("wardrobe"), 400),
-        "personality": _s(row.get("personality") or row.get("character") or row.get("traits"), 400),
-        "voice_hint": _s(row.get("voice_hint") or row.get("voice") or row.get("voice_suggestion"), 200),
-        "contrast": _s(row.get("contrast") or row.get("memory_point") or row.get("tagline"), 200),
-    }
+    out = dict(row or {})
+    out.update(
+        {
+            "name": name,
+            "role": _s(row.get("role") or row.get("position")) or "配角",
+            "gender": _s(row.get("gender") or row.get("sex")),
+            "age_range": _s(row.get("age_range") or row.get("age")),
+            "appearance": _s(row.get("appearance") or row.get("look") or row.get("description"), 800),
+            "clothing": _s(row.get("clothing") or row.get("costume") or row.get("wardrobe"), 400),
+            "personality": _s(row.get("personality") or row.get("character") or row.get("traits"), 400),
+            "voice_hint": _s(row.get("voice_hint") or row.get("voice") or row.get("voice_suggestion"), 200),
+            "contrast": _s(row.get("contrast") or row.get("memory_point") or row.get("tagline"), 200),
+        }
+    )
+    for k in ("stage_cards", "face_id", "voice_id", "stage", "stage_key", "narration_voice_id"):
+        if k in row:
+            out[k] = row[k]
+    return out
 
 
 def _normalize_location(row: dict) -> dict:
     name = _s(row.get("name") or row.get("location") or row.get("scene"))
-    return {
-        "name": name,
-        "visual": _s(row.get("visual") or row.get("description") or row.get("look"), 600),
-        "lighting": _s(row.get("lighting") or row.get("light"), 160),
-        "time_of_day": _s(row.get("time_of_day") or row.get("time"), 80),
-        "note": _s(row.get("note") or row.get("usage") or row.get("props"), 240),
-    }
+    out = dict(row or {})
+    out.update(
+        {
+            "name": name,
+            "visual": _s(row.get("visual") or row.get("description") or row.get("look"), 600),
+            "lighting": _s(row.get("lighting") or row.get("light"), 160),
+            "time_of_day": _s(row.get("time_of_day") or row.get("time"), 80),
+            "note": _s(row.get("note") or row.get("usage") or row.get("props"), 240),
+        }
+    )
+    return out
 
 
 def _aspect_of(raw: dict, style_advice: str) -> str:
@@ -273,8 +327,22 @@ def normalize_short_drama_draft(
         "visual_anchors": _as_str_list(data.get("visual_anchors")),
         "missing": _as_str_list(data.get("missing")),
         "ready": bool(data.get("ready", True)),
-        "source_text": user_text[:20000],
+        "source_text": _s(data.get("source_text")) or user_text,
     }
+    # 保留解析/合规/风格/阶段卡等扩展字段（不静默丢法）
+    for k in (
+        "compliance_rules",
+        "compliance_tags",
+        "style_bible",
+        "stage_cards",
+        "parse_validation",
+        "import_meta",
+        "era",
+        "narration_voice_id",
+        "narration_voice",
+    ):
+        if k in data:
+            draft[k] = data[k]
     return draft
 
 
@@ -326,6 +394,12 @@ def build_story_bible_from_draft(draft: dict) -> dict[str, Any]:
 
 
 def episode_source_text(ep: dict) -> str:
+    full = _s(ep.get("source_text"))
+    if full:
+        return full
+    raw_lines = ep.get("raw_lines")
+    if isinstance(raw_lines, list) and raw_lines:
+        return "\n".join(str(x) for x in raw_lines)
     props = "、".join(ep.get("key_props") or []) or "—"
     actions = "、".join(ep.get("core_actions") or []) or "—"
     lines = [
