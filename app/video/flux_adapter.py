@@ -85,6 +85,9 @@ class LocalFluxImageProvider:
                 prompt=prompt_text,
                 refs=all_refs,
                 seed=seed_i,
+                width=int(width or 1024),
+                height=int(height or 576),
+                steps=int(os.environ.get("AI_VIDEO_FLUX_MP_STEPS") or 8),
                 strict=ip_cfg.get("multi_person_strict"),
                 negative=negative,
             )
@@ -474,15 +477,29 @@ def compose_flux_multiperson_prompt(prompt: str, count: int = 2, *, negative: st
         avoid = re.sub(r",\s*multiple faces\b", "", avoid)
         # 多人镜头额外禁止背景路人/多余头脸，避免 Face 数量超出 cast 被硬闸拦截
         avoid = avoid.rstrip(".") + ", extra people, background people, crowd, onlookers, silhouettes."
-    if negative and negative.strip():
-        avoid += " Extra avoid: " + negative.strip()
-    body = (head + p)[:960].rstrip(" ,")
+    # avoid 去重：negative 往往与 flux_avoid_suffix 大量重复，去重后把省下的
+    # 字符预算留给正向主体描述（否则 cast 外貌/道具会被 960 截断吃掉）。
+    seen_avoid: set[str] = set()
+    avoid_bits: list[str] = []
+    for clause in re.split(r"[,;]", (avoid + ", " + (negative or "")).replace("Extra avoid:", ",").replace("Avoid:", ",")):
+        c = clause.strip().strip(".").strip()
+        if not c:
+            continue
+        key = c.lower()
+        if key in seen_avoid:
+            continue
+        seen_avoid.add(key)
+        avoid_bits.append(c)
+    avoid = "Avoid: " + (", ".join(avoid_bits) + "." if avoid_bits else "")
+    tail = ""
     if count > 1:
-        body += (
+        tail = (
             f", only {word} figures total in the entire frame, exactly {word} faces visible, "
             "no other children or adults anywhere in the background"
         )
-    return (body + " " + avoid)[:1600]
+    budget = max(760, 1580 - len(avoid) - len(tail))
+    body = (head + p)[:budget].rstrip(" ,")
+    return (body + tail + " " + avoid)[:1600]
 
 
 def _multi_person_strict() -> bool:
@@ -854,6 +871,12 @@ def generate_flux_ipadapter_comfy(
 
     tag = uuid.uuid4().hex[:10]
     uploaded = _comfy_upload_image(base, ip_ref, f"panel_faceref_{tag}{ip_ref.suffix.lower() or '.png'}")
+    try:
+        _env_steps = int(os.environ.get("AI_VIDEO_FLUX_IPA_STEPS") or 0)
+    except ValueError:
+        _env_steps = 0
+    if _env_steps > 0:
+        steps = _env_steps
     wf = build_flux_ipa_workflow(
         prompt=full_prompt,
         image_name=uploaded,

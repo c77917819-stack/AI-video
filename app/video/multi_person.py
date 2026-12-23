@@ -23,7 +23,7 @@ from typing import Any
 # --- 构图 token（Flux 只认英文动作描述） -------------------------------------
 OTS_EN = "over-the-shoulder shot"
 TWO_SHOT_EN = "two-shot medium shot"
-WIDE_GROUP_EN = "wide shot, group of people sitting at a conference table"
+WIDE_GROUP_EN = "group of people in the same frame"
 BOTH_VISIBLE_EN = "both faces clearly visible, no merged faces"
 SILENT_EN = "listening silently with mouth closed"
 
@@ -219,15 +219,21 @@ def _english_composition(ade: str, composition: str, n: int) -> str:
         if "both faces clearly visible" not in low:
             extras.append(BOTH_VISIBLE_EN)
     elif composition == COMP_WIDE:
-        if not _HAS_WIDE_RE.search(low):
+        if not _HAS_WIDE_RE.search(low) and "people in the same frame" not in low:
             extras.append(WIDE_GROUP_EN)
-        else:
-            extras.append(f"{n} people in the same frame, {BOTH_VISIBLE_EN}")
+        if f"{n} people in the same frame" not in low:
+            extras.append(f"{n} people in the same frame")
+        if "clearly separated positions" not in low:
+            extras.append("clearly separated positions")
+        if "each person with a distinct face" not in low:
+            extras.append("each person with a distinct face")
+        if "no merged faces" not in low:
+            extras.append(BOTH_VISIBLE_EN)
     if not text:
         text = (
-            "two colleagues talking in the same room"
+            "two people talking in the same scene"
             if composition == COMP_OTS
-            else f"{n} colleagues in the same room"
+            else f"{n} people in the same scene"
         )
     if extras:
         text = f"{text}, {', '.join(extras)}"
@@ -295,7 +301,13 @@ def mouth_constraint(
 ) -> str:
     """一人说、一人闭嘴的英文嘴型约束（多人同框有台词时才需要）。"""
     sh = shot or {}
+    # 旁白 / 画外音镜头：画面里没人开口说话，不能写 “旁白 is speaking” 这种嘴型约束
+    mode = str(sh.get("dialogue_mode") or "").strip().lower()
+    if mode in {"offscreen_voiceover", "narration", "voiceover"} or sh.get("is_narration"):
+        return ""
     speaker = pick_speaker(sh)
+    if speaker and speaker not in real_cast(sh):
+        return ""
     others = silent_cast(sh, speaker)
     if not speaker or not others:
         return ""

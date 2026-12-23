@@ -253,6 +253,25 @@ _MEDIUM_CUE = (
     "face occupies a small portion of the frame, environment clearly visible, "
     "not a close-up portrait"
 )
+# 中全景：膝上入画（和 H3 走位镜头的 15–25% 脸高/膝上中全景保持一致），
+# 绝不能再落到 wide establishing / small figure（之前 "全景" 子串误命中 "中全景" 导致人物被画小、背景乱编）。
+_MEDIUM_FULL_CUE = (
+    "medium full shot, knees-up framing, subject visible from knees up, "
+    "subject centered and clearly visible, face clearly readable, "
+    "environment visible behind the subject, not a close-up portrait"
+)
+# 全景：全身入画，但主体仍是画面重点（不是远处的小人影）
+_FULL_CUE = (
+    "full body shot, entire body from head to toe in frame, subject centered and clearly visible, "
+    "face clearly readable, environment visible around the character, not a close-up portrait"
+)
+_WIDE_CUE = (
+    "wide establishing shot, full body in frame, environment dominant, small figure in the scene"
+)
+# 中全景必须排在「全景」之前判断（"全景" 是 "中全景" 的子串）
+_MEDIUM_FULL_KEYS = ("中全景", "medium full", "medium-full", "medium_full")
+_WIDE_KEYS = ("大远景", "远景", "extreme wide", "establishing", "wide shot", "wide establishing")
+_FULL_KEYS = ("全景", "full shot", "full body", "full-body", "fullshot")
 
 
 def shot_framing_cue(shot: dict[str, Any] | None) -> str:
@@ -269,8 +288,12 @@ def shot_framing_cue(shot: dict[str, Any] | None) -> str:
         return "extreme close-up, facial detail, eyes in sharp focus"
     if any(k in low for k in ("中近景", "近景", "close-up", "closeup", "portrait")):
         return "close-up, head and shoulders framing, shoulders visible, background still readable"
-    if any(k in low for k in ("大远景", "远景", "全景", "wide", "full shot", "establishing")):
-        return "wide establishing shot, full body in frame, environment dominant, small figure in the scene"
+    if any(k in low for k in _MEDIUM_FULL_KEYS):
+        return _MEDIUM_FULL_CUE
+    if any(k in low for k in _WIDE_KEYS):
+        return _WIDE_CUE
+    if any(k in low for k in _FULL_KEYS):
+        return _FULL_CUE
     # 默认按中景（也是短剧最常用景别）
     return _MEDIUM_CUE
 
@@ -298,6 +321,10 @@ def enforce_framing_on_prompt(prompt: str, shot: dict[str, Any] | None) -> str:
         text = re.sub(r"\s{2,}", " ", text).strip(" ,;")
     tl = text.lower()
     if "medium shot" in tl and "upper body" in tl and not is_close:
+        return text
+    if "medium full shot" in tl and "knees-up" in tl and not is_close:
+        return text
+    if "full body shot" in tl and "head to toe" in tl and not is_close:
         return text
     if not text:
         return cue

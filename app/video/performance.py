@@ -96,10 +96,10 @@ GESTURE_ALLOWED: dict[str, tuple[str, ...]] = {
 
 # 步数与音频钉扎：小动作先用 8 步（4 步 turbo 对大动作不稳）；无台词动作/走位不钉口型
 DEFAULT_STEPS: dict[str, int] = {
-    PERF_DIALOGUE_CLOSEUP: 4,
+    PERF_DIALOGUE_CLOSEUP: 8,
     PERF_DIALOGUE_SMALL_ACTION: 8,
     PERF_MULTI_DIALOGUE_SMALL_ACTION: 8,
-    PERF_REACTION_SILENT: 4,
+    PERF_REACTION_SILENT: 8,
     PERF_ACTION_NO_DIALOGUE: 8,
     PERF_ACTION_WALK_NO_DIALOGUE: 8,
     PERF_ACTION_TURN_NO_DIALOGUE: 8,
@@ -639,7 +639,7 @@ def composition_layout_en(layout: str) -> str:
     return (
         f"{n} people in the same frame, clearly separated positions: "
         + ", ".join(phrases)
-        + ", each person with a distinct face, no merged faces, same lighting and same room"
+        + ", each person with a distinct face, no merged faces, same lighting and same scene"
     )
 
 
@@ -875,7 +875,7 @@ def split_walk_progression(shot: dict | None) -> list[dict]:
     )
     arr["camera_motion_en"] = _default_camera_motion(PERF_REACTION_SILENT, arr)
     arr["action_desc_en"] = (
-        "medium shot, waist-up framing, the character pauses at the arrival mark in the same room with the same lighting, "
+        "medium shot, waist-up framing, the character pauses at the arrival mark in the same location with the same lighting, "
         "relaxed standing posture, face clearly visible, single person, one face only"
     )
     arr["shot_id"] = f"{base_id}_arrive"
@@ -914,7 +914,7 @@ def split_walk_progression(shot: dict | None) -> list[dict]:
         talk["dialogue_mode"] = "on_screen"
         talk["audio_policy"] = AUDIO_POLICY_PINNED
         talk["action_desc_en"] = (
-            f"close-up, head and shoulders framing, {', '.join(cast) or 'the character'} speaks in the same room "
+            f"close-up, head and shoulders framing, {', '.join(cast) or 'the character'} speaks in the same location "
             "with the same lighting, face clearly visible, single person, one face only"
         )
         cont2 = dict(cont0)

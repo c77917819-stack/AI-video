@@ -36,8 +36,12 @@ def main() -> int:
         if not sb.is_file() or sb.stat().st_size < 1000 or not voice.is_file() or voice.stat().st_size <= 44:
             missing.append(cid)
             continue
-        # 4-step turbo LoRA：此前对比 4 步略优于 8 步，全集统一 4 步
-        steps = 4
+        # 按 performance_type 选步数（见 app/video/performance.py：动作/小动作 8 步，特写/反应 4 步）。
+        # 之前这里硬编码 4 步，导致大动作镜头（跳水/拉网/推搡摔倒）残影严重。
+        steps = steps_for_shot(shot)
+        _force_steps = os.environ.get("EP1_H3_FORCE_STEPS")
+        if _force_steps and _force_steps.strip().isdigit():
+            steps = int(_force_steps.strip())
         clips.append(
             {
                 "id": cid,

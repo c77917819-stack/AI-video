@@ -228,12 +228,23 @@ def voice_for_shot(shot: dict, locks: dict | None = None) -> dict[str, Any]:
         chars = vb.get("characters") or {}
         nar = vb.get("narrator") or {}
         if not speaker:
-            vid = nar.get("voice_id") or vb.get("narrator_voice_id") or NARRATOR_VOICE
+            default_vid = str(nar.get("voice_id") or vb.get("narrator_voice_id") or NARRATOR_VOICE)
+            override_vid = str(shot.get("narrator_voice_id") or "").strip()
+            vid = override_vid or default_vid
+            preset = nar
+            source = "voice_bible_narrator"
+            if override_vid and override_vid != default_vid:
+                # 分时期旁白：按显式旁白声线覆盖（如童年场景用童年陈默声线）
+                for e in list(chars.values()) + [nar]:
+                    if isinstance(e, dict) and str(e.get("voice_id") or "") == override_vid:
+                        preset = e
+                        source = "voice_bible_narrator_override"
+                        break
             return {
                 "voice": vid,
                 "speaker": None,
-                "source": "voice_bible_narrator",
-                "preset": nar,
+                "source": source,
+                "preset": preset,
                 "is_narrator": True,
                 "dialogue_mode": mode or "offscreen_voiceover",
             }

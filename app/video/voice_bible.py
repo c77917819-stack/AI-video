@@ -128,6 +128,7 @@ def engine_runtime_status(engine: str) -> dict[str, Any]:
     """探测各 TTS 引擎是否安装（只有 cosyvoice2 当前内置）。"""
     eng = normalize_engine(engine)
     ok = False
+    note = ""
     if eng == "cosyvoice2":
         try:
             from app.video.cosyvoice_tts import cosyvoice_available
@@ -135,12 +136,22 @@ def engine_runtime_status(engine: str) -> dict[str, Any]:
             ok = bool(cosyvoice_available())
         except Exception:
             ok = False
+    elif eng == "indextts2":
+        try:
+            from app.video.indextts_tts import indextts_status
+
+            st = indextts_status()
+            ok = bool(st.get("available")) and bool(st.get("server_alive"))
+            if st.get("available") and not st.get("server_alive"):
+                note = f"模型已就绪，但常驻服务未启动：{st.get('server')}（运行 scripts/indextts_server.py）"
+        except Exception as exc:
+            note = f"IndexTTS2 探测失败：{type(exc).__name__}: {exc}"[:200]
     return {
         "engine": eng,
         "label": ENGINE_LABELS.get(eng, eng),
         "available": ok,
         "fallback_engine": "cosyvoice2",
-        "note": "" if ok else "该引擎未在本机安装/配置，合成时会记录并通过备用引擎或 CosyVoice2 回退。",
+        "note": note or ("" if ok else "该引擎未在本机安装/配置，合成时会记录并通过备用引擎或 CosyVoice2 回退。"),
     }
 
 

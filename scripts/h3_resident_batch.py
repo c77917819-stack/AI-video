@@ -258,7 +258,7 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             if item.get("shot") is not None:
                 shot = nshot
         if steps is None:
-            steps = int(args.steps or 4)
+            steps = int(args.steps or 8)
         if pin is None:
             pin = not bool(args.no_pin)
         # 口型分流：needs_lipsync=true → fitted.wav + pin；false → drive_audio.wav + 不钉扎
@@ -1289,6 +1289,7 @@ def phase_decode(work: dict, args) -> int:
                         [
                             "ffmpeg", "-y", "-v", "error", "-i", str(out_mp4),
                             "-t", f"{target_sec:.3f}",
+                            "-vf", "unsharp=5:5:0.5:5:5:0.0",
                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                             "-movflags", "+faststart", str(trim_tmp),
@@ -1321,7 +1322,7 @@ def phase_decode(work: dict, args) -> int:
                 "ok": True,
                 "path": str(out_mp4),
                 "sec": round(time.time() - ts, 1),
-                "steps": int(j.get("steps") or saved.get("steps") or 4),
+                "steps": int(j.get("steps") or saved.get("steps") or 8),
                 "num_frames": int(saved.get("num_frames") or j.get("num_frames") or 124),
                 "height": int(saved.get("height") or j.get("height") or 768),
                 "width": int(saved.get("width") or j.get("width") or 1344),

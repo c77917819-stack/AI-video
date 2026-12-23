@@ -6109,6 +6109,15 @@ class VideoPipeline:
                     path,
                     expected_faces=expected_faces,
                     alpha_composited=bool(meta.get("bg_composited")),
+                    scene_hint=" ".join(
+                        str(v or "")
+                        for v in (
+                            (cl.get("shot") or {}).get("visual"),
+                            (cl.get("shot") or {}).get("action_desc_en"),
+                            shot.get("visual") if isinstance(shot, dict) else "",
+                            shot.get("action_desc_en") if isinstance(shot, dict) else "",
+                        )
+                    ),
                 )
                 meta["image_guard"] = guard
                 if guard.get("checked") and not guard.get("ok", True):
@@ -6163,6 +6172,10 @@ class VideoPipeline:
                 cl.setdefault("reviews", {})["image"] = review
                 self._handle_review_reject(proj, ep, cl, review=review, default_step="storyboard")
                 return
+            # 首帧收尾：高光软肩（消除 H3 里的「闪闪发光」）+ 轻锐化（人物更清晰）
+            from app.video.storyboard_finish import tame_storyboard_highlights
+
+            meta["finish_guard"] = tame_storyboard_highlights(path)
             # 强制把场景 BG 压进分镜图（成片 LTX 以分镜为输入）
             # 注意：alpha 混合已禁用，避免半透明叠脸重影；此调用恒返回 False。
             if self._composite_scene_bg(path, bg_path):
@@ -6194,6 +6207,13 @@ class VideoPipeline:
                         sb_path,
                         expected_faces=max(1, len(binding.get("bound") or []) or 1),
                         alpha_composited=bool(asset_meta.get("bg_composited")),
+                        scene_hint=" ".join(
+                            str(v or "")
+                            for v in (
+                                (shot or {}).get("visual"),
+                                (shot or {}).get("action_desc_en"),
+                            )
+                        ),
                     )
                     asset_meta["image_guard"] = img_guard
                     cl.setdefault("assets", {})["storyboard_meta"] = asset_meta
@@ -6681,6 +6701,13 @@ class VideoPipeline:
                     sb,
                     expected_faces=expected_faces,
                     alpha_composited=bool(sb_meta0.get("bg_composited")),
+                    scene_hint=" ".join(
+                        str(v or "")
+                        for v in (
+                            (cl.get("shot") or {}).get("visual"),
+                            (cl.get("shot") or {}).get("action_desc_en"),
+                        )
+                    ),
                 )
                 sb_meta0["image_guard"] = guard0
                 cl.setdefault("assets", {})["storyboard_meta"] = sb_meta0

@@ -298,7 +298,7 @@ def generate_ref2va(
     from app.video.performance import DEFAULT_STEPS, LIPSYNC_TYPES
 
     ptype = str(performance_type or "").strip()
-    eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 4))
+    eff_steps = int(steps) if steps else int(DEFAULT_STEPS.get(ptype, 8))
     _no_lip_ptype = ptype in (
         "action_no_dialogue",
         "action_walk_no_dialogue",

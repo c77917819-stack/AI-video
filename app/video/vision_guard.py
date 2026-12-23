@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -235,6 +236,13 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
     image_path = str(payload.get("image") or "")
     expected = int(payload.get("expected_faces") or 1)
     alpha_composited = bool(payload.get("alpha_composited"))
+    scene_hint = str(payload.get("scene_hint") or "")
+    water_scene = bool(
+        re.search(
+            r"(?i)\b(?:river|stream|lake|sea|ocean|beach|pond|water|ripple|wave|wading)\b|[河江湖海水溪塘]",
+            scene_hint,
+        )
+    )
     try:
         img = cv2.imread(image_path)
     except Exception as exc:
@@ -343,6 +351,10 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
         or (small_density > 1200 and (text_lines >= 4 or blue_glyphs >= 6))
         or small_density > 2800
     )
+    # 水面反光/波纹会自然产生大量横向细碎边缘和蓝色碎片，天然场景下不当作乱码 UI；
+    # 仅跳过乱码启发式，双脸/叠脸（duplicate_face/ghosting）检查保持不变。
+    if water_scene:
+        garbled = False
     if garbled:
         reasons.append("garbled_text")
         notes.append(
@@ -620,6 +632,7 @@ def inspect_image(
     *,
     expected_faces: int = 1,
     alpha_composited: bool = False,
+    scene_hint: str | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     """检测首帧是否出现双脸/叠脸重影/乱码文字。异常时 fail-open 并标记 checked=False。"""
@@ -634,6 +647,7 @@ def inspect_image(
             "image": str(p),
             "expected_faces": int(expected_faces or 1),
             "alpha_composited": bool(alpha_composited),
+            "scene_hint": str(scene_hint or ""),
         },
         timeout=timeout,
     )

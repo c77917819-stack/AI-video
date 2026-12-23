@@ -107,6 +107,8 @@ def main() -> int:
     from app.video import style_bible as style_mod
     from app.video.cosyvoice_tts import synthesize_cosyvoice
     from app.video.h3_frames import plan_frames
+    from app.video.indextts_tts import synthesize_indextts
+    from app.video.voice_bible import normalize_engine
     from app.video.performance import ACTION_TYPES, normalize_performance
     from app.video.face_lock import normalize_clip_sec
     from app.video.crew import DEFAULT_CLIP_SEC
@@ -114,6 +116,7 @@ def main() -> int:
     from app.video.voice_bible import ensure_project_voice_bible, get_voice_entry
     from app.video.voice_cast import voice_for_shot
     from app.video.voice_direction import annotate_shot_voice
+    from app.video.narrator_era import narrator_voice_plan
 
     root = ROOT / "data"
     proj = load_project(root, NOVEL)
@@ -196,6 +199,19 @@ def main() -> int:
         else:
             mode_s = "onscreen_dialogue"
 
+        # 分时期旁白：童年场景用童年陈默声线，成年回望句保持成年回忆旁白
+        if is_narration:
+            _nplan = narrator_voice_plan(shot, episode_index=EP, voice_bible=vb)
+            if _nplan:
+                shot["narrator_era"] = _nplan["era"]
+                shot["narrator_voice_id"] = _nplan["voice_id"]
+                shot["narrator_character"] = _nplan.get("character") or ""
+                shot["tts_voice"] = _nplan["voice_id"]
+            else:
+                shot["narrator_era"] = "adult"
+                shot["tts_voice"] = str((vb.get("narrator") or {}).get("voice_id") or vb.get("narrator_voice_id") or shot.get("tts_voice") or "")
+                shot.pop("narrator_voice_id", None)
+
         folder = vdir / "episodes" / f"E{EP:02d}" / "clips" / cid
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "voice.wav"
@@ -205,7 +221,7 @@ def main() -> int:
             (not stale_clip)
             and bool(assets.get("tts"))
             and (vdir / str(assets.get("tts"))).is_file()
-            and existing.get("provider") in {"cosyvoice2-0.5b", "silence"}
+            and existing.get("provider") in {"cosyvoice2-0.5b", "indextts2-2.5", "silence"}
             and (
                 existing.get("provider") == "silence"
                 or str(existing.get("voice") or "") == str(shot.get("tts_voice") or "")
@@ -275,18 +291,50 @@ def main() -> int:
                             voice_style["instruct"] = sbp["instruct"]
                     else:
                         voice_style["speed"] = 1.0  # 同屏对白用角色 Voice Bible 预设，不吃旁白语速
-                meta = synthesize_cosyvoice(
-                    path,
-                    text=lines,
-                    seconds=sec_tts,
-                    voice=vinfo["voice"],
-                    emotion=emo,
-                    style=voice_style,
-                    preset=vinfo.get("preset") or None,
-                )
+                _eng = normalize_engine(vb.get("engine") or "cosyvoice2")
+                _style_eng = {**voice_style, "engine": _eng}
+                if _eng == "indextts2":
+                    try:
+                        meta = synthesize_indextts(
+                            path,
+                            text=lines,
+                            seconds=sec_tts,
+                            voice=vinfo["voice"],
+                            emotion=emo,
+                            style=_style_eng,
+                            preset=vinfo.get("preset") or None,
+                        )
+                    except Exception as _iexc:
+                        msg_i = f"{type(_iexc).__name__}: {_iexc}"
+                        if "voice_qc_failed" in str(_iexc) or "qc_failed" in str(_iexc):
+                            raise
+                        log(f"[{idx}/{len(ep['clips'])}] {cid} IndexTTS2 失败回退 CosyVoice2: {msg_i[:180]}")
+                        meta = synthesize_cosyvoice(
+                            path,
+                            text=lines,
+                            seconds=sec_tts,
+                            voice=vinfo["voice"],
+                            emotion=emo,
+                            style={**_style_eng, "engine": "cosyvoice2"},
+                            preset=vinfo.get("preset") or None,
+                        )
+                        meta["engine_requested"] = "indextts2"
+                        meta["engine_fallback"] = True
+                        meta["indextts_error"] = msg_i[:400]
+                else:
+                    meta = synthesize_cosyvoice(
+                        path,
+                        text=lines,
+                        seconds=sec_tts,
+                        voice=vinfo["voice"],
+                        emotion=emo,
+                        style=_style_eng,
+                        preset=vinfo.get("preset") or None,
+                    )
                 tts_meta = dict(meta)
+                _spk_log = vinfo.get("speaker") or ("旁白·童年" if is_narration and shot.get("narrator_era") == "child" else "旁白")
                 log(
-                    f"[{idx}/{len(ep['clips'])}] {cid} TTS {vinfo.get('speaker') or '旁白'}→{vinfo['voice']} "
+                    f"[{idx}/{len(ep['clips'])}] {cid} TTS {_spk_log}→{vinfo['voice']} "
                     f"text={lines[:18]!r} sec={sec_tts:.3f} elapsed={time.time()-t0:.1f}s "
                     f"qc={meta.get('qc_pass')} backup={meta.get('backup_used')}"
                 )
@@ -350,9 +398,10 @@ def main() -> int:
 
     # 跨角色声纹隔离检查（两两比较，防串角）：扫描整集所有已合成镜头（续跑时不漏角色）
     wav_by_speaker = {}
+    seen_voice_ids: set[str] = set()
     for cl in ep.get("clips") or []:
         tm = (cl.get("assets") or {}).get("tts_meta") or {}
-        if not isinstance(tm, dict) or tm.get("provider") != "cosyvoice2-0.5b":
+        if not isinstance(tm, dict) or tm.get("provider") not in {"cosyvoice2-0.5b", "indextts2-2.5"}:
             continue
         if not tm.get("qc_pass"):
             continue
@@ -361,9 +410,14 @@ def main() -> int:
         if wav is None or not wav.is_file():
             continue
         sh = cl.get("shot") or {}
-        spk_key = "旁白" if (tm.get("dialogue_mode") == "offscreen_voiceover" or sh.get("is_narration")) else str(tm.get("speaker") or sh.get("speaker") or "")
-        if spk_key and spk_key not in wav_by_speaker:
+        _is_nar = bool(tm.get("dialogue_mode") == "offscreen_voiceover" or sh.get("is_narration"))
+        spk_key = "旁白·童年" if _is_nar and sh.get("narrator_era") == "child" else ("旁白" if _is_nar else str(tm.get("speaker") or sh.get("speaker") or ""))
+        # 同一 voice_id 只取一条代表（童年旁白与童年陈默有意共用同一声线，不算串角）
+        _vid = str(tm.get("voice") or sh.get("tts_voice") or "")
+        if spk_key and spk_key not in wav_by_speaker and (_vid == "" or _vid not in seen_voice_ids):
             wav_by_speaker[spk_key] = str(wav)
+            if _vid:
+                seen_voice_ids.add(_vid)
     qc_vp = _voiceprint_qc(vdir, wav_by_speaker)
     log(f"voiceprint_qc pass={qc_vp.get('pass')} speakers={len(wav_by_speaker)} detail={json.dumps(qc_vp, ensure_ascii=False)[:300]}")
     if qc_vp.get("pass") is False:

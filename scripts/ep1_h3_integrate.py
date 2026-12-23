@@ -32,13 +32,14 @@ def _ffprobe(path: Path) -> dict:
 
 
 def main() -> int:
-    from app.video.pipeline import load_project, save_project, video_dir
+    from app.video.project import load_project, save_project, video_dir
     from app.video.performance import normalize_performance
 
-    proj = load_project(ROOT, NOVEL)
+    STORE = ROOT / "data"
+    proj = load_project(STORE, NOVEL)
     ep = next(e for e in proj["episodes"] if int(e["index"]) == EP)
-    vdir = video_dir(ROOT, NOVEL)
-    runs_root = ROOT / "artifacts" / "h3-E01-resident" / "runs"
+    vdir = video_dir(STORE, NOVEL)
+    runs_root = Path(os.environ.get("EP1_H3_RUNS_ROOT") or (ROOT / "artifacts" / "h3-E01-resident" / "runs"))
     only = {x.strip() for x in (os.environ.get("EP1_INTEGRATE_ONLY") or "").split(",") if x.strip()}
     ok = 0
     missing = []
@@ -70,6 +71,13 @@ def main() -> int:
         if not face_ids:
             face_ids = list(sb_meta.get("face_ids") or [])
         tts_meta = dict((cl.get("assets") or {}).get("tts_meta") or {})
+        steps_used = 4
+        try:
+            jobp = runs_root / cid / "clip_job.json"
+            if jobp.is_file():
+                steps_used = int(json.loads(jobp.read_text(encoding="utf-8")).get("steps") or steps_used)
+        except Exception:
+            pass
         meta = {
             "ok": True,
             "provider": "h3_ref2va",
@@ -85,8 +93,12 @@ def main() -> int:
             "performance_type": shot.get("performance_type"),
             "needs_lipsync": bool(shot.get("needs_lipsync")),
             "dialogue_mode": shot.get("dialogue_mode") or "",
-            "audio_policy": "pinned_voice" if shot.get("needs_lipsync") else "silent_drive_plus_mux_policy",
-            "steps": 4,
+            "audio_policy": (
+                "pinned_keep_fitted"
+                if shot.get("needs_lipsync")
+                else "unpinned_discard_h3_mux_fitted_voiceover"
+            ),
+            "steps": steps_used,
             "resolution": [int(vstream.get("width") or 1344), int(vstream.get("height") or 768)],
             "probe": probe,
             "audio_src": tts_meta,
@@ -105,7 +117,7 @@ def main() -> int:
         cl["status"] = "rendered"
         ok += 1
     ep["status"] = "rendered" if not missing else ep.get("status")
-    save_project(ROOT, proj)
+    save_project(STORE, proj)
     print(json.dumps({"integrated": ok, "missing": len(missing), "missing_first": missing[:15]}, ensure_ascii=False))
     return 0
 

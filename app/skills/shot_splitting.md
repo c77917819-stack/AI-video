@@ -144,7 +144,7 @@
 1. **允许多人同框**：`cast` 数组必须同时列出同框的所有角色（2～4 人）。双人同框用**过肩镜头（OTS）**或中景；三人以上用**中远景（Wide / Medium-Wide）**。
 2. **构图约束**：
    - 双人：`action_desc_en` 必须包含 `over-the-shoulder shot`，一人靠画面一侧露侧脸、另一人在前景（背对镜头/虚化）。
-   - 开会/群像：`action_desc_en` 必须包含 `wide shot, group of people sitting at a conference table`。
+   - 开会/群像：`action_desc_en` 必须写清人数与站位（如 `3 people in the same frame, clearly separated positions: ...`），不得硬写与场景无关的会议室/桌子等环境词。
    - 多人镜头禁止出现 `solo` / `single person` / `1 character only`。
 3. **对话切分（防止双人同时动嘴）**：多人同框且有台词时，必须用 `speaker` / `speakers` 字段指定谁在说话，并把话说进 `action_desc_en`：
    `[Character A] is speaking, [Character B] is listening silently with mouth closed.`

@@ -454,7 +454,33 @@ def synthesize_tts(
     chosen = (engine or style.get("engine") or os.environ.get("AI_VIDEO_TTS_ENGINE") or "").strip().lower()
     requested_engine = chosen or "auto"
     engine_fallback = False
-    if chosen in {"indextts", "indextts2", "gpt_sovits", "gptsovits", "f5_tts", "f5tts", "f5", "chattts"}:
+    if chosen in {"indextts", "indextts2"}:
+        requested_engine = "indextts2"
+        itts_ok = False
+        try:
+            from app.video.indextts_tts import indextts_available
+
+            itts_ok = bool(indextts_available())
+        except Exception:
+            itts_ok = False
+        if itts_ok:
+            try:
+                from app.video.indextts_tts import synthesize_indextts
+
+                return synthesize_indextts(
+                    path, text=text, seconds=seconds, voice=voice, emotion=emotion, style=style
+                )
+            except Exception as exc:
+                if "voice_qc_failed" in str(exc) or "qc_failed" in str(exc):
+                    raise
+                engine_fallback = True
+                chosen = "cosyvoice2"
+                style = {**style, "engine": "cosyvoice2"}
+        else:
+            engine_fallback = True
+            chosen = "cosyvoice2"
+            style = {**style, "engine": "cosyvoice2"}
+    elif chosen in {"gpt_sovits", "gptsovits", "f5_tts", "f5tts", "f5", "chattts"}:
         # 项目级开关：其他引擎当前未安装 → 记录后在 CosyVoice2 上安全回退
         requested_engine = chosen
         chosen = "cosyvoice2"

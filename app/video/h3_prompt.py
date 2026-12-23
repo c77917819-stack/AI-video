@@ -218,6 +218,49 @@ NO_SPEAKING_LOCK = (
     "| closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression"
 )
 
+# 画质/残影硬约束：4 步 Turbo LoRA 在强对比边界/动作起停时容易出半透明蓝色叠影、
+# 发光描边、墙面光斑过曝、砖墙纹理糊成色块。H3 没有独立 negative prompt 入口，
+# 用正向干净约束 + 反例词一起压住（所有 profile 统一追加，放在 style guard 前面）。
+ARTIFACT_GUARD = (
+    "画面干净自然：单人清晰实心轮廓，无重影、无半透明叠影、无拖影、无发光描边、无蓝色或青色光晕、"
+    "无彩色镶边、无墙面光斑过曝、无镜头眩光、无逆光高光溢出，背景不过曝，光线柔和均匀稳定不闪烁；"
+    "主体对焦清晰锐利，五官清楚，眼睛有神，衣物和砖墙材质纹理清晰真实，肤色自然。"
+    "| clean solid single silhouette, no ghosting, no double exposure, no motion trail, no translucent overlay, "
+    "no glowing outline, no halo, no blue or cyan aura, no color fringe, no bright bloom or flare patch, "
+    "no backlight, no highlight clipping, no flickering or shimmering light, "
+    "subject in sharp focus, crisp facial features, clear eyes, sharp natural brick and fabric textures, natural skin tone"
+)
+
+# 多人镜头版本：原文写死了「单人清晰实心轮廓 / single silhouette」，和 4 人拉网等群像镜头
+# 直接冲突 —— 模型会试图把多个人合成一个轮廓或叠在一起，动作一大就出半透明重影。
+# 多人时改成「每个人各自实心、边界分明、不融合不重叠」。
+ARTIFACT_GUARD_MULTI = (
+    "画面干净自然：画面中每个人各自清晰实心轮廓、人物之间边界分明不融合不重叠、不复制多出人影，"
+    "无重影、无半透明叠影、无拖影、无发光描边、无蓝色或青色光晕、"
+    "无彩色镶边、无墙面光斑过曝、无镜头眩光、无逆光高光溢出，背景不过曝，光线柔和均匀稳定不闪烁；"
+    "主体对焦清晰锐利，每个角色五官清楚，眼神有神，衣物和砖墙材质纹理清晰真实，肤色自然。"
+    "| clean solid distinct silhouettes for each person, clear boundaries between people, no merged or overlapping bodies, "
+    "no extra people, no ghosting, no double exposure, no motion trail, no translucent overlay, "
+    "no glowing outline, no halo, no blue or cyan aura, no color fringe, no bright bloom or flare patch, "
+    "no backlight, no highlight clipping, no flickering or shimmering light, "
+    "each character in sharp focus, crisp facial features, clear eyes, sharp natural fabric textures, natural skin tone"
+)
+
+
+def artifact_guard_for(*, cast: list | None = None, is_multi: bool = False) -> str:
+    """按人数选择画面干净约束：单人用单人轮廓，多人用各自独立轮廓。"""
+    n = 0
+    for c in cast or []:
+        if isinstance(c, dict):
+            nm = str(c.get("name") or c.get("character") or "").strip()
+        else:
+            nm = str(c or "").strip()
+        if nm:
+            n += 1
+    if is_multi or n > 1:
+        return ARTIFACT_GUARD_MULTI
+    return ARTIFACT_GUARD
+
 # 走位镜头（walk / turn / stand_sit）：原地轻迈两步后站定，1.5s 起完全静止直到结束，膝上构图与首帧一致，固定机位。
 WALK_LOCK = (
     "一个清晰连贯的原地走步动作：面向镜头，0到1.5秒原地轻迈两步，左右脚依次微微抬脚再落地；"
@@ -450,6 +493,15 @@ def framing_prefix(
         forced = kind not in (guessed, "wide") or guessed in ("close", "extreme") or ss in ("full_body", "medium_full")
     elif ptype in ("reaction_silent", "action_no_dialogue"):
         kind = guessed or "medium"
+        # 动作镜头若切片给的是中全景/全景（shot_size），按 shot_size 抬到膝上/全身构图：
+        # 跳水、推搡、奔跑等全身动作被写死在「腰部以上入画」时，模型只能把半个身子
+        # 硬塞进中景并靠叠化表现位移 → 残影。给足构图空间显著降低拖影。
+        if ptype == "action_no_dialogue":
+            ss = str(shot_size or "").strip()
+            if ss == "medium_full" and kind in ("medium", "close", "extreme"):
+                kind = "medium_full"
+            elif ss == "full_body" and kind != "wide":
+                kind = "wide"
         forced = False
     elif has_dialogue and kind not in _DIALOGUE_ALLOWED:
         kind = "close"
@@ -725,6 +777,7 @@ def sanitize_h3_prompt(
         # 无口型镜头：无论 profile，句尾都必须保留闭口约束（避免清洗/压缩后丢掉）
         sections.append(NO_SPEAKING_LOCK)
     sections.append(alive)
+    sections.append(artifact_guard_for(cast=cast))
     # —— 项目级全局导演风格卡（style_bible）：只拼入翻译后的可执行字段，绝不带导演/电影名 ——
     style_applied = False
     style_clause = ""
@@ -746,7 +799,45 @@ def sanitize_h3_prompt(
                 style_applied = bool(style_clause)
             if style_clause:
                 style_clause = style_mod.sanitize_for_prompt(style_clause)
-                if style_clause.lower() not in (body or "").lower():
+                # 风格卡里混入了剪辑/分镜覆盖指令（"reaction coverage / close-up reaction coverage /
+                # comic timing through cuts and pauses / no long take"）。这些是后期剪辑策略，
+                # 不属于单条 4 秒固定机位 H3 提示词；写进去会让模型在单镜内尝试切镜/叠化，
+                # 直接表现为半透明重影。这里整句剔除，只保留微表情/气质/调色等单镜可执行描述。
+                _edit_noise = re.compile(
+                    r"(?i)\b(?:cuts?|cutaway|coverage|reaction\s+shot|long\s+take|large\s+blocking|"
+                    r"slapstick|comic\s+timing|editing|pace|pacing|held\s+a\s+beat|"
+                    r"close-?ups?|medium\s+close-?ups?)\b|切镜|剪辑|反应镜头|特写|长镜头|喜剧节奏|分镜覆盖"
+                )
+                # 动作/小动作镜头：风格卡里的「克制肢体 / 面瘫微表情」会和跳、拉网、推搡、
+                # 奔跑等大动作直接对着干，模型把两套指令叠在一起 → 人物半静止+拖影。
+                # 这些静态表演词只对角/近景说话镜头有用，动作镜头一律剔除。
+                if ptype in (
+                    "action_no_dialogue",
+                    "action_walk_no_dialogue",
+                    "action_turn_no_dialogue",
+                    "action_stand_sit_no_dialogue",
+                    "dialogue_small_action",
+                    "multi_dialogue_small_action",
+                ):
+                    _edit_noise = re.compile(
+                        _edit_noise.pattern
+                        + r"|restrained\s+body\s+language|deadpan\s+micro-?expressions|"
+                        r"stubborn\s+jaw|awkward\s+pause|self-deprecating\s+smirk|克制肢体|面瘫"
+                    )
+                _kept_style: list[str] = []
+                for _seg in re.split(r"。", style_clause):
+                    _seg = _seg.strip()
+                    if not _seg:
+                        continue
+                    if _seg.lower().startswith("style guard:"):
+                        _kept_style.append(_seg)
+                        continue
+                    _toks = [t.strip() for t in re.split(r"[,，;；]", _seg) if t.strip()]
+                    _good = [t for t in _toks if not _edit_noise.search(t)]
+                    if _good:
+                        _kept_style.append(", ".join(_good))
+                style_clause = "。".join(_kept_style)
+                if style_clause and style_clause.lower() not in (body or "").lower():
                     sections.append(style_clause)
         except Exception:
             style_clause = ""
@@ -756,6 +847,19 @@ def sanitize_h3_prompt(
         body = body[: budget - 1].rstrip() + "…"
         sections[1] = body
     cleaned = "。".join(s for s in sections if s)
+    # 同义重复子句去重：闭口/固定机位/走步锁定等会被多段重复注入（实测 E01 走位镜头 5.6k 字里
+    # 同一句出现 2–3 次）。重复描述会分散 H3 注意力，诱发动作分裂/重影，这里只保留首次出现。
+    _parts = [p.strip() for p in cleaned.split("。") if p.strip()]
+    _seen: set[str] = set()
+    _uniq: list[str] = []
+    for _p in _parts:
+        _key = re.sub(r"\s+", " ", _p)
+        if len(_key) >= 12:
+            if _key in _seen:
+                continue
+            _seen.add(_key)
+        _uniq.append(_p)
+    cleaned = "。".join(_uniq)
     # 硬防泄漏：即使上游误传参考气质/导演名，出口统一擦除
     try:
         from app.video import style_bible as style_mod
