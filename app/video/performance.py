@@ -134,6 +134,62 @@ _WIDE_FRAMING = re.compile(
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
+# ───────────────────────── 两段式情绪/表情转折 ─────────────────────────
+
+
+def normalize_emotion_phases(raw: Any) -> list[dict]:
+    """把两段式情绪/表情转折规范成 ``[{time, emotion, expression_en}]``。
+
+    支持镜头字段 ``emotion_phases``，例如水下抓鱼镜头：
+      [{"time": "0-1.8s", "emotion": "屏息专注", "expression_en": "brows slightly furrowed, eyes locked on the fish, lips pressed, holding breath"},
+       {"time": "1.8-4.2s", "emotion": "惊喜大笑", "expression_en": "eyebrows raised high, eyes crinkling with joy, breaking into an excited open-mouthed laugh"}]
+    旧数据没有该字段时返回空列表；最多保留 3 段，避免一条 4 秒镜头塞太多转折。
+    """
+    out: list[dict] = []
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for item in raw:
+        if isinstance(item, str):
+            txt = item.strip()
+            if txt:
+                out.append({"time": "", "emotion": txt, "expression_en": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("time") or item.get("range") or item.get("t") or "").strip()
+        emo = str(item.get("emotion") or "").strip()
+        face = str(
+            item.get("expression_en") or item.get("face_en") or item.get("expression") or ""
+        ).strip()
+        if not (emo or face or t):
+            continue
+        out.append({"time": t, "emotion": emo, "expression_en": face})
+        if len(out) >= 3:
+            break
+    return out
+
+
+def emotion_transition_clause(phases: Any) -> str:
+    """两段及以上情绪转折 → 注入 H3 的中英双语子句；不足两段返回空串。"""
+    rows = normalize_emotion_phases(phases)
+    if len(rows) < 2:
+        return ""
+    cn_bits: list[str] = []
+    en_bits: list[str] = []
+    for r in rows:
+        t = r["time"]
+        emo = r["emotion"]
+        face = r["expression_en"]
+        if emo:
+            cn_bits.append(f"{t} {emo}".strip())
+        if face or emo:
+            prefix = f"{t}: " if t else ""
+            en_bits.append(f"{prefix}{face or emo}")
+    cn = "情绪与表情分阶段转折：" + "；".join(cn_bits) if cn_bits else ""
+    en = ("two-phase emotional and action transition: " + "; ".join(en_bits)) if en_bits else ""
+    return " | ".join(x for x in (cn, en) if x)
+
+
 # ───────────────────────── 基础读取 ─────────────────────────
 
 
@@ -582,6 +638,12 @@ def normalize_performance(shot: dict | None) -> dict:
 
     if "ambient_sfx" not in sh:
         sh["ambient_sfx"] = str(sh.get("ambient_sound") or "")
+    # 两段式情绪/表情转折（如 0-1.8s 屏息专注 → 1.8-4.2s 惊喜大笑）：规范化保留
+    phases = normalize_emotion_phases(sh.get("emotion_phases"))
+    if phases:
+        sh["emotion_phases"] = phases
+    elif "emotion_phases" in sh:
+        sh["emotion_phases"] = []
     return sh
 
 

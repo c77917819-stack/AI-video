@@ -91,15 +91,40 @@ def mix_bgm_onto_video(
     ducking: bool = True,
     ducking_db: float = -9.0,
     target_lufs: float = -16.0,
+    sample_rate: int = 48000,
+    fade_in: float = 0.6,
+    fade_out: float = 1.2,
 ) -> dict:
-    """混入 BGM / 环境床（sidechain ducking 到人声下）+ 最终 EBU R128 响度标准化。"""
+    """混入 BGM / 环境床（sidechain ducking 到人声下）+ 最终 EBU R128 响度标准化。
+
+    2026-12-24 审片修正：导出统一 48 kHz、-16 LUFS、真峰值 -1.5 dBFS，保留环境声
+    真立体声（不把左右声道合并成伪立体声），铺底首尾加淡入淡出避免硬切爆音。
+    """
     video_in = Path(video_in)
     video_out = Path(video_out)
     video_out.parent.mkdir(parents=True, exist_ok=True)
     vol = max(0.0, min(1.0, float(bgm_volume)))
     amb_vol = max(0.0, min(1.0, float(ambient_volume)))
     sfx_vol = max(0.0, min(1.0, float(sfx_volume)))
-    meta: dict = {"ok": False, "bgm": False, "ambient": False, "sfx": bool(sfx_enabled), "target_lufs": target_lufs}
+    fade_in = max(0.0, float(fade_in or 0.0))
+    fade_out = max(0.0, float(fade_out or 0.0))
+    meta: dict = {
+        "ok": False, "bgm": False, "ambient": False, "sfx": bool(sfx_enabled),
+        "target_lufs": target_lufs, "sample_rate": int(sample_rate),
+        "fade_in": fade_in, "fade_out": fade_out,
+    }
+    total_dur = float(duration_hint or 0.0)
+    if total_dur <= 0.0:
+        try:
+            total_dur = float(
+                subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=nw=1:nk=1", str(video_in)],
+                    capture_output=True, text=True, timeout=30,
+                ).stdout.strip() or 0.0
+            )
+        except Exception:
+            total_dur = 0.0
 
     work_bgm = bgm_path
     if work_bgm is None or not Path(work_bgm).is_file():
@@ -137,18 +162,26 @@ def mix_bgm_onto_video(
 
     def _build_filters(use_duck: bool) -> list[str]:
         chains: list[str] = []
-        chains.append(f"[1:a]volume={vol:.3f},lowpass=f=6800[bgm0]")
+        chains.append(f"[1:a]volume={vol:.3f},lowpass=f=6800,aformat=channel_layouts=stereo[bgm0]")
         beds = ["[bgm0]"]
         if amb_idx is not None:
-            chains.append(f"[{amb_idx}:a]volume={amb_vol:.3f},lowpass=f=4800[amb0]")
+            # 环境声保留原立体声与高频细节（不再 lowpass 4800 压扁水声/人声）
+            chains.append(f"[{amb_idx}:a]volume={amb_vol:.3f},aformat=channel_layouts=stereo[amb0]")
             beds.append("[amb0]")
         if len(beds) > 1:
-            chains.append(f"{''.join(beds)}amix=inputs=2:duration=longest:normalize=0[bg]")
+            chains.append(f"{''.join(beds)}amix=inputs=2:duration=longest:normalize=0[bgraw]")
         else:
-            chains.append("[bgm0]anull[bg]")
+            chains.append("[bgm0]anull[bgraw]")
+        fade_bits: list[str] = []
+        if fade_in > 0:
+            fade_bits.append(f"afade=t=in:st=0:d={fade_in:.2f}")
+        if fade_out > 0 and total_dur > fade_out + 0.1:
+            fade_bits.append(f"afade=t=out:st={max(0.0, total_dur - fade_out):.2f}:d={fade_out:.2f}")
+        fade_af = ",".join(fade_bits) if fade_bits else "anull"
+        chains.append(f"[bgraw]{fade_af},aformat=channel_layouts=stereo[bg]")
         if sfx_idx is not None:
-            chains.append(f"[{sfx_idx}:a]volume={sfx_vol:.3f},afade=t=out:st=0.05:d=0.13[sfx]")
-            chains.append("[bg][sfx]amix=inputs=2:duration=longest:normalize=0[bg2]")
+            chains.append(f"[{sfx_idx}:a]volume={sfx_vol:.3f},afade=t=out:st=0.05:d=0.13,aformat=channel_layouts=stereo[sfx]")
+            chains.append("[bg][sfx]amix=inputs=2:duration=longest:normalize=0,aformat=channel_layouts=stereo[bg2]")
             bg_label = "[bg2]"
         else:
             bg_label = "[bg]"
@@ -156,12 +189,17 @@ def mix_bgm_onto_video(
         if use_duck:
             ratio = max(2.0, min(20.0, abs(float(ducking_db or -9.0)) / 2.0))
             chains.append(
-                "[0:a]asplit=2[voice][sc];"
+                "[0:a]aformat=channel_layouts=stereo,asplit=2[voice][sc];"
                 f"{bg_label}[sc]sidechaincompress=threshold=0.02:ratio={ratio:.1f}:attack=25:release=350:makeup=1[bgduck];"
-                f"[voice][bgduck]amix=inputs=2:duration=first:dropout_transition=2,{norm}[aout]"
+                f"[voice][bgduck]amix=inputs=2:duration=first:dropout_transition=2,{norm},"
+                "aformat=channel_layouts=stereo[aout]"
             )
         else:
-            chains.append(f"[0:a]{bg_label}amix=inputs=2:duration=first:dropout_transition=2,{norm}[aout]")
+            chains.append(
+                "[0:a]aformat=channel_layouts=stereo[voice];"
+                f"[voice]{bg_label}amix=inputs=2:duration=first:dropout_transition=2,{norm},"
+                "aformat=channel_layouts=stereo[aout]"
+            )
         return chains
 
     def _run(use_duck: bool) -> None:
@@ -170,6 +208,7 @@ def mix_bgm_onto_video(
             "-filter_complex", ";".join(_build_filters(use_duck)),
             "-map", "0:v", "-map", "[aout]",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-ar", str(int(sample_rate)), "-ac", "2",
             "-shortest", str(video_out),
         ]
         subprocess.run(cmd, check=True, capture_output=True, timeout=300)
@@ -183,6 +222,7 @@ def mix_bgm_onto_video(
             "ducking": bool(ducking),
             "ducking_db": float(ducking_db or 0) if ducking else 0.0,
             "sfx": bool(sfx_enabled),
+            "duration_used": round(total_dur, 2) if total_dur else None,
             "provider": "ffmpeg_amix_bgm_ambient" + ("_ducked" if ducking else "") + "_loudnorm",
         })
     except Exception as exc:

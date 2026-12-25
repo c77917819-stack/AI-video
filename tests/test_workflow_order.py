@@ -214,7 +214,7 @@ class VideoAgentMatrixTests(unittest.TestCase):
         from app.agents.video_matrix import agent_skill_block
 
         block = agent_skill_block("shot_director")
-        self.assertIn("4–8 秒", block)
+        self.assertIn("3–5 秒", block)
         self.assertIn("禁止写 8–12 秒", block)
 
 

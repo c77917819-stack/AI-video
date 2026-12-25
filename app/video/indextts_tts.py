@@ -62,9 +62,11 @@ EMOTION_PROFILES: dict[str, dict] = {
 # 高强度情绪可直接借用「别人的情绪参考音」(emo_audio_prompt, 跨说话人情绪迁移)，
 # 比纯向量更有真人语气起伏；只迁移韵律，音色仍由角色自己的 ref_audio 决定。
 EMOTION_AUDIO_PROMPTS: dict[str, tuple[str, float]] = {
-    "excited": ("happy_low.wav", 0.55),
+    # 「兴奋」用高能参考（happy_high），「愉快」用 happy_low，拉开情绪层次；
+    # 此前 excited/happy 共用 happy_low，4 镜旁白听起来完全一个调。
+    "excited": ("happy_high.wav", 0.55),
     "happy": ("happy_low.wav", 0.55),
-    "laugh": ("happy_low.wav", 0.65),
+    "laugh": ("happy_high.wav", 0.65),
     "mock": ("comic_lively.wav", 0.55),
     "playful": ("comic_lively.wav", 0.45),
 }

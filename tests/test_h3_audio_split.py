@@ -74,8 +74,10 @@ class H3AudioSplitTests(unittest.TestCase):
         p = out["prompt"]
         self.assertNotIn("不能再等了", p)
         self.assertNotIn("Dialogue:", p)
-        for tok in ("closed mouth", "lips sealed", "no speaking", "no lip movement", "natural micro-expression"):
+        for tok in ("closed mouth", "lips sealed", "no speaking", "no lip movement"):
             self.assertIn(tok, p.lower())
+        # 闭口约束只约束嘴部；不能再叠「natural micro-expression」把整张脸压平
+        self.assertNotIn("natural micro-expression", p.lower())
 
 
 if __name__ == "__main__":

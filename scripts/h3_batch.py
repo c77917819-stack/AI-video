@@ -165,7 +165,7 @@ def build_h3_prompt(shot: dict) -> str:
     if needs_lipsync and dialogue and "dialogue" not in visual.lower() and dialogue not in visual:
         bits.append(f"Dialogue: {dialogue}")
     if not needs_lipsync:
-        bits.append("closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression")
+        bits.append("closed mouth, lips sealed, no speaking, no lip movement")
     if ptype in (
         "action_no_dialogue",
         "action_walk_no_dialogue",
@@ -194,6 +194,7 @@ def build_h3_prompt(shot: dict) -> str:
         end_pose_en=str(sh.get("end_pose_en") or ""),
         style_bible=sh.get("style_bible") if isinstance(sh.get("style_bible"), dict) else None,
         episode=sh.get("episode") or sh.get("episode_index") or sh.get("ep"),
+        emotion_phases=sh.get("emotion_phases") if isinstance(sh.get("emotion_phases"), list) else None,
     )
     return clean["prompt"]
 

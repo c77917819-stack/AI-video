@@ -38,7 +38,11 @@ def effective_shift(preset: dict[str, Any] | None) -> float:
     if abs(pitch) < 1e-5 and abs(formant) < 1e-5:
         return 0.0
     val = (pitch + formant) / 2.0
-    return max(-0.18, min(0.18, val))
+    # 2026-12-24 审片修正：童声（IndexTTS2 本身已是童声）再叠 +12.5% 变调会把
+    # 辅音推得又尖又糊（「抄网」听成「钞网」）；child 档位把联动变调封顶在 ±5%。
+    role = str(p.get("role_type") or "").strip().lower()
+    limit = 0.05 if role == "child" else 0.14
+    return max(-limit, min(limit, val))
 
 
 def build_filter_chain(

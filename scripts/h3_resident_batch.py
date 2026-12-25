@@ -55,6 +55,58 @@ def _clip_log(out_dir: Path, text: str) -> None:
         pass
 
 
+# —— 无口型镜头裁剪规则（2026-12-24 审片修正） ——
+# 旧逻辑按固定 target_sec 硬裁，会把比 target_sec 更长的尾音直接切掉
+# （E01_S06_12 旁白到 4.14s，却按 4.0s 裁掉 0.14s）；短句镜头又白送近 2 秒静音。
+# 新逻辑：先保语音不截断（speech_end + 0.25s），短句再收短到 speech_end + 0.40s，
+# 并在切点前加 20–30ms 尾淡出，避免波形硬断。
+TAIL_PAD_SEC = 0.25
+SHORT_TAIL_SEC = 0.40
+TAIL_FADE_SEC = 0.025
+MIN_CLIP_SEC = 1.6
+
+
+def plan_trim_seconds(target_sec: float, speech_end: float, actual_dur: float) -> float:
+    """按语音结尾决定无口型镜头的成片时长（秒），保证不截尾音且短句不拖静音。"""
+    actual = max(0.0, float(actual_dur or 0.0))
+    target = max(0.0, float(target_sec or 0.0))
+    end = max(0.0, float(speech_end or 0.0))
+    if target <= 0:
+        target = actual
+    if end > 0:
+        need = end + TAIL_PAD_SEC
+        if need > target:
+            # 语音比计划时长更长：延长到不切尾
+            desired = need
+        else:
+            # 短句镜头：收到语音结尾后 0.40s，去掉无意义静音
+            desired = max(MIN_CLIP_SEC, min(target, end + SHORT_TAIL_SEC))
+    else:
+        desired = target
+    if actual > 0:
+        desired = min(actual, desired)
+    return round(max(0.5, desired), 3)
+
+
+def _speech_end_for_job(job: dict) -> float:
+    """读取计划里的有效语音结尾；旧 job 缺字段时回退读 out_dir/plan.json。"""
+    try:
+        plan = job.get("plan") if isinstance(job.get("plan"), dict) else {}
+        end = float(plan.get("speech_end") or 0.0)
+        if end > 0:
+            return end
+    except (TypeError, ValueError):
+        end = 0.0
+    try:
+        plan_path = Path(job.get("out_dir") or ".") / "plan.json"
+        if plan_path.is_file():
+            data = json.loads(plan_path.read_text(encoding="utf-8"))
+            return float(data.get("speech_end") or 0.0)
+    except Exception:
+        pass
+    return 0.0
+
+
 # ───────────────────────────── 驱动（prepare + 调度） ─────────────────────────────
 
 def _sha1_bytes(p: Path) -> str:
@@ -276,7 +328,7 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
                 if said:
                     prompt = prompt.replace(said, "")
             if "closed mouth" not in prompt.lower() or "lips sealed" not in prompt.lower():
-                prompt = prompt.rstrip("。") + "。closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression"
+                prompt = prompt.rstrip("。") + "。closed mouth, lips sealed, no speaking, no lip movement"
 
         out_mp4 = out_dir / "clip_h3.mp4"
         done = out_mp4.is_file() and out_mp4.stat().st_size > 1000 and not args.retry_failed and not args.force
@@ -1281,22 +1333,30 @@ def phase_decode(work: dict, args) -> int:
             os.replace(mux, out_mp4)
             trimmed_to = None
             target_sec = float(j.get("target_sec") or 0)
-            if (not pin_flag) and 2.0 <= target_sec <= 4.0:
-                actual_dur = len(video_out) / 24.0
-                if target_sec + 0.05 < actual_dur:
+            tail_fade = 0.0
+            speech_end = _speech_end_for_job(j)
+            actual_dur = len(video_out) / 24.0
+            if (not pin_flag) and actual_dur > 0.2 and (target_sec > 0 or speech_end > 0):
+                # 语音结尾后至少留 TAIL_PAD_SEC，短句收到 SHORT_TAIL_SEC；不超过生成总长
+                want = plan_trim_seconds(target_sec, speech_end, actual_dur)
+                if want + 0.05 < actual_dur:
+                    fade = min(TAIL_FADE_SEC, max(0.02, want * 0.5))
+                    tail_fade = round(fade, 3)
+                    fade_start = max(0.0, want - fade)
                     trim_tmp = out_mp4.with_name(out_mp4.stem + ".trim.tmp.mp4")
                     _sp.check_call(
                         [
                             "ffmpeg", "-y", "-v", "error", "-i", str(out_mp4),
-                            "-t", f"{target_sec:.3f}",
+                            "-t", f"{want:.3f}",
                             "-vf", "unsharp=5:5:0.5:5:5:0.0",
+                            "-af", f"afade=t=out:st={fade_start:.3f}:d={fade:.3f}",
                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                             "-movflags", "+faststart", str(trim_tmp),
                         ]
                     )
                     os.replace(trim_tmp, out_mp4)
-                    trimmed_to = target_sec
+                    trimmed_to = want
             try:
                 tmp_video.unlink(missing_ok=True)
                 if not pin_flag and final_audio.name.startswith("_silence_tmp"):
@@ -1337,6 +1397,11 @@ def phase_decode(work: dict, args) -> int:
                 "env_corr_mux_vs_fitted": None if env_corr_mux != env_corr_mux else round(env_corr_mux, 4),
                 "target_sec": float(j.get("target_sec") or 0),
                 "trimmed_to_sec": trimmed_to,
+                "speech_end_sec": round(speech_end, 3),
+                "tail_fade_sec": tail_fade,
+                "tail_guard_ok": bool(
+                    speech_end <= 0 or (trimmed_to is None) or trimmed_to >= speech_end + TAIL_PAD_SEC - 1e-3
+                ),
                 "audio_extras": [str(x) for x in extras],
             }
             (out_dir / "decode_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

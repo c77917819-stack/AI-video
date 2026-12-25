@@ -50,6 +50,20 @@ from __future__ import annotations
 
 import re
 
+# 水下/潜水镜头识别：这类镜头套通用画面后缀会互相打架
+# （如 "sharp natural brick and fabric textures"、「浅滩不深水」红线与潜水追鱼冲突）。
+_UNDERWATER_RE = re.compile(
+    r"(水下|潜水|潜到|潜入|钻入水中|扎进水里|一个猛子|水底|水面以下"
+    r"|underwater|submerged|subsurface|diving|dives\b|dove\b|swim(?:s|ming)?\s+beneath)",
+    re.IGNORECASE,
+)
+
+# 水下镜头里与水体冲突的通用材质后缀（来自旧版画质约束），出现即剔除。
+_UNDERWATER_TEXTURE_RE = re.compile(
+    r"(?i)(sharp\s+)?natural\s+brick\s+and\s+fabric\s+textures?|sharp\s+natural\s+fabric\s+textures?"
+    r"|sharp\s+natural\s+brick\s+textures?|砖墙材质纹理|砖墙纹理|布料材质纹理"
+)
+
 # 让镜头「退远/变小」的表述。命中即整条子句删除：留着就一定被模型执行。
 # 分词用「。」「，」「, 」「; 」「换行」切开后逐条判断，所以这里只需匹配片段。
 _REMOTE_OUT = re.compile(
@@ -212,10 +226,12 @@ ACTION_NO_DIALOGUE_LOCK = (
 
 # 无口型镜头（needs_lipsync=false，如走位/起坐状态/画外音镜头）的闭口硬约束。
 # 必须独立成段放在句尾，确保清洗/h3_prompt 不会把它删掉：H3 对「no lip movement」
-# 单独出现时仍可能跟着音频参考张嘴，必须同时写闭口 + 不说话 + 只做微表情。
+# 单独出现时仍可能跟着音频参考张嘴，必须同时写闭口 + 不说话。
+# 注意：这里只约束嘴部，不再叠「只做自然微表情 / natural micro-expression」——
+# 那句会把整张脸压平（E01_S06_12 抓鱼全程面无表情），情绪转折交给 emotion_phases / body_motion。
 NO_SPEAKING_LOCK = (
-    "全程闭口不说话，只做自然微表情。"
-    "| closed mouth, lips sealed, no speaking, no lip movement, natural micro-expression"
+    "全程闭口不说话，嘴唇保持闭合、不张口说话。"
+    "| closed mouth, lips sealed, no speaking, no lip movement"
 )
 
 # 画质/残影硬约束：4 步 Turbo LoRA 在强对比边界/动作起停时容易出半透明蓝色叠影、
@@ -247,8 +263,21 @@ ARTIFACT_GUARD_MULTI = (
 )
 
 
-def artifact_guard_for(*, cast: list | None = None, is_multi: bool = False) -> str:
-    """按人数选择画面干净约束：单人用单人轮廓，多人用各自独立轮廓。"""
+# 水下镜头版本：去掉与水下冲突的「砖墙/布料纹理」通用后缀，改为水体通透、皮肤自然，
+# 并压掉头发/耳侧不自然发亮球形气泡这类伪影（E01_S06_12 审片问题）。
+ARTIFACT_GUARD_UNDERWATER = (
+    "画面干净自然：单人清晰实心轮廓，无重影、无半透明叠影、无拖影、无发光描边、无蓝色或青色光晕、"
+    "无彩色镶边、无异常发亮球形气泡伪影、无水面过曝、无镜头眩光、光线柔和均匀稳定不闪烁；"
+    "主体对焦清晰锐利，五官清楚，眼睛有神，皮肤质感自然，水体清澈通透。"
+    "| clean solid single silhouette, no ghosting, no double exposure, no motion trail, no translucent overlay, "
+    "no glowing outline, no halo, no blue or cyan aura, no color fringe, no unnatural glowing bubble artifacts, "
+    "no bright bloom or flare patch, no backlight, no highlight clipping, no flickering or shimmering light, "
+    "subject in sharp focus, crisp facial features, clear eyes, natural skin tone, clear transparent water"
+)
+
+
+def artifact_guard_for(*, cast: list | None = None, is_multi: bool = False, underwater: bool = False) -> str:
+    """按人数/场景选择画面干净约束：单人用单人轮廓，多人用各自独立轮廓，水下用无砖墙版。"""
     n = 0
     for c in cast or []:
         if isinstance(c, dict):
@@ -259,6 +288,8 @@ def artifact_guard_for(*, cast: list | None = None, is_multi: bool = False) -> s
             n += 1
     if is_multi or n > 1:
         return ARTIFACT_GUARD_MULTI
+    if underwater:
+        return ARTIFACT_GUARD_UNDERWATER
     return ARTIFACT_GUARD
 
 # 走位镜头（walk / turn / stand_sit）：原地轻迈两步后站定，1.5s 起完全静止直到结束，膝上构图与首帧一致，固定机位。
@@ -535,6 +566,7 @@ def sanitize_h3_prompt(
     style_bible: dict | None = None,
     style_exec: dict | None = None,
     episode: int | None = None,
+    emotion_phases: list | None = None,
 ) -> dict:
     """清洗 H3 提示词（按 performance_type 分级），并把构图宣示放到最开头。
 
@@ -554,13 +586,14 @@ def sanitize_h3_prompt(
         ``framing_out``（最终景别档位）、``forced_closeup``（是否强制收到近景）、
         ``anchored``（是否加了句尾锁定）。
     """
-    from app.video.performance import PERFORMANCE_TYPES, WALK_TYPES
+    from app.video.performance import PERFORMANCE_TYPES, WALK_TYPES, emotion_transition_clause
 
     original = str(prompt or "").strip()
     ptype = str(performance_type or "").strip()
     if ptype not in PERFORMANCE_TYPES:
         ptype = ""
     profile = ptype or ("dialogue_closeup" if has_dialogue else "legacy_silent")
+    underwater = bool(_UNDERWATER_RE.search(f"{original} {body_motion_en} {end_pose_en}"))
     fp = framing_prefix(
         framing, original, has_dialogue=has_dialogue, performance_type=ptype or None, shot_size=shot_size
     )
@@ -581,6 +614,19 @@ def sanitize_h3_prompt(
     from app.video.prompt_guard import sanitize_visual_prompt
 
     for clause in _clauses(original):
+        # 水下/潜水镜头：去掉与深潜冲突的「浅滩不深水」合规词（净水场景不需要这条）
+        if underwater and "浅滩不深水" in clause:
+            clause = re.sub(r"[；;，,]?浅滩不深水", "", clause).strip("；;，, ")
+            if not clause:
+                dropped.append("浅滩不深水")
+                continue
+        # 水下镜头：剔除与水体冲突的砖墙/布料通用材质后缀
+        if underwater and _UNDERWATER_TEXTURE_RE.search(clause):
+            before = clause
+            clause = _UNDERWATER_TEXTURE_RE.sub("", clause).strip("；;，, ")
+            dropped.append(before)
+            if not clause:
+                continue
         # 无口型镜头（has_dialogue=false，走位/起坐/画外音）：台词文本一律不进 H3
         # 文本条件，否则模型会让画面里的人跟着张嘴。
         if not has_dialogue and re.match(r"(?i)^\s*dialogue\b", clause):
@@ -772,12 +818,16 @@ def sanitize_h3_prompt(
         sections.append(cam_clause)
     if multi_clause:
         sections.append(multi_clause)
+    # 两段式情绪/表情转折（0-1.8s 屏息专注 → 1.8-4.2s 惊喜大笑）
+    phase_clause = emotion_transition_clause(emotion_phases)
+    if phase_clause:
+        sections.append(phase_clause)
     sections.append(lock)
     if not has_dialogue:
         # 无口型镜头：无论 profile，句尾都必须保留闭口约束（避免清洗/压缩后丢掉）
         sections.append(NO_SPEAKING_LOCK)
     sections.append(alive)
-    sections.append(artifact_guard_for(cast=cast))
+    sections.append(artifact_guard_for(cast=cast, underwater=underwater))
     # —— 项目级全局导演风格卡（style_bible）：只拼入翻译后的可执行字段，绝不带导演/电影名 ——
     style_applied = False
     style_clause = ""
@@ -793,7 +843,10 @@ def sanitize_h3_prompt(
                     # 红线约束（只作为风格/合规约束附加，不替代闭口/口型 lock）
                     reds = style_mod.sanitize_for_prompt("；".join(sb.get("red_lines") or []))
                     if reds:
-                        style_clause = f"{style_clause}。style guard: {reds}"
+                        if underwater:
+                            reds = re.sub(r"[；;]?浅滩不深水", "", reds).strip("；; ")
+                        if reds:
+                            style_clause = f"{style_clause}。style guard: {reds}"
             elif isinstance(style_exec, dict) and style_exec.get("h3"):
                 style_clause = style_mod.sanitize_for_prompt(style_exec.get("h3") or "")
                 style_applied = bool(style_clause)
@@ -886,6 +939,7 @@ def sanitize_h3_prompt(
         "composition_clause": multi_clause,
         "len_in": len(original),
         "len_out": len(cleaned),
+        "underwater": bool(underwater),
         "style_bible_applied": bool(style_applied),
         "style_bible_episode": episode,
     }

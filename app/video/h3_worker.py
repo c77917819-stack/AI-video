@@ -256,6 +256,7 @@ def generate_ref2va(
     style_bible: dict | None = None,
     style_exec: dict | None = None,
     episode: int | None = None,
+    emotion_phases: list | None = None,
 ) -> dict:
     """Run Ref2VA (image + audio → lip-synced video). Clear error if weights incomplete.
 
@@ -350,6 +351,7 @@ def generate_ref2va(
         style_bible=style_bible,
         style_exec=style_exec,
         episode=episode,
+        emotion_phases=emotion_phases if isinstance(emotion_phases, list) else None,
     )
     prompt = clean["prompt"]
     meta.update(sanitize_meta(clean))

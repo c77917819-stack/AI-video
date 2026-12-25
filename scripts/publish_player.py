@@ -67,7 +67,7 @@ def _concat(clips: list[tuple[Path, Path]], out_mp4: Path, total_sec: float) -> 
     tmp = out_mp4.with_suffix(".tmp.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp)]
+           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(tmp)]
     try:
         subprocess.run(cmd, check=True, capture_output=True, timeout=900)
         os.replace(tmp, out_mp4)
@@ -88,6 +88,8 @@ def main() -> int:
     ap.add_argument("--dest", default=str(ROOT / "artifacts" / "demo_scoop_fix_2026-12-24"))
     ap.add_argument("--title", default="第一集河边捞鱼修正版：河里抓鱼 + 抄网捞鱼 + 潜水徒手抓鱼")
     ap.add_argument("--subtitle", default="")
+    ap.add_argument("--ambient-kind", default="", help="合片环境床类型；留空按镜头场景自动选择")
+    ap.add_argument("--no-beds", action="store_true", help="关闭合片环境声/BGM 铺底")
     args = ap.parse_args()
 
     from app.video.project import load_project, video_dir
@@ -107,6 +109,7 @@ def main() -> int:
         want = [d.name for d in runs_root.iterdir() if (d / "clip_h3.mp4").is_file()] if runs_root.is_dir() else []
     rows: list[dict] = []
     copied: list[tuple[Path, Path]] = []
+    location_blob: list[str] = []
     for i, cid in enumerate(want, 1):
         mp4 = runs_root / cid / "clip_h3.mp4"
         if not mp4.is_file() or mp4.stat().st_size < 1000:
@@ -129,6 +132,9 @@ def main() -> int:
                 steps = 8
         quote = str(shot.get("voiceover_text") or shot.get("dialogue") or "").strip()
         cast = "、".join(str(x) for x in (shot.get("cast") or []))
+        location_blob.append(
+            " ".join(str(shot.get(k) or "") for k in ("location", "bg_key", "visual", "ambient_sound", "ambient_sfx"))
+        )
         rows.append({
             "cid": cid, "mp4": dst_mp4.name, "sb": dst_sb.name if dst_sb.is_file() else "",
             "duration": info["duration"], "w": info["w"], "h": info["h"],
@@ -141,10 +147,51 @@ def main() -> int:
     # 合并预览
     combined_name = ""
     total = round(sum(r["duration"] for r in rows), 2) or round(len(rows) * 4.0, 2)
+    bed_meta: dict = {}
     if len(rows) > 1:
         comb = dest / "combined_latest.mp4"
         if _concat([(dest / r["mp4"], dest / r["sb"]) for r in rows], comb, total):
             combined_name = comb.name
+            if not args.no_beds:
+                # 合片层整段铺底环境声 + 低音量 BGM：人声 ducking、首尾淡入淡出、
+                # 统一 48 kHz / -16 LUFS / 真峰值 -1.5 dBFS、保留环境声真立体声。
+                try:
+                    from app.video.audio_mix import (
+                        AMBIENT_DIR,
+                        BGM_ASSET,
+                        ambient_kind_for_location,
+                        mix_bgm_onto_video,
+                    )
+
+                    ff = shutil.which("ffmpeg") or "ffmpeg"
+                    kind = (args.ambient_kind or "").strip() or ambient_kind_for_location(" ".join(location_blob))
+                    amb = AMBIENT_DIR / f"{kind}.wav"
+                    bed_tmp = dest / "combined_latest.bed.tmp.mp4"
+                    bed_meta = mix_bgm_onto_video(
+                        ff,
+                        comb,
+                        bed_tmp,
+                        bgm_path=BGM_ASSET if BGM_ASSET.is_file() else None,
+                        bgm_volume=0.16,
+                        ambient_path=amb if amb.is_file() else None,
+                        ambient_volume=0.22,
+                        duration_hint=total,
+                        ducking=True,
+                        ducking_db=-10.0,
+                        target_lufs=-16.0,
+                        sample_rate=48000,
+                        fade_in=0.6,
+                        fade_out=1.2,
+                    )
+                    bed_meta["ambient_kind"] = kind
+                    if bed_meta.get("ok") and bed_tmp.is_file() and bed_tmp.stat().st_size > 1000:
+                        os.replace(bed_tmp, comb)
+                    else:
+                        bed_tmp.unlink(missing_ok=True)
+                        print(f"audio bed mix skipped: {bed_meta.get('error', 'unknown')}")
+                except Exception as exc:
+                    bed_meta = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+                    print(f"audio bed mix failed: {bed_meta['error']}")
 
     # 清理上一版遗留的编号文件（只删旧编号产物，不动 player.html 之外的其它用户文件）
     keep = {r["mp4"] for r in rows} | {r["sb"] for r in rows if r["sb"]} | {combined_name, "player.html", "version.json"}
@@ -218,6 +265,7 @@ def main() -> int:
     (dest / "version.json").write_text(json.dumps({
         "published_at": stamp, "runs_root": str(runs_root), "clips": want,
         "files": [r["mp4"] for r in rows], "combined": combined_name,
+        "audio_beds": bed_meta,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"published": len(rows), "dest": str(dest), "clips": [r["cid"] for r in rows], "combined": combined_name}, ensure_ascii=False))
     return 0
