@@ -8,6 +8,34 @@
 
 ---
 
+## 界面截图与演示视频
+
+### 成片片段（5 秒，含配音）
+
+下面这段片段由妙笔生影端到端生成（H3 视频 + TTS 配音）。GitHub README 不支持内嵌播放 MP4，因此这里先放一张动图预览；带声音的完整片段请点这里打开：[`docs/media/demo.mp4`](docs/media/demo.mp4)。
+
+[![成片片段预览](docs/media/demo.gif)](docs/media/demo.mp4)
+
+### 对话卡片模式
+
+共用 `project.json`：项目对话、导入卡、风格卡闸门与分集卡片并排展示。
+
+![对话卡片模式](docs/media/screenshot-card-mode.png)
+
+### 视频工作台 · 集列表与批量渲染
+
+展示 H3 批量渲染进度、队列、分集管线阶段与切片列表。
+
+![视频工作台集列表](docs/media/screenshot-video-studio.png)
+
+### 视频工作台 · 切片详情
+
+单切片预览、分镜提示词、台词、片长控制以及重写 / 重跑操作。
+
+![视频工作台切片详情](docs/media/screenshot-clip-detail.png)
+
+---
+
 ## 核心能力
 
 ### 1. 多 Agent 写作与短剧编剧链路

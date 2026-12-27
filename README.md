@@ -8,6 +8,34 @@
 
 ---
 
+## Demo & Screenshots
+
+### Rendered Clip (5s, with audio)
+
+The clip below was generated end-to-end inside Miaobi Studio (H3 video + TTS audio). GitHub README does not play MP4 inline, so an animated preview is shown first — open the full clip with sound here: [`docs/media/demo.mp4`](docs/media/demo.mp4).
+
+[![Rendered short-drama clip preview](docs/media/demo.gif)](docs/media/demo.mp4)
+
+### Dialogue Card Mode
+
+Shared `project.json` workspace: project-bound chat, import cards, style gate, and episode cards side by side.
+
+![Dialogue Card Mode](docs/media/screenshot-card-mode.png)
+
+### Video Studio — Episode List & Batch Rendering
+
+Batch H3 rendering progress, queue, pipeline stages per episode, and clip list.
+
+![Video Studio Episode List](docs/media/screenshot-video-studio.png)
+
+### Video Studio — Clip Detail
+
+Per-clip preview, storyboard prompt, dialogue, shot length controls, and regenerate / retry actions.
+
+![Video Studio Clip Detail](docs/media/screenshot-clip-detail.png)
+
+---
+
 ## Key Capabilities
 
 ### 1. Multi-Agent Story & Short-Drama Authoring

@@ -21,6 +21,7 @@ runs_*/
 runs_v4/
 runs_v5/
 *.mp4
+!docs/media/*.mp4
 *.safetensors
 *.ckpt
 *.pt
