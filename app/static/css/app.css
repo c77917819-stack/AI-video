@@ -3895,7 +3895,7 @@ pre {
 
 /* —— 集列表 v2：状态色、进度、可折叠操作 —— */
 .v-episodes-page {
-  max-width: 1000px;
+  max-width: none;
 }
 
 .ep-head {
