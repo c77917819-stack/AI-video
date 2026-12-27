@@ -661,6 +661,39 @@ label {
   background: #e8eef2;
 }
 
+/* 首页对话固定为一屏：消息区自适应伸缩，输入框始终可见 */
+#home .chat-panel {
+  overflow: hidden;
+}
+#home .chat-header,
+#home .chat-toolbar,
+#home .chat-agent-bar,
+#home .chat-input-wrap {
+  flex: 0 0 auto;
+}
+#home .chat-log {
+  flex: 1 1 0;
+  min-height: 80px;
+}
+@media (max-height: 720px) {
+  #home .chat-header {
+    margin-bottom: 8px;
+    padding-bottom: 8px;
+  }
+  #home .chat-header .lede {
+    display: none;
+  }
+  #home .hero-line {
+    font-size: 1.45rem;
+  }
+  #home .chat-upload-hint {
+    display: none;
+  }
+  #home .chat-input textarea {
+    min-height: 56px;
+  }
+}
+
 /* 消息行：不参与压缩 */
 .chat-msg {
   box-sizing: border-box;

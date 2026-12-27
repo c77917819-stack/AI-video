@@ -961,9 +961,9 @@ def _bind_novel_chat(novel_id: str, chat_id: str, *, overwrite: bool = False) ->
 
 
 @app.post("/api/chat/new")
-def new_chat(novel_id: str = "", chat_id: str = "") -> dict:
+def new_chat(novel_id: str = "", chat_id: str = "", archive: bool = True) -> dict:
     """新开会话：先把当前会话（含排队消息/卡片）归档保存，再建空白会话并绑定当前作品。"""
-    if chat_id:
+    if chat_id and archive:
         try:
             cur = store.load_chat(chat_id)
             cur["archived"] = True
@@ -971,7 +971,7 @@ def new_chat(novel_id: str = "", chat_id: str = "") -> dict:
             store.save_chat(cur)
         except Exception:
             pass
-    created = store.new_chat(novel_id=novel_id)
+    created = store.new_chat(novel_id=novel_id, archive=archive)
     created["running"] = False
     created["queue"] = []
     if novel_id:

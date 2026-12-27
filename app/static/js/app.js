@@ -12,6 +12,72 @@
   let novels = [];
   let chat = null;
   let current = null;
+  const HOME_CHAT_ID_KEY = "mb-home-chat-id";
+  let homeChatId = "";
+  try {
+    homeChatId = String(localStorage.getItem(HOME_CHAT_ID_KEY) || "").trim();
+  } catch (_) {}
+  function persistHomeChatId(id) {
+    try {
+      if (id) localStorage.setItem(HOME_CHAT_ID_KEY, id);
+      else localStorage.removeItem(HOME_CHAT_ID_KEY);
+    } catch (_) {}
+  }
+  function isHomeVisible() {
+    const home = document.getElementById("home");
+    if (!home || home.classList.contains("hidden")) return false;
+    if (document.body.classList.contains("card-mode-open")) return false;
+    if (document.getElementById("desk")?.classList.contains("open")) return false;
+    if (document.getElementById("video-studio")?.classList.contains("open")) return false;
+    return true;
+  }
+  function rememberHomeChat() {
+    if (!isHomeVisible()) return;
+    if (current?.id) return; // 已经打开项目（即将进入卡片/书桌/视频）时不能把项目对话记成首页会话
+    const cid = String(chat?.id || "").trim();
+    if (!cid) return;
+    homeChatId = cid;
+    persistHomeChatId(cid);
+  }
+  async function ensureHomeChat() {
+    const curId = String(chat?.id || "").trim();
+    if (homeChatId) {
+      if (homeChatId !== curId) {
+        try {
+          await refreshChat(homeChatId);
+          return;
+        } catch (_) {
+          homeChatId = "";
+          persistHomeChatId("");
+        }
+      } else {
+        syncChatAgentScope();
+        renderChat();
+        return;
+      }
+    }
+    // 没有记录过首页会话：当前会话若未绑定作品就直接沿用
+    if (curId && !String(chat?.novel_id || "").trim()) {
+      homeChatId = curId;
+      persistHomeChatId(curId);
+      syncChatAgentScope();
+      renderChat();
+      return;
+    }
+    // 当前会话绑定了项目（例如全局 active_chat 指向了卡片/项目对话）：新建独立的未绑定首页会话
+    try {
+      // 不归档当前项目会话；只建一段空白首页会话
+      chat = await api("/api/chat/new?archive=0", { method: "POST" });
+      homeChatId = String(chat?.id || "");
+      persistHomeChatId(homeChatId);
+      syncChatAgentScope();
+      renderChat();
+      updateChatStreamUI();
+    } catch (_) {
+      syncChatAgentScope();
+      renderChat();
+    }
+  }
   let lastOpenedNovelId = ""; // 记住最近打开的作品，供顶栏模式切换续接（进书架或新对话后失效）
   let lastOpenedNovelFormat = "";
   let modeSwitchActive = "";
@@ -316,7 +382,7 @@
     setHashQuiet(want, { replace: !push });
   }
 
-  function showHome() {
+  async function showHome() {
     stopWatchRun();
     stopStream();
     stopCastRefPoll();
@@ -341,7 +407,8 @@
     $("view-tag").textContent = "妙笔生影 · 对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
-    renderChat();
+    // 首页恢复独立的对话会话：不能在卡片/书桌/视频之间共用项目的 chat
+    await ensureHomeChat();
     setHashQuiet("#/");
   }
 
@@ -9814,6 +9881,7 @@ document.addEventListener("click", async (ev) => {
   }
 
   async function openNovel(id, { syncHash = true, page = null, autoRoute = true } = {}) {
+    rememberHomeChat();
     current = await api("/api/novels/" + id);
     lastOpenedNovelId = current?.id || id || "";
     lastOpenedNovelFormat = formatKey(current?.meta?.format);
@@ -10878,6 +10946,8 @@ document.addEventListener("click", async (ev) => {
     // 先停掉/丢弃旧会话仍在进行的流式回复，避免旧回包把旧消息写回新会话
     await resetChatStreamForSwitch();
     chat = await api("/api/chat/new", { method: "POST" });
+    homeChatId = String(chat?.id || "");
+    persistHomeChatId(homeChatId);
     lastOpenedNovelId = "";
     lastOpenedNovelFormat = "";
     if (current) {
@@ -11074,6 +11144,10 @@ document.addEventListener("click", async (ev) => {
     try {
       if (id !== (chat?.id || "")) await resetChatStreamForSwitch();
       chat = await api("/api/chat?chat_id=" + encodeURIComponent(id));
+      if (isHomeVisible()) {
+        homeChatId = String(chat?.id || id);
+        persistHomeChatId(homeChatId);
+      }
       if (chat?.novel_id && current?.id === chat.novel_id) {
         try {
           current = await api("/api/novels/" + current.id);
@@ -11900,17 +11974,22 @@ document.addEventListener("click", async (ev) => {
   }
 
   async function openCardMode({ syncHash = true, novelId = null, ep = null } = {}) {
+    rememberHomeChat();
     if (novelId && (!current || current.id !== novelId)) {
       current = await api("/api/novels/" + novelId);
       if (current?.id) {
         lastOpenedNovelId = current.id;
         lastOpenedNovelFormat = formatKey(current?.meta?.format);
       }
-      await refreshChat(current?.chat_id || current?.meta?.chat_id || "");
     }
     if (current?.id) {
       lastOpenedNovelId = current.id;
       lastOpenedNovelFormat = formatKey(current?.meta?.format);
+      // 卡片始终显示项目自己绑定的对话，不能沿用首页/其他会话
+      const boundChatId = String(current.chat_id || current?.meta?.chat_id || "").trim();
+      if (boundChatId && String(chat?.id || "") !== boundChatId) {
+        await refreshChat(boundChatId);
+      }
     }
     enterCardShell();
     if (ep != null) cardExpandedEp = Number(ep) || null;
@@ -13432,7 +13511,7 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
         if (mode === "chat") {
           // 回到对话开书，但不丢掉刚打开的作品：从对话再点卡片/书桌/视频仍回到那部作品。
           // 进书架或点「新对话」才会清掉这份续接。
-          showHome();
+          await showHome();
           return;
         }
         if (mode === "cards") {
@@ -13556,7 +13635,7 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
       return;
     }
     if (!location.hash || location.hash === "#" || location.hash === "#/") {
-      showHome();
+      await showHome();
       return;
     }
   }
