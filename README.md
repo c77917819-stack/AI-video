@@ -34,6 +34,12 @@ Per-clip preview, storyboard prompt, dialogue, shot length controls, and regener
 
 ![Video Studio Clip Detail](docs/media/screenshot-clip-detail.png)
 
+### Video Studio — Cast & Costume Lock
+
+Stage-based character cards (teen / young / adult) with Flux + IP-Adapter face-lock and identity consistency checks.
+
+![Video Studio Cast Lock](docs/media/screenshot-cast-lock.png)
+
 ---
 
 ## Key Capabilities

@@ -34,6 +34,12 @@
 
 ![视频工作台切片详情](docs/media/screenshot-clip-detail.png)
 
+### 视频工作台 · 定妆（人物入库与锁脸）
+
+角色阶段定妆卡：年龄阶段拆分（少年/青年/成年）与 Flux + IP-Adapter 锁脸，人物一致性校验。
+
+![视频工作台定妆](docs/media/screenshot-cast-lock.png)
+
 ---
 
 ## 核心能力
