@@ -856,11 +856,40 @@ def _sync_projection_from_parsed(proj: dict, novel: dict | None = None) -> bool:
     return changed
 
 
+class _PipelineLock:
+    """线程锁 + 跨进程 project 文件锁（同一项目串行读改写）。"""
+
+    def __init__(self, tlock, lock_path: Path) -> None:
+        self._tlock = tlock
+        self._lock_path = lock_path
+        self._cm = None
+
+    def __enter__(self):
+        from app.filelock import file_lock
+
+        self._tlock.acquire()
+        try:
+            self._cm = file_lock(self._lock_path)
+            self._cm.__enter__()
+        except Exception:
+            self._tlock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self._cm is not None:
+                self._cm.__exit__(exc_type, exc, tb)
+        finally:
+            self._tlock.release()
+        return False
+
+
 class VideoPipeline:
     def __init__(self, store: Store, llm_factory: Callable[[str], Any]) -> None:
         self.store = store
         self.llm_factory = llm_factory
-        self._locks: dict[str, threading.Lock] = {}
+        self._locks: dict[str, threading.RLock] = {}
         # Per-novel定妆 jobs: UI stays interactive; only the card shows progress.
         self._cast_lock = threading.Lock()
         self._cast_jobs: dict[str, dict[str, dict[str, Any]]] = {}  # novel_id -> name -> job
@@ -870,10 +899,11 @@ class VideoPipeline:
         self._audience_jobs: dict[str, dict[str, Any]] = {}
         self._audience_threads: dict[str, threading.Thread] = {}
 
-    def _lock(self, novel_id: str) -> threading.Lock:
+    def _lock(self, novel_id: str) -> _PipelineLock:
         if novel_id not in self._locks:
-            self._locks[novel_id] = threading.Lock()
-        return self._locks[novel_id]
+            self._locks[novel_id] = threading.RLock()
+        root = Path(getattr(self.store, "root", Path("data"))).resolve()
+        return _PipelineLock(self._locks[novel_id], root / "locks" / f"project-{novel_id}.lock")
 
     def _crew(self) -> crew_mod.CrewLLM:
         return crew_mod.CrewLLM(self.llm_factory)
@@ -5948,7 +5978,12 @@ class VideoPipeline:
             # force same face_id seed so redraw stays on-identity；
             # 但每次审查回修必须换 seed 后缀，否则重跑会生成与上次完全相同的废图。
             seed = (face_refs[0].get("face_id") if face_refs else None) or (locks.get("style") or {}).get("seed", "")
-            _retry_n = int(cl.get("review_fail_count") or 0)
+            # 每次回修（含变脸回修）都必须换 seed 后缀，否则重跑会得到完全相同的图。
+            _retry_n = (
+                int(cl.get("review_fail_count") or 0)
+                + int(cl.get("face_fail_count") or 0)
+                + int(cl.get("rework_round") or 0)
+            )
             if _retry_n > 0:
                 seed = f"{seed}:r{_retry_n}"
             from app.video.face_weights import (
@@ -6088,7 +6123,16 @@ class VideoPipeline:
             guard: dict[str, Any] = {}
             idgate: dict[str, Any] = {}
             guard_ok = False
-            for attempt in range(3):
+            # 尽量用本地：每镜最多重绘 N 次（不同 seed），把线上 API 兜底压在少数实在画不好的镜头
+            _local_attempts = max(3, int(os.environ.get("AI_VIDEO_LOCAL_GUARD_ATTEMPTS") or 4))
+            local_skip = int(cl.get("image_guard_fails") or 0) >= _local_attempts
+            if local_skip:
+                runlog.log(
+                    f"↪️ 片 {clip_id} 本地已连续 {int(cl.get('image_guard_fails') or 0)} 次硬闸不达标，"
+                    "跳过本地绘制，直接走 MiniMax 线上兜底",
+                    kind="video",
+                )
+            for attempt in range(0 if local_skip else _local_attempts):
                 gen_kw["seed"] = seed if attempt == 0 else f"{seed or clip_id}:guard{attempt}"
                 meta = dict(img.generate(path, **gen_kw) or {})
                 if meta.get("multi_person_degraded"):
@@ -6125,9 +6169,24 @@ class VideoPipeline:
                 else:
                     # 首帧身份硬闸：face_cos_ref < 0.55 直接拦截，不进 H3
                     idgate = identity_gate(path, id_refs) if id_refs else {"checked": False, "ok": True, "reasons": []}
+                    # 多人同框：若只是换脸错位/不实（identity_low），用 ReActor 按身份闸给出的
+                    # 脸位映射自动补换 1-2 轮，尽量在本地修好，避免直接判失败走线上 API。
+                    if len(id_refs) >= 2 and idgate.get("checked") and not idgate.get("ok") and (
+                        meta.get("face_swap_applied") or meta.get("ip_adapter_applied")
+                    ):
+                        from app.video.vision_guard import repair_multi_face_identity
+
+                        fixed_gate = repair_multi_face_identity(path, id_refs, idgate)
+                        if fixed_gate.get("repaired"):
+                            runlog.log(
+                                f"🔧 片 {clip_id} 多人脸位自动校正：min={idgate.get('min_score')}→"
+                                f"{fixed_gate.get('min_score')}（{fixed_gate.get('repair_rounds')}）",
+                                kind="video",
+                            )
+                        idgate = fixed_gate
                     if idgate.get("checked") and not idgate.get("ok"):
                         runlog.log(
-                            f"⛔ 首帧身份硬闸 片 {clip_id}（第{attempt + 1}/3 次，"
+                            f"⛔ 首帧身份硬闸 片 {clip_id}（第{attempt + 1}/{_local_attempts} 次，"
                             f"min={idgate.get('min_score')} < {FIRST_FRAME_IDENTITY_MIN}）：{idgate.get('reasons')}",
                             kind="error",
                         )
@@ -6138,6 +6197,7 @@ class VideoPipeline:
                     meta["identity_gate"] = idgate
                     if not idgate.get("checked") or idgate.get("ok", True):
                         guard_ok = True
+                        cl["image_guard_fails"] = 0
                         break
                     bad_note = (
                         f"首帧身份相似度 {idgate.get('min_score')} < {idgate.get('threshold')}"
@@ -6146,7 +6206,7 @@ class VideoPipeline:
                     guard = {"checked": True, "ok": False, "reasons": list(idgate.get("reasons") or []), "notes": bad_note}
                 cl["image_guard_fails"] = int(cl.get("image_guard_fails") or 0) + 1
                 runlog.log(
-                    f"⛔ 首帧画面硬闸拦截 片 {clip_id}（第{attempt + 1}/3 次，{guard.get('reasons')}）：{bad_note}",
+                    f"⛔ 首帧画面硬闸拦截 片 {clip_id}（第{attempt + 1}/{_local_attempts} 次，{guard.get('reasons')}）：{bad_note}",
                     kind="error",
                 )
                 try:
@@ -6155,8 +6215,156 @@ class VideoPipeline:
                 except OSError:
                     pass
 
+            # —— 本地 Flux 3 次都不达标（绘制差）→ MiniMax 图片线上 API 兜底 ——
+            fb_cap_hit = False
+            if not guard_ok:
+                try:
+                    from app.video import minimax_image as mm_image
+
+                    fb_enabled = mm_image.fallback_enabled()
+                    fb_attempts = int(cl.get("api_fallback_attempts") or 0)
+                    # 本集线上首帧兜底上限：只兜底少数绘制不达标镜头，绝不整集走 API
+                    _api_cap = int(os.environ.get("AI_VIDEO_STORYBOARD_API_CAP") or 50)
+                    _api_used = sum(
+                        1
+                        for _c in (next((e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == int(ep)), {}) or {}).get("clips") or []
+                        if int(_c.get("api_fallback_attempts") or 0) > 0
+                        or ((_c.get("assets") or {}).get("storyboard_meta") or {}).get("api_image_fallback")
+                    )
+                    if fb_enabled and fb_attempts < 2 and _api_used >= _api_cap:
+                        fb_enabled = False
+                        fb_cap_hit = True
+                        runlog.log(
+                            f"⛔ 片 {clip_id} 本集线上首帧兜底已达上限 {_api_cap} 镜，不再调用 API，暂停该镜等人工/后续本地重试",
+                            kind="error",
+                        )
+                    if fb_enabled and fb_attempts < 2:
+                        cl["api_fallback_attempts"] = fb_attempts + 1
+                        runlog.log(
+                            f"🎨 片 {clip_id} 本地绘制不达标（{guard.get('reasons')}），切 MiniMax 图片线上兜底"
+                            f"（第 {fb_attempts + 1}/2 次）",
+                            kind="video",
+                        )
+                        mm_refs = []
+                        for _f in face_refs:
+                            for _rel in _f.get("ref_images") or []:
+                                _rp = Path(str(_rel))
+                                if not _rp.is_absolute():
+                                    _rp = _vr / _rp
+                                if _rp.is_file() and _rp.stat().st_size > 800:
+                                    mm_refs.append(
+                                        {
+                                            "name": _f.get("name") or _rp.stem,
+                                            "face_id": _f.get("face_id"),
+                                            "ref_image": _rp,
+                                        }
+                                    )
+                                    break
+                        fb_meta = mm_image.generate_storyboard_image(
+                            path,
+                            prompt=prompt_core,
+                            refs=mm_refs,
+                            aspect_ratio="16:9",
+                            seed=mm_image.api_seed_for(f"{clip_id}:{seed}:{fb_attempts}"),
+                            timeout=180.0,
+                            tag=clip_id,
+                        )
+                        fb_meta["fallback_from"] = "local_flux_poor"
+                        fb_meta["fallback_reason"] = str(guard.get("reasons") or "") + " " + str(
+                            guard.get("notes") or ""
+                        )
+                        fb_meta["api_image_fallback"] = True
+                        fb_meta["bg_composited"] = False
+                        if fb_meta.get("ok") and path.is_file():
+                            fb_guard = inspect_image(
+                                path,
+                                expected_faces=expected_faces,
+                                alpha_composited=False,
+                                garbled_tolerant=True,
+                                scene_hint=" ".join(
+                                    str(v or "")
+                                    for v in (
+                                        (cl.get("shot") or {}).get("visual"),
+                                        (cl.get("shot") or {}).get("action_desc_en"),
+                                        shot.get("visual") if isinstance(shot, dict) else "",
+                                        shot.get("action_desc_en") if isinstance(shot, dict) else "",
+                                    )
+                                ),
+                            )
+                            fb_meta["image_guard"] = fb_guard
+                            fb_idgate: dict[str, Any] = {}
+                            fb_id_ok = True
+                            if id_refs:
+                                fb_idgate = identity_gate(path, id_refs)
+                                if fb_idgate.get("checked") and not fb_idgate.get("ok"):
+                                    if expected_faces == 1:
+                                        fb_fix = repair_first_frame_identity(path, id_refs)
+                                        if fb_fix.get("repaired"):
+                                            fb_meta["identity_repaired"] = True
+                                            fb_idgate = fb_fix
+                                # 线上图片兜底：以 identity_gate 硬闸（<0.55 + 人数/双胞胎校验）为准，
+                                # face_gate 对 api_image_fallback 同步用 0.55 阈值，不按本地 0.70 误杀。
+                                if fb_idgate.get("checked"):
+                                    fb_id_ok = bool(fb_idgate.get("ok"))
+                                    if fb_id_ok and expected_faces and int(fb_idgate.get("faces") or 0) != int(expected_faces):
+                                        fb_id_ok = False
+                                else:
+                                    fb_id_ok = False
+                            fb_meta["identity_gate"] = fb_idgate
+                            if fb_idgate.get("checked") and fb_idgate.get("min_score") is not None:
+                                fb_meta["face_match"] = float(fb_idgate.get("min_score") or 0.0)
+                                fb_meta["face_match_method"] = "insightface_cosine"
+                                fb_meta["face_match_real"] = True
+                            fb_ok = (
+                                bool(fb_meta.get("ok"))
+                                and bool((fb_meta.get("ip_adapter_applied") or fb_meta.get("face_swap_applied")))
+                                and (not fb_guard.get("checked") or fb_guard.get("ok", True))
+                                and fb_id_ok
+                            )
+                            if fb_ok:
+                                meta = fb_meta
+                                guard = fb_guard
+                                idgate = fb_idgate
+                                guard_ok = True
+                                runlog.log(f"✅ 片 {clip_id} MiniMax image-01 线上兜底过闸，继续进入审图", kind="video")
+                            else:
+                                try:
+                                    if path.is_file():
+                                        path.replace(path.with_name(f"storyboard.api_rejected{fb_attempts + 1}.png"))
+                                except OSError:
+                                    pass
+                                runlog.log(
+                                    f"⚠️ 片 {clip_id} MiniMax 兜底未过闸"
+                                    f"（guard={fb_guard.get('reasons')} id_ok={fb_id_ok} face_swap={fb_meta.get('face_swap_applied')}）",
+                                    kind="error",
+                                )
+                        else:
+                            runlog.log(
+                                f"⚠️ 片 {clip_id} MiniMax 图片兜底失败：{str(fb_meta.get('error') or 'no_image')[:120]}",
+                                kind="error",
+                            )
+                except Exception as exc:
+                    runlog.log(f"⚠️ 片 {clip_id} MiniMax 图片兜底异常：{str(exc)[:160]}", kind="error")
+
             if not guard_ok:
                 cl.setdefault("assets", {})["storyboard_meta"] = meta
+                if fb_cap_hit and local_skip:
+                    # 已触及单集 API 兜底上限且本地 3 次不达标：直接暂停，不再无限回修/计费
+                    _cap = int(os.environ.get("AI_VIDEO_STORYBOARD_API_CAP") or 50)
+                    note = f"本地绘制不达标且本集线上首帧兜底已达上限 {_cap} 镜，已暂停待人工处理"
+                    cl["status"] = "review_paused"
+                    cl["paused_reason"] = note
+                    review = {
+                        "pass": False,
+                        "face_ok": True,
+                        "notes": note,
+                        "feedback": note,
+                        "rework_step": "storyboard",
+                        "image_guard": guard,
+                    }
+                    cl.setdefault("reviews", {})["image"] = review
+                    runlog.log(f"⏸ 片 {clip_id} {note}", kind="error")
+                    return
                 cl["status"] = "image_rejected"
                 review = {
                     "pass": False,
@@ -6207,6 +6415,7 @@ class VideoPipeline:
                         sb_path,
                         expected_faces=max(1, len(binding.get("bound") or []) or 1),
                         alpha_composited=bool(asset_meta.get("bg_composited")),
+                        garbled_tolerant=bool(asset_meta.get("api_image_fallback")),
                         scene_hint=" ".join(
                             str(v or "")
                             for v in (
@@ -6244,10 +6453,49 @@ class VideoPipeline:
                             if id_gate_fix.get("repaired"):
                                 asset_meta["identity_repaired"] = True
                                 id_gate = id_gate_fix
+                    # 本地镜头：身份闸(0.55)已过但低于审图线(0.70)时，先用本地 ReActor 按脸位
+                    # 自动补换 1-2 轮（不调用线上 API），尽量把相似度抬过 0.70 再复审。
+                    if (
+                        id_gate.get("checked")
+                        and not bool(asset_meta.get("api_image_fallback"))
+                        and float(id_gate.get("min_score") or 0.0) < 0.70
+                        and len(_id_refs) >= 2
+                        and (asset_meta.get("face_swap_applied") or asset_meta.get("ip_adapter_applied"))
+                    ):
+                        from app.video.vision_guard import repair_multi_face_identity
+
+                        _g70 = identity_gate(sb_path, _id_refs, threshold=0.70)
+                        _fixed = repair_multi_face_identity(
+                            sb_path, _id_refs, _g70, threshold=0.70, target=0.70, rounds=2
+                        )
+                        if _fixed.get("repaired"):
+                            asset_meta["identity_repaired"] = True
+                            asset_meta["image_review_repair"] = {
+                                "before": _g70.get("min_score"),
+                                "after": _fixed.get("min_score"),
+                                "rounds": _fixed.get("repair_rounds"),
+                            }
+                            id_gate = identity_gate(sb_path, _id_refs)
+                            runlog.log(
+                                f"🔧 片 {clip_id} 审图前本地补换脸：min={_g70.get('min_score')}→{_fixed.get('min_score')}",
+                                kind="video",
+                            )
                     asset_meta["identity_gate"] = id_gate
                     cl.setdefault("assets", {})["storyboard_meta"] = asset_meta
             except Exception:
                 id_gate = asset_meta.get("identity_gate") or {}
+            # 脸相似度评分口径统一：用 InsightFace 身份余弦（identity_gate 的 min_score）
+            # 作为质检分，替换 PIL 裁剪像素余弦的粗糙估分。
+            # 旧口径对「同一角色 + IP-Adapter 锁脸」的正常重构首帧普遍只有 0.55~0.65，
+            # 会被 0.70 硬闸误判为变脸并无限回修（S01_03 InsightFace=0.87 却 0.61 被打回）。
+            try:
+                if id_gate.get("checked") and id_gate.get("min_score") is not None:
+                    asset_meta["face_match"] = float(id_gate["min_score"])
+                    asset_meta["face_match_method"] = "insightface_cosine"
+                    asset_meta["face_match_real"] = True
+                    cl.setdefault("assets", {})["storyboard_meta"] = asset_meta
+            except (TypeError, ValueError):
+                pass
             try:
                 from app.video.face_sim import face_gate_with_paths
 
@@ -6761,16 +7009,52 @@ class VideoPipeline:
                 cam.setdefault("cast", shot.get("cast") or [])
                 cam.setdefault("shot_kind", shot.get("shot_kind") or "")
                 cam.setdefault("high_risk_closeup", shot.get("high_risk_closeup"))
-            meta = vid.render_clip(
-                path,
-                image=sb if sb.exists() else None,
-                audio=au if au.exists() else None,
-                seconds=sec,
-                title=clip_id,
-                seed=face_seed,
-                camera=cam or None,
-                engine=engine,
-            )
+            # 读取视频路由配置（全局 settings.video_routing，支持项目级覆盖）
+            routing_cfg = None
+            try:
+                settings_data = self.store.load_settings() if hasattr(self, "store") else {}
+                routing_cfg = proj.get("video_routing") or (settings_data or {}).get("video_routing")
+            except Exception:
+                routing_cfg = proj.get("video_routing")
+            prev_render_meta = dict((cl.get("assets") or {}).get("render_meta") or {})
+            upgraded_flag = bool(cl.get("upgrade_to_api_on_rework"))
+
+            def _persist_remote_task(task_info: dict) -> None:
+                rm = cl.setdefault("assets", {}).setdefault("render_meta", {})
+                rm["api_id"] = str(task_info.get("api_id") or "")
+                rm["model"] = str(task_info.get("model") or "")
+                rm["remote_task_id"] = str(task_info.get("remote_task_id") or "")
+                try:
+                    save_project(self._root(), proj)
+                except Exception:
+                    pass
+
+            render_kwargs = {
+                "image": sb if sb.exists() else None,
+                "audio": au if au.exists() else None,
+                "seconds": sec,
+                "title": clip_id,
+                "seed": face_seed,
+                "camera": cam or None,
+                "engine": engine,
+            }
+            if hasattr(vid, "render_clip"):
+                import inspect as _inspect
+
+                sig = _inspect.signature(vid.render_clip)
+                if "routing_config" in sig.parameters:
+                    render_kwargs.update(
+                        {
+                            "shot": {**shot, "clip_id": clip_id},
+                            "routing_config": routing_cfg,
+                            "episode_key": f"{novel_id}:ep{ep}",
+                            "existing_render_meta": prev_render_meta,
+                            "persist_task_cb": _persist_remote_task,
+                            "upgraded_from_local": upgraded_flag,
+                            "data_root": self._root(),
+                        }
+                    )
+            meta = vid.render_clip(path, **render_kwargs)
             meta = dict(meta or {})
             if not meta.get("ok"):
                 msg = str(
@@ -6821,6 +7105,7 @@ class VideoPipeline:
             meta["tts_voice"] = (cl.get("assets") or {}).get("tts_meta", {}).get("voice") or shot.get("tts_voice")
             cl.setdefault("assets", {})["clip"] = str(path.relative_to(video_dir(self._root(), novel_id)))
             cl.setdefault("assets", {})["render_meta"] = meta
+            cl.pop("upgrade_to_api_on_rework", None)
             cl["status"] = "rendered"
         elif step == "clip_review":
             binding = cl.get("face_binding") or resolve_cast_refs(shot, locks)
@@ -6886,6 +7171,7 @@ class VideoPipeline:
             from_step = default_step if default_step in CLIP_STEPS else "storyboard"
         feedback = (review.get("feedback") or review.get("notes") or "").strip()
         cl["rework_feedback"] = feedback
+        cl["rework_round"] = int(cl.get("rework_round") or 0) + 1
         is_face = not review.get("face_ok", True) or "变脸" in (review.get("notes") or "")
         if is_face:
             fails = int(cl.get("face_fail_count") or 0) + 1
@@ -6907,6 +7193,19 @@ class VideoPipeline:
             cl["paused_reason"] = notes
             runlog.log(f"片 {clip_id} 连续失败 {fails} 次，已暂停", kind="error")
             return
+        # 本地成片质量打回时，由 shot_director 判定分类并标记下次重渲升级 API
+        rm_cur = (cl.get("assets") or {}).get("render_meta") or {}
+        eng_cur = str(rm_cur.get("engine_used") or rm_cur.get("video_engine") or "")
+        if from_step == "render" and eng_cur in {"h3_ref2va", "ltx_draft", "h3_comfy", "h3_diffusers"}:
+            try:
+                from app.video.engine_schedule import classify_local_failure
+
+                cls = classify_local_failure(review)
+                cl["local_failure_classification"] = cls
+                if cls.get("recommend_upgrade_api"):
+                    cl["upgrade_to_api_on_rework"] = True
+            except Exception:
+                pass
         start = CLIP_STEPS.index(from_step)
         _steps = list(CLIP_STEPS[start:])
         # 批量只做首帧阶段时，回修只重跑首帧+审图，不重复 TTS/成片（成片由 H3 常驻批处理负责）
@@ -7063,6 +7362,18 @@ class VideoPipeline:
                 note = (review.get("notes") or "").strip()
                 review["notes"] = (note + " · " if note else "") + f"已有合集（{approved_n}片），缺 {missing} 记档放行"
             review["pass"] = True
+        # 混剪一致性审片（本地 + API 混剪时检查人物/画风/画幅/帧率/render_meta）
+        try:
+            from app.video.mixed_review import audit_mixed_cut_consistency
+
+            mixed_audit = audit_mixed_cut_consistency(episode.get("clips") or [])
+            review["mixed_cut_audit"] = mixed_audit
+            if mixed_audit.get("mixed") and not mixed_audit.get("pass"):
+                review["pass"] = False
+                note_prev = (review.get("notes") or "").strip()
+                review["notes"] = (note_prev + " · " if note_prev else "") + str(mixed_audit.get("summary") or "混剪一致性未过")
+        except Exception:
+            pass
         episode.setdefault("reviews", {})["episode"] = review
         if review.get("pass"):
             episode["status"] = "approved"
@@ -9529,6 +9840,7 @@ class VideoPipeline:
         clip_id: str,
         from_step: str = "storyboard",
         note: str = "",
+        force_api: bool = False,
     ) -> dict:
         with self._lock(novel_id):
             proj = load_project(self._root(), novel_id)
@@ -9536,8 +9848,13 @@ class VideoPipeline:
             cl = self._find_clip(proj, ep, clip_id)
             if not cl:
                 raise RuntimeError("找不到该片")
+            if from_step in {"video", "成片", "render_clip"}:
+                from_step = "render"
             if from_step not in CLIP_STEPS:
-                raise RuntimeError("from_step 无效")
+                from_step = "render"
+            if force_api:
+                # 对话指令：强制本镜下一次成片走线上 API（禁止回落本地）
+                cl["upgrade_to_api_on_rework"] = True
             suggestion = (note or "").strip()
             if suggestion:
                 # 人工建议优先；写入 clip，storyboard/tts 步骤会拼进 prompt/台词
@@ -9584,6 +9901,10 @@ class VideoPipeline:
             q[cur:cur] = extra
             proj["queue"] = q
             cl["status"] = "requeued"
+            # 人工重试：清空连续失败计数与暂停原因，让回修能重新走一轮（seed 由 rework_round 保证换新）
+            cl["face_fail_count"] = 0
+            cl["review_fail_count"] = 0
+            cl.pop("paused_reason", None)
             if cl.get("stale"):
                 cl["stale"] = False
                 cl.pop("stale_reason", None)

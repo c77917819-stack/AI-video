@@ -401,6 +401,17 @@ def synthesize_indextts(
                 if target > 0 and not overflow:
                     got = _pad_or_trim(path, target)
                 final_sec = got if got else round(float(audio_seconds(path) or end_sec or 0.0), 3)
+                # 旁白拟人化 DSP（去 AI 味：轻吸气 + 胸腔暖度 + 软饱和 + 早期反射）；
+                # 仅旁白启用，同屏对白仍走角色原始预设，避免改变角色声线。
+                if narration and os.environ.get("AI_VIDEO_NARRATION_HUMANIZE", "1") != "0":
+                    try:
+                        from app.video.voice_post import humanize_narration_wav
+
+                        _era = "child" if str(requested or "").startswith("vl_child") else "adult"
+                        _hz = humanize_narration_wav(path, path, era=_era)
+                        post_info = {**(post_info or {}), "humanization": _hz}
+                    except Exception as _hz_exc:
+                        post_info = {**(post_info or {}), "humanization": {"applied": False, "error": str(_hz_exc)[:200]}}
                 qc = _run_qc(path, ref_voice, text)
                 if overflow:
                     qc["fails"] = list(qc.get("fails") or []) + ["overflow"]

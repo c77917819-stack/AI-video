@@ -14,3 +14,29 @@ artifacts/
 .env.local
 .env.*.local
 .env.ltx
+
+# Acceptance: secrets, runs, media, weights
+data/.video_api_secrets.json
+runs_*/
+runs_v4/
+runs_v5/
+*.mp4
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.gguf
+latents/
+**/latents/
+runs_*
+data/.video_api_secret.key
+data/.video_api_secret*
+
+# MiniMax real-verify artifacts (may contain task ids / local clips)
+data/minimax_verify/
+
+# Runtime state / locks / provider usage (local only)
+data/bailian/
+data/locks/
+data/runtime/

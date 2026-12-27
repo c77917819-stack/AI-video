@@ -211,3 +211,139 @@ def enrich_shots_with_camera(shots: list[dict], plans: list[dict] | None = None)
         else:
             out.append(apply_camera_to_shot(sh, infer_camera_from_shot(sh)))
     return out
+
+
+COMPLEX_CAMERA_MODES = ("tracking", "orbit", "dolly", "crane", "whip", "fpv")
+SUBTLE_CAMERA_MODES = ("subtle", "push_pull", "pan", "tilt")
+ALL_CAMERA_MODES = ("static",) + SUBTLE_CAMERA_MODES + COMPLEX_CAMERA_MODES
+
+_CAM_MODE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
+    ("orbit", ("orbit", "360", "arc shot", "环绕", "绕拍")),
+    ("tracking", ("tracking", "follow", "steadicam", "跟拍", "跟随", "追踪")),
+    ("whip", ("whip pan", "whip", "甩镜", "急摇")),
+    ("crane", ("crane", "jib", "aerial", "drone", "航拍", "升降")),
+    ("dolly", ("dolly", "zoom out", "zoom in", "快速推拉", "推轨")),
+    ("fpv", ("fpv", "first person", "一镜到底")),
+    ("pan", ("pan left", "pan right", "slow pan", "pan", "横摇", "横移", "摇镜")),
+    ("tilt", ("tilt up", "tilt down", "tilt", "俯仰", "上摇", "下摇")),
+    ("push_pull", ("push-in", "push in", "pull-out", "pull out", "slow push", "slow pull", "缓推", "缓拉", "微推", "微拉")),
+]
+
+
+def infer_camera_mode(text: str, *, move_hint: str = "") -> str:
+    """Infer canonical camera mode from English/Chinese camera description."""
+    blob = f"{text or ''} {move_hint or ''}".strip().lower()
+    if not blob:
+        return "static"
+    if any(k in blob for k in ("no camera movement", "static locked-off", "fixed shot", "固定机位", "固定镜头")):
+        # Only static if no explicit dynamic mode overrides it
+        if not any(kw in blob for mode, kws in _CAM_MODE_PATTERNS if mode in COMPLEX_CAMERA_MODES for kw in kws):
+            return "static"
+    for mode, kws in _CAM_MODE_PATTERNS:
+        if any(kw in blob for kw in kws):
+            return mode
+    if move_hint in ("push_in", "pull_out"):
+        return "push_pull"
+    if move_hint in ("pan_left", "pan_right"):
+        return "pan"
+    if move_hint in ("tilt_up", "tilt_down"):
+        return "tilt"
+    if move_hint == "orbit_slow":
+        return "orbit"
+    return "static"
+
+
+def classify_camera_complexity(mode: str, explicit: str = "") -> str:
+    exp = str(explicit or "").strip().lower()
+    if exp in ("static", "subtle", "complex"):
+        return exp
+    m = str(mode or "static").strip().lower()
+    if m in COMPLEX_CAMERA_MODES:
+        return "complex"
+    if m in SUBTLE_CAMERA_MODES:
+        return "subtle"
+    return "static"
+
+
+def _default_camera_motion_from_move(move: str) -> str:
+    mapping = {
+        "static": "static locked-off camera, fixed shot",
+        "push_in": "subtle slow push-in toward subject",
+        "pull_out": "subtle slow pull-out revealing surroundings",
+        "pan_left": "gentle slow pan left across the scene",
+        "pan_right": "gentle slow pan right across the scene",
+        "tilt_up": "gentle slow tilt up",
+        "tilt_down": "gentle slow tilt down",
+        "orbit_slow": "smooth slow 180-degree orbit around the subject",
+    }
+    return mapping.get(str(move or "").strip().lower(), "static locked-off camera, fixed shot")
+
+
+def normalize_camera_fields(shot: dict) -> dict:
+    """Preserve and normalize the 5 rich camera fields on a shot WITHOUT stripping to static.
+
+    Preserved fields:
+      - camera_motion_en
+      - camera_complexity ("static" | "subtle" | "complex")
+      - needs_camera_motion (bool)
+      - camera_purpose (str)
+      - camera_start_end / start_end (str)
+      - camera_mode_required (str)
+    """
+    sh = dict(shot or {})
+    cam_obj = sh.get("camera") if isinstance(sh.get("camera"), dict) else {}
+    move_hint = str(
+        cam_obj.get("move")
+        or sh.get("suggested_move")
+        or sh.get("movement")
+        or ""
+    ).strip()
+
+    cam_en = str(sh.get("camera_motion_en") or "").strip()
+    if not cam_en:
+        if move_hint:
+            norm_move = normalize_camera({"move": move_hint}).get("move", "static")
+            cam_en = _default_camera_motion_from_move(norm_move)
+        else:
+            cam_en = "static locked-off camera, fixed shot"
+
+    mode = infer_camera_mode(cam_en, move_hint=move_hint)
+    complexity = classify_camera_complexity(mode, str(sh.get("camera_complexity") or ""))
+    if complexity == "complex" and mode not in COMPLEX_CAMERA_MODES:
+        mode = "tracking"
+
+    needs_motion = sh.get("needs_camera_motion")
+    if needs_motion is None:
+        needs_motion = complexity != "static"
+    else:
+        needs_motion = bool(needs_motion) or (complexity == "complex")
+
+    purpose = str(sh.get("camera_purpose") or cam_obj.get("note") or "").strip()
+    if not purpose:
+        if complexity == "complex":
+            purpose = "dynamic_staging"
+        elif complexity == "subtle":
+            purpose = "emotional_emphasis"
+        else:
+            purpose = "dialogue_stability"
+
+    start_end = str(sh.get("camera_start_end") or sh.get("start_end") or "").strip()
+    if not start_end:
+        framing = str(sh.get("framing") or sh.get("shot_size") or "medium shot").strip()
+        if mode == "push_pull" and ("push" in cam_en.lower() or "推" in move_hint):
+            start_end = f"{framing} -> close-up"
+        elif mode == "push_pull" and ("pull" in cam_en.lower() or "拉" in move_hint):
+            start_end = f"{framing} -> wide shot"
+        elif complexity == "complex":
+            start_end = f"{framing} -> dynamic {mode} end framing"
+        else:
+            start_end = f"{framing} -> {framing}"
+
+    sh["camera_motion_en"] = cam_en
+    sh["camera_complexity"] = complexity
+    sh["needs_camera_motion"] = bool(needs_motion)
+    sh["camera_purpose"] = purpose
+    sh["camera_start_end"] = start_end
+    sh["start_end"] = start_end
+    sh["camera_mode_required"] = mode
+    return sh

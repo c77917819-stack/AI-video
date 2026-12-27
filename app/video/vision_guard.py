@@ -185,10 +185,12 @@ def _detect_faces_local(img, *, use_insight: bool = True):
                         if scale != 1.0:
                             bbox = [round(v / scale, 1) for v in bbox]
                         frontal = 0.5
+                        yaw_v = None
                         try:
                             pose = getattr(f, "pose", None)
                             if pose is not None and len(pose) >= 3:
-                                yaw = abs(float(pose[1]))
+                                yaw_v = float(pose[1])
+                                yaw = abs(yaw_v)
                                 frontal = max(0.0, 1.0 - yaw / 70.0)
                         except Exception:
                             pass
@@ -197,6 +199,7 @@ def _detect_faces_local(img, *, use_insight: bool = True):
                                 "bbox": bbox,
                                 "score": float(getattr(f, "det_score", 0.0) or 0.0),
                                 "frontal": float(frontal),
+                                "yaw": yaw_v,
                                 "detector": "insightface",
                             }
                         )
@@ -221,6 +224,7 @@ def _detect_faces_local(img, *, use_insight: bool = True):
                     "bbox": [float(x), float(y), float(x + fw), float(y + fh)],
                     "score": 0.5,
                     "frontal": 0.5,
+                    "yaw": None,
                     "detector": "haar",
                 }
             )
@@ -236,6 +240,7 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
     image_path = str(payload.get("image") or "")
     expected = int(payload.get("expected_faces") or 1)
     alpha_composited = bool(payload.get("alpha_composited"))
+    garbled_tolerant = bool(payload.get("garbled_tolerant"))
     scene_hint = str(payload.get("scene_hint") or "")
     water_scene = bool(
         re.search(
@@ -282,14 +287,22 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
     cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     text_lines = 0
     line_px = 0
+    strong_lines = 0
+    strong_px = 0
     for c in cnts:
         x, y, ww, hh = cv2.boundingRect(c)
         if 8 <= hh <= max(12, int(h * 0.09)) and 2.2 <= ww / max(1, hh) <= 30 and ww >= 20:
             sub = edges[y : y + hh, x : x + ww]
-            if sub.size and float((sub > 0).mean()) > 0.12:
+            fill = float((sub > 0).mean()) if sub.size else 0.0
+            if fill > 0.12:
                 text_lines += 1
                 line_px += ww * hh
+                # 强文字行：高度/宽度足够且边缘密，排除树叶/瓦片/电线等 10px 级自然纹理
+                if hh >= 14 and ww >= 30 and fill > 0.15:
+                    strong_lines += 1
+                    strong_px += ww * hh
     line_ratio = float(line_px) / float(w * h)
+    strong_ratio = float(strong_px) / float(w * h)
     n, _labels, stats, _cent = cv2.connectedComponentsWithStats(edges, 8)
     small = 0
     for i in range(1, n):
@@ -330,27 +343,39 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
 
     reasons: list[str] = []
     notes: list[str] = []
-    if n_faces > max(1, expected):
+    exp_n = max(1, int(expected))
+    # 群像/多人镜头（>=2 人）：写实场景里背景偶尔多出 1-2 个路人小孩属正常，
+    # 不再一刀切按「多一张脸」直接打回；是否串脸/双胞胎交给身份闸（同一参考被两张脸高分命中才判 twin）。
+    _crowd_ok = exp_n >= 2 and n_faces > exp_n and (n_faces - exp_n) <= max(2, exp_n)
+    if n_faces > exp_n and not _crowd_ok:
         reasons.append("duplicate_face")
-        notes.append(f"检测到 {n_faces} 张脸（预期 {max(1, expected)}）")
+        notes.append(f"检测到 {n_faces} 张脸（预期 {exp_n}）")
+    elif _crowd_ok:
+        notes.append(f"检测到 {n_faces} 张脸（预期 {exp_n}，多人场景按群像放行，由身份闸防串脸）")
     if max_overlap > 0.15 and n_faces >= 2:
         reasons.append("ghosting")
         notes.append(f"两张脸重叠度 {max_overlap:.2f}")
     if alpha_composited:
         reasons.append("ghosting")
         notes.append("检测到 alpha 背景合成标记（会造成半透明叠脸重影）")
-    garbled = (
-        (blue_ui_ratio > 0.06 and small_density > 220)
-        or (blue_ui_ratio > 0.12)
-        or (blue_ui_ratio > 0.0025 and blue_glyphs >= 40)
-        or (blue_ui_ratio > 0.004 and blue_glyphs >= 24)
-        # 少量高对比背景边缘（树枝/栅栏/砖缝）会被误计成 text_lines，
-        # 必须同时满足行数与面积占比才判乱码；细碎连通域也只在伴随明显文字/UI 时计入。
-        or (text_lines >= 4 and line_ratio > 0.004)
-        or line_ratio > 0.02
-        or (small_density > 1200 and (text_lines >= 4 or blue_glyphs >= 6))
-        or small_density > 2800
-    )
+    if garbled_tolerant:
+        # 线上图片兜底（MiniMax-H3-Image 写实场景）草木/远山/天空/衣服噪点会产出大量细碎连通域，
+        # 用更保守的「明显文字/UI」判据，避免把自然纹理误杀成乱码。
+        garbled = (
+            (strong_lines >= 4 and strong_ratio > 0.002)
+            or line_ratio > 0.02
+            or (small_density > 3500 and strong_lines >= 4)
+        )
+    else:
+        # 本地 Flux 写实场景里，瓦片/栅栏/树枝/草木会产生 10px 级细碎横向边缘，
+        # 旧启发式把这些误判成「文字行」导致大量好图被打回并浪费 API 兜底。
+        # 统一改用「强文字行」(高>=14px、宽>=30px、边缘密>0.15) 作为判据，
+        # 真实字幕/UI 仍会被拦下（弱纹理行不再触发）。
+        garbled = (
+            (strong_lines >= 4 and strong_ratio > 0.002)
+            or line_ratio > 0.02
+            or (small_density > 3500 and strong_lines >= 4)
+        )
     # 水面反光/波纹会自然产生大量横向细碎边缘和蓝色碎片，天然场景下不当作乱码 UI；
     # 仅跳过乱码启发式，双脸/叠脸（duplicate_face/ghosting）检查保持不变。
     if water_scene:
@@ -374,6 +399,8 @@ def _probe_local(payload: dict[str, Any]) -> dict[str, Any]:
         "max_face_overlap": round(max_overlap, 3),
         "metrics": {
             "text_lines": text_lines,
+            "strong_text_lines": strong_lines,
+            "strong_text_line_ratio": round(strong_ratio, 4),
             "text_line_ratio": round(line_ratio, 4),
             "small_component_density": round(small_density, 1),
             "blue_ui_ratio": round(blue_ui_ratio, 4),
@@ -476,6 +503,9 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     names = [n for n, _ in ref_embs]
+    reasons: list[str] = []
+    assigned: list[dict[str, Any]] = []
+    unmatched = 0
     if len(faces) == len(names):
         # 左到右一一对应：用排列取「最差一张脸相似度最高」的分配，避免把两人配到同一参考
         best_perm = None
@@ -486,7 +516,6 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
             if best_key is None or key > best_key:
                 best_key = key
                 best_perm = perm
-        assigned = []
         for i, fi in enumerate(faces):
             nm = names[best_perm[i]]
             assigned.append(
@@ -501,10 +530,67 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
             )
         scores = [a["sim"] for a in assigned]
         unmatched = 0
+    elif len(names) >= 3 and len(faces) == len(names) - 1 and len(faces) >= 2:
+        # 群像多人：Flux 少画 1 人但其余角色身份都能唯一匹配时按「有一人未入画/被遮挡」放行，
+        # 避免为一张少一人的本地好图反复重绘并消耗线上 API。
+        best = None
+        for name_sub in itertools.combinations(range(len(names)), len(faces)):
+            for perm in itertools.permutations(range(len(faces))):
+                sc = [float(faces[i]["sims"][names[name_sub[perm[i]]]]) for i in range(len(faces))]
+                key = (min(sc), sum(sc))
+                if best is None or key > best[0]:
+                    best = (key, name_sub, perm)
+        _key, name_sub, perm = best
+        for i, fi in enumerate(faces):
+            nm = names[name_sub[perm[i]]]
+            assigned.append(
+                {
+                    "face_index": i,
+                    "bbox": fi["bbox"],
+                    "face_height_ratio": round((fi["bbox"][3] - fi["bbox"][1]) / max(1, h), 4),
+                    "ref": nm,
+                    "sim": round(float(fi["sims"][nm]), 4),
+                    "sims": fi["sims"],
+                }
+            )
+        scores = [a["sim"] for a in assigned]
+        unmatched = 1
         reasons = []
+    elif len(faces) > len(names) and len(names) >= 2 and (len(faces) - len(names)) <= max(2, len(names)):
+        # 群像多人：多出 1-2 张背景脸时，为每个 cast 找唯一一张最匹配的脸；
+        # 只有「多出来的脸也能高分命中某位 cast（cos>=阈值）」才判双胞胎串脸。
+        best = None
+        for idxs in itertools.combinations(range(len(faces)), len(names)):
+            for perm in itertools.permutations(range(len(names))):
+                sc = [float(faces[idxs[i]]["sims"][names[perm[i]]]) for i in range(len(names))]
+                key = (min(sc), sum(sc))
+                if best is None or key > best[0]:
+                    best = (key, idxs, perm)
+        _key, idxs, perm = best
+        used = set(idxs)
+        for i, fi_idx in enumerate(idxs):
+            fi = faces[fi_idx]
+            nm = names[perm[i]]
+            assigned.append(
+                {
+                    "face_index": fi_idx,
+                    "bbox": fi["bbox"],
+                    "face_height_ratio": round((fi["bbox"][3] - fi["bbox"][1]) / max(1, h), 4),
+                    "ref": nm,
+                    "sim": round(float(fi["sims"][nm]), 4),
+                    "sims": fi["sims"],
+                }
+            )
+        scores = [a["sim"] for a in assigned]
+        unmatched = len(faces) - len(names)
+        extras = [faces[i] for i in range(len(faces)) if i not in used]
+        for fi in extras:
+            best_ref = max(fi["sims"], key=lambda k: fi["sims"][k])
+            if float(fi["sims"][best_ref]) >= threshold:
+                reasons.append("twin_faces")
+                break
     else:
-        # 数量不一致：每张脸取最佳参考，并检查是否两张脸都命中同一参考（双胞胎）
-        assigned = []
+        # 数量不一致：缺人，或单人/双人镜头多脸
         for i, fi in enumerate(faces):
             nm = max(fi["sims"], key=lambda k: fi["sims"][k])
             assigned.append(
@@ -540,6 +626,136 @@ def _identity_local(payload: dict[str, Any]) -> dict[str, Any]:
         "mean_score": round(mean_score, 4),
         "assigned": assigned,
     }
+
+
+def _faces_local(payload: dict[str, Any]) -> dict[str, Any]:
+    """ReActor 前检脸：返回画面中人脸（左→右）的 bbox、脸高占比、yaw。"""
+    import cv2  # type: ignore
+
+    image_path = str(payload.get("image") or "")
+    img = None
+    try:
+        img = cv2.imread(image_path)
+    except Exception:
+        img = None
+    if img is None:
+        return {"checked": False, "ok": True, "reasons": [], "note": "image_unreadable", "faces": 0, "items": []}
+    h, w = img.shape[:2]
+    raw = _detect_faces_local(img)
+    items = []
+    for f in raw:
+        bbox = [float(v) for v in f.get("bbox", [0, 0, 0, 0])[:4]]
+        bh = max(0.0, bbox[3] - bbox[1])
+        items.append(
+            {
+                "bbox": [round(v, 1) for v in bbox],
+                "cx": round((bbox[0] + bbox[2]) / 2.0, 1),
+                "face_height_ratio": round(bh / max(1, h), 4),
+                "score": round(float(f.get("score") or 0.0), 4),
+                "yaw": (round(float(f["yaw"]), 2) if isinstance(f.get("yaw"), (int, float)) else None),
+                "frontal": round(float(f.get("frontal") or 0.0), 3),
+                "detector": f.get("detector") or "",
+            }
+        )
+    items.sort(key=lambda x: x["cx"])
+    for i, it in enumerate(items):
+        it["index"] = i
+    return {"checked": True, "ok": True, "faces": len(items), "items": items, "size": [w, h]}
+
+
+def _video_scan_local(payload: dict[str, Any]) -> dict[str, Any]:
+    """成片抽关键帧扫脸：按 sample_fps 抽帧，返回每帧人脸尺寸/朝向/身份相似度。"""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    video_path = str(payload.get("video") or "")
+    sample_fps = float(payload.get("sample_fps") or 2.0)
+    refs = [r for r in (payload.get("refs") or []) if isinstance(r, dict) and r.get("path")]
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return {"checked": False, "ok": True, "note": "video_unreadable", "frames": []}
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    step = max(1, int(round(fps / max(0.1, sample_fps))))
+    try:
+        from insightface.app import FaceAnalysis  # type: ignore
+
+        app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+        app.prepare(ctx_id=-1, det_size=(640, 640))
+        try:
+            app.det_model.det_thresh = 0.25
+        except Exception:
+            pass
+    except Exception as exc:
+        cap.release()
+        return {"checked": False, "ok": True, "note": f"insightface_unavailable:{type(exc).__name__}", "frames": []}
+
+    ref_embs: list[tuple[str, np.ndarray]] = []
+    for r in refs:
+        rim = cv2.imread(str(r.get("path")))
+        if rim is None:
+            continue
+        found = app.get(rim) or []
+        if not found:
+            continue
+        best = max(found, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))
+        e = getattr(best, "normed_embedding", None)
+        if e is None:
+            e = getattr(best, "embedding", None)
+        if e is None:
+            continue
+        e = np.asarray(e, dtype=np.float32)
+        ref_embs.append((str(r.get("name") or Path(str(r.get("path"))).stem), e / (float(np.linalg.norm(e)) + 1e-8)))
+
+    frames: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if idx % step == 0:
+            h, w = frame.shape[:2]
+            found = app.get(frame) or []
+            items = []
+            for f in found:
+                bbox = [float(v) for v in f.bbox[:4]]
+                bh = max(0.0, bbox[3] - bbox[1])
+                yaw_v = None
+                try:
+                    pose = getattr(f, "pose", None)
+                    if pose is not None and len(pose) >= 3:
+                        yaw_v = float(pose[1])
+                except Exception:
+                    pass
+                e = getattr(f, "normed_embedding", None)
+                if e is None:
+                    e = getattr(f, "embedding", None)
+                sims = {}
+                if e is not None and ref_embs:
+                    e = np.asarray(e, dtype=np.float32)
+                    e = e / (float(np.linalg.norm(e)) + 1e-8)
+                    sims = {n: round(float(e @ re_), 4) for n, re_ in ref_embs}
+                best_ref = max(sims, key=lambda k: sims[k]) if sims else ""
+                items.append(
+                    {
+                        "bbox": [round(v, 1) for v in bbox],
+                        "cx": round((bbox[0] + bbox[2]) / 2.0, 1),
+                        "face_height_ratio": round(bh / max(1, h), 4),
+                        "yaw": (round(yaw_v, 2) if yaw_v is not None else None),
+                        "score": round(float(getattr(f, "det_score", 0.0) or 0.0), 4),
+                        "sim": (round(float(sims[best_ref]), 4) if best_ref else None),
+                        "best_ref": best_ref,
+                        "sims": sims,
+                    }
+                )
+            items = _significant_faces(items, w, h)
+            items.sort(key=lambda x: x["cx"])
+            for i, it in enumerate(items):
+                it["index"] = i
+            frames.append({"frame": idx, "t": round(idx / fps, 3), "faces": len(items), "items": items})
+        idx += 1
+    cap.release()
+    return {"checked": True, "ok": True, "fps": round(fps, 3), "total_frames": total, "sample_step": step, "frames": frames}
 
 
 def _clean_face_local(payload: dict[str, Any]) -> dict[str, Any]:
@@ -603,7 +819,7 @@ def _main_cli() -> int:
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=("probe", "clean-face", "identity"))
+    ap.add_argument("--mode", required=True, choices=("probe", "clean-face", "identity", "faces", "scan-video"))
     ap.add_argument("--payload", required=True)
     args = ap.parse_args()
     payload = json.loads(args.payload)
@@ -612,6 +828,10 @@ def _main_cli() -> int:
             res = _probe_local(payload)
         elif args.mode == "identity":
             res = _identity_local(payload)
+        elif args.mode == "faces":
+            res = _faces_local(payload)
+        elif args.mode == "scan-video":
+            res = _video_scan_local(payload)
         else:
             res = _clean_face_local(payload)
     except Exception as exc:
@@ -633,6 +853,7 @@ def inspect_image(
     expected_faces: int = 1,
     alpha_composited: bool = False,
     scene_hint: str | None = None,
+    garbled_tolerant: bool = False,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     """检测首帧是否出现双脸/叠脸重影/乱码文字。异常时 fail-open 并标记 checked=False。"""
@@ -647,6 +868,7 @@ def inspect_image(
             "image": str(p),
             "expected_faces": int(expected_faces or 1),
             "alpha_composited": bool(alpha_composited),
+            "garbled_tolerant": bool(garbled_tolerant),
             "scene_hint": str(scene_hint or ""),
         },
         timeout=timeout,
@@ -654,6 +876,38 @@ def inspect_image(
     res.setdefault("reasons", [])
     if not res.get("checked"):
         res.setdefault("ok", True)
+    return res
+
+
+def detect_faces(image_path: str | Path, *, timeout: float = 120.0) -> dict[str, Any]:
+    """ReActor 前检脸：返回左→右的人脸列表（bbox/脸高占比/yaw）。"""
+    p = Path(image_path)
+    if not p.is_file():
+        return {"checked": False, "ok": False, "note": "image_missing", "faces": 0, "items": []}
+    res = _call_vision("faces", {"image": str(p)}, timeout=timeout)
+    res.setdefault("items", [])
+    res.setdefault("faces", len(res.get("items") or []))
+    return res
+
+
+def scan_video_faces(
+    video_path: str | Path,
+    *,
+    refs: list[dict[str, Any]] | None = None,
+    sample_fps: float = 2.0,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """成片抽帧扫脸：返回每帧人脸尺寸/朝向/身份相似度（供成片逐帧换脸闸门用）。"""
+    p = Path(video_path)
+    if not p.is_file():
+        return {"checked": False, "ok": False, "note": "video_missing", "frames": []}
+    clean = [
+        {"name": r.get("name") or Path(str(r.get("path"))).stem, "path": str(r.get("path"))}
+        for r in (refs or [])
+        if isinstance(r, dict) and r.get("path") and Path(str(r.get("path"))).is_file()
+    ]
+    res = _call_vision("scan-video", {"video": str(p), "refs": clean, "sample_fps": float(sample_fps)}, timeout=timeout)
+    res.setdefault("frames", [])
     return res
 
 
@@ -740,6 +994,109 @@ def identity_gate(
     return res
 
 
+def repair_multi_face_identity(
+    image_path: str | Path,
+    refs: list[dict[str, Any]],
+    gate: dict[str, Any] | None = None,
+    *,
+    threshold: float | None = None,
+    target: float = 0.70,
+    rounds: int = 2,
+) -> dict[str, Any]:
+    """多人同框身份校正：利用 identity_gate 的 assigned 映射，对低分脸位按正确参考补换 ReActor。
+
+    只修 identity_low（换错位/换不实）；缺脸/多出高相似双胞胎/无脸不在此处理。
+    """
+    thr = FIRST_FRAME_IDENTITY_MIN if threshold is None else float(threshold)
+    path = Path(image_path)
+    clean_refs = [
+        {"name": r.get("name") or Path(str(r.get("path"))).stem, "path": str(r.get("path"))}
+        for r in (refs or [])
+        if isinstance(r, dict) and r.get("path") and Path(str(r.get("path"))).is_file()
+    ]
+    if len(clean_refs) < 2:
+        return gate or {"checked": False, "ok": True, "reasons": []}
+    cur = gate if gate is not None else identity_gate(path, clean_refs, threshold=thr)
+    if not cur.get("checked") or cur.get("ok"):
+        return cur
+    reasons = set(cur.get("reasons") or [])
+    if reasons & {"identity_no_face", "face_count_mismatch", "twin_faces"}:
+        return cur
+    by_name = {r["name"]: r for r in clean_refs}
+    try:
+        from app.video.face_swap import swap_faces_in_image
+    except Exception:
+        return cur
+    log: list[dict[str, Any]] = []
+    repaired = False
+    # 保留最优快照：ReActor 补换有时会把某张脸换差，最终回滚到分数最高的一版
+    best_score = float(cur.get("min_score") or 0.0)
+    best_gate = cur
+    best_bytes = path.read_bytes() if path.is_file() else b""
+    try:
+        for rnd in range(max(1, int(rounds))):
+            if cur.get("ok"):
+                break
+            low = [
+                a
+                for a in (cur.get("assigned") or [])
+                if float(a.get("sim") or 0.0) < target and str(a.get("ref") or "") in by_name
+            ]
+            if not low:
+                break
+            swaps = []
+            used_idx: set[int] = set()
+            for a in low:
+                idx = int(a.get("face_index", 0))
+                if idx in used_idx:
+                    continue
+                used_idx.add(idx)
+                rr = by_name[str(a["ref"])]
+                swaps.append(
+                    {
+                        "ref_path": rr["path"],
+                        "input_faces_index": idx,
+                        "name": rr["name"],
+                        "face_id": rr["name"],
+                    }
+                )
+            if not swaps:
+                break
+            try:
+                swap_faces_in_image(path, swaps=swaps, tag=f"localfix_{path.stem}_{rnd}")
+                repaired = True
+            except Exception as exc:
+                log.append({"round": rnd, "error": str(exc)[:160]})
+                break
+            cur = identity_gate(path, clean_refs, threshold=thr)
+            cur_score = float(cur.get("min_score") or 0.0)
+            log.append(
+                {
+                    "round": rnd,
+                    "swapped": [s["name"] for s in swaps],
+                    "ok": bool(cur.get("ok")),
+                    "min_score": cur.get("min_score"),
+                    "reasons": list(cur.get("reasons") or []),
+                }
+            )
+            if cur.get("ok") or cur_score > best_score:
+                best_score = cur_score
+                best_gate = cur
+                best_bytes = path.read_bytes() if path.is_file() else best_bytes
+            if cur.get("ok"):
+                break
+        if repaired:
+            # 回滚到最优版本（若最后版本不是最优）
+            if best_bytes and path.is_file() and path.read_bytes() != best_bytes:
+                path.write_bytes(best_bytes)
+            cur = best_gate
+            cur["repaired"] = True
+            cur["repair_rounds"] = log
+    except Exception as exc:
+        cur["repair_error"] = str(exc)[:160]
+    return cur
+
+
 def repair_first_frame_identity(
     image_path: str | Path,
     refs: list[dict[str, Any]],
@@ -817,3 +1174,31 @@ def repair_first_frame_identity(
 
 if __name__ == "__main__":
     raise SystemExit(_main_cli())
+
+
+def check_first_frame_identity_score(
+    score: float | None,
+    *,
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic first-frame identity gate (< 0.55 intercepts before video render)."""
+    thr = FIRST_FRAME_IDENTITY_MIN if threshold is None else float(threshold)
+    if score is None:
+        return {
+            "checked": False,
+            "ok": False,
+            "intercepted": True,
+            "score": None,
+            "threshold": thr,
+            "reasons": ["identity_score_missing"],
+        }
+    val = float(score)
+    ok = val >= thr
+    return {
+        "checked": True,
+        "ok": ok,
+        "intercepted": not ok,
+        "score": round(val, 4),
+        "threshold": thr,
+        "reasons": [] if ok else [f"first_frame_identity_below_{thr:.2f}"],
+    }

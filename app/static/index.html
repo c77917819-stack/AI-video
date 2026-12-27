@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261219-river-slice2" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261227-chatflow1" />
   <link rel="stylesheet" href="/static/css/liquid-glass.css?v=20261216-liquid-glass" />
   <script>
     // 首帧前定主题，避免亮色闪一下
@@ -35,6 +35,7 @@
     </div>
     <nav class="top-nav" aria-label="主导航">
       <button id="open-shelf" class="ghost" type="button" aria-label="打开书架" data-i18n="书架" data-i18n-aria="打开书架">书架</button>
+      <button id="toggle-project-chat" class="ghost" type="button" title="打开当前作品的项目对话" hidden>项目对话</button>
     </nav>
     <nav class="mode-switch" id="mode-switch" aria-label="工作模式">
       <button type="button" class="ghost" data-mode="chat" title="纯聊天开书">对话</button>
@@ -61,6 +62,7 @@
             <p class="lede">直接聊想法，或上传剧本/文档/参考图；解析完成后会在对话流里生成【项目创建确认卡】，点卡片里的类型即可直接创建并进入短剧台或书桌。右上角仅保留兜底手动创建。</p>
           </div>
           <div class="chat-header-actions">
+            <button id="chat-history-btn" class="ghost" type="button" title="查看历史对话（每部作品独立存档）">历史对话</button>
             <button id="new-chat" class="ghost">新开对话</button>
             <details class="fallback-create" id="fallback-create">
               <summary class="ghost" title="兜底入口：不经过内容解析，直接按当前 Agent 手动创建">手动创建（兜底）</summary>
@@ -83,12 +85,10 @@
         <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
         <div id="chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent">
           <span class="chat-agent-bar__label">@ 选择 Agent</span>
-          <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧策划/编剧：结构化项目底稿">@短剧编剧</button>
-          <button type="button" class="chat-agent-chip" data-agent="short_story" title="番茄短篇：开篇入题 / 冲突强 / 分章完结">@番茄短篇</button>
-          <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇小说：立意 / 主冲突 / 卷弧框架">@长篇小说</button>
-          <button type="button" class="chat-agent-chip" data-agent="worldbuilding" title="世界观/人设：规则 / 角色小传 / 关系反差">@世界观人设</button>
-          <button type="button" class="chat-agent-chip" data-agent="episode_plan" title="集数规划：集数 / 每集时长 / 钩子反转">@集数规划</button>
-          <button type="button" class="chat-agent-chip" data-agent="advisor" title="默认路由：创意澄清与方向建议">@顾问</button>
+          <button type="button" class="chat-agent-chip" data-agent="advisor" title="总控：任务调度 / 编辑 / 确认卡（默认）">@总控</button>
+          <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧：剧本 / 分镜 / 镜头提示词 / 视频路由">@短剧</button>
+          <button type="button" class="chat-agent-chip" data-agent="short_story" title="短篇：番茄短篇规则 / 钩子 / 节奏 / 成稿">@短篇</button>
+          <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇：世界观 / 人设弧光 / 卷章框架 / 长篇连载">@长篇</button>
           <span id="chat-agent-current" class="chat-agent-current"></span>
         </div>
         <div id="chat-input-wrap" class="chat-input-wrap">
@@ -102,8 +102,10 @@
             </label>
             <span class="muted chat-upload-hint">解析后先在对话流生成【项目创建确认卡】（推荐类型/判断依据/元数据可改），点卡片类型按钮直接创建并跳转；不自动批量生成。</span>
           </div>
+          <div id="chat-queue-bar" class="chat-queue-bar" hidden></div>
           <div class="chat-input">
-            <textarea id="chat-text" placeholder="说想法、粘贴剧本或上传文件/图片；解析后会在对话流生成【项目创建确认卡】。输入 @ 选择 Agent，↑↓ + 回车选择，回车发送……"></textarea>
+            <textarea id="chat-text" placeholder="说想法、粘贴剧本或上传文件/图片；生成中也可继续输入（自动排队）。输入 @ 选择 Agent（@世界设定/@人设/@集数规划 也可用），↑↓ + 回车选择，回车发送……"></textarea>
+            <button id="chat-stop" type="button" class="ghost chat-stop-btn" hidden title="停止当前这一轮对话（不影响后台视频/写作任务）">停止本轮</button>
             <button id="chat-send">发送</button>
           </div>
         </div>
@@ -327,7 +329,8 @@
           <div class="panel-title">对话 · @短剧编剧</div>
           <div id="card-chat-log" class="card-chat-log" role="log" aria-live="polite"></div>
           <div class="card-chat-input">
-            <textarea id="card-chat-text" placeholder="继续和 @短剧编剧 对话；回车发送，Shift+回车换行…"></textarea>
+            <textarea id="card-chat-text" placeholder="继续和 @总控 / @短剧 对话；回车发送，Shift+回车换行；生成中可继续输入排队…"></textarea>
+            <button id="card-chat-stop" type="button" class="ghost chat-stop-btn" hidden>停止</button>
             <button id="card-chat-send" type="button" class="primary">发送</button>
           </div>
         </section>
@@ -492,13 +495,140 @@
         <button id="list-models" class="ghost">获取模型</button>
       </div>
       <select id="model-list"></select>
+      <div class="panel-title spaced">视频生成路由（本地 + 多 API）</div>
+      <div id="video-routing-panel" class="vr-section">
+        <div class="vr-switches">
+          <label class="vr-check"><input id="vr-local-enabled" type="checkbox" checked /> 本地总开关</label>
+          <label class="vr-check"><input id="vr-h3-enabled" type="checkbox" checked /> 本地 H3</label>
+          <label class="vr-check"><input id="vr-ltx-enabled" type="checkbox" checked /> 本地 LTX</label>
+        </div>
+        <label>口型策略（lipsync_policy）</label>
+        <select id="vr-lipsync-policy">
+          <option value="local_h3_only">local_h3_only（强口型仅本地 H3）</option>
+          <option value="prefer_native_audio_api">prefer_native_audio_api（优先原生音画 API）</option>
+          <option value="allow_api_with_post_lipsync">allow_api_with_post_lipsync（允许后期补口型）</option>
+        </select>
+        <label id="vr-post-lip-wrap" class="vr-check vr-warn-check" style="display:none;">
+          <input id="vr-post-lipsync-confirmed" type="checkbox" /> 人工确认：仅写实大脸帧允许后期补口型
+        </label>
+        <div class="vr-switches">
+          <label class="vr-check"><input id="vr-allow-complex" type="checkbox" checked /> 复杂镜头直派 API</label>
+          <label class="vr-check"><input id="vr-allow-upgrade" type="checkbox" checked /> 本地失败升级 API</label>
+          <label class="vr-check"><input id="vr-allow-fallback" type="checkbox" checked /> API 失败回退本地</label>
+        </div>
+        <label>单集预算上限（budget_per_episode）</label>
+        <div class="row">
+          <input id="vr-budget-ep" type="number" step="1" min="0" value="20" />
+          <button id="vr-save-policy" type="button" class="primary">保存路由策略</button>
+        </div>
+        <div class="row between vr-subhead">
+          <strong>视频 API 列表</strong>
+          <button id="vr-new-api" type="button" class="ghost">+ 新增 API</button>
+        </div>
+        <div id="vr-api-list" class="vr-api-list muted">暂无配置的视频 API</div>
+        <div id="vr-api-form" class="vr-api-form" style="display:none;">
+          <div class="row between">
+            <strong id="vr-form-title">新增视频 API</strong>
+            <button id="vr-form-cancel" type="button" class="ghost">取消</button>
+          </div>
+          <div class="vr-grid">
+            <div><label>ID</label><input id="vr-f-id" placeholder="api_1" /></div>
+            <div><label>名称</label><input id="vr-f-name" placeholder="我的中转 / 可灵" /></div>
+          </div>
+          <div class="vr-grid">
+            <div>
+              <label>适配器类型</label>
+              <select id="vr-f-type">
+                <option value="generic_async">generic_async（标准异步中转）</option>
+                <option value="kling">kling（可灵官方直连）</option>
+                <option value="mock">mock（本地路由测试）</option>
+              </select>
+            </div>
+            <div><label>优先级（越小越优先）</label><input id="vr-f-priority" type="number" min="1" value="1" /></div>
+          </div>
+          <label>接口地址（base_url）</label>
+          <input id="vr-f-base-url" placeholder="https://example.com/v1/video" />
+          <div class="vr-grid">
+            <div><label>密钥环境变量名（推荐）</label><input id="vr-f-key-env" placeholder="VIDEO_API_1_KEY" /></div>
+            <div><label>或直接填密钥（加密存/仅显掩码）</label><input id="vr-f-key" type="password" placeholder="留空则保持不变" /></div>
+          </div>
+          <label>模型名（model）</label>
+          <input id="vr-f-model" placeholder="kling-v1-6 / model_name" />
+          <div class="vr-switches">
+            <label class="vr-check"><input id="vr-f-enabled" type="checkbox" checked /> 启用</label>
+            <label class="vr-check"><input id="vr-f-cap-ff" type="checkbox" checked /> 首帧图</label>
+            <label class="vr-check"><input id="vr-f-cap-ref" type="checkbox" /> 参考图</label>
+            <label class="vr-check"><input id="vr-f-cap-lip" type="checkbox" /> 原生口型</label>
+          </div>
+          <div class="vr-grid">
+            <div><label>最大时长(s)</label><input id="vr-f-max-dur" type="number" min="1" value="10" /></div>
+            <div><label>分辨率（逗号分隔）</label><input id="vr-f-res" value="720p" /></div>
+          </div>
+          <div class="vr-grid">
+            <div><label>并发上限</label><input id="vr-f-conc" type="number" min="1" value="2" /></div>
+            <div><label>超时(s)</label><input id="vr-f-timeout" type="number" min="10" value="600" /></div>
+            <div><label>费用上限</label><input id="vr-f-cost-limit" type="number" step="1" min="0" value="50" /></div>
+          </div>
+          <div class="row">
+            <button id="vr-form-save" type="button" class="primary">保存此 API</button>
+          </div>
+        </div>
+        <div class="row between vr-subhead">
+          <strong>额度 / 熔断与调用统计</strong>
+          <button id="vr-reset-cb" type="button" class="ghost">重置熔断</button>
+        </div>
+        <pre id="vr-runtime-status" class="catalog muted">暂无调用记录</pre>
+      </div>
+
       <div class="panel-title spaced">已接线系统</div>
       <pre id="system-catalog" class="catalog muted">加载中…</pre>
     </div>
   </div>
 
+
+  <aside id="chat-history-panel" class="chat-history-panel" hidden aria-label="历史对话">
+    <div class="chat-history-panel__head">
+      <strong>历史对话</strong>
+      <span class="muted" id="chat-history-sub">按作品归档</span>
+      <button type="button" id="chat-history-close" class="ghost" aria-label="关闭历史对话">✕</button>
+    </div>
+    <div id="chat-history-list" class="chat-history-list"><p class="muted">加载中…</p></div>
+  </aside>
+
+  <aside id="project-chat-drawer" class="project-chat-drawer" hidden aria-label="项目对话">
+    <div class="project-chat-drawer__head">
+      <div>
+        <strong id="side-chat-title">项目对话</strong>
+        <span class="muted" id="side-chat-sub"></span>
+      </div>
+      <div class="project-chat-drawer__actions">
+        <button type="button" id="side-chat-history" class="ghost" title="历史对话">历史</button>
+        <button type="button" id="side-chat-new" class="ghost" title="为当前作品新开对话">新开</button>
+        <button type="button" id="side-chat-close" class="ghost" aria-label="关闭项目对话">✕</button>
+      </div>
+    </div>
+    <div id="side-chat-log" class="chat-log side-chat-log" role="log" aria-live="polite"></div>
+    <div id="side-chat-context" class="chat-context-chip" hidden></div>
+    <div id="side-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent">
+      <span class="chat-agent-bar__label">@ 选择 Agent</span>
+      <button type="button" class="chat-agent-chip" data-agent="advisor" title="总控：任务调度 / 编辑 / 确认卡（默认）">@总控</button>
+      <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧：剧本 / 分镜 / 镜头提示词 / 视频路由">@短剧</button>
+      <button type="button" class="chat-agent-chip" data-agent="short_story" title="短篇：番茄短篇规则 / 钩子 / 节奏 / 成稿">@短篇</button>
+      <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇：世界观 / 人设弧光 / 卷章框架 / 长篇连载">@长篇</button>
+      <span id="side-chat-agent-current" class="chat-agent-current"></span>
+    </div>
+    <div class="chat-input-wrap side-chat-input-wrap">
+      <div id="side-chat-queue-bar" class="chat-queue-bar" hidden></div>
+      <div class="chat-input">
+        <textarea id="side-chat-text" placeholder="对当前作品下指令：问进度、看失败镜头、改书/改视频、暂停/继续/重试…… 生成中也可继续输入（自动排队）"></textarea>
+        <button id="side-chat-stop" type="button" class="ghost chat-stop-btn" hidden>停止本轮</button>
+        <button id="side-chat-send" class="primary">发送</button>
+      </div>
+    </div>
+  </aside>
+
   <script src="/static/js/i18n.js?v=20261220-i18n"></script>
-  <script src="/static/js/app.js?v=20261219-river-slice2"></script>
+  <script src="/static/js/app.js?v=20261227-chatflow1"></script>
   <script src="/static/js/liquid-glass.js?v=20261216-liquid-glass"></script>
 </body>
 </html>

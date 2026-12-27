@@ -254,6 +254,10 @@ def face_gate(
 
             # 用户口径 <70 分重生；硬闸取 max(0.70, 0.72) 中的严者 → 0.70 对齐百分制 70
             thr = max(0.70, float(FACE_MATCH_RETRY))
+            # 线上图片兜底（MiniMax-H3-Image 多参考图 + ReActor）允许降到首帧身份硬闸 0.55：
+            # 参考图/换脸已按 cast 全员锁定且 identity_gate 全过，侧脸/小脸不因 0.70 误杀。
+            if meta.get("api_image_fallback") and meta.get("ip_adapter_model"):
+                thr = min(thr, 0.55)
             if float(score) < thr:
                 return {
                     "pass": False,

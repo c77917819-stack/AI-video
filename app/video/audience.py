@@ -784,6 +784,17 @@ def _build_drama_manifest(
             shots_raw = [sh for sh in (sc.get("shots") or sc.get("clips") or []) if isinstance(sh, dict)]
             # 合并本集已产出的片级配音元数据（tts_voice / speaker / qc），供观众审查声音问题
             live_by_sid: dict[str, dict[str, Any]] = {}
+            # 当前剧本镜头内容索引：旧版切片的配音/QC 元数据只有在镜头台词+画面+时长仍一致时才可合并，
+            # 否则会把旧版本已废弃的声线/硬质检问题误当成新稿的问题喂给观众。
+            cur_content: dict[str, tuple[str, str, float]] = {}
+            for sh_raw in shots_raw:
+                _sid = str(sh_raw.get("shot_id") or "")
+                if _sid:
+                    cur_content[_sid] = (
+                        str(sh_raw.get("dialogue") or sh_raw.get("voiceover_text") or ""),
+                        str(sh_raw.get("visual") or sh_raw.get("action_desc_en") or ""),
+                        float(sh_raw.get("target_sec") or 0),
+                    )
             for pe in proj.get("episodes") or []:
                 if int(pe.get("index") or 0) != ei:
                     continue
@@ -795,6 +806,16 @@ def _build_drama_manifest(
                         str(lsh.get("id") or ""), str(cl.get("id") or ""),
                     }
                     meta_t = meta_t if isinstance(meta_t, dict) else {}
+                    _ck = (str(lsh.get("shot_id") or cl.get("id") or ""))
+                    if _ck and _ck in cur_content:
+                        _old = (
+                            str(lsh.get("dialogue") or lsh.get("voiceover_text") or ""),
+                            str(lsh.get("visual") or ""),
+                            float(lsh.get("target_sec") or 0),
+                        )
+                        if _old != cur_content[_ck]:
+                            # 镜头已改写过：跳过旧版配音/QC 元数据，避免陈旧问题污染新稿审查
+                            continue
                     extra = {
                         "speaker": lsh.get("speaker") or meta_t.get("speaker") or "",
                         "dialogue_mode": lsh.get("dialogue_mode") or meta_t.get("dialogue_mode") or "",
@@ -1731,7 +1752,8 @@ def evaluate_groups(
                 res = [_fallback_audience(p, manifest, seed=seed) for p in batch]
                 results.extend(res)
                 continue
-            llm = llm_factory("write")
+            # 200 观众批量评分：轻量模型路由（百炼 qwen4-35b-a3b；不可用时自动回退 flash/本地）
+            llm = llm_factory("lightweight")
             res, ok, errs = _evaluate_group_batch(batch, manifest, digest, llm, seed=seed)
             results.extend(res)
             llm_ok += ok
@@ -2047,7 +2069,8 @@ def summarize_leaders(
         raw: dict[str, Any] = {}
         if use_llm:
             try:
-                llm = llm_factory("review")
+                # 组长汇总：路由/审核聚合角色（decision-model 优先，不可用回退 glm/kimi/本地）
+                llm = llm_factory("routing")
                 raw = _call_json(
                     llm,
                     _leader_system(),
@@ -2407,7 +2430,8 @@ def synthesize_director(
     raw: dict[str, Any] = {}
     if use_llm:
         try:
-            llm = llm_factory("review")
+            # 总控终审：复杂/长文/总控角色（glm-5.4 / kimi-k3.1-pro 优先，回退本地）
+            llm = llm_factory("complex")
             raw = _call_json(
                 llm,
                 _director_system(),

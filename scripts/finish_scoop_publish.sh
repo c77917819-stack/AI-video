@@ -2,7 +2,7 @@
 # 等 H3 批处理结束 → 回写到项目 → 发布到 8802 常驻预览目录（外网 27672/player.html 永远最新）
 set -uo pipefail
 cd /home/vipuser/Projects/AI-video
-RUNS="artifacts/h3-scoop-fix-2026-12-24/runs_v3"
+RUNS="artifacts/h3-scoop-fix-2026-12-24/runs_v4"
 CLIPS="E01_S06_05,E01_S06_08,E01_S06_11,E01_S06_12"
 DEST="artifacts/demo_scoop_fix_2026-12-24"
 PIDFILE="${1:-/tmp/ep1_scoopfix_batch4.pid}"
@@ -19,7 +19,8 @@ done
 EP1_H3_RUNS_ROOT="/home/vipuser/Projects/AI-video/$RUNS" EP1_INTEGRATE_ONLY="$CLIPS" \
   python3 scripts/ep1_h3_integrate.py > /tmp/ep1_scoopfix_integrate4.log 2>&1 || true
 python3 scripts/publish_player.py --runs-root "$RUNS" --clips "$CLIPS" --dest "$DEST" \
-  --title "第一集河边抓鱼修正版：侧身抄网捞鱼 + 潜水徒手抓鱼（8 步最新）" \
-  --subtitle "已按真实童年记忆与观感修正：不再支网/拉大渔网，改为大人小孩在浅河里侧身低头抄网捞鱼、潜水徒手抓鱼；所有人专注自己的网和水面、不朝镜头摆拍。全部 8 步去噪，每次出片自动覆盖本页，始终为最新版。" \
+  --ambient-kind riverside \
+  --title "第一集河边抓鱼修正版 2：文画对齐 + 压缩尾静音 + 环境声铺底（8 步最新）" \
+  --subtitle "按审片清单修正：旁白与画面逐句对齐；童年旁白柔和预设与情绪参考分流；四镜按语速动态压尾并 25ms 淡出；合片铺河水环境声+BGM 并旁白闪避（-16 LUFS）；05 抄网全程在手，12 两段式情绪转弯+双手合拢抓牢巴掌大河鱼，水下镜头清理冲突词与发亮气泡。" \
   > /tmp/ep1_scoopfix_publish4.log 2>&1
 echo "FINISHED $(date '+%F %T')" >> /tmp/ep1_scoopfix_publish4.log

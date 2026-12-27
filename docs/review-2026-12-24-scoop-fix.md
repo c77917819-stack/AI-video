@@ -2,7 +2,7 @@
 
 - **审查对象**：`artifacts/demo_scoop_fix_2026-12-24/combined_latest.mp4`（4 镜头合并，共 16.0s，1344×768，24 fps，H.264 / AAC 32 kHz）
 - **对应镜头**：`E01_S06_05`、`E01_S06_08`、`E01_S06_11`、`E01_S06_12`（`artifacts/h3-scoop-fix-2026-12-24/runs_v3`，8 步去噪）
-- **状态**：问题已定位，待后续按清单修改并重跑验证。
+- **状态**：已完成（2026-12-25 按清单 A–D 落地代码/技能/校验，重跑全部 4 镜 8 步去噪并发布 `runs_v4` 新预览；逐项数据见文末「执行记录」）。
 
 ---
 
@@ -61,3 +61,29 @@
 
 ### D. 文案与镜头重跑
 10. 对齐 `E01_S06_05/08/11/12` 的旁白、`visual` 与画面（修正第 2、3 镜文画不一致，更新第 4 镜双手抓鱼与情绪转折），按需重跑水下镜或全部 4 镜并发布新预览。
+
+---
+
+## 三、执行记录（2026-12-25 · runs_v4）
+
+- **产出目录**：`artifacts/h3-scoop-fix-2026-12-24/runs_v4`（全部 4 镜 `steps=8`、`gpu_blocks=26`，无 pin 静音驱动，decode 丢弃 H3 幻听音频并混回 `fitted.wav`）
+- **已发布预览**：`artifacts/demo_scoop_fix_2026-12-24/combined_latest.mp4`（14.75s，48 kHz 立体声，-15.9 LUFS，真峰值 -4.3 dBFS，无 >0.8s 静音段；铺 `riverside.wav` 环境床 + `nostalgic_rural.wav` BGM，旁白 sidechain 闪避 -10 dB，0.6s 淡入 / 1.2s 淡出）
+
+### 1. 声音管线
+- `scripts/h3_resident_batch.py`：`plan_trim_seconds` 上线（`duration >= speech_end + 0.25s`；短句收短到 `speech_end + 0.40s`；最小 1.6s）+ 25 ms 尾淡出。四镜实测：`E01_S06_05` 3.94s（speech_end 3.54）、`E01_S06_08` 3.38s（2.98）、`E01_S06_11` 3.16s（2.76）、`E01_S06_12` 4.15s（3.90），全部 `tail_guard_ok=true`。
+- 童声预设 `vl_child_boy_8_10_naughty`：`pitch 0.14→0.02`、`formant 0.11→0.01`、`3500Hz +4→+1 dB`、`200Hz -2.5→-1.5 dB`；`voice_post.py` 童声有效变调限幅 ±5%，实测 `effective_shift=0.015`（原 +12.5% 尖糊变调消失）。
+- IndexTTS2.5 情绪参考分流：`"excited"→happy_high.wav`、`"happy"→happy_low.wav`（`emo_alpha=0.55`），四镜 TTS 重合成 `qc_pass=true`，声纹隔离 `voiceprint_qc pass=true`。
+- `app/video/audio_mix.py` + `scripts/publish_player.py`：合片环境床 + BGM + ducking + `-16 LUFS`；环境声真立体声保留（纯铺底窗口左右声道相关 0.945，非单声道复制）。
+
+### 2. 文画对齐与提示词
+- `E01_S06_05`：`visual` 增加「长柄抄网全程稳稳握在双手里、始终清晰完整可见、绝不消失」，`body_motion_en`/`end_pose_en` 同步强化；`episode_scripts` / `screenplay` 旧「陈默从桥上跳进河里」文案已同步为抄网捞鱼描述。
+- `E01_S06_08`：旁白改为「我们光着脚在河里用抄网捞鱼，」（与河里抄网画面一致），`narration_beats`/`screenplay` 同步；`happy_low` 参考。
+- `E01_S06_11`：旁白改为「抄网一提，水花溅了一身；」（与低机位抄网溅水画面一致），`narration_beats`/`screenplay` 同步；`happy_low` 参考。
+- `E01_S06_12`：改为「0–1.8s 屏息专注逼近巴掌大河鱼 → 1.8–4.2s 双手从两侧迅速合拢抓牢挣扎的鱼 + 眉眼弯起惊喜大笑」两段式表演（`emotion_phases` 注入提示词，`body_motion_en`、`start/end_pose_en`、`visual`、`action_desc_en` 同步）；水下镜头自动剔除 `natural brick and fabric textures` 与 `浅滩不深水`，并压制头部/耳侧「异常发亮球形气泡伪影」；`excited` 参考 `happy_high`。
+- 通用：`NO_SPEAKING_LOCK` 移除 `natural micro-expression`，避免画外音镜头表情被压平。
+
+### 3. 校验与测试
+- 提示词校验（`artifacts/h3-scoop-fix-2026-12-24/prompts_v4/`）：4 镜均无 `micro-expression`；`E01_S06_12` 含两段式情绪子句且无砖墙/浅滩冲突词。
+- 项目回写：`ep1_h3_integrate.py` 集成 4 镜（`integrated=4, missing=0`），`project.json` 四镜 `status=rendered`、`render_meta.steps=8`。
+- 单元测试：`tests/test_review_scoop_fix.py`、`tests/test_h3_audio_split.py` 覆盖裁剪防切尾、动态收短、水下提示词净化、两段式情绪注入、童声变调限幅、情绪参考映射。
+- 遗留说明：首帧 `1024×576` 仍为现有光栅素材，未重跑 Flux 首帧（避免身份漂移）；`E01_S06_12` 新表演为重新生成镜头，如对水下表情/抓鱼细节仍有更高要求，可再单独换 seed 迭代。

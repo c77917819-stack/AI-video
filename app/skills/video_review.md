@@ -32,3 +32,11 @@
 - `pass=true` 时可不填 rework_*。
 - 连续失败达上限则建议暂停，勿死循环空转。
 - 占位 provider 可质量放行，但锁脸硬闸仍优先。
+
+## 混剪一致性与渲染留痕核查
+- 本地与外部 API 混剪的剧集在 `episode_review` 阶段须执行混剪一致性审计（`mixed_cut_audit`）：检查跨引擎人物脸部/服装/画风跳变、分辨率与帧率不一致、以及 `render_meta` 10 项必填字段完整度。
+- 本地片段因脸崩/动作失败/口型不对被打回 `render` 时，记录质量失败反馈，允许路由器在开启 `allow_local_fail_upgrade_api` 时自动升级至可用 API 重做。
+
+## 混剪运镜连续性核查
+- 核对每个镜头 `render_meta` 中的 `camera_requested`、`camera_used`、`camera_mode`、`camera_degraded`；
+- 本地 H3 固定机位与外部 API 复杂运镜混剪时，若相邻镜头出现无反应/空镜缓冲的运镜突变（`camera_continuity_jump`），判为不通过并提示补充切点或统一运镜。

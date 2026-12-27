@@ -228,11 +228,33 @@ def swap_faces_in_image(
     base: str | None = None,
     timeout: float = 600.0,
     tag: str = "swap",
+    gate: bool = True,
+    expected_faces: int | None = None,
+    swap_stage: str = "first_frame",
+    gpu_lock_holder: str | None = None,
+    gpu_wait: bool = True,
+    gpu_timeout: float | None = None,
+    min_face_h_ratio: float | None = None,
+    max_yaw: float | None = None,
 ) -> dict:
-    """对已生成的图就地换脸。swaps: [{"ref_path": Path, "input_faces_index": 0}, ...]"""
+    """对已生成的图就地换脸。swaps: [{"ref_path": Path, "input_faces_index": 0}, ...]
+
+    固化规则：
+      - 换前过 reactor_gate（face_count / 脸高 >= 0.18 / |yaw| < 35°），不合格跳过并记 skipped_reason；
+      - 必须拿到全局 GPU 互斥锁才启动 ReActor；H3 去噪/decode 期间排队 waiting_for_gpu；
+      - 默认走首帧阶段 swap_stage="first_frame"；成片逐帧修复传 swap_stage="post_clip"。
+    """
     import os as _os
 
+    from app.video.comfy_control import ensure_comfy_running
+    from app.video.gpu_lock import acquire_gpu
     from app.video.flux_adapter import _comfy_submit_and_fetch, _comfy_upload_image
+    from app.video.reactor_gate import (
+        REACTOR_MAX_YAW_DEG,
+        REACTOR_MIN_FACE_H_RATIO,
+        gate_for_swap,
+        resolve_min_face_h_ratio,
+    )
 
     path = Path(path)
     base = _base_url(base)
@@ -241,32 +263,116 @@ def swap_faces_in_image(
     if not swaps:
         return {"ok": False, "error": "no_swaps", "message": "没有需要替换的脸"}
 
-    image_name = _comfy_upload_image(base, path, f"reactor_in_{tag}{path.suffix.lower() or '.png'}")
-    payload: list[dict[str, Any]] = []
-    applied: list[dict[str, Any]] = []
-    for i, sw in enumerate(swaps):
-        ref = Path(sw.get("ref_path") or "")
-        if not ref.is_file():
-            applied.append({"index": i, "skipped": "ref_missing", "ref": str(ref)})
-            continue
-        up = _comfy_upload_image(base, ref, f"reactor_src_{tag}_{i}{ref.suffix.lower() or '.png'}")
-        payload.append({"source_name": up, "input_faces_index": int(sw.get("input_faces_index", i))})
-        applied.append({"index": i, "ref": str(ref), "name": sw.get("name")})
-    if not payload:
-        return {"ok": False, "error": "no_ref_uploaded", "swaps": applied}
+    # ── 1) ReActor 前检脸（纯 CPU，可在等待 GPU 前完成） ──
+    gate_res: dict[str, Any] = {}
+    if gate:
+        gate_res = gate_for_swap(
+            str(path),
+            swaps=swaps,
+            expected_faces=expected_faces,
+            min_face_h_ratio=(
+                resolve_min_face_h_ratio(swap_stage, expected_faces if expected_faces is not None else len(swaps))
+                if min_face_h_ratio is None
+                else float(min_face_h_ratio)
+            ),
+            max_yaw=REACTOR_MAX_YAW_DEG if max_yaw is None else float(max_yaw),
+        )
+        if not gate_res.get("ok_to_swap"):
+            return {
+                "ok": False,
+                "skipped": True,
+                "route": "reactor-face-swap",
+                "reactor_status": "skipped",
+                "skipped_reason": str(gate_res.get("skipped_reason") or "gate_rejected"),
+                "swap_stage": swap_stage,
+                "gate": gate_res,
+                "path": str(path),
+            }
+        allowed = set(int(x) for x in (gate_res.get("allowed_indices") or []))
+    else:
+        allowed = None
 
-    wf = build_reactor_workflow(
-        image_name=image_name, swaps=payload, base=base, filename_prefix=f"panel_reactor_{tag}"
-    )
-    tmp = path.with_name(path.stem + "_swap" + path.suffix)
-    _comfy_submit_and_fetch(base=base, workflow=wf, path=tmp, timeout=timeout, tag=f"reactor-{tag}")
-    if not tmp.is_file() or tmp.stat().st_size < 800:
-        raise RuntimeError("ReActor 换脸没有产出有效图片")
-    _os.replace(tmp, path)
-    return {
-        "ok": True,
-        "route": "reactor-face-swap",
-        "node": reactor_info(base).get("node"),
-        "swaps": applied,
-        "path": str(path),
-    }
+    # ── 2) 全局 GPU 互斥锁：H3 占用时排队 waiting_for_gpu，不启动 ComfyUI 提交 ──
+    holder = gpu_lock_holder or f"reactor:{tag}"
+    if gpu_timeout is None:
+        try:
+            gpu_timeout = float(_os.environ.get("AI_VIDEO_GPU_WAIT_SEC", "7200"))
+        except Exception:
+            gpu_timeout = 7200.0
+    lease = acquire_gpu(holder, reason=f"reactor-face-swap:{tag}", wait=bool(gpu_wait), timeout=gpu_timeout)
+    if lease is None:
+        return {
+            "ok": False,
+            "waiting_for_gpu": True,
+            "reactor_status": "waiting_for_gpu",
+            "skipped_reason": "gpu_busy_timeout" if gpu_wait else "gpu_busy",
+            "swap_stage": swap_stage,
+            "gate": gate_res,
+            "path": str(path),
+        }
+    try:
+        started = ensure_comfy_running()
+        if not started.get("ok"):
+            return {
+                "ok": False,
+                "error": "comfy_not_available",
+                "detail": started,
+                "reactor_status": "comfy_unavailable",
+                "skipped_reason": "comfy_not_available",
+                "swap_stage": swap_stage,
+                "gate": gate_res,
+                "path": str(path),
+            }
+        image_name = _comfy_upload_image(base, path, f"reactor_in_{tag}{path.suffix.lower() or '.png'}")
+        payload: list[dict[str, Any]] = []
+        applied: list[dict[str, Any]] = []
+        skipped_faces: list[dict[str, Any]] = list(gate_res.get("skipped_faces") or [])
+        for i, sw in enumerate(swaps):
+            face_idx = int(sw.get("input_faces_index", i))
+            if allowed is not None and face_idx not in allowed:
+                continue
+            ref = Path(sw.get("ref_path") or "")
+            if not ref.is_file():
+                applied.append({"index": i, "skipped": "ref_missing", "ref": str(ref)})
+                skipped_faces.append({"index": face_idx, "reason": "ref_missing"})
+                continue
+            up = _comfy_upload_image(base, ref, f"reactor_src_{tag}_{i}{ref.suffix.lower() or '.png'}")
+            payload.append({"source_name": up, "input_faces_index": face_idx})
+            applied.append({"index": i, "ref": str(ref), "name": sw.get("name"), "input_faces_index": face_idx})
+        if not payload:
+            return {
+                "ok": False,
+                "skipped": True,
+                "route": "reactor-face-swap",
+                "reactor_status": "skipped",
+                "skipped_reason": str(gate_res.get("skipped_reason") or "no_ref_uploaded"),
+                "swaps": applied,
+                "swap_stage": swap_stage,
+                "gate": gate_res,
+                "path": str(path),
+            }
+
+        wf = build_reactor_workflow(
+            image_name=image_name, swaps=payload, base=base, filename_prefix=f"panel_reactor_{tag}"
+        )
+        tmp = path.with_name(path.stem + "_swap" + path.suffix)
+        _comfy_submit_and_fetch(base=base, workflow=wf, path=tmp, timeout=timeout, tag=f"reactor-{tag}")
+        if not tmp.is_file() or tmp.stat().st_size < 800:
+            raise RuntimeError("ReActor 换脸没有产出有效图片")
+        _os.replace(tmp, path)
+        partial = bool(skipped_faces) or str(gate_res.get("reactor_status") or "") == "partial"
+        return {
+            "ok": True,
+            "route": "reactor-face-swap",
+            "node": reactor_info(base).get("node"),
+            "swaps": applied,
+            "path": str(path),
+            "reactor_status": "partial" if partial else (str(gate_res.get("reactor_status") or "swapped")),
+            "skipped_reason": str(gate_res.get("skipped_reason") or ""),
+            "skipped_faces": skipped_faces,
+            "swap_stage": swap_stage,
+            "gate": gate_res,
+            "gpu_waited_sec": getattr(lease, "waited_sec", 0.0),
+        }
+    finally:
+        lease.release()

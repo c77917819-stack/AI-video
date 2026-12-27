@@ -21,15 +21,26 @@ class Orchestrator:
         self.tools = ToolKit(store)
         self.agents = AgentRoster(self.llm, self.tools)
 
-    def llm(self, role: str = "write") -> LocalLLM:
+    def llm(self, role: str = "write"):
+        from app.bailian import RoutedLLM, task_for_role
+
         cfg = self.store.load_settings()
         write_model = cfg.get("model") or ""
         review_model = (cfg.get("review_model") or "").strip() or write_model
-        model = review_model if role == "review" else write_model
-        return LocalLLM(
+        # 任务路由角色（lightweight / complex / routing / flash / short_term）统一用写作模型参数做本地兜底
+        base_role = "review" if role == "review" else "write"
+        model = review_model if base_role == "review" else write_model
+        local = LocalLLM(
             base_url=cfg["base_url"],
             api_key=cfg["api_key"],
             model=model,
+            temperature=float(cfg["temperature"]),
+            max_tokens=int(cfg["max_tokens"]),
+        )
+        # 本地为主；百炼仅做云兜底 / 轻量 / 审片 / 复杂总控聚合（见 app/bailian.py）
+        return RoutedLLM(
+            local,
+            task=task_for_role(role),
             temperature=float(cfg["temperature"]),
             max_tokens=int(cfg["max_tokens"]),
         )
@@ -43,8 +54,41 @@ class Orchestrator:
             "skills": skills,
             "wired": True,
             "video": self._video_catalog(),
+            "bailian": self._bailian_catalog(),
             "note": "面板按钮经主编调度到专职 Agent；短篇可进视频工作室（剧组流水线）。",
         }
+
+    def _bailian_catalog(self) -> dict:
+        """百炼免费额度目录摘要（密钥不展示）。仅云兜底/轻量/审片/少量视觉补充。"""
+        try:
+            from app import bailian
+
+            snap = bailian.catalog_snapshot()
+            return {
+                "provider": snap.get("provider"),
+                "main_force": snap.get("main_force"),
+                "has_api_key": snap.get("has_api_key"),
+                "chain": (snap.get("routing") or {}).get("chains") or {},
+                "models": [
+                    {
+                        "id": m.get("id"),
+                        "model": m.get("model"),
+                        "type": m.get("type"),
+                        "role": m.get("role"),
+                        "enabled": m.get("enabled"),
+                        "available": m.get("available"),
+                        "reason": m.get("reason"),
+                        "days_left": m.get("days_left"),
+                        "quota": m.get("quota"),
+                        "stop_when_exhausted": m.get("stop_when_exhausted"),
+                    }
+                    for m in (snap.get("models") or [])
+                ],
+                "alerts": (snap.get("alerts") or [])[-5:],
+                "stats": snap.get("stats"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)[:160]}
 
     def _video_catalog(self) -> dict:
         from app.video.providers import provider_status
@@ -122,11 +166,29 @@ class Orchestrator:
 
         return list_chat_agents()
 
-    def chat_reply(self, chat_id: str, user_text: str, agent: str = "") -> dict:
-        return self.agents.ideation.reply(chat_id, user_text, agent=agent)
+    def chat_reply(
+        self,
+        chat_id: str,
+        user_text: str,
+        agent: str = "",
+        novel_id: str = "",
+        selection: dict | None = None,
+    ) -> dict:
+        return self.agents.ideation.reply(
+            chat_id, user_text, agent=agent, novel_id=novel_id, selection=selection
+        )
 
-    def chat_reply_stream(self, chat_id: str, user_text: str, agent: str = ""):
-        return self.agents.ideation.reply_stream(chat_id, user_text, agent=agent)
+    def chat_reply_stream(
+        self,
+        chat_id: str,
+        user_text: str,
+        agent: str = "",
+        novel_id: str = "",
+        selection: dict | None = None,
+    ):
+        return self.agents.ideation.reply_stream(
+            chat_id, user_text, agent=agent, novel_id=novel_id, selection=selection
+        )
 
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:
         from app.formats import FORMAT_SHORT_DRAMA, normalize_format

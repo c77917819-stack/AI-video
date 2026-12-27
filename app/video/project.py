@@ -136,13 +136,18 @@ def load_project(store_root: Path, novel_id: str) -> dict[str, Any]:
 
 
 def save_project(store_root: Path, project: dict[str, Any]) -> dict[str, Any]:
+    from app.filelock import file_lock
+
     novel_id = project["novel_id"]
     project["updated_at"] = _now()
     folder = video_dir(store_root, novel_id)
-    path = folder / "project.json"
-    tmp = folder / "project.json.tmp"
-    tmp.write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    folder.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(store_root) / "locks" / f"project-{novel_id}.lock"
+    with file_lock(lock_path):
+        path = folder / "project.json"
+        tmp = folder / "project.json.tmp"
+        tmp.write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
     return project
 
 

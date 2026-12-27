@@ -94,7 +94,7 @@ GESTURE_ALLOWED: dict[str, tuple[str, ...]] = {
     PERF_ACTION_STAND_SIT_NO_DIALOGUE: ("none", "micro", "medium", "full_body"),
 }
 
-# 步数与音频钉扎：小动作先用 8 步（4 步 turbo 对大动作不稳）；无台词动作/走位不钉口型
+# 步数与音频钉扎：全类型统一 8 步质量档（2026-12-26 用户要求：13 条原 4 步小动作也改走 8 步）
 DEFAULT_STEPS: dict[str, int] = {
     PERF_DIALOGUE_CLOSEUP: 8,
     PERF_DIALOGUE_SMALL_ACTION: 8,
@@ -565,11 +565,13 @@ def normalize_performance(shot: dict | None) -> dict:
         sh["start_pose_en"] = _default_start_pose(ptype, cast, layout)
     if not _ascii_ok(sh.get("body_motion_en") or ""):
         sh["body_motion_en"] = _default_body_motion(ptype)
+    # 保留原始运镜字段（camera_motion_en/camera_complexity/needs_camera_motion/camera_purpose/camera_start_end）
+    # 不在切片阶段强行擦成 static；本地 H3 渲染时由 h3_prompt.py 保护固定/微推拉，复杂运镜路由给支持运镜的 API
+    from app.video.camera import normalize_camera_fields
+    sh.update(normalize_camera_fields(sh))
     if not _ascii_ok(sh.get("camera_motion_en") or ""):
         sh["camera_motion_en"] = _default_camera_motion(ptype, sh)
     if ptype in WALK_TYPES:
-        # 走路镜头禁 push-in/pan/zoom，固定机位；时长压到 2-4 秒，只做单一动作
-        sh["camera_motion_en"] = _default_camera_motion(ptype, sh)
         try:
             _sec = float(sh.get("target_sec") or 0)
         except (TypeError, ValueError):
@@ -612,6 +614,9 @@ def normalize_performance(shot: dict | None) -> dict:
             else:
                 ap = "discard_h3_mux_silence"
     sh["audio_policy"] = ap
+    _steps, _tier = step_tier_for_shot(sh)
+    sh["h3_steps"] = _steps
+    sh["step_tier"] = _tier
 
     # continuity：同场景方向/上下镜衔接/站位匹配，保证走位跨镜不跳变
     cont = sh.get("continuity")
@@ -647,11 +652,18 @@ def normalize_performance(shot: dict | None) -> dict:
     return sh
 
 
-def steps_for_shot(shot: dict | None) -> int:
-    ptype = str((shot or {}).get("performance_type") or "").strip()
+def step_tier_for_shot(shot: dict | None) -> tuple[int, str]:
+    """Return (h3_steps, step_tier): 统一 8 步质量档（全类型，不再分 4 步 turbo）。"""
+    sh = dict(shot or {})
+    ptype = str(sh.get("performance_type") or "").strip()
     if ptype not in DEFAULT_STEPS:
-        ptype = infer_performance_type(shot)
-    return int(DEFAULT_STEPS[ptype])
+        ptype = infer_performance_type(sh)
+    steps = int(DEFAULT_STEPS.get(ptype, 8))
+    return (8, "quality_8") if steps >= 8 else (4, "turbo_4")
+
+
+def steps_for_shot(shot: dict | None) -> int:
+    return step_tier_for_shot(shot)[0]
 
 
 def pin_for_shot(shot: dict | None) -> bool:
@@ -800,7 +812,7 @@ PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止�
 - start_pose_en：纯英文，首帧起始姿态（走位镜头画起步姿态：准备迈步/侧身准备转；坐姿/站姿状态镜头直接画已坐稳或已站定的稳定姿态）
 - end_pose_en：纯英文，尾帧到达姿态（走位镜头必填：迈出两步后的站定姿态/转完身朝向；坐姿/站姿状态镜头保持同一姿态与景别，不做起身/坐下过渡）
 - body_motion_en：纯英文，带时间轴的人物连续动作，如 "0-1.5s center man leans forward and raises right hand pointing at screen, 1.5-3s lowers hand; listeners blink and nod slightly"
-- camera_motion_en：纯英文，全镜头统一写 "static locked-off camera, fixed shot, no camera movement"；禁止 push-in / slow push-in / zoom / pan / dolly / camera move
+- camera_motion_en / camera_complexity / needs_camera_motion / camera_purpose / camera_start_end：按镜头叙事需要保留真实运镜描述，不要强行写成 static（本地 H3 渲染层会自动保护为固定/极轻推拉，复杂运镜由路由派给支持 camera_modes 的 API 或纯本地降级拆镜）
 - continuity：走位镜头必填对象 {{"screen_direction":"left_to_right|right_to_left|toward_center|away_from_center|in_place","from_shot":"上一镜 id 或空","to_shot":"下一镜 id 或空","position_match":"与上/下镜的站位衔接说明"}}
 - audio_policy：走位/无口型镜头写 discard_h3_mux_fitted_voiceover 或 discard_h3_mux_ambient_bgm 或 discard_h3_mux_silence（丢弃 H3 自生成音轨）；说话镜头由后端写 pinned_fitted
 - action_desc_en：仍保留，纯英文，给 Flux 生成首帧静态画面（含构图/景别/服装/环境）
@@ -816,7 +828,7 @@ PERFORMANCE_PROMPT_RULES = f"""【表演分级与人物动作（强制，禁止�
 - 禁止生成没有台词也无新动作推进的冗余过渡镜头。
 - body_motion_en / start_pose_en / end_pose_en / action_desc_en 中严禁出现数字、百分比、时间/倒计时/时钟、文字/字幕、warning/error/alert 界面、UI/HUD/overlay、progress bar、代码/日志/数据流；这些由后期叠加。
 - 中景写 medium shot / upper body；多人镜头写清 composition_layout，每个角色站位分开、脸清晰不粘连；单人写 single person, one face only。
-- dialogue_closeup 连续用 4 步 turbo；dialogue_small_action / multi_dialogue_small_action / action_no_dialogue / 走位镜头走 8 步（后端自动决定，无需你填写）。"""
+- dialogue_closeup / dialogue_small_action / reaction_silent 优先 4 步 turbo；仅多人同框（multi_dialogue_small_action）或复杂/大动作/走位镜头才用 8 步（后端自动决定，无需你填写）。"""
 
 
 def split_walk_progression(shot: dict | None) -> list[dict]:

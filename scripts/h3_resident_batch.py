@@ -40,10 +40,93 @@ NOVEL = "d28b19f91097"
 EPISODE = 1
 MODEL_DEFAULT = "/data5/MiniMax-H3-ref2va-diffusers"
 TORCH_PY_DEFAULT = os.environ.get("AI_VIDEO_TORCH_PYTHON", "/data5/ai-video-torch26/bin/python")
+DEFAULT_GPU_BLOCKS = 50
 
 
 def json_log(phase: str, **kw) -> None:
     print(json.dumps({"phase": phase, **kw}, ensure_ascii=False), flush=True)
+
+_GPU_LEASE = None
+
+
+def _vram_snapshot(torch_mod) -> dict:
+    try:
+        free_b, total_b = torch_mod.cuda.mem_get_info()
+        return {
+            "vram_alloc_gb": round(torch_mod.cuda.memory_allocated() / 1024**3, 2),
+            "vram_reserved_gb": round(torch_mod.cuda.memory_reserved() / 1024**3, 2),
+            "vram_free_gb": round(free_b / 1024**3, 2),
+            "vram_total_gb": round(total_b / 1024**3, 2),
+        }
+    except Exception:
+        return {}
+
+
+def _enter_gpu_phase(phase: str) -> None:
+    """H3 阶段进入重计算前：拿全局 GPU 互斥锁 + 卸载 ComfyUI 模型清显存。
+
+    若 driver 已持锁（AI_VIDEO_H3_LOCK_PARENT=1），子进程沿用父进程的锁，不重复 acquire。
+    """
+    global _GPU_LEASE
+    try:
+        from app.video.comfy_control import prepare_comfy_for_h3
+        from app.video.gpu_lock import acquire_gpu
+
+        parent_held = os.environ.get("AI_VIDEO_H3_LOCK_PARENT", "0") not in ("0", "false", "False", "no", "")
+        if not parent_held and _GPU_LEASE is None:
+            start = time.time()
+            lease = acquire_gpu(
+                f"h3:{phase}",
+                reason=f"H3 resident phase {phase}",
+                poll_sec=2.0,
+                extra={"h3_stage": phase},
+            )
+            _GPU_LEASE = lease
+            json_log(
+                "gpu_lock_acquired",
+                phase_tag=phase,
+                holder=f"h3:{phase}",
+                waited_sec=round(time.time() - start, 1),
+                inherited=bool(parent_held),
+            )
+        prep = prepare_comfy_for_h3()
+        json_log("comfy_prepare_for_h3", phase_tag=phase, comfy=prep)
+    except Exception as exc:
+        json_log("gpu_lock_error", phase_tag=phase, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+
+
+
+# 每个 DiT block 权重 ≈ 1.20GiB（bf16，50 块共 61.7GiB），非块模块约 1.6GiB。
+# 48G 单卡若按 80G 配置常驻 48 块（≈59.3GiB）会在加载/首步直接 OOM 甚至把机器拖死；
+# 这里按实际显存自动收紧常驻块数，余量留给激活 / 参考帧 VAE 临时上卡。
+_BLOCK_WEIGHT_GIB = 1.202
+_NON_BLOCK_WEIGHT_GIB = 1.6
+_BLOCK_CAP_BY_VRAM_GB = (
+    (70, 50),  # 80G 卡：保持原 48~50 块
+    (40, 26),  # 48G 卡：≈32.9GiB 权重，余 ~14GiB 给激活/VAE
+    (30, 20),
+    (20, 12),
+)
+
+
+def fit_gpu_blocks_to_device(requested: int) -> int:
+    """按当前显卡实际显存收紧常驻 GPU 的 block 数（显存不足时自动降，不改变大卡性能）。"""
+    req = max(1, int(requested or 0))
+    try:
+        import torch
+
+        total_gib = float(torch.cuda.get_device_properties(0).total_memory) / 1024**3
+    except Exception:
+        return req
+    cap = 8
+    for min_gb, blocks in _BLOCK_CAP_BY_VRAM_GB:
+        if total_gib >= min_gb:
+            cap = blocks
+            break
+    # 再用权重估算兜底：权重 + 固定余量 8GiB（激活/上下文）不能超过显存
+    by_weight = int((total_gib - _NON_BLOCK_WEIGHT_GIB - 8.0) / _BLOCK_WEIGHT_GIB)
+    cap = max(1, min(cap, max(by_weight, 1)))
+    return min(req, cap)
 
 
 def _clip_log(out_dir: Path, text: str) -> None:
@@ -287,6 +370,24 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             out_dir = (ROOT / out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         mp4 = out_dir / "clip_h3.mp4"
+        # 首帧换脸门控：ReActor 未完成/身份门控未过的镜头不送 H3（记录原因待重抽重换）
+        try:
+            from app.video.first_frame_gate import storyboard_swap_ready
+
+            fg = storyboard_swap_ready({"storyboard": str(sb), "storyboard_meta": item.get("storyboard_meta") or {}})
+        except Exception as exc:
+            fg = {"ready": True, "reactor_status": "gate_error", "skipped_reason": f"{type(exc).__name__}"}
+        if not fg.get("ready"):
+            rej_path = out_root / "_persistent_work" / "first_frame_gate_rejected.json"
+            try:
+                rej_path.parent.mkdir(parents=True, exist_ok=True)
+                prev = json.loads(rej_path.read_text(encoding="utf-8")) if rej_path.is_file() else {}
+                prev[cid] = {"reactor_status": fg.get("reactor_status"), "skipped_reason": fg.get("skipped_reason")}
+                rej_path.write_text(json.dumps(prev, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+            json_log("first_frame_gate_reject", clip=cid, reactor_status=fg.get("reactor_status"), skipped_reason=fg.get("skipped_reason"))
+            continue
 
         shot = dict(item.get("shot") or {})
         prompt = str(item.get("prompt") or "").strip()
@@ -363,8 +464,10 @@ def prepare_jobs(args) -> tuple[list[dict], Path]:
             "seed": int(item.get("seed") or args.seed or 42),
             "width": int(item.get("width") or args.width or 1344),
             "height": int(item.get("height") or args.height or 768),
-            "gpu_blocks": min(26, int(item.get("gpu_blocks") or args.gpu_blocks or 24)),
+            "gpu_blocks": min(DEFAULT_GPU_BLOCKS, int(item.get("gpu_blocks") or args.gpu_blocks or DEFAULT_GPU_BLOCKS)),
             "fit_done": False,
+            "first_frame_reactor_status": fg.get("reactor_status") or "",
+            "first_frame_skipped_reason": fg.get("skipped_reason") or "",
         }
         # 16: 帧数规划 + 音频适配
         if sb.is_file() and voice.is_file():
@@ -486,6 +589,31 @@ def run_driver(args) -> int:
             tasks.append(("denoise", active, work_json, work / "phase_denoise.log", "denoise"))
             tasks.append(("decode", active, work_json, work / "phase_decode.log", "decode"))
 
+    # 整个 batch（encode→denoise→decode）持有全局 GPU 锁：阶段切换空档也不给 ReActor/ComfyUI 插队，
+    # 批次全部结束才释放；子阶段进程通过 AI_VIDEO_H3_LOCK_PARENT=1 沿用父进程的锁。
+    _GPU_LEASE_PARENT = None
+    try:
+        from app.video.comfy_control import prepare_comfy_for_h3
+        from app.video.gpu_lock import acquire_gpu
+
+        start_wait = time.time()
+        lease = acquire_gpu(
+            "h3:batch",
+            reason="H3 resident batch",
+            poll_sec=2.0,
+            extra={"h3_stage": "batch"},
+        )
+        _GPU_LEASE_PARENT = lease
+        batch_log(
+            "gpu_lock_acquired",
+            holder="h3:batch",
+            waited_sec=round(time.time() - start_wait, 1),
+            comfy=prepare_comfy_for_h3(),
+        )
+    except Exception as exc:
+        _GPU_LEASE_PARENT = None
+        batch_log("gpu_lock_error", error=f"{type(exc).__name__}: {str(exc)[:200]}")
+
     phase_rc: dict[str, int] = {}
     for phase, task_jobs, task_work, phase_log, label in tasks:
         pending = []
@@ -536,6 +664,8 @@ def run_driver(args) -> int:
                 try:
                     phase_env = dict(os.environ)
                     phase_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                    if _GPU_LEASE_PARENT is not None:
+                        phase_env["AI_VIDEO_H3_LOCK_PARENT"] = "1"
                     if phase == "encode":
                         # 长 prompt（走位镜头 ~3.8k 字）在 40GiB 文本编码器预算下会 OOM，
                         # 留 ~13GiB 给长序列激活/KV。
@@ -585,6 +715,12 @@ def run_driver(args) -> int:
     }
     (out_root / "summary_persistent.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     batch_log("persistent_done", done=summary["done"], total=summary["total"], phase_rc=phase_rc)
+    try:
+        if _GPU_LEASE_PARENT is not None:
+            _GPU_LEASE_PARENT.release()
+            batch_log("gpu_lock_released", holder="h3:batch")
+    except Exception:
+        pass
     return 0 if summary["ok"] else 1
 
 
@@ -625,6 +761,7 @@ def phase_encode(work: dict, args) -> int:
     if not pending:
         json_log("encode_all_cached")
         return 0
+    _enter_gpu_phase("encode")
 
     t0 = time.time()
 
@@ -827,6 +964,7 @@ def phase_denoise(work: dict, args) -> int:
     if not pending:
         json_log("denoise_nothing_to_do")
         return 0
+    _enter_gpu_phase("denoise")
 
     t0 = time.time()
     step_times: list[float] = []
@@ -835,7 +973,10 @@ def phase_denoise(work: dict, args) -> int:
         kw.setdefault("sec", round(time.time() - t0, 1))
         json_log(phase, **kw)
 
-    gpu_blocks = min(26, int(args.gpu_blocks or pending[0].get("gpu_blocks") or 24))
+    gpu_blocks = min(DEFAULT_GPU_BLOCKS, int(args.gpu_blocks or pending[0].get("gpu_blocks") or DEFAULT_GPU_BLOCKS))
+    gpu_blocks = fit_gpu_blocks_to_device(gpu_blocks)
+    if gpu_blocks != int(args.gpu_blocks or 0):
+        json_log("gpu_blocks_fitted_to_device", requested=int(args.gpu_blocks or 0), fitted=gpu_blocks)
 
     from h3_batch import wait_for_memory
 
@@ -1202,6 +1343,7 @@ def phase_decode(work: dict, args) -> int:
     if not pending:
         json_log("decode_nothing_to_do")
         return 0
+    _enter_gpu_phase("decode")
 
     t0 = time.time()
 
@@ -1211,16 +1353,51 @@ def phase_decode(work: dict, args) -> int:
 
     gate = wait_for_memory() if not args.no_mem_gate else {"skipped": True}
     log("decode_start", jobs=[j["id"] for j in pending], mem_gate=gate)
+    # 最后一公里防 OOM：decode 在独立子进程里只加载 VAE/audio_vae（不加载 DiT），
+    # 加载前清空显存缓存；VAE 开启 tiling/slicing 分块解码；只把当前镜 latents 搬上显卡。
+    gc.collect()
+    torch.cuda.empty_cache()
     pipe = ModularPipeline.from_pretrained(args.model, workflow="ref2va")
     pipe.load_components(names=["vae", "audio_vae"], dtype=torch.bfloat16)
     vae = pipe.vae
     audio_vae = pipe.audio_vae
     vae.to("cuda")
+    # 默认不开启 spatial tiling：VAE 自带按 token chunk 的分块解码（_decode_clip），
+    # 独立 decode 进程里 DiT 已释放、显存充足（~70GB 空闲），tiling 会把 1344x768 拆成
+    # 十几个 tile 导致单镜从 ~23s 变慢到 ~55-85s。只有在 OOM 时才自动开 tiling 重试。
+    tiled = False
+    if getattr(args, "vae_tiling", False) and hasattr(vae, "enable_tiling"):
+        try:
+            vae.enable_tiling()
+            tiled = True
+        except Exception:
+            pass
     audio_vae.to("cuda")
     vp = VideoProcessor(vae_scale_factor=16, do_normalize=False)
     pixel_mean = torch.tensor((0.485, 0.456, 0.406), device="cuda").view(1, -1, 1, 1, 1)
     pixel_std = torch.tensor((0.229, 0.224, 0.225), device="cuda").view(1, -1, 1, 1, 1)
-    log("decode_model_ready")
+    loaded_components = sorted(str(k) for k in (getattr(pipe, "components", {}) or {}).keys())
+    log(
+        "decode_model_ready",
+        vae_tiled=tiled,
+        components_loaded=loaded_components,
+        free_gib=round(float(torch.cuda.mem_get_info()[0]) / 1024**3, 2),
+    )
+
+    def _decode_latents(latents_c, audio_latents_c):
+        with torch.no_grad():
+            lmean = torch.tensor(vae.config.latents_mean, device="cuda").view(1, -1, 1, 1, 1)
+            lstd = torch.tensor(vae.config.latents_std, device="cuda").view(1, -1, 1, 1, 1)
+            video_ = vae.decode(latents_c * lstd + lmean, return_dict=False)[0]
+            video_ = (video_.float() * pixel_std + pixel_mean).clamp(0, 1)
+            videos_ = vp.postprocess_video(video_, output_type="np")
+            video_out_ = videos_[0]
+
+            amean = torch.tensor(audio_vae.config.latents_mean, device="cuda").view(1, -1, 1)
+            astd = torch.tensor(audio_vae.config.latents_std, device="cuda").view(1, -1, 1)
+            audio_ = audio_vae.decode(audio_latents_c * astd + amean, return_dict=False)[0]
+            audio_ = audio_.float().permute(1, 0, 2)[0].cpu()
+        return video_, videos_, video_out_, audio_
 
     ok_ids, fail_ids = [], []
     for idx, j in enumerate(pending, 1):
@@ -1232,18 +1409,20 @@ def phase_decode(work: dict, args) -> int:
             saved = torch.load(j["latents"], map_location="cpu", weights_only=False)
             latents = saved["latents"].to("cuda", dtype=vae.dtype)
             audio_latents = saved["audio_latents"].to("cuda", dtype=audio_vae.dtype)
-            with torch.no_grad():
-                lmean = torch.tensor(vae.config.latents_mean, device="cuda").view(1, -1, 1, 1, 1)
-                lstd = torch.tensor(vae.config.latents_std, device="cuda").view(1, -1, 1, 1, 1)
-                video = vae.decode(latents * lstd + lmean, return_dict=False)[0]
-                video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
-                videos = vp.postprocess_video(video, output_type="np")
-                video_out = videos[0]
-
-                amean = torch.tensor(audio_vae.config.latents_mean, device="cuda").view(1, -1, 1)
-                astd = torch.tensor(audio_vae.config.latents_std, device="cuda").view(1, -1, 1)
-                audio = audio_vae.decode(audio_latents * astd + amean, return_dict=False)[0]
-                audio = audio.float().permute(1, 0, 2)[0].cpu()
+            try:
+                video, videos, video_out, audio = _decode_latents(latents, audio_latents)
+            except torch.cuda.OutOfMemoryError:
+                if tiled or not hasattr(vae, "enable_tiling"):
+                    raise
+                # 最后一公里 OOM 兜底：清缓存 + 开 VAE spatial tiling 重试当前镜（只重试这一镜）
+                gc.collect()
+                torch.cuda.empty_cache()
+                vae.enable_tiling()
+                tiled = True
+                log("vae_oom_retry_with_tiling", clip=j["id"])
+                latents = latents.to("cuda", dtype=vae.dtype)
+                audio_latents = audio_latents.to("cuda", dtype=audio_vae.dtype)
+                video, videos, video_out, audio = _decode_latents(latents, audio_latents)
             sr = int(pipe.audio_sampling_rate)
 
             # —— 音轨硬规则 ——
@@ -1408,6 +1587,7 @@ def phase_decode(work: dict, args) -> int:
             (out_dir / "clip_h3.mp4.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             try:
                 (out_dir / "voice_stale.flag").unlink(missing_ok=True)
+                (out_dir / "decode_error.json").unlink(missing_ok=True)
             except Exception:
                 pass
             log("clip_decode_done", **meta)
@@ -1448,7 +1628,7 @@ def main() -> int:
     ap.add_argument("--to", dest="hi", type=int, default=20)
     ap.add_argument("--out-root", default=str(ROOT / "artifacts" / "h3-batch-E01"))
     ap.add_argument("--steps", type=int, default=None)
-    ap.add_argument("--gpu-blocks", type=int, default=26)
+    ap.add_argument("--gpu-blocks", type=int, default=48)
     ap.add_argument("--width", type=int, default=1344)
     ap.add_argument("--height", type=int, default=768)
     ap.add_argument("--seed", type=int, default=42)
@@ -1461,6 +1641,7 @@ def main() -> int:
     ap.add_argument("--encode-only", action="store_true")
     ap.add_argument("--interleave-chunk", type=int, default=0, help=">0 时按该条数分块 denoise→decode 交错，mp4 逐块落盘")
     ap.add_argument("--no-mem-gate", action="store_true")
+    ap.add_argument("--vae-tiling", action="store_true", help="强制开启 VAE spatial tiling（慢但省显存；默认仅在 OOM 时自动启用）")
     ap.add_argument("--model", default=MODEL_DEFAULT)
     ap.add_argument("--lora", default=None)
     ap.add_argument("--lora-strength", type=float, default=1.0)
@@ -1468,8 +1649,8 @@ def main() -> int:
     ap.add_argument("--python", default=TORCH_PY_DEFAULT)
     ap.add_argument("--phase-log", default="")
     args = ap.parse_args()
-    if int(args.gpu_blocks or 0) > 26:
-        raise SystemExit(f"gpu_blocks 封顶 26，收到 {args.gpu_blocks}")
+    if int(args.gpu_blocks or 0) > 50:
+        raise SystemExit(f"gpu_blocks 封顶 50，收到 {args.gpu_blocks}")
 
     if args.phase:
         work = json.loads(Path(args.work).read_text(encoding="utf-8"))

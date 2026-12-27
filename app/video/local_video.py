@@ -464,8 +464,41 @@ class LocalVideoProvider:
         seed: str | int = "",
         camera: dict | None = None,
         engine: str | None = None,
+        shot: dict | None = None,
+        routing_config: dict | None = None,
+        episode_key: str = "",
+        existing_render_meta: dict | None = None,
+        persist_task_cb=None,
+        upgraded_from_local: bool = False,
+        data_root: Path | None = None,
     ) -> dict:
-        return render_still_motion_clip(
+        if routing_config is not None:
+            from app.video.provider_registry import execute_routed_render
+
+            return execute_routed_render(
+                path=path,
+                shot=shot or {},
+                image=image,
+                audio=audio,
+                seconds=seconds,
+                routing_cfg=routing_config,
+                local_render_fn=lambda eng: render_still_motion_clip(
+                    path,
+                    image=image,
+                    audio=audio,
+                    seconds=seconds,
+                    title=title,
+                    seed=seed,
+                    camera=camera,
+                    engine=eng,
+                ),
+                episode_key=episode_key,
+                existing_render_meta=existing_render_meta,
+                persist_task_cb=persist_task_cb,
+                upgraded_from_local=upgraded_from_local,
+                data_root=data_root,
+            )
+        meta = render_still_motion_clip(
             path,
             image=image,
             audio=audio,
@@ -474,6 +507,30 @@ class LocalVideoProvider:
             seed=seed,
             camera=camera,
             engine=engine,
+        )
+        from app.video.engine_schedule import score_complexity
+        from app.video.provider_registry import build_render_meta
+
+        from app.video.camera import normalize_camera_fields
+        from app.video.performance import step_tier_for_shot
+
+        sh_norm = normalize_camera_fields(dict(shot or camera or {}))
+        comp = score_complexity(sh_norm)
+        eng_used = str(meta.get("video_engine") or engine or "h3_ref2va")
+        _steps, _tier = step_tier_for_shot(sh_norm)
+        _cam_deg = str(comp.get("camera_complexity") or "static") == "complex"
+        return build_render_meta(
+            meta,
+            engine_requested=str(engine or eng_used),
+            engine_used=eng_used,
+            api_id="",
+            model=eng_used,
+            route_reason="local_direct",
+            complexity_score=float(comp.get("complexity_score") or 0.0),
+            fallback_chain=[],
+            remote_task_id="",
+            cost_actual=0.0,
+            lipsync_method="h3_ref2va_native" if (comp.get("needs_strong_lipsync") and "h3" in eng_used) else "none",
         )
 
     def assemble(self, path: Path, clips: list[Path], srt_path: Path | None = None, **kwargs) -> dict:

@@ -103,6 +103,59 @@ class ToolKit:
         self._add("video_screenplay_clip", "改写/再生成剧本片", "write", self.video_screenplay_clip)
         self._add("video_export", "打包视频导出 zip", "write", self.video_export)
 
+        # —— 对话总控/短剧工具：真实任务快照、检索（含向量库）、改书改视频、确认卡 ——
+        self._add(
+            "chat_task_snapshot",
+            "读取当前作品真实任务快照（进度/阶段/队列/本地·API/预算/失败/可执行操作）",
+            "read",
+            self.chat_task_snapshot,
+        )
+        self._add("chat_recent_logs", "读取当前任务近期输出日志与错误摘要", "read", self.chat_recent_logs)
+        self._add(
+            "chat_clips_table",
+            "读取镜头列表/表格（可按集/状态/引擎/人物/仅失败过滤）",
+            "read",
+            self.chat_clips_table,
+        )
+        self._add("chat_clip_detail", "读取单个镜头详情（画面/台词/人物/绑定/预览资源）", "read", self.chat_clip_detail)
+        self._add(
+            "chat_keyword_search",
+            "作品关键词检索（章节/大纲/设定/镜头/历史对话，带出处）",
+            "read",
+            self.chat_keyword_search,
+        )
+        self._add(
+            "chat_vector_search",
+            "作品向量检索（每作品独立向量库，带出处：章节号/镜号/对话位置）",
+            "read",
+            self.chat_vector_search,
+        )
+        self._add(
+            "chat_hybrid_search",
+            "作品混合检索（关键词+向量），精确 ID/编号优先走直接查询",
+            "read",
+            self.chat_hybrid_search,
+        )
+        self._add(
+            "chat_task_control",
+            "任务控制：pause/resume/skip/stop/retry_failed/clear_queue/refresh",
+            "write",
+            self.chat_task_control,
+        )
+        self._add(
+            "chat_request_confirm",
+            "为高风险/批量操作生成确认卡（停任务/清队列/批量重跑/改路由）",
+            "write",
+            self.chat_request_confirm,
+        )
+        self._add("chat_patch_book", "修改作品字段/章节（改前自动留快照）", "write", self.chat_patch_book)
+        self._add("chat_patch_clip", "修改单个镜头字段（改前自动留快照）", "write", self.chat_patch_clip)
+        self._add("chat_update_routing", "修改视频路由策略/单集预算", "write", self.chat_update_routing)
+        self._add("chat_reset_circuit", "重置视频 API 熔断器", "write", self.chat_reset_circuit)
+        self._add("chat_retry_failed", "重试全部失败镜头", "write", self.chat_task_control_retry)
+        self._add("chat_clear_queue", "清空视频队列未执行步骤", "write", self.chat_clear_queue)
+        self._add("chat_list_snapshots", "列出作品可撤回快照", "read", self.chat_list_snapshots)
+
     def get_chapter(self, novel_id: str, number: int) -> dict:
         novel = self.store.load_novel(novel_id)
         for chapter in novel["chapters"]:
@@ -593,6 +646,124 @@ class ToolKit:
             current["chapter"] = item.get("chapter") or number
             by_id[hook_id] = current
         novel["memory"]["foreshadowing"] = list(by_id.values())
+
+    # ---- 对话总控 / 短剧工具 ----
+    def chat_task_snapshot(self, novel_id: str = "", chat_id: str = "") -> dict:
+        from app import chat_tasks
+
+        chat = None
+        if chat_id:
+            try:
+                chat = self.store.load_chat(chat_id)
+            except Exception:
+                chat = None
+        return chat_tasks.task_snapshot(self.store, novel_id, chat)
+
+    def chat_recent_logs(self, novel_id: str = "", limit: int = 80) -> dict:
+        from app import chat_tasks
+
+        return chat_tasks.recent_logs(self.store, novel_id, limit=int(limit or 80))
+
+    def chat_clips_table(self, novel_id: str = "", **kwargs) -> dict:
+        from app import chat_tasks
+
+        return chat_tasks.clips_table(self.store, novel_id, **kwargs)
+
+    def chat_clip_detail(self, novel_id: str = "", clip_id: str = "") -> dict:
+        from app import chat_tasks
+
+        return chat_tasks.clip_detail(self.store, novel_id, clip_id)
+
+    def chat_keyword_search(self, novel_id: str = "", query: str = "", limit: int = 20) -> list:
+        from app import chat_tasks
+
+        return chat_tasks.keyword_search(self.store, novel_id, query, limit=int(limit or 20))
+
+    def chat_vector_search(self, novel_id: str = "", query: str = "", top_k: int = 8) -> list:
+        from app import chat_vectors
+
+        return chat_vectors.search(self.store, novel_id, query, top_k=int(top_k or 8))
+
+    def chat_hybrid_search(self, novel_id: str = "", query: str = "", limit: int = 10) -> list:
+        from app import chat_tasks
+
+        return chat_tasks.hybrid_search(self.store, novel_id, query, limit=int(limit or 10))
+
+    def chat_task_control(self, novel_id: str = "", action: str = "refresh", **kwargs) -> dict:
+        from app import chat_tasks
+
+        return chat_tasks.task_control(
+            self.store, novel_id, action, video_pipe=self._video, payload=kwargs or None
+        )
+
+    def chat_task_control_retry(self, novel_id: str = "") -> dict:
+        return self.chat_task_control(novel_id, "retry_failed")
+
+    def chat_clear_queue(self, novel_id: str = "") -> dict:
+        return self.chat_task_control(novel_id, "clear_queue")
+
+    def chat_request_confirm(
+        self,
+        chat_id: str = "",
+        kind: str = "",
+        title: str = "",
+        summary: str = "",
+        novel_id: str = "",
+        payload: dict | None = None,
+        changes: list | None = None,
+        impact: str = "",
+        cost: str = "",
+        risk: str = "medium",
+    ) -> dict:
+        from app import chat_confirm
+
+        card = chat_confirm.create_card(
+            self.store,
+            chat_id=chat_id,
+            kind=kind,
+            title=title or kind,
+            summary=summary,
+            novel_id=novel_id,
+            payload=payload or {},
+            changes=changes or [],
+            impact=impact,
+            cost=cost,
+            risk=risk,
+        )
+        return chat_confirm.public_card(card)
+
+    def chat_patch_book(self, novel_id: str = "", **fields) -> dict:
+        from app import chat_confirm
+
+        self.store.snapshot_novel(novel_id, label="chat-patch-book")
+        return chat_confirm.apply_book_patch(self.store, novel_id, fields)
+
+    def chat_patch_clip(self, novel_id: str = "", clip_id: str = "", **fields) -> dict:
+        from app import chat_confirm
+
+        self.store.snapshot_novel(novel_id, label="chat-patch-clip")
+        payload = {"clip_id": clip_id, **fields}
+        return chat_confirm.apply_clip_patch(self.store, novel_id, payload)
+
+    def chat_update_routing(self, **fields) -> dict:
+        cfg = self.store.load_settings() or {}
+        vr = dict(cfg.get("video_routing") or {})
+        applied = []
+        for key, val in fields.items():
+            if val is not None:
+                vr[key] = val
+                applied.append(key)
+        self.store.save_settings({"video_routing": vr})
+        return {"ok": True, "applied": applied}
+
+    def chat_reset_circuit(self) -> dict:
+        from app.video.provider_registry import get_routing_runtime
+
+        get_routing_runtime().reset_circuit_breakers()
+        return {"ok": True, "message": "已重置熔断器"}
+
+    def chat_list_snapshots(self, novel_id: str = "") -> list:
+        return self.store.list_snapshots(novel_id)
 
     def research_creative(self, query: str = "") -> dict:
         from app.searchkit import research_for_chat

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -109,6 +110,23 @@ class IdeationAgent(Agent):
         "research_creative",
         "search_local",
         "search_web",
+        # 总控 / 短剧共用的任务、检索、修改工具（方案 §6/§7/§8）
+        "chat_task_snapshot",
+        "chat_recent_logs",
+        "chat_clips_table",
+        "chat_clip_detail",
+        "chat_keyword_search",
+        "chat_vector_search",
+        "chat_hybrid_search",
+        "chat_task_control",
+        "chat_request_confirm",
+        "chat_patch_book",
+        "chat_patch_clip",
+        "chat_update_routing",
+        "chat_reset_circuit",
+        "chat_retry_failed",
+        "chat_clear_queue",
+        "chat_list_snapshots",
     )
 
     @staticmethod
@@ -149,22 +167,47 @@ class IdeationAgent(Agent):
             return "\n\n".join(p for p in parts if p.strip()), used
 
         if aid == "advisor":
+            # 总控：全局意图路由 + 任务/数据工具技能；按关键词按需挂创作技能。
             parts = [
                 CHAT_SYSTEM,
                 clock_block(),
                 self.skill or self._read_skill("ideation.md"),
-                chat_rules_brief(),
             ]
-            used = ["ideation.md", "short_story.md"]
-            short_body = self._read_skill("short_story.md")
-            if short_body:
-                parts.append(f"【常驻技能 · short_story.md】\n{short_body}")
+            used: list[str] = ["ideation.md"]
+            if agent is None:
+                # 兼容未显式指定 Agent 的旧调用（默认创意顾问老行为：常驻短篇要点）
+                parts.append(chat_rules_brief())
+                used.append("short_story.md")
+                short_body = self._read_skill("short_story.md")
+                if short_body:
+                    parts.append(f"【常驻技能 · short_story.md】\n{short_body}")
+                for keys, skill_name in _CHAT_SKILL_RULES:
+                    if any(k in text for k in keys):
+                        body = self._read_skill(skill_name)
+                        if body and skill_name not in used:
+                            parts.append(f"【按需技能 · {skill_name}】\n{body}")
+                            used.append(skill_name)
+                return "\n\n".join(p for p in parts if p.strip()), used
+            for name in (
+                "chat_director.md",
+                "task_control.md",
+                "book_edit.md",
+                "video_edit.md",
+                "reply_blocks.md",
+                "retrieval_rules.md",
+            ):
+                body = self._read_skill(name)
+                if body and name not in used:
+                    parts.append(f"【总控技能 · {name}】\n{body}")
+                    used.append(name)
             for keys, skill_name in _CHAT_SKILL_RULES:
                 if any(k in text for k in keys):
                     body = self._read_skill(skill_name)
                     if body and skill_name not in used:
                         parts.append(f"【按需技能 · {skill_name}】\n{body}")
                         used.append(skill_name)
+                        if skill_name == "short_story.md":
+                            parts.append(chat_rules_brief())
             return "\n\n".join(p for p in parts if p.strip()), used
 
         # 其它明确选中的 Agent（番茄短篇 / 长篇小说 / 世界观人设 / 集数规划）
@@ -256,6 +299,29 @@ class IdeationAgent(Agent):
         except Exception:
             model_name = ""
 
+        # 总控处理任务/数据/操作类请求时，直接基于真实工具数据答复，不再多跑一轮创意分析 LLM。
+        try:
+            from app import chat_tasks as _ct
+
+            if aid == "advisor" and (
+                _ct.detect_task_intent(user_text)
+                or _ct.detect_table_intent(user_text)
+                or _ct.detect_action_request(user_text, "")
+                or _ct.detect_search_intent(user_text)
+            ):
+                briefs[brief_key] = "（任务/数据/操作类请求：已由总控直接读取真实数据，无需额外创意分析。）"
+                timings.append({"step": "ideation", "model": model_name or "write", "ms": 0, "ok": True, "skipped": True})
+                return {
+                    "agent": agent_meta,
+                    "agents": agents,
+                    "briefs": briefs,
+                    "novel_line": novel_line,
+                    "timings": timings,
+                    "models": {"ideation": model_name},
+                }
+        except Exception:
+            pass
+
         drama_skills = "\n\n".join(
             f"【{name}】\n{self._read_skill(name)}"
             for name in SHORT_DRAMA_SKILLS
@@ -343,6 +409,7 @@ class IdeationAgent(Agent):
         system: str,
         research: dict,
         agent_pack: dict,
+        context_extra: str = "",
     ) -> list[dict]:
         from app.contextkit import clock_block
 
@@ -420,17 +487,30 @@ class IdeationAgent(Agent):
                 f"【集数规划分析】\n{agent_block or '（无）'}\n"
                 f"{(agent_pack or {}).get('novel_line') or ''}"
             )
+        elif aid == "advisor":
+            tip = (
+                "【硬流程】你是总控（默认对话 Agent）：先判断作者意图，再依据下方真实数据与检索结果直接答复/执行。\n"
+                f"{fact_rule}"
+                "你只输出总控答复正文（不要输出思考过程、不要输出 JSON）。规则：\n"
+                "1) 先给结论和关键数字（进度/数量/时间/预算等必须来自【真实数据/检索结果】，禁止编造）。\n"
+                "2) 任务进度/失败/队列/预算类问题：基于【任务快照】回答；已生成本轮进度条卡片，不要重复贴大段数字表。\n"
+                "3) 需要改书/改视频/停任务/清队列：如果下方写明已生成确认卡，告知作者点卡片「确认执行」，不要声称已经执行；"
+                "如果写明已直接修改，则确认改动并说明已自动留快照可撤回。\n"
+                "4) 创作/写作类问题沿用创作小节（核心冲突/角色/结构/下一步）；需要剧本/短篇/长篇细做时建议切到 @短剧/@短篇/@长篇。\n"
+                "5) 检索类问题必须附出处（章节号/镜号/对话位置）。\n\n"
+                f"{research_brief}\n"
+                f"{context_extra}\n\n"
+                f"【总控分析参考】\n{agent_block or '（无）'}\n"
+                f"{(agent_pack or {}).get('novel_line') or ''}"
+            )
         else:
             tip = (
-                "【硬流程】已跑：检索摘要（若有）→ Ideation → 你答复。\n"
+                "【硬流程】已跑：检索摘要（若有）→ 分析 → 你答复。\n"
                 f"{fact_rule}"
-                "你只输出顾问答复正文（不要写进度句、不要输出思考过程）。格式：\n"
-                "本轮：联网摘要 → 创意分析 → 答复\n"
-                "### 核心冲突\n### 角色要点\n### 建议（下一步）\n"
-                "短篇规范内联进相关节；禁止开篇/章节正文；"
-                "请作者点「根据对话创建短篇 / 根据对话创建书」落笔。\n\n"
+                "你只输出答复正文（不要写进度句、不要输出思考过程）。\n\n"
                 f"{research_brief}\n\n"
-                f"【创意分析】\n{agent_block or '（无）'}\n"
+                f"{context_extra}\n\n"
+                f"【分析】\n{agent_block or '（无）'}\n"
                 f"{(agent_pack or {}).get('novel_line') or ''}"
             )
         tip = tip + self._depth_directive(chat, agent_id=aid)
@@ -539,97 +619,483 @@ class IdeationAgent(Agent):
         agents = list(agent_pack.get("agents") or [agent_meta["brief_name"]])
         return system, used, research, agent_pack, agents
 
-    def reply(self, chat_id: str, user_text: str, *, agent: str | None = None) -> dict:
-        from app.contextkit import answer_clock_plain, is_pure_clock_question
+    # ------------------------------------------------------------------
+    # 对话流：真实数据上下文 / 富卡片 / 直接修改 / 排队 / 停止
+    # ------------------------------------------------------------------
 
-        text = (user_text or "").strip()
-        if not text:
-            raise RuntimeError("先说一句你的想法。")
-        agent_meta = resolve_chat_agent(agent, text)
-        chat = self.use("load_chat", chat_id=chat_id)
-        chat["messages"].append({"role": "user", "content": text})
-        if is_pure_clock_question(text):
-            reply = answer_clock_plain()
-            chat["messages"].append(
-                {
-                    "role": "assistant",
-                    "content": reply,
-                    "agent": agent_meta["label"],
-                    "agent_id": agent_meta["id"],
-                    "agents": [agent_meta["brief_name"]],
-                    "skills": [],
-                }
-            )
-            chat["last_research"] = {
-                "used": True,
-                "query": "system_clock_Asia/Shanghai",
-                "clock": True,
-            }
-            return self.use("save_chat", chat=chat)
-        notice = mismatch_notice(agent_meta["id"], text)
-        create_label = agent_meta.get("create_label") or "根据对话创建书"
-        system, used, research, agent_pack, agents = self._prepare_reply(text, agent=agent_meta["id"])
-        messages = self._messages_unified(
-            chat, system=system, research=research, agent_pack=agent_pack
+    def _store(self):
+        return getattr(self.toolkit, "store", None)
+
+    @staticmethod
+    def _parse_ep_filter(text: str):
+        import re as _re
+
+        m = _re.search(r"第\s*(\d+)\s*集", text or "")
+        if not m:
+            m = _re.search(r"(?:^|[^A-Za-z0-9])E(\d{1,2})(?:_|集|\b)", text or "", _re.I)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _detect_direct_book_patch(text: str) -> dict:
+        import re as _re
+
+        t = str(text or "")
+        patch: dict = {}
+        m = _re.search(
+            r"(?:书名|标题|名字)\s*(?:改成|改为|换成|设为|叫)\s*[《「『\"']?([^《》「」『』\"'\n，。！？]{1,40})",
+            t,
         )
-        model_name = ""
+        if m:
+            patch["title"] = m.group(1).strip()
+        m = _re.search(r"(?:题材|类型)\s*(?:改成|改为|换成|设为)\s*([^\n，。！？]{1,20})", t)
+        if m:
+            patch["genre"] = m.group(1).strip()
+        m = _re.search(r"风格\s*(?:改成|改为|换成|设为)\s*([^\n，。！？]{1,60})", t)
+        if m:
+            patch["style"] = m.group(1).strip()
+        m = _re.search(r"主题\s*(?:改成|改为|换成|设为)\s*([^\n。！？]{1,120})", t)
+        if m:
+            patch["topic"] = m.group(1).strip()
+        m = _re.search(
+            r"第\s*(\d+)\s*章.{0,8}(?:正文|内容)?\s*(?:改成|改为|替换为|换成)[：:]?\s*([\s\S]{1,4000})",
+            t,
+        )
+        if m:
+            patch["chapter_number"] = int(m.group(1))
+            patch["chapter_text"] = m.group(2).strip()
+        return patch
+
+    @staticmethod
+    def _detect_routing_patch(text: str) -> dict:
+        import re as _re
+
+        t = str(text or "")
+        patch: dict = {}
+        m = _re.search(
+            r"预算.{0,10}?(?:改成|改为|设为|调到|设置为)\s*([0-9]+(?:\.[0-9]+)?)",
+            t,
+        )
+        if m:
+            try:
+                patch["budget_per_episode"] = float(m.group(1))
+            except Exception:
+                pass
+        for key, label in (
+            ("allow_complex_api", "复杂镜头直派"),
+            ("allow_upgrade", "本地失败升级"),
+            ("allow_fallback", "API 失败回退"),
+        ):
+            if label in t and _re.search(r"关闭|禁用|关掉", t):
+                patch[key] = False
+            elif label in t and _re.search(r"开启|打开|启用", t):
+                patch[key] = True
+        return patch
+
+    @staticmethod
+    def _detect_clip_patch(text: str) -> dict:
+        import re as _re
+
         try:
-            model_name = str(getattr(self.llm(), "model", "") or "")
+            from app import chat_tasks
         except Exception:
-            pass
-        t_reply = time.perf_counter()
-        try:
-            reply = self.ask_text(
-                messages,
-                temperature=0.7,
-                max_tokens=8192 if self._last_user_len(chat) >= 1200 else None,
-            )
-        except LLMError:
-            reply = (
-                "本地模型还没连上。你的话我先记在对话里了。"
-                f"可以继续补充人物、冲突和调性；准备好后点「{create_label}」。"
-            )
-        reply = ((notice + "\n\n") if notice else "") + (reply or "")
-        reply_ms = int((time.perf_counter() - t_reply) * 1000)
-        _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
-        timings = list(research.get("timings") or [])
-        timings.append({"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True})
-        chat["last_research"] = {
-            "used": bool(research.get("used")),
-            "query": research.get("query") or "",
-            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
-            "agents": agents,
-            "agent": agent_meta["label"],
-            "agent_id": agent_meta["id"],
-            "briefs": agent_pack.get("briefs") or {},
-            "timings": timings,
-            "models": agent_pack.get("models") or {},
-            "flow": "search→ideation→reply",
-        }
-        chat["messages"].append(
-            {
-                "role": "assistant",
-                "content": reply.strip(),
-                "agent": agent_meta["label"],
-                "agent_id": agent_meta["id"],
-                "agents": agents,
-                "skills": used,
-            }
+            return {}
+        cids = chat_tasks.detect_clip_ids(text)
+        if not cids:
+            return {}
+        t = str(text or "")
+        patch: dict = {"clip_id": cids[0]}
+        m = _re.search(
+            r"(?:台词|对白|对话)\s*(?:改成|改为|换成|设为)[：:]?\s*[「\"']?([^\n\"'」]{1,120})",
+            t,
         )
-        return self.use("save_chat", chat=chat)
+        if m:
+            patch["dialogue"] = m.group(1).strip()
+        m = _re.search(
+            r"(?:画面|分镜|镜头描述|视觉)\s*(?:改成|改为|换成|设为)[：:]?\s*([^\n]{1,300})",
+            t,
+        )
+        if m:
+            patch["visual"] = m.group(1).strip()
+        m = _re.search(r"(?:时长|秒数)\s*(?:改成|改为|设为|调到)\s*([0-9]+(?:\.[0-9]+)?)\s*秒?", t)
+        if m:
+            try:
+                patch["target_sec"] = max(1.0, min(15.0, float(m.group(1))))
+            except Exception:
+                pass
+        return patch if len(patch) > 1 else {}
 
-    def reply_stream(self, chat_id: str, user_text: str, *, agent: str | None = None) -> Iterator[dict]:
-        """先联网+当前Agent汇总（meta）→ 再流式统一回复（@短剧 走短剧策划）。"""
+    def _context_and_blocks(
+        self,
+        chat: dict,
+        text: str,
+        agent_id: str,
+        novel_id: str,
+        chat_id: str,
+        selection: dict | None = None,
+    ) -> dict:
+        """读取真实数据，返回给模型的上下文 + 要展示的富卡片块。"""
+        import re as _re
+
+        result = {
+            "novel_id": "",
+            "context_parts": [],
+            "blocks": [],
+            "steps": [],
+            "snapshot": None,
+            "snapshot_name": "",
+        }
+        store = self._store()
+        if not store:
+            return result
+        try:
+            from app import chat_confirm, chat_tasks
+        except Exception:
+            return result
+        nid = chat_tasks.resolve_novel_id(store, novel_id, chat)
+        result["novel_id"] = nid
+        if not nid:
+            result["context_parts"].append(
+                "当前对话尚未绑定作品；若作者问任务/书/视频数据，请提示先在书架打开对应作品，禁止编造数字。"
+            )
+            return result
+        is_ctrl = agent_id in {"advisor", "short_drama"}
+
+        # 1) 任务快照（进度条 + 真实数字）
+        snap = None
+        if is_ctrl:
+            try:
+                snap = chat_tasks.task_snapshot(store, nid, chat)
+                result["snapshot"] = snap
+                if (
+                    chat_tasks.detect_task_intent(text)
+                    or snap.get("active")
+                    or snap.get("status") in {"running", "paused", "error"}
+                ):
+                    result["blocks"].append(chat_tasks.progress_block(snap))
+                result["context_parts"].append(
+                    "【任务快照（真实数据，必须据此回答，禁止编造）】\n" + chat_tasks.task_progress_text(snap)
+                )
+                if chat_tasks.detect_task_intent(text):
+                    logs = chat_tasks.recent_logs(store, nid, limit=60)
+                    tail = "\n".join(
+                        f"- {l['ts']} [{l['kind']}] {l['text']}"
+                        for l in (logs.get("lines") or [])[-10:]
+                    )
+                    result["context_parts"].append(
+                        f"【近期任务日志摘要】{logs.get('summary') or '（无错误）'}\n{tail}".strip()
+                    )
+                    result["steps"].append(
+                        {
+                            "name": "读取任务快照与日志",
+                            "status": "done",
+                            "ms": 40,
+                            "detail": f"{snap.get('status_label')} {snap.get('percent')}% · 失败 {snap.get('failed_count')} 镜",
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                result["context_parts"].append(f"（读取任务快照失败：{exc}）")
+
+        # 2) 镜头列表表格
+        if is_ctrl and chat_tasks.detect_table_intent(text):
+            ep = self._parse_ep_filter(text)
+            failed_only = bool(_re.search(r"失败|报错|出错", text)) and not bool(
+                _re.search(r"全部|所有", text)
+            )
+            engine = (
+                "api"
+                if ("api" in text.lower() or "线上" in text)
+                else ("local" if "本地" in text else "")
+            )
+            tbl = chat_tasks.clips_table(
+                store, nid, ep=ep, only_failed=failed_only, engine=engine, limit=40
+            )
+            result["blocks"].append({"type": "table", "data": tbl})
+            rows_txt = "\n".join(
+                " | ".join(str(c) for c in r.get("cells", []))
+                for r in (tbl.get("rows") or [])[:25]
+            )
+            result["context_parts"].append(
+                f"【镜头列表（真实数据，共 {tbl.get('total', len(tbl.get('rows') or []))} 条）】\n"
+                f"{tbl.get('note', '')}\n{rows_txt}"
+            )
+            result["steps"].append(
+                {"name": "生成镜头列表", "status": "done", "ms": 30, "detail": tbl.get("note", "")}
+            )
+
+        # 3) 提到的镜头详情 + 预览
+        cids = chat_tasks.detect_clip_ids(text)
+        if is_ctrl and cids:
+            for cid in cids[:3]:
+                detail = chat_tasks.clip_detail(store, nid, cid)
+                if detail.get("error"):
+                    result["context_parts"].append(f"【镜头 {cid}】未找到：{detail.get('error')}")
+                    continue
+                result["blocks"].append(chat_tasks.preview_block(detail))
+                shot = detail.get("shot") or {}
+                result["context_parts"].append(
+                    f"【镜头 {cid} 详情】第{detail.get('ep')}集 状态={detail.get('status')} 时长={shot.get('target_sec')}s\n"
+                    f"画面：{shot.get('visual')}\n台词：{shot.get('dialogue')}\n"
+                    f"人物：{'、'.join(shot.get('cast') or [])}\n"
+                    f"引擎：{(detail.get('render_meta') or {}).get('video_engine') or '—'} · "
+                    f"重做备注：{detail.get('rework_note') or '—'}"
+                )
+            result["steps"].append(
+                {"name": "读取镜头详情", "status": "done", "ms": 25, "detail": "、".join(cids[:3])}
+            )
+
+        # 3b) 左侧当前选中项（章节 / 镜头 / 集）自动注入
+        sel = selection if isinstance(selection, dict) else {}
+        sel_kind = str(sel.get("kind") or "").strip().lower()
+        if sel_kind == "chapter":
+            try:
+                ch_no = int(sel.get("chapter") or 0)
+                novel = store.load_novel(nid)
+                ch = next(
+                    (c for c in (novel.get("chapters") or []) if int(c.get("number") or 0) == ch_no),
+                    None,
+                )
+                if ch:
+                    body_txt = str(ch.get("text") or ch.get("draft") or "").strip()
+                    outline_txt = json.dumps(ch.get("outline") or {}, ensure_ascii=False) if ch.get("outline") else ""
+                    result["context_parts"].append(
+                        f"【当前选中章节】第{ch_no}章《{ch.get('title') or ''}》"
+                        + (f" 细纲：{outline_txt[:300]}" if outline_txt else "")
+                        + (f"\n正文节选：{body_txt[:1200]}" if body_txt else "\n（正文尚未生成）")
+                    )
+                    result["steps"].append(
+                        {"name": "注入当前选中章节", "status": "done", "ms": 15, "detail": f"第{ch_no}章"}
+                    )
+            except Exception:
+                pass
+        elif sel_kind == "clip":
+            try:
+                sel_cid = str(sel.get("clip_id") or "").strip().upper()
+                if sel_cid and sel_cid not in cids:
+                    detail = chat_tasks.clip_detail(store, nid, sel_cid)
+                    if not detail.get("error"):
+                        result["blocks"].append(chat_tasks.preview_block(detail))
+                        shot = detail.get("shot") or {}
+                        result["context_parts"].append(
+                            f"【当前选中镜头】{sel_cid} 第{detail.get('ep')}集 状态={detail.get('status')} 时长={shot.get('target_sec')}s\n"
+                            f"画面：{shot.get('visual')}\n台词：{shot.get('dialogue')}\n"
+                            f"人物：{'、'.join(shot.get('cast') or [])}"
+                        )
+                        result["steps"].append(
+                            {"name": "注入当前选中镜头", "status": "done", "ms": 15, "detail": sel_cid}
+                        )
+            except Exception:
+                pass
+        elif sel_kind == "episode":
+            try:
+                ep_no = int(sel.get("ep") or 0)
+                proj = chat_tasks.load_project(store, nid) or {}
+                ep_obj = next(
+                    (e for e in (proj.get("episodes") or []) if int(e.get("index") or 0) == ep_no),
+                    None,
+                )
+                if ep_obj:
+                    n_clips = len(ep_obj.get("clips") or [])
+                    result["context_parts"].append(
+                        f"【当前选中集】第{ep_no}集《{ep_obj.get('title') or ''}》 共 {n_clips} 镜 状态={ep_obj.get('status') or '—'}"
+                    )
+                    result["steps"].append(
+                        {"name": "注入当前选中集", "status": "done", "ms": 12, "detail": f"第{ep_no}集"}
+                    )
+            except Exception:
+                pass
+
+        # 4) 向量 + 关键词混合检索（带出处）
+        hits = []
+        try:
+            hits = chat_tasks.hybrid_search(store, nid, text, limit=6)
+        except Exception:
+            hits = []
+        if hits:
+            lines = [f"- [{h.get('ref_label')}] {h.get('text')}" for h in hits]
+            result["context_parts"].append(
+                "【作品检索结果（向量+关键词，结果必须带出处引用）】\n" + "\n".join(lines)
+            )
+            if is_ctrl and (
+                chat_tasks.detect_search_intent(text)
+                or _re.search(r"第\s*\d+\s*章|第几章|哪里|在哪|改过|写过", text)
+            ):
+                result["blocks"].append(chat_tasks.search_block("检索结果（带出处）", hits))
+            result["steps"].append(
+                {"name": "向量+关键词检索", "status": "done", "ms": 35, "detail": f"命中 {len(hits)} 条"}
+            )
+
+        # 5) 高风险 / 批量操作 → 确认卡
+        if is_ctrl:
+            action_spec = chat_tasks.detect_action_request(text, nid)
+            if action_spec:
+                try:
+                    card = chat_confirm.build_action_card(store, chat_id, action_spec, nid)
+                    result["blocks"].append(chat_confirm.public_card(card))
+                    result["context_parts"].append(
+                        f"【已生成确认卡】{action_spec.get('title')}：请告知作者核对后点「确认执行」，不要声称已经执行。"
+                    )
+                    result["steps"].append(
+                        {
+                            "name": "生成操作确认卡",
+                            "status": "done",
+                            "ms": 10,
+                            "detail": str(action_spec.get("title") or ""),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result["context_parts"].append(f"（生成确认卡失败：{exc}）")
+
+            routing_patch = self._detect_routing_patch(text)
+            if routing_patch:
+                before_cfg = (store.load_settings() or {}).get("video_routing") or {}
+                changes = [
+                    {"label": k, "before": str(before_cfg.get(k)), "after": str(v)}
+                    for k, v in routing_patch.items()
+                ]
+                card = chat_confirm.create_card(
+                    store,
+                    chat_id=chat_id,
+                    kind="update_routing",
+                    title="调整视频路由 / 预算",
+                    summary="修改视频路由策略或单集预算上限。",
+                    novel_id=nid,
+                    payload=routing_patch,
+                    changes=changes,
+                    impact="仅影响后续新入队的渲染任务；进行中的批次不受影响。",
+                    risk="medium",
+                )
+                result["blocks"].append(chat_confirm.public_card(card))
+                result["context_parts"].append(
+                    "【已生成确认卡】调整路由/预算：请告知作者核对后点「确认执行」，不要声称已经执行。"
+                )
+                result["steps"].append(
+                    {"name": "生成路由修改确认卡", "status": "done", "ms": 10, "detail": str(routing_patch)}
+                )
+
+            if agent_id == "advisor":
+                clip_patch = self._detect_clip_patch(text)
+                if clip_patch:
+                    detail = chat_tasks.clip_detail(store, nid, clip_patch["clip_id"])
+                    shot = detail.get("shot") or {}
+                    changes = []
+                    for key, label in (("visual", "画面"), ("dialogue", "台词"), ("target_sec", "时长")):
+                        if key in clip_patch:
+                            changes.append(
+                                {
+                                    "label": f"{clip_patch['clip_id']} {label}",
+                                    "before": str(shot.get(key) or ""),
+                                    "after": str(clip_patch[key]),
+                                }
+                            )
+                    card = chat_confirm.create_card(
+                        store,
+                        chat_id=chat_id,
+                        kind="patch_clip",
+                        title=f"修改镜头 {clip_patch['clip_id']}",
+                        summary="修改单个镜头字段（修改前自动留快照）。",
+                        novel_id=nid,
+                        payload=clip_patch,
+                        changes=changes,
+                        impact="只改分镜/剧本字段；不重跑不会立刻消耗 GPU。",
+                        risk="medium",
+                    )
+                    result["blocks"].append(chat_confirm.public_card(card))
+                    result["context_parts"].append(
+                        f"【已生成确认卡】修改镜头 {clip_patch['clip_id']}：请告知作者核对后点「确认执行」，不要声称已经执行。"
+                    )
+
+                # 低风险单字段直接修改：改前自动留快照
+                patch = self._detect_direct_book_patch(text)
+                if patch:
+                    try:
+                        novel = store.load_novel(nid)
+                        old_meta = novel.get("meta") or {}
+                        old_chapter = {}
+                        ch_no = int(patch.get("chapter_number") or 0)
+                        if ch_no:
+                            for ch in novel.get("chapters") or []:
+                                if int(ch.get("number") or 0) == ch_no:
+                                    old_chapter = ch
+                                    break
+                        snap_meta = store.snapshot_novel(nid, label="chat-direct-patch")
+                        applied = chat_confirm.apply_book_patch(store, nid, patch)
+                        names = {
+                            "title": "书名",
+                            "genre": "题材",
+                            "style": "风格",
+                            "topic": "主题",
+                        }
+                        changes = []
+                        for key, val in patch.items():
+                            if key == "chapter_number":
+                                continue
+                            if key == "chapter_text":
+                                changes.append(
+                                    {
+                                        "label": f"第{ch_no}章正文",
+                                        "before": str(old_chapter.get("text") or "")[:60] or "（空）",
+                                        "after": str(val)[:80] + ("…" if len(str(val)) > 80 else ""),
+                                    }
+                                )
+                            else:
+                                changes.append(
+                                    {
+                                        "label": names.get(key, key),
+                                        "before": str(old_meta.get(key) or "（空）"),
+                                        "after": str(val),
+                                    }
+                                )
+                        result["blocks"].append(
+                            {
+                                "type": "steps",
+                                "data": {
+                                    "title": "已直接修改并留快照（可撤回）",
+                                    "summary": f"快照：{snap_meta.get('snapshot', '')}",
+                                    "steps": [
+                                        {
+                                            "name": f"{c.get('label')}：{c.get('before')} → {c.get('after')}",
+                                            "status": "done",
+                                            "ms": 0,
+                                            "detail": "",
+                                        }
+                                        for c in changes
+                                    ],
+                                },
+                            }
+                        )
+                        result["snapshot_name"] = snap_meta.get("snapshot") or ""
+                        result["context_parts"].append(
+                            f"【已直接修改并留快照】字段：{', '.join(applied.get('applied') or [])}；"
+                            f"快照 {snap_meta.get('snapshot', '')}，可撤回。请在答复中确认已改。"
+                        )
+                        result["steps"].append(
+                            {
+                                "name": "修改作品数据并留快照",
+                                "status": "done",
+                                "ms": 30,
+                                "detail": ", ".join(applied.get("applied") or []),
+                            }
+                        )
+                        result["snapshot"] = chat_tasks.task_snapshot(store, nid, chat)
+                    except Exception as exc:  # noqa: BLE001
+                        result["context_parts"].append(f"【直接修改失败】{exc}；请如实告知作者。")
+        return result
+
+    def _stream_one_round(
+        self,
+        chat: dict,
+        text: str,
+        agent_meta: dict,
+        chat_id: str,
+        *,
+        novel_id: str,
+        round_no: int = 0,
+        selection: dict | None = None,
+    ):
+        """执行一轮：检索/分析 → 真实数据上下文 → meta/block/token → 保存。返回结果 dict。"""
+        from app import chat_runtime as runtime
         from app.contextkit import answer_clock_plain, is_pure_clock_question
 
-        text = (user_text or "").strip()
-        if not text:
-            yield {"event": "error", "message": "先说一句你的想法。"}
-            return
-        agent_meta = resolve_chat_agent(agent, text)
-        chat = self.use("load_chat", chat_id=chat_id)
-        chat["messages"].append({"role": "user", "content": text})
-        self.use("save_chat", chat=chat)
         if is_pure_clock_question(text):
             reply = answer_clock_plain()
             yield {
@@ -638,6 +1104,7 @@ class IdeationAgent(Agent):
                 "agent_id": agent_meta["id"],
                 "agents": [agent_meta["brief_name"]],
                 "skills": [],
+                "followup": round_no > 0,
                 "research": {
                     "used": True,
                     "query": "system_clock_Asia/Shanghai",
@@ -653,6 +1120,7 @@ class IdeationAgent(Agent):
                     "agent_id": agent_meta["id"],
                     "agents": [agent_meta["brief_name"]],
                     "skills": [],
+                    "blocks": [],
                 }
             )
             chat["last_research"] = {
@@ -661,21 +1129,35 @@ class IdeationAgent(Agent):
                 "clock": True,
             }
             saved = self.use("save_chat", chat=chat)
-            yield {"event": "done", "chat": saved}
-            return
+            return {"chat": saved, "aborted": False, "steps": []}
+
         from app.searchkit import needs_explicit_web, needs_research, rewrite_query
+
+        # 还没开始输出最终回复时收到的排队消息：并入本轮一起答
+        queued = runtime.drain_queue(chat_id)
+        if queued:
+            merged_msgs = []
+            for q in queued:
+                item = {"role": "user", "content": q["text"]}
+                chat["messages"].append(item)
+                merged_msgs.append(item)
+            chat["queued_messages"] = []
+            self.use("save_chat", chat=chat)
+            text = text + "\n" + "\n".join(q["text"] for q in queued)
+            yield {"event": "queued_merged", "messages": merged_msgs, "note": "排队消息已并入本轮一起回复"}
 
         # 短跟进（如「不要虚构，要真实」）拼上一条用户原话再检索
         search_text = text
         if len(rewrite_query(text)) < 8 or (
-            needs_research(text) and not any(c.isalnum() or ("\u4e00" <= c <= "\u9fff") for c in rewrite_query(text))
+            needs_research(text)
+            and not any(c.isalnum() or ("\u4e00" <= c <= "\u9fff") for c in rewrite_query(text))
         ):
             prev_users = [
                 m.get("content") or ""
                 for m in (chat.get("messages") or [])
                 if m.get("role") == "user"
             ]
-            if len(prev_users) >= 2:
+            if len(prev_users) >= 2 and "\n" not in str(text) and len(text) < 80:
                 search_text = f"{prev_users[-2]}\n{text}"
 
         force_web = needs_explicit_web(text) or needs_explicit_web(search_text)
@@ -688,6 +1170,9 @@ class IdeationAgent(Agent):
             if will_search
             else f"本轮：{flow_word} → 答复"
         )
+        if runtime.is_aborted(chat_id):
+            yield {"event": "stopped", "message": "已停止本轮回复；后台任务与渲染队列未受影响。"}
+            return {"chat": self.use("load_chat", chat_id=chat_id), "aborted": True, "steps": []}
         if will_search:
             yield {
                 "event": "progress",
@@ -697,6 +1182,7 @@ class IdeationAgent(Agent):
                 "flow_label": flow_label,
                 "pct": 15,
             }
+        runtime.set_stage(chat_id, "search")
         system, used = self._chat_system(text, agent=agent_meta["id"])
         t_search = time.perf_counter()
         research = self._research_context(search_text, force=force_web)
@@ -723,11 +1209,14 @@ class IdeationAgent(Agent):
                 system = system + f"\n\n【按需技能 · research.md】\n{body}"
                 used.append("research.md")
         used = [s for s in used if s != "writing.md"]
+        if runtime.is_aborted(chat_id):
+            yield {"event": "stopped", "message": "已停止本轮回复；后台任务与渲染队列未受影响。"}
+            return {"chat": self.use("load_chat", chat_id=chat_id), "aborted": True, "steps": []}
 
         yield {
             "event": "progress",
             "step": "ideation",
-            "label": agent_meta["flow"],
+            "label": flow_word,
             "detail": (
                 f"联网摘要就绪（网页{research.get('web_hits', 0)}/共{n_hits}）· {agent_meta['brief_name']} 分析中…"
                 if will_search
@@ -737,6 +1226,7 @@ class IdeationAgent(Agent):
             "pct": 45,
             "ms": search_ms,
         }
+        runtime.set_stage(chat_id, "ideation")
         novel = self._focus_novel()
         agent_pack = self._agent_briefs(
             text, research=research, novel=novel, agent=agent_meta["id"]
@@ -744,6 +1234,18 @@ class IdeationAgent(Agent):
         for row in agent_pack.get("timings") or []:
             research["timings"].append(row)
         agents = list(agent_pack.get("agents") or [agent_meta["brief_name"]])
+
+        # 真实数据上下文 + 富卡片块（任务快照/表格/预览/确认卡/检索出处）
+        ctx = self._context_and_blocks(
+            chat,
+            text,
+            agent_meta["id"],
+            novel_id or str(chat.get("novel_id") or ""),
+            chat_id,
+            selection=selection,
+        )
+        if ctx.get("novel_id") and not chat.get("novel_id"):
+            chat["novel_id"] = ctx["novel_id"]
 
         yield {
             "event": "progress",
@@ -754,7 +1256,11 @@ class IdeationAgent(Agent):
             "pct": 75,
         }
         messages = self._messages_unified(
-            chat, system=system, research=research, agent_pack=agent_pack
+            chat,
+            system=system,
+            research=research,
+            agent_pack=agent_pack,
+            context_extra="\n".join(ctx.get("context_parts") or []),
         )
         model_name = ""
         try:
@@ -768,6 +1274,7 @@ class IdeationAgent(Agent):
             "agents": agents,
             "skills": used,
             "flow_label": flow_label,
+            "followup": round_no > 0,
             "research": {
                 "used": bool(research.get("used")),
                 "query": research.get("query") or "",
@@ -783,17 +1290,91 @@ class IdeationAgent(Agent):
                 },
             },
         }
+        blocks = list(ctx.get("blocks") or [])
+        for blk in blocks:
+            yield {"event": "block", "block": blk}
+
+        # 实时执行步骤卡：先发一版（历史步骤 done + 「生成答复」running），完成后原位更新
+        import uuid as _uuid
+
+        steps_block_id = f"steps-{_uuid.uuid4().hex[:8]}"
+
+        def _timing_step_dicts(rows: list[dict]) -> list[dict]:
+            out = []
+            for row in rows:
+                step_key = str(row.get("step") or "")
+                step_name = {
+                    "search": "联网/本地检索摘要",
+                    "ideation": "创意/任务分析",
+                    "reply": "生成答复",
+                }.get(step_key, step_key or "步骤")
+                detail_parts = []
+                if row.get("model"):
+                    detail_parts.append(f"模型 {row.get('model')}")
+                if step_key == "search":
+                    detail_parts.append(f"命中 {row.get('hits', 0)}")
+                if row.get("skipped"):
+                    detail_parts.append("已跳过（任务类直接读取真实数据）")
+                out.append(
+                    {
+                        "name": step_name,
+                        "status": "done",
+                        "ms": int(row.get("ms") or 0),
+                        "detail": " · ".join(detail_parts),
+                    }
+                )
+            return out
+
+        def _build_steps_block(entries: list[dict], *, aborted: bool = False) -> dict:
+            total_ms = sum(int(x.get("ms") or 0) for x in entries)
+            return {
+                "type": "steps",
+                "data": {
+                    "block_id": steps_block_id,
+                    "title": "执行步骤",
+                    "summary": " · ".join(
+                        [
+                            f"{len(entries)} 步",
+                            f"共 {total_ms / 1000:.1f}s",
+                            f"{agent_meta['label']}",
+                        ]
+                        + (["已停止"] if aborted else [])
+                    ),
+                    "steps": entries,
+                },
+            }
+
+        done_steps = _timing_step_dicts(research.get("timings") or []) + list(ctx.get("steps") or [])
+        reply_step = {
+            "step_id": "reply",
+            "name": "生成答复",
+            "status": "running",
+            "ms": 0,
+            "detail": "正在流式生成…",
+        }
+        live_steps_block = _build_steps_block(done_steps + [reply_step])
+        blocks.append(live_steps_block)
+        yield {"event": "block", "block": live_steps_block}
+
         chunks: list[str] = []
         t_reply = time.perf_counter()
-        # 以前这里写死 2048，长总纲答到一半就被截断（作者看到的是「回复就这些？」）。
-        # 长文给足预算，短文保持轻量。
         reply_budget = 8192 if self._last_user_len(chat) >= 1200 else 4096
+        notice_prefix = (notice + "\n\n") if notice else ""
         if notice:
-            yield {"event": "token", "text": notice + "\n\n"}
+            yield {"event": "token", "text": notice_prefix}
+        aborted = False
+        step_stopped = False
+        runtime.set_stage(chat_id, "reply")
         try:
             for delta in self.llm().stream_chat_messages(
                 messages, temperature=0.7, max_tokens=reply_budget
             ):
+                if runtime.is_aborted(chat_id):
+                    aborted = True
+                    break
+                if runtime.is_step_aborted(chat_id, "reply"):
+                    step_stopped = True
+                    break
                 if not delta:
                     continue
                 chunks.append(delta)
@@ -805,17 +1386,53 @@ class IdeationAgent(Agent):
             )
             chunks = [fallback]
             yield {"event": "token", "text": fallback}
-        reply = "".join(chunks).strip() or "……"
-        if notice:
-            reply = notice + "\n\n" + reply
+        if runtime.is_aborted(chat_id):
+            aborted = True
+        reply = "".join(chunks).strip()
+        if aborted:
+            reply = (reply + "\n\n" if reply else "") + "（已停止本轮回复；后台任务与渲染队列未受影响。）"
+            yield {"event": "stopped", "message": "已停止本轮回复；后台任务与渲染队列未受影响。"}
+        elif step_stopped:
+            reply = (reply + "\n\n" if reply else "") + "（已停止「生成答复」步骤，已保留已输出内容。）"
+            yield {"event": "step_stopped", "step_id": "reply", "message": "已停止「生成答复」步骤；后台任务与队列未受影响。"}
+        elif not reply:
+            reply = "……"
+        if notice_prefix:
+            reply = notice_prefix + reply
         reply_ms = int((time.perf_counter() - t_reply) * 1000)
         _chat_consult_log(
-            f"reply_stream model={model_name or 'write'} ms={reply_ms} chars={len(reply)}"
+            f"reply_stream model={model_name or 'write'} ms={reply_ms} chars={len(reply)} aborted={int(aborted)}"
         )
         timings = list(research.get("timings") or [])
         timings.append(
             {"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True, "stream": True}
         )
+
+        # 折叠执行步骤卡片（原位更新 live 版，保留 block_id）
+        reply_detail = []
+        if model_name:
+            reply_detail.append(f"模型 {model_name}")
+        if step_stopped:
+            reply_step["status"] = "stopped"
+            reply_step["detail"] = " · ".join(reply_detail + ["已停止此步（保留已输出内容）"])
+        else:
+            reply_step["status"] = "done"
+            reply_step["detail"] = " · ".join(reply_detail + ["流式输出"])
+        reply_step["ms"] = reply_ms
+        steps = done_steps + [reply_step]
+        if aborted:
+            steps.append({"name": "本轮已停止", "status": "stopped", "ms": 0, "detail": "后台任务未受影响"})
+        steps_block = _build_steps_block(steps, aborted=bool(aborted))
+        if step_stopped and not aborted:
+            steps_block["data"]["summary"] += " · 已停止此步"
+        for idx, blk in enumerate(blocks):
+            if isinstance(blk, dict) and blk.get("type") == "steps" and (blk.get("data") or {}).get("block_id") == steps_block_id:
+                blocks[idx] = steps_block
+                break
+        else:
+            blocks.append(steps_block)
+        yield {"event": "block", "block": steps_block}
+
         chat["last_research"] = {
             "query": research.get("query"),
             "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
@@ -835,9 +1452,213 @@ class IdeationAgent(Agent):
                 "agent_id": agent_meta["id"],
                 "agents": agents,
                 "skills": used,
+                "blocks": blocks,
+                "stopped": bool(aborted),
             }
         )
         saved = self.use("save_chat", chat=chat)
+        return {"chat": saved, "aborted": bool(aborted), "steps": steps}
+
+    def reply(
+        self,
+        chat_id: str,
+        user_text: str,
+        *,
+        agent: str | None = None,
+        novel_id: str = "",
+        selection: dict | None = None,
+    ) -> dict:
+        from app.contextkit import answer_clock_plain, is_pure_clock_question
+
+        text = (user_text or "").strip()
+        if not text:
+            raise RuntimeError("先说一句你的想法。")
+        agent_meta = resolve_chat_agent(agent, text)
+        chat = self.use("load_chat", chat_id=chat_id)
+        if novel_id and not chat.get("novel_id"):
+            chat["novel_id"] = str(novel_id)
+        chat["messages"].append({"role": "user", "content": text})
+        if is_pure_clock_question(text):
+            reply = answer_clock_plain()
+            chat["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": reply,
+                    "agent": agent_meta["label"],
+                    "agent_id": agent_meta["id"],
+                    "agents": [agent_meta["brief_name"]],
+                    "skills": [],
+                    "blocks": [],
+                }
+            )
+            chat["last_research"] = {
+                "used": True,
+                "query": "system_clock_Asia/Shanghai",
+                "clock": True,
+            }
+            return self.use("save_chat", chat=chat)
+        notice = mismatch_notice(agent_meta["id"], text)
+        create_label = agent_meta.get("create_label") or "根据对话创建书"
+        system, used, research, agent_pack, agents = self._prepare_reply(text, agent=agent_meta["id"])
+        ctx = self._context_and_blocks(
+            chat,
+            text,
+            agent_meta["id"],
+            novel_id or str(chat.get("novel_id") or ""),
+            chat_id,
+            selection=selection,
+        )
+        if ctx.get("novel_id") and not chat.get("novel_id"):
+            chat["novel_id"] = ctx["novel_id"]
+        messages = self._messages_unified(
+            chat,
+            system=system,
+            research=research,
+            agent_pack=agent_pack,
+            context_extra="\n".join(ctx.get("context_parts") or []),
+        )
+        model_name = ""
+        try:
+            model_name = str(getattr(self.llm(), "model", "") or "")
+        except Exception:
+            pass
+        t_reply = time.perf_counter()
+        try:
+            reply = self.ask_text(
+                messages,
+                temperature=0.7,
+                max_tokens=8192 if self._last_user_len(chat) >= 1200 else None,
+            )
+        except LLMError:
+            reply = (
+                "本地模型还没连上。你的话我先记在对话里了。"
+                f"可以继续补充人物、冲突和调性；准备好后点「{create_label}」。"
+            )
+        reply = ((notice + "\n\n") if notice else "") + (reply or "")
+        reply_ms = int((time.perf_counter() - t_reply) * 1000)
+        _chat_consult_log(f"reply model={model_name or 'write'} ms={reply_ms} chars={len(reply or '')}")
+        timings = list(research.get("timings") or [])
+        timings.append({"step": "reply", "model": model_name or "write", "ms": reply_ms, "ok": True})
+        blocks = list(ctx.get("blocks") or [])
+        chat["last_research"] = {
+            "used": bool(research.get("used")),
+            "query": research.get("query") or "",
+            "sources": [h.get("title") for h in (research.get("hits") or [])[:8]],
+            "agents": agents,
+            "agent": agent_meta["label"],
+            "agent_id": agent_meta["id"],
+            "briefs": agent_pack.get("briefs") or {},
+            "timings": timings,
+            "models": agent_pack.get("models") or {},
+            "flow": "search→ideation→reply",
+        }
+        chat["messages"].append(
+            {
+                "role": "assistant",
+                "content": reply.strip(),
+                "agent": agent_meta["label"],
+                "agent_id": agent_meta["id"],
+                "agents": agents,
+                "skills": used,
+                "blocks": blocks,
+            }
+        )
+        return self.use("save_chat", chat=chat)
+
+    def reply_stream(
+        self,
+        chat_id: str,
+        user_text: str,
+        *,
+        agent: str | None = None,
+        novel_id: str = "",
+        selection: dict | None = None,
+    ):
+        """流式对话：支持中止当前轮、排队消息并入/补答；完成后统一发 done。"""
+        from app import chat_runtime as runtime
+
+        text = (user_text or "").strip()
+        if not text:
+            yield {"event": "error", "message": "先说一句你的想法。"}
+            return
+        if runtime.is_stop_command(text):
+            runtime.request_stop(chat_id)
+            chat = self.use("load_chat", chat_id=chat_id)
+            chat["messages"].append({"role": "user", "content": text})
+            reply_txt = (
+                "已停止当前这一轮回复。后台写作/视频渲染任务不受影响；"
+                "如需停止后台任务请说「停止任务」并在确认卡里确认。"
+            )
+            chat["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": reply_txt,
+                    "agent": "总控",
+                    "agent_id": "advisor",
+                    "agents": ["Ideation"],
+                    "skills": [],
+                    "blocks": [],
+                    "stopped": True,
+                }
+            )
+            saved = self.use("save_chat", chat=chat)
+            yield {
+                "event": "meta",
+                "agent": "总控",
+                "agent_id": "advisor",
+                "agents": ["Ideation"],
+                "skills": [],
+                "stop": True,
+                "research": {"used": False},
+            }
+            yield {"event": "token", "text": reply_txt}
+            yield {"event": "done", "chat": saved}
+            return
+        runtime.clear_stop(chat_id)
+        agent_meta = resolve_chat_agent(agent, text)
+        chat = self.use("load_chat", chat_id=chat_id)
+        if novel_id and not chat.get("novel_id"):
+            chat["novel_id"] = str(novel_id)
+        chat["messages"].append({"role": "user", "content": text})
+        self.use("save_chat", chat=chat)
+        current_text = text
+        current_agent = agent_meta
+        saved = chat
+        for round_no in range(0, 5):
+            result = yield from self._stream_one_round(
+                chat,
+                current_text,
+                current_agent,
+                chat_id,
+                novel_id=novel_id,
+                round_no=round_no,
+                selection=selection,
+            )
+            saved = result.get("chat") or chat
+            chat = saved
+            if result.get("aborted"):
+                break
+            # 回复输出期间收到的排队消息：本轮说完后打包一次性补答
+            queued = runtime.drain_queue(chat_id)
+            if not queued:
+                break
+            merged_msgs = []
+            for q in queued:
+                item = {"role": "user", "content": q["text"]}
+                chat["messages"].append(item)
+                merged_msgs.append(item)
+            chat["queued_messages"] = []
+            saved = self.use("save_chat", chat=chat)
+            yield {
+                "event": "followup_start",
+                "messages": merged_msgs,
+                "chat": saved,
+                "note": f"已合并 {len(queued)} 条排队消息，补答中…",
+            }
+            if round_no >= 3:
+                break
+            current_text = "\n".join(q["text"] for q in queued)
+            current_agent = resolve_chat_agent(queued[-1].get("agent") or agent, current_text)
         yield {"event": "done", "chat": saved}
 
     def create_novel_from_chat(self, chat_id: str, *, format: str = "serial") -> dict:

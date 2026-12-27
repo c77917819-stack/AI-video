@@ -19,11 +19,27 @@ class NovelEngine:
     def system_catalog(self) -> dict:
         return self.orch.system_catalog()
 
-    def chat_reply(self, chat_id: str, user_text: str, agent: str = "") -> dict:
-        return self.orch.chat_reply(chat_id, user_text, agent=agent)
+    def chat_reply(
+        self,
+        chat_id: str,
+        user_text: str,
+        agent: str = "",
+        novel_id: str = "",
+        selection: dict | None = None,
+    ) -> dict:
+        return self.orch.chat_reply(chat_id, user_text, agent=agent, novel_id=novel_id, selection=selection)
 
-    def chat_reply_stream(self, chat_id: str, user_text: str, agent: str = ""):
-        return self.orch.chat_reply_stream(chat_id, user_text, agent=agent)
+    def chat_reply_stream(
+        self,
+        chat_id: str,
+        user_text: str,
+        agent: str = "",
+        novel_id: str = "",
+        selection: dict | None = None,
+    ):
+        return self.orch.chat_reply_stream(
+            chat_id, user_text, agent=agent, novel_id=novel_id, selection=selection
+        )
 
     def chat_agents(self) -> list[dict]:
         return self.orch.chat_agents()

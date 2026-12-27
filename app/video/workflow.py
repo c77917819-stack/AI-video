@@ -455,3 +455,50 @@ def status_payload(proj: dict[str, Any]) -> dict[str, Any]:
             "products": ["episodes[].clips.assets.storyboard", "tts", "clip", "assemble"],
         },
     }
+
+
+def confirm_scene_script(
+    proj: dict[str, Any],
+    episode_id: str | int,
+    scene_id: str,
+    *,
+    confirmed: bool = True,
+) -> dict[str, Any]:
+    """Record per-scene script confirmation before batch rendering to reduce rework."""
+    wf = proj.setdefault("workflow", {})
+    sc_map = wf.setdefault("scene_confirmations", {})
+    ep_key = str(episode_id)
+    ep_map = sc_map.setdefault(ep_key, {})
+    ep_map[str(scene_id)] = bool(confirmed)
+    return dict(ep_map)
+
+
+def is_scene_script_confirmed(
+    proj: dict[str, Any],
+    episode_id: str | int,
+    scene_id: str,
+) -> bool:
+    sc_map = ((proj or {}).get("workflow") or {}).get("scene_confirmations") or {}
+    ep_map = sc_map.get(str(episode_id)) or {}
+    return bool(ep_map.get(str(scene_id)))
+
+
+def unconfirmed_scenes(
+    proj: dict[str, Any],
+    episode_id: str | int,
+    scene_ids: list[str],
+) -> list[str]:
+    return [str(sid) for sid in (scene_ids or []) if not is_scene_script_confirmed(proj, episode_id, str(sid))]
+
+
+def require_scene_confirmed(
+    proj: dict[str, Any],
+    episode_id: str | int,
+    scene_id: str,
+) -> None:
+    if not is_scene_script_confirmed(proj, episode_id, scene_id):
+        raise WorkflowGateError(
+            "scene_script_confirm",
+            f"render:{episode_id}:{scene_id}",
+            f"场次 {scene_id}（第 {episode_id} 集）剧本尚未逐场确认，请先确认该场剧本后再批量出片以减少返工。",
+        )

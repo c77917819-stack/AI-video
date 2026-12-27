@@ -44,6 +44,18 @@ DEFAULT_SETTINGS = {
     "book_chapters": 20,
     "words_per_chapter": 1800,  # 默认章长约 1500–2000，可配置
     "auto_commit": False,
+    "video_routing": {
+        "local_enabled": True,
+        "h3_enabled": True,
+        "ltx_enabled": True,
+        "lipsync_policy": "local_h3_only",
+        "post_lipsync_confirmed": False,
+        "budget_per_episode": 20.0,
+        "allow_complex_direct_api": True,
+        "allow_local_fail_upgrade_api": True,
+        "allow_api_fail_fallback_local": True,
+        "video_apis": [],
+    },
 }
 
 
@@ -156,24 +168,66 @@ class Store:
         self.chats.mkdir(parents=True, exist_ok=True)
         self.settings_path = root / "settings.json"
         self.active_chat_path = root / "active_chat.json"
+        self.locks_dir = root / "locks"
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- cross-process file locks (chat tools vs background workers) ---
+    def novel_lock(self, novel_id: str):
+        from app.filelock import file_lock
+
+        return file_lock(self.locks_dir / f"novel-{novel_id}.lock")
+
+    def project_lock(self, novel_id: str):
+        from app.filelock import file_lock
+
+        return file_lock(self.locks_dir / f"project-{novel_id}.lock")
+
+    def chat_lock(self, chat_id: str):
+        from app.filelock import file_lock
+
+        return file_lock(self.locks_dir / f"chat-{chat_id}.lock")
+
+    def settings_lock(self):
+        from app.filelock import file_lock
+
+        return file_lock(self.locks_dir / "settings.lock")
 
     def load_settings(self) -> dict:
+        from app.video.routing_config import default_video_routing, normalize_video_routing
+
         if not self.settings_path.exists():
-            return dict(DEFAULT_SETTINGS)
+            out = dict(DEFAULT_SETTINGS)
+            out["video_routing"] = default_video_routing()
+            return out
         data = json.loads(self.settings_path.read_text(encoding="utf-8"))
         merged = dict(DEFAULT_SETTINGS)
         merged.update(data)
+        merged["video_routing"] = normalize_video_routing(
+            merged.get("video_routing"),
+            data_root=self.root,
+            persist_inline_secrets=False,
+        )
         return merged
 
     def save_settings(self, data: dict) -> dict:
-        current = self.load_settings()
-        for key in DEFAULT_SETTINGS:
-            if key in data and data[key] is not None:
-                current[key] = data[key]
-        self.settings_path.write_text(
-            json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return current
+        from app.video.routing_config import normalize_video_routing
+
+        with self.settings_lock():
+            current = self.load_settings()
+            for key in DEFAULT_SETTINGS:
+                if key in data and data[key] is not None:
+                    if key == "video_routing":
+                        current[key] = normalize_video_routing(
+                            data[key],
+                            data_root=self.root,
+                            persist_inline_secrets=True,
+                        )
+                    else:
+                        current[key] = data[key]
+            tmp = self.settings_path.with_name(self.settings_path.name + ".tmp")
+            tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.settings_path)
+            return current
 
     def list_novels(self) -> list[dict]:
         items = []
@@ -231,6 +285,7 @@ class Store:
                     "topic": novel["meta"].get("topic", ""),
                     "format": novel["meta"].get("format") or "serial",
                     "project_type": novel["meta"].get("project_type") or novel["meta"].get("format") or "serial",
+                    "chat_id": novel.get("chat_id") or novel["meta"].get("chat_id") or "",
                     "derived_from": novel["meta"].get("adapted_from") or novel["meta"].get("source_novel_id") or "",
                     "source_format": novel["meta"].get("source_format") or "",
                     "updated_at": novel.get("updated_at", ""),
@@ -308,12 +363,41 @@ class Store:
                 return json.loads(path.read_text(encoding="utf-8"))
         return self.new_chat()
 
-    def new_chat(self) -> dict:
+    def new_chat(self, novel_id: str = "", archive: bool = True) -> dict:
+        # 新开会话前，把当前活跃会话（含排队消息/卡片）归档保存，历史可回看。
+        if archive and self.active_chat_path.exists():
+            try:
+                old_id = json.loads(self.active_chat_path.read_text(encoding="utf-8")).get("id")
+                if old_id:
+                    old_path = self.chats / f"{old_id}.json"
+                    if old_path.exists():
+                        old = json.loads(old_path.read_text(encoding="utf-8"))
+                        if isinstance(old, dict) and old.get("id"):
+                            # 开书对话归档：旧会话若还没绑定作品，从提案卡/草稿里推断并归到新建作品
+                            if not str(old.get("novel_id") or "").strip():
+                                inferred = ""
+                                for m in reversed(old.get("messages") or []):
+                                    if not isinstance(m, dict):
+                                        continue
+                                    pp = m.get("project_proposal")
+                                    if isinstance(pp, dict) and str(pp.get("novel_id") or "").strip():
+                                        inferred = str(pp.get("novel_id") or "").strip()
+                                        break
+                                if not inferred and isinstance(old.get("draft"), dict):
+                                    inferred = str((old.get("draft") or {}).get("novel_id") or "").strip()
+                                if inferred:
+                                    old["novel_id"] = inferred
+                            old["archived"] = True
+                            old["archived_at"] = _now()
+                            self.save_chat(old)
+            except Exception:
+                pass
         chat_id = uuid.uuid4().hex[:12]
         chat = {
             "id": chat_id,
             "created_at": _now(),
             "updated_at": _now(),
+            "novel_id": str(novel_id or "").strip(),
             "messages": [
                 {
                     "role": "assistant",
@@ -336,14 +420,88 @@ class Store:
         path = self.chats / f"{chat_id}.json"
         if not path.exists():
             raise FileNotFoundError(chat_id)
-        return json.loads(path.read_text(encoding="utf-8"))
+        chat = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(chat, dict):
+            chat.setdefault("messages", [])
+            chat.setdefault("novel_id", "")
+        return chat
 
     def save_chat(self, chat: dict) -> dict:
-        chat["updated_at"] = _now()
-        (self.chats / f"{chat['id']}.json").write_text(
-            json.dumps(chat, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return chat
+        with self.chat_lock(str(chat.get("id") or "")):
+            chat["updated_at"] = _now()
+            tmp = self.chats / f"{chat['id']}.json.tmp"
+            tmp.write_text(json.dumps(chat, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.chats / f"{chat['id']}.json")
+            return chat
+
+    def link_chat_novel(self, chat_id: str, novel_id: str) -> dict:
+        """把会话绑定到作品（每本书可有多段历史会话，按 novel_id 过滤）。"""
+        cid = str(chat_id or "").strip()
+        nid = str(novel_id or "").strip()
+        if not cid or not nid:
+            raise FileNotFoundError(chat_id or novel_id)
+        chat = self.load_chat(cid)
+        chat["novel_id"] = nid
+        return self.save_chat(chat)
+
+    def list_chats(self, *, novel_id: str = "", limit: int = 50) -> list[dict]:
+        """列出历史对话（可按作品过滤），供对话历史抽屉/作品历史会话列表使用。"""
+        active_id = ""
+        try:
+            if self.active_chat_path.exists():
+                active_id = str(json.loads(self.active_chat_path.read_text(encoding="utf-8")).get("id") or "")
+        except Exception:
+            active_id = ""
+        nid_filter = str(novel_id or "").strip()
+        items: list[dict] = []
+        for fp in self.chats.glob("*.json"):
+            try:
+                c = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            msgs = c.get("messages") or []
+            linked_nid = str(c.get("novel_id") or "")
+            if not linked_nid:
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("novel_id"):
+                        linked_nid = str(m.get("novel_id"))
+                        break
+            if nid_filter and linked_nid != nid_filter:
+                continue
+            title = str(c.get("title") or "").strip()
+            if not title:
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        txt = " ".join(str(m.get("content") or "").split())
+                        if txt:
+                            title = txt[:28] + ("…" if len(txt) > 28 else "")
+                            break
+            if not title:
+                title = "新对话"
+            last_txt = ""
+            for m in reversed(msgs):
+                if isinstance(m, dict) and str(m.get("content") or "").strip():
+                    last_txt = " ".join(str(m.get("content") or "").split())[:60]
+                    break
+            queued = c.get("queued_messages") or []
+            items.append(
+                {
+                    "id": c.get("id"),
+                    "title": title,
+                    "preview": last_txt,
+                    "novel_id": linked_nid,
+                    "message_count": len([m for m in msgs if isinstance(m, dict) and m.get("role") in {"user", "assistant"}]),
+                    "queued_count": len(queued) if isinstance(queued, list) else 0,
+                    "created_at": c.get("created_at") or "",
+                    "updated_at": c.get("updated_at") or c.get("created_at") or "",
+                    "active": c.get("id") == active_id,
+                    "archived": bool(c.get("archived")),
+                }
+            )
+        items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return items[: max(1, int(limit))]
 
     def novel_dir(self, novel_id: str) -> Path:
         path = self.novels / novel_id
@@ -386,6 +544,11 @@ class Store:
         return novel
 
     def save_novel(self, novel: dict) -> dict:
+        nid = str((novel or {}).get("id") or "")
+        with self.novel_lock(nid):
+            return self._save_novel_locked(novel)
+
+    def _save_novel_locked(self, novel: dict) -> dict:
         novel = normalize_novel(novel)
         novel["updated_at"] = _now()
         # keep legacy field synced
@@ -435,6 +598,10 @@ class Store:
 
     def snapshot_novel(self, novel_id: str, *, label: str = "") -> dict:
         """Copy current novel folder into snapshots/ for rollback."""
+        with self.novel_lock(novel_id):
+            return self._snapshot_novel_locked(novel_id, label=label)
+
+    def _snapshot_novel_locked(self, novel_id: str, *, label: str = "") -> dict:
         src = self.novel_dir(novel_id)
         # ensure chapter files exist
         novel = self.load_novel(novel_id)
@@ -458,6 +625,44 @@ class Store:
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         return meta
+
+    def list_snapshots(self, novel_id: str) -> list[dict]:
+        root = self.novel_dir(novel_id) / "snapshots"
+        items: list[dict] = []
+        if root.is_dir():
+            for d in sorted(root.iterdir(), reverse=True):
+                meta_path = d / "snapshot.json"
+                if meta_path.is_file():
+                    try:
+                        items.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                    except Exception:
+                        items.append({"id": novel_id, "snapshot": d.name})
+        return items
+
+    def restore_snapshot(self, novel_id: str, snapshot_name: str) -> dict:
+        """把某个快照的 novel.json / chapters 写回作品目录（回滚）。"""
+        src_root = self.novel_dir(novel_id) / "snapshots"
+        snap = (src_root / str(snapshot_name)).resolve()
+        if not str(snap).startswith(str(src_root.resolve())) or not snap.is_dir():
+            raise FileNotFoundError(snapshot_name)
+        if not (snap / "novel.json").is_file():
+            raise FileNotFoundError(f"快照缺少 novel.json：{snapshot_name}")
+        folder = self.novel_dir(novel_id)
+        tmp = folder / "novel.json.restore.tmp"
+        tmp.write_bytes((snap / "novel.json").read_bytes())
+        tmp.replace(folder / "novel.json")
+        chapters_src = snap / "chapters"
+        chapters_dst = folder / "chapters"
+        chapters_dst.mkdir(parents=True, exist_ok=True)
+        keep = set()
+        if chapters_src.is_dir():
+            for fp in chapters_src.glob("*.json"):
+                keep.add(fp.name)
+                (chapters_dst / fp.name).write_bytes(fp.read_bytes())
+        for fp in chapters_dst.glob("*.json"):
+            if fp.name not in keep:
+                fp.unlink(missing_ok=True)
+        return {"id": novel_id, "restored": str(snapshot_name)}
 
     def export_zip(self, novel_id: str) -> Path:
         novel = self.load_novel(novel_id)

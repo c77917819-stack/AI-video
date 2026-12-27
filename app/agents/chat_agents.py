@@ -17,10 +17,11 @@ SHORT_DRAMA_SKILLS: tuple[str, ...] = (
 CHAT_AGENTS: tuple[dict, ...] = (
     {
         "id": "short_drama",
-        "label": "短剧编剧",
-        "mention": "@短剧编剧",
+        "label": "短剧",
+        "mention": "@短剧",
         "aliases": (
             "短剧编剧",
+            "短剧",
             "短剧",
             "短剧场次",
             "爆款短剧",
@@ -37,11 +38,12 @@ CHAT_AGENTS: tuple[dict, ...] = (
         "create_format": "short_drama",
         "create_label": "根据对话创建短剧",
         "quick": True,
+        "primary": True,
     },
     {
         "id": "short_story",
-        "label": "番茄短篇",
-        "mention": "@番茄短篇",
+        "label": "短篇",
+        "mention": "@短篇",
         "aliases": (
             "番茄短篇",
             "短篇",
@@ -60,11 +62,12 @@ CHAT_AGENTS: tuple[dict, ...] = (
         "create_format": "short_story",
         "create_label": "根据对话创建短篇",
         "quick": True,
+        "primary": True,
     },
     {
         "id": "serial",
-        "label": "长篇小说",
-        "mention": "@长篇小说",
+        "label": "长篇",
+        "mention": "@长篇",
         "aliases": (
             "长篇小说",
             "长篇",
@@ -82,6 +85,7 @@ CHAT_AGENTS: tuple[dict, ...] = (
         "create_format": "serial",
         "create_label": "根据对话创建书",
         "quick": True,
+        "primary": True,
     },
     {
         "id": "worldbuilding",
@@ -103,7 +107,8 @@ CHAT_AGENTS: tuple[dict, ...] = (
         "desc": "世界观体系 / 角色小传 / 人物关系与反差",
         "create_format": "serial",
         "create_label": "根据对话创建书",
-        "quick": True,
+        "quick": False,
+        "primary": False,
     },
     {
         "id": "episode_plan",
@@ -129,20 +134,44 @@ CHAT_AGENTS: tuple[dict, ...] = (
         "desc": "集数 / 每集时长 / 钩子与反转节奏（短剧向）",
         "create_format": "short_drama",
         "create_label": "根据对话创建短剧",
-        "quick": True,
+        "quick": False,
+        "primary": False,
     },
     {
         "id": "advisor",
-        "label": "创意顾问",
-        "mention": "@顾问",
-        "aliases": ("顾问", "创意顾问", "ideation", "advisor", "default", "auto", "创意"),
-        "skills": ["ideation.md", "short_story.md"],
+        "label": "总控",
+        "mention": "@总控",
+        "aliases": (
+            "总控",
+            "总控台",
+            "顾问",
+            "创意顾问",
+            "controller",
+            "chief",
+            "路由",
+            "ideation",
+            "advisor",
+            "default",
+            "auto",
+            "创意",
+        ),
+        "skills": [
+            "chat_director.md",
+            "task_control.md",
+            "book_edit.md",
+            "video_edit.md",
+            "reply_blocks.md",
+            "retrieval_rules.md",
+            "ideation.md",
+            "short_story.md",
+        ],
         "brief_name": "Ideation",
-        "flow": "创意分析",
-        "desc": "默认路由：题材 / 人物 / 冲突澄清与创作方向建议",
+        "flow": "总控判断",
+        "desc": "默认总控：意图路由 / 查状态 / 改书改视频 / 暂停停止任务 / 分派给短剧短篇长篇",
         "create_format": "serial",
         "create_label": "根据对话创建书",
-        "quick": False,
+        "quick": True,
+        "primary": True,
     },
 )
 
@@ -219,6 +248,7 @@ def list_chat_agents(*, include_internal: bool = False) -> list[dict]:
             "create_format": meta.get("create_format") or "serial",
             "create_label": meta.get("create_label") or "根据对话创建书",
             "quick": bool(meta.get("quick")),
+            "primary": bool(meta.get("primary", meta.get("quick"))),
             "default": meta["id"] == DEFAULT_CHAT_AGENT_ID,
         }
         if include_internal:
@@ -248,32 +278,27 @@ def mismatch_notice(agent_id: str, text: str) -> str:
         return ""
     aid = get_chat_agent(agent_id)["id"]
     if aid == "short_drama":
-        if _VIDEO_INTENT_RE.search(t) and not _ADAPT_HINT_RE.search(t):
-            return (
-                "「短剧编剧」只产出结构化短剧底稿（分集大纲/人设/场景/钩子），不写逐章小说，也不直接调度视频/渲染队列。"
-                "创建短剧项目后请在书桌点「进入视频流水线」，按 提纯→集解析→逐场剧本确认→定妆→切片对镜→生成合成 执行。"
-            )
-        if "短剧" in t:
+        if "短剧" in t or _VIDEO_INTENT_RE.search(t):
             return ""
         if _DRAMA_TO_STORY_RE.search(t):
             return (
-                "你当前选的是「短剧编剧」，但你像是在要一篇短篇小说。"
-                "短篇小说请切到 @番茄短篇 / @短故事；本 Agent 只做短剧策划/编剧底稿，不会写成短篇小说、逐章正文或番茄发布。"
+                "你当前选的是「短剧」，但你像是在要一篇短篇小说。"
+                "短篇小说请切到 @番茄短篇 / @短篇；本 Agent 只做短剧策划/编剧底稿，不会写成短篇小说、逐章正文或番茄发布。"
                 "如果想把刚才的想法改成短剧版，直接说「改成短剧」即可。"
             )
-    elif aid in {"short_story", "serial", "advisor", "worldbuilding"}:
+    elif aid in {"short_story", "serial", "worldbuilding"}:
         if _VIDEO_INTENT_RE.search(t) and not _ADAPT_HINT_RE.search(t):
             label = get_chat_agent(aid)["label"]
             if aid == "short_story":
                 return (
-                    "「番茄短篇」只写短篇小说（分章/审校/番茄发布），不调度视频。"
+                    "「番茄短篇」（短篇）只写短篇小说（分章/审校/番茄发布）。做视频可切到 @短剧 或在书桌点改编。"
                     "需要视频请在书桌点「将短篇改编为短剧」：保留原短篇不覆盖，"
                     "新建 derived_project_type=short_drama 的改编项目再走 集解析→逐场剧本→切片；"
                     "或切到 @短剧编剧 先做短剧底稿。"
                 )
             if aid == "serial":
                 return (
-                    "「长篇小说」只写长篇连载，不直接显示视频入口。"
+                    "「长篇」只写长篇连载，不直接显示视频入口。"
                     "如需视频请在书桌点「改编为短剧」：保留原长篇，新建 derived_project_type=short_drama 的短剧项目后再进视频流水线。"
                 )
             return (

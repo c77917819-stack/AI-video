@@ -147,6 +147,7 @@ class SettingsIn(BaseModel):
         description="每章正文目标字数（不是章数）",
     )
     auto_commit: bool | None = None
+    video_routing: dict | None = None
 
     @field_validator("words_per_chapter", mode="before")
     @classmethod
@@ -255,8 +256,42 @@ class JobControlIn(BaseModel):
 
 class ChatMessageIn(BaseModel):
     message: str
-    agent: str = ""  # @选择 的对话 Agent：advisor / short_drama，空则从 @mention 或默认顾问
+    agent: str = ""  # @选择 的对话 Agent：advisor(总控) / short_drama / short_story / serial；空则从 @mention 或默认总控
     chat_id: str = ""  # 指定会话（跟当前作品绑定）；空则用活跃会话
+    novel_id: str = ""  # 当前作品 id（对话同步 desk/video/卡片；空则用会话已绑定作品）
+    selection: dict = Field(default_factory=dict)  # 左侧当前选中项 {kind: chapter|clip|episode, ...}
+
+
+class ChatStopIn(BaseModel):
+    chat_id: str = ""
+
+
+class ChatStepStopIn(BaseModel):
+    chat_id: str = ""
+    step_id: str = ""
+
+
+class ChatConfirmIn(BaseModel):
+    confirm_id: str
+    decision: str = "confirm"  # confirm | cancel
+    chat_id: str = ""
+
+
+class ChatTaskActionIn(BaseModel):
+    chat_id: str = ""
+    novel_id: str = ""
+    action: str  # pause | resume | skip | stop | retry_failed | clear_queue | refresh
+    payload: dict = Field(default_factory=dict)
+
+
+class ChatLinkIn(BaseModel):
+    chat_id: str = ""
+    novel_id: str = ""
+
+
+class ChatVectorSyncIn(BaseModel):
+    novel_id: str = ""
+    force: bool = False
 
 
 class CreateFromChatIn(BaseModel):
@@ -556,11 +591,17 @@ def book_desk_route(novel_id: str) -> RedirectResponse:
 
 @app.get("/api/settings")
 def get_settings() -> dict:
-    return store.load_settings()
+    from app.video.routing_config import sanitize_video_routing_for_response
+
+    s = store.load_settings()
+    s["video_routing"] = sanitize_video_routing_for_response(s.get("video_routing") or {}, data_root=store.root)
+    return s
 
 
 @app.put("/api/settings")
 def put_settings(body: SettingsIn) -> dict:
+    from app.video.routing_config import sanitize_video_routing_for_response
+
     payload = body.model_dump()
     # 防御：把明显像「章数」的值误写入字数字段时，直接中文拒绝（不落盘）
     wpc = payload.get("words_per_chapter")
@@ -572,7 +613,111 @@ def put_settings(body: SettingsIn) -> dict:
                 "请填每章正文目标字数，范围 800～5000，默认 1800；章数请改「全书目标」或「连写章数」。"
             ),
         )
-    return store.save_settings(payload)
+    saved = store.save_settings(payload)
+    saved["video_routing"] = sanitize_video_routing_for_response(saved.get("video_routing") or {}, data_root=store.root)
+    return saved
+
+
+@app.get("/api/video-routing")
+def get_video_routing() -> dict:
+    from app.video.provider_registry import get_routing_runtime
+    from app.video.routing_config import sanitize_video_routing_for_response
+
+    s = store.load_settings()
+    cfg = sanitize_video_routing_for_response(s.get("video_routing") or {}, data_root=store.root)
+    return {"config": cfg, "runtime": get_routing_runtime().get_status_snapshot()}
+
+
+@app.put("/api/video-routing")
+def put_video_routing(body: dict) -> dict:
+    from app.video.provider_registry import get_routing_runtime
+    from app.video.routing_config import sanitize_video_routing_for_response
+
+    saved = store.save_settings({"video_routing": body})
+    cfg = sanitize_video_routing_for_response(saved.get("video_routing") or {}, data_root=store.root)
+    return {"config": cfg, "runtime": get_routing_runtime().get_status_snapshot()}
+
+
+@app.post("/api/video-routing/apis")
+def create_video_api(body: dict) -> dict:
+    from app.video.routing_config import normalize_video_api, sanitize_video_routing_for_response
+
+    s = store.load_settings()
+    vr = dict(s.get("video_routing") or {})
+    apis = list(vr.get("video_apis") or [])
+    new_api = normalize_video_api(body, index=len(apis) + 1, data_root=store.root, persist_inline_secret=True)
+    apis = [a for a in apis if a.get("id") != new_api["id"]]
+    apis.append(new_api)
+    vr["video_apis"] = apis
+    saved = store.save_settings({"video_routing": vr})
+    return {"config": sanitize_video_routing_for_response(saved.get("video_routing") or {}, data_root=store.root), "api_id": new_api["id"]}
+
+
+@app.put("/api/video-routing/apis/{api_id}")
+def update_video_api(api_id: str, body: dict) -> dict:
+    from app.video.routing_config import normalize_video_api, sanitize_video_routing_for_response
+
+    s = store.load_settings()
+    vr = dict(s.get("video_routing") or {})
+    apis = list(vr.get("video_apis") or [])
+    merged = dict(body or {})
+    merged["id"] = api_id
+    updated = normalize_video_api(merged, index=len(apis) + 1, data_root=store.root, persist_inline_secret=True)
+    found = False
+    for i, a in enumerate(apis):
+        if a.get("id") == api_id:
+            apis[i] = updated
+            found = True
+            break
+    if not found:
+        apis.append(updated)
+    vr["video_apis"] = apis
+    saved = store.save_settings({"video_routing": vr})
+    return {"config": sanitize_video_routing_for_response(saved.get("video_routing") or {}, data_root=store.root), "api_id": api_id}
+
+
+@app.delete("/api/video-routing/apis/{api_id}")
+def delete_video_api(api_id: str) -> dict:
+    from app.video.routing_config import VideoApiSecretStore, sanitize_video_routing_for_response
+
+    s = store.load_settings()
+    vr = dict(s.get("video_routing") or {})
+    apis = [a for a in (vr.get("video_apis") or []) if a.get("id") != api_id]
+    vr["video_apis"] = apis
+    VideoApiSecretStore(store.root).delete_key(api_id)
+    saved = store.save_settings({"video_routing": vr})
+    return {"config": sanitize_video_routing_for_response(saved.get("video_routing") or {}, data_root=store.root), "deleted": api_id}
+
+
+@app.post("/api/video-routing/apis/{api_id}/test")
+def test_video_api(api_id: str) -> dict:
+    from app.video.api_adapters import get_adapter
+
+    s = store.load_settings()
+    vr = dict(s.get("video_routing") or {})
+    api_cfg = next((a for a in (vr.get("video_apis") or []) if a.get("id") == api_id), None)
+    if not api_cfg:
+        raise HTTPException(status_code=404, detail=f"未找到视频 API: {api_id}")
+    cfg_call = dict(api_cfg)
+    cfg_call["_data_root"] = str(store.root)
+    adapter = get_adapter(str(api_cfg.get("provider_type") or "generic_async"))
+    return adapter.test_connection(cfg_call)
+
+
+@app.get("/api/video-routing/status")
+def get_video_routing_status() -> dict:
+    from app.video.provider_registry import get_routing_runtime
+
+    return get_routing_runtime().get_status_snapshot()
+
+
+@app.post("/api/video-routing/circuit-breakers/reset")
+def reset_video_circuit_breakers() -> dict:
+    from app.video.provider_registry import get_routing_runtime
+
+    rt = get_routing_runtime()
+    rt.reset_circuit_breakers()
+    return {"ok": True, "runtime": rt.get_status_snapshot()}
 
 
 @app.get("/api/models")
@@ -581,6 +726,14 @@ def get_models() -> dict:
         return {"models": engine.llm().list_models()}
     except LLMError as exc:
         raise _fail(exc) from exc
+
+
+@app.get("/api/bailian/catalog")
+def get_bailian_catalog() -> dict:
+    """阿里云百炼免费额度多模型目录/路由/额度统计（只读，不含密钥）。"""
+    from app import bailian
+
+    return bailian.catalog_snapshot()
 
 
 @app.get("/api/system/h3")
@@ -734,7 +887,28 @@ def _on_startup() -> None:
 
 @app.get("/api/novels")
 def list_novels() -> list[dict]:
-    return store.list_novels()
+    items = store.list_novels()
+    try:
+        from app import chat_tasks
+
+        for item in items:
+            try:
+                snap = chat_tasks.task_snapshot(store, item.get("id") or "")
+                item["task"] = {
+                    "status": snap.get("status"),
+                    "label": snap.get("status_label"),
+                    "percent": snap.get("percent"),
+                    "active": snap.get("active"),
+                    "current": snap.get("current"),
+                    "failed_count": snap.get("failed_count"),
+                    "eta_hours": snap.get("eta_hours"),
+                    "stage_label": snap.get("stage_label"),
+                }
+            except Exception:
+                item["task"] = {"status": "idle", "label": "空闲", "percent": 0, "active": False}
+    except Exception:
+        pass
+    return items
 
 
 def _resolve_chat_for_ui(chat_id: str = "") -> dict:
@@ -752,18 +926,324 @@ def _resolve_chat_for_ui(chat_id: str = "") -> dict:
 
 @app.get("/api/chat")
 def get_chat(chat_id: str = "") -> dict:
-    return _resolve_chat_for_ui(chat_id)
+    from app import chat_runtime
+
+    chat_obj = _resolve_chat_for_ui(chat_id)
+    cid = chat_obj.get("id") or ""
+    chat_obj["running"] = chat_runtime.is_running(cid)
+    chat_obj["queue"] = chat_runtime.peek_queue(cid)
+    chat_obj["chat_novel_id"] = chat_obj.get("novel_id") or ""
+    # 绑定作品的会话可与 DESK/VIDEO 同步；未绑定时返回最近作品提示（不强行写入）
+    return chat_obj
+
+
+@app.get("/api/chat/list")
+def list_chats(novel_id: str = "", limit: int = 50) -> dict:
+    """历史对话列表（可按作品过滤）；归档保存当前会话后新开对话不会丢历史。"""
+    return {"chats": store.list_chats(novel_id=novel_id, limit=limit)}
+
+
+def _bind_novel_chat(novel_id: str, chat_id: str, *, overwrite: bool = False) -> bool:
+    """把会话 id 写回 novel.json 的 chat_id，供书桌/短剧台打开时自动续接同一段对话。"""
+    nid = str(novel_id or "").strip()
+    cid = str(chat_id or "").strip()
+    if not nid or not cid:
+        return False
+    try:
+        novel = store.load_novel(nid)
+        if overwrite or not (novel.get("chat_id") or novel.get("meta", {}).get("chat_id")):
+            novel["chat_id"] = cid
+            store.save_novel(novel)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 @app.post("/api/chat/new")
-def new_chat() -> dict:
-    return store.new_chat()
+def new_chat(novel_id: str = "", chat_id: str = "") -> dict:
+    """新开会话：先把当前会话（含排队消息/卡片）归档保存，再建空白会话并绑定当前作品。"""
+    if chat_id:
+        try:
+            cur = store.load_chat(chat_id)
+            cur["archived"] = True
+            cur["archived_at"] = cur.get("updated_at") or ""
+            store.save_chat(cur)
+        except Exception:
+            pass
+    created = store.new_chat(novel_id=novel_id)
+    created["running"] = False
+    created["queue"] = []
+    if novel_id:
+        _bind_novel_chat(novel_id, created["id"], overwrite=True)
+    return created
+
+
+@app.post("/api/chat/link")
+def chat_link(body: ChatLinkIn) -> dict:
+    """把当前会话绑定到作品（书桌/短剧台打开项目对话时自动续接）。"""
+    if not body.chat_id or not body.novel_id:
+        raise HTTPException(status_code=400, detail="缺少 chat_id 或 novel_id")
+    try:
+        chat_obj = store.link_chat_novel(body.chat_id, body.novel_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="会话或作品不存在") from exc
+    _bind_novel_chat(body.novel_id, body.chat_id)
+    return {"ok": True, "chat": chat_obj}
 
 
 @app.get("/api/chat/agents")
 def chat_agents() -> dict:
-    """对话区 @ 可选的 Agent 列表（顾问 / 短剧）。"""
-    return {"default": "advisor", "agents": engine.chat_agents()}
+    """对话区 @ 可选 Agent 列表（工具栏仅显示四个：总控/短剧/短篇/长篇；世界观人设/集数规划可 @ 提及）。"""
+    from app.agents.chat_agents import DEFAULT_CHAT_AGENT_ID
+
+    return {"default": DEFAULT_CHAT_AGENT_ID, "agents": engine.chat_agents()}
+
+
+@app.post("/api/chat/queue")
+def chat_queue(body: ChatMessageIn) -> dict:
+    """回复进行中时的纯排队接口：不新开回复轮次；若服务端已空闲返回 queued=false 由前端按普通消息重发。"""
+    from app import chat_runtime, chat_tasks
+
+    chat = _resolve_chat_for_ui(body.chat_id)
+    chat_id = chat["id"]
+    nid = chat_tasks.resolve_novel_id(store, body.novel_id, chat)
+    if nid and not chat.get("novel_id"):
+        try:
+            chat = store.link_chat_novel(chat_id, nid)
+        except Exception:
+            pass
+    if nid:
+        _bind_novel_chat(nid, chat_id)
+    if not chat_runtime.is_running(chat_id):
+        return {"ok": True, "queued": False, "count": 0, "chat_id": chat_id}
+    if chat_runtime.is_stop_command(body.message):
+        chat_runtime.request_stop(chat_id)
+        return {"ok": True, "queued": False, "stopped": True, "count": 0, "chat_id": chat_id}
+    queued = list(chat.get("queued_messages") or [])
+    queued.append({"text": body.message, "agent": body.agent, "ts": time.time()})
+    chat["queued_messages"] = queued
+    store.save_chat(chat)
+    chat_runtime.enqueue(chat_id, body.message, body.agent)
+    return {"ok": True, "queued": True, "count": chat_runtime.queue_size(chat_id), "chat_id": chat_id}
+
+
+@app.post("/api/chat/stop")
+def chat_stop(body: ChatStopIn = ChatStopIn()) -> dict:
+    """明确停止本轮回复（不影响后台写作/视频渲染任务）。"""
+    from app import chat_runtime
+
+    cid = (body.chat_id or "").strip()
+    if not cid:
+        try:
+            cid = store.get_or_create_active_chat().get("id") or ""
+        except Exception:
+            cid = ""
+    stopped = chat_runtime.request_stop(cid)
+    return {"ok": True, "stopped": stopped, "chat_id": cid}
+
+
+@app.post("/api/chat/step-stop")
+def chat_step_stop(body: ChatStepStopIn) -> dict:
+    """只停止执行步骤里的某一个运行中步骤（后台任务和其他步骤不受影响）。"""
+    from app import chat_runtime
+
+    cid = (body.chat_id or "").strip()
+    if not cid:
+        try:
+            cid = store.get_or_create_active_chat().get("id") or ""
+        except Exception:
+            cid = ""
+    sid = (body.step_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="缺少 step_id")
+    stopped = chat_runtime.request_step_stop(cid, sid)
+    return {"ok": True, "step_stopped": stopped, "step_id": sid, "chat_id": cid}
+
+
+@app.post("/api/chat/confirm")
+def chat_confirm_action(body: ChatConfirmIn) -> dict:
+    """确认卡：一键执行/取消（幂等；执行前已自动留快照）。"""
+    from app import chat_confirm
+
+    res = chat_confirm.confirm(store, body.confirm_id, body.decision, video_pipe=video_pipe)
+    if not res.get("ok") and res.get("error"):
+        raise HTTPException(status_code=404, detail=res["error"])
+    return res
+
+
+@app.post("/api/chat/task-action")
+def chat_task_action(body: ChatTaskActionIn) -> dict:
+    """任务卡按钮：暂停/继续/跳过直接执行；停止/清队列/重试失败先出确认卡。"""
+    from app import chat_confirm, chat_runtime, chat_tasks
+
+    chat = _resolve_chat_for_ui(body.chat_id)
+    chat_id = chat["id"]
+    nid = body.novel_id or chat.get("novel_id") or ""
+    action = (body.action or "").strip().lower()
+    if action == "retry_clip":
+        ids = [str(x).strip() for x in ((body.payload or {}).get("clip_ids") or []) if str(x).strip()]
+        if not ids:
+            return {"ok": False, "error": "缺少 clip_ids", "message": "缺少要重跑的镜头编号。"}
+        spec = {
+            "kind": "batch_retry",
+            "title": f"重跑 {len(ids)} 个镜头",
+            "summary": "将重新入队：" + "、".join(ids),
+            "risk": "medium",
+            "novel_id": nid,
+            "payload": {"clip_ids": ids},
+        }
+        card = chat_confirm.build_action_card(store, chat_id, spec, nid)
+        try:
+            chat = store.load_chat(chat_id)
+            chat_confirm.attach_card_to_chat(store, chat, card)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "need_confirm": True,
+            "card": chat_confirm.public_card(card),
+            "message": "已生成确认卡，请点击卡片确认执行。",
+        }
+    if action in {"switch_api", "batch_switch_api"}:
+        ids = [str(x).strip() for x in ((body.payload or {}).get("clip_ids") or []) if str(x).strip()]
+        if not ids:
+            ids = chat_tasks.retry_failed_clip_list(store, nid)
+        ids = [x for x in dict.fromkeys(ids) if x]
+        if not ids:
+            return {"ok": True, "message": "没有可切换的镜头。", "switched": []}
+        spec = {
+            "kind": "switch_api",
+            "title": f"切换 {len(ids)} 个镜头到线上 API",
+            "summary": "将以下镜头强制走线上 API 重新出片：" + "、".join(ids),
+            "risk": "medium",
+            "novel_id": nid,
+            "payload": {"clip_ids": ids, "from_step": str((body.payload or {}).get("from_step") or "render")},
+        }
+        card = chat_confirm.build_action_card(store, chat_id, spec, nid)
+        try:
+            chat = store.load_chat(chat_id)
+            chat_confirm.attach_card_to_chat(store, chat, card)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "need_confirm": True,
+            "card": chat_confirm.public_card(card),
+            "message": "已生成确认卡，请点击卡片确认执行。",
+        }
+    if action in {"stop", "clear_queue", "retry_failed"}:
+        if action == "stop":
+            spec = {
+                "kind": "stop_task",
+                "title": "停止当前任务",
+                "summary": "停止当前写作/视频队列任务。",
+                "risk": "high",
+                "novel_id": nid,
+            }
+        elif action == "clear_queue":
+            spec = {
+                "kind": "clear_queue",
+                "title": "清空队列",
+                "summary": "清空尚未执行的队列步骤（不清已出成片）。",
+                "risk": "medium",
+                "novel_id": nid,
+            }
+        else:
+            spec = {
+                "kind": "batch_retry",
+                "title": "重试失败镜头",
+                "summary": "将重新入队当前所有失败/解码失败镜头。",
+                "risk": "medium",
+                "novel_id": nid,
+            }
+        card = chat_confirm.build_action_card(store, chat_id, spec, nid)
+        try:
+            chat = store.load_chat(chat_id)
+            chat_confirm.attach_card_to_chat(store, chat, card)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "need_confirm": True,
+            "card": chat_confirm.public_card(card),
+            "message": "已生成确认卡，请点击卡片确认执行。",
+        }
+    res = chat_tasks.task_control(store, nid, action, video_pipe=video_pipe, payload=body.payload)
+    return res
+
+
+@app.get("/api/chat/task-snapshot")
+def chat_task_snapshot(novel_id: str = "", chat_id: str = "") -> dict:
+    """供前端进度卡自动轮询：返回当前真实任务快照。"""
+    from app import chat_tasks
+
+    nid = (novel_id or "").strip()
+    if not nid and chat_id:
+        try:
+            chat_obj = store.load_chat(chat_id)
+        except Exception:
+            chat_obj = None
+        nid = chat_tasks.resolve_novel_id(store, "", chat_obj)
+    if not nid:
+        return {"ok": False, "error": "没有绑定作品", "snapshot": None}
+    return {"ok": True, "snapshot": chat_tasks.task_snapshot(store, nid)}
+
+
+@app.get("/api/chat/confirm-status")
+def chat_confirm_status(confirm_id: str) -> dict:
+    """供前端确认卡自动轮询：读取确认卡最新状态。"""
+    from app import chat_confirm
+
+    rec = chat_confirm.load_record(store, (confirm_id or "").strip())
+    if not rec:
+        raise HTTPException(status_code=404, detail="确认卡不存在或已过期")
+    return {"ok": True, "card": chat_confirm.public_card(rec)}
+
+
+@app.get("/api/chat/clip-detail")
+def chat_clip_detail(novel_id: str, clip_id: str) -> dict:
+    """聊天表格行内「预览」：返回单镜头分镜/成片信息，供对话流内嵌预览卡。"""
+    from app import chat_tasks
+
+    if not novel_id or not clip_id:
+        raise HTTPException(status_code=400, detail="缺少 novel_id 或 clip_id")
+    det = chat_tasks.clip_detail(store, novel_id, clip_id)
+    if det.get("error"):
+        raise HTTPException(status_code=404, detail=det["error"])
+    det["type"] = "preview"
+    return det
+
+
+@app.post("/api/chat/vector/sync")
+def chat_vector_sync(body: ChatVectorSyncIn = ChatVectorSyncIn()) -> dict:
+    """手动同步作品向量库（后台内容修改后也会自动检测重建）。"""
+    from app import chat_vectors
+
+    if body.novel_id:
+        return chat_vectors.build_index(store, body.novel_id, force=True)
+    results = []
+    for nid in [{"id": x["id"]} for x in store.list_novels()]:
+        try:
+            results.append(chat_vectors.build_index(store, nid["id"], force=bool(body.force)))
+        except Exception as exc:  # noqa: BLE001
+            results.append({"ok": False, "novel_id": nid["id"], "error": str(exc)[:120]})
+    return {"ok": True, "items": results, "count": len(results)}
+
+
+@app.get("/api/chat/vector/stats")
+def chat_vector_stats(novel_id: str = "") -> dict:
+    from app import chat_vectors
+
+    if novel_id:
+        return chat_vectors.index_stats(store, novel_id)
+    return {
+        "novel_id": "",
+        "stats": [
+            {"novel_id": n["id"], "title": n.get("title"), **chat_vectors.index_stats(store, n["id"])}
+            for n in store.list_novels()
+        ],
+    }
 
 
 def _maybe_attach_text_proposal(chat_obj: dict, message_text: str):
@@ -791,11 +1271,36 @@ def _maybe_attach_text_proposal(chat_obj: dict, message_text: str):
 
 @app.post("/api/chat/message")
 def chat_message(body: ChatMessageIn) -> dict:
+    from app import chat_runtime, chat_tasks
+
     chat = _resolve_chat_for_ui(body.chat_id)
+    chat_id = chat["id"]
+    nid = chat_tasks.resolve_novel_id(store, body.novel_id, chat)
+    if nid and not chat.get("novel_id"):
+        try:
+            chat = store.link_chat_novel(chat_id, nid)
+        except Exception:
+            pass
+    if nid:
+        _bind_novel_chat(nid, chat_id)
+    if chat_runtime.is_running(chat_id) and not chat_runtime.is_stop_command(body.message):
+        queued = list(chat.get("queued_messages") or [])
+        queued.append({"text": body.message, "agent": body.agent, "ts": time.time()})
+        chat["queued_messages"] = queued
+        store.save_chat(chat)
+        chat_runtime.enqueue(chat_id, body.message, body.agent)
+        chat["running"] = True
+        chat["queued"] = True
+        return chat
+    runtime_turn = chat_runtime.begin_turn(chat_id)
     try:
-        res = engine.chat_reply(chat["id"], body.message, agent=body.agent)
+        res = engine.chat_reply(
+            chat_id, body.message, agent=body.agent, novel_id=nid, selection=body.selection
+        )
     except (LLMError, RuntimeError, FileNotFoundError) as exc:
         raise _fail(exc) from exc
+    finally:
+        chat_runtime.end_turn(chat_id, runtime_turn["id"])
     try:
         _maybe_attach_text_proposal(res, body.message)
         if res.get("id"):
@@ -807,44 +1312,119 @@ def chat_message(body: ChatMessageIn) -> dict:
 
 @app.post("/api/chat/message/stream")
 def chat_message_stream(body: ChatMessageIn) -> StreamingResponse:
-    """SSE: meta → token* → proposal? → done|error. Frontend renders tokens as they arrive."""
+    """SSE 对话流。
+
+    - 正常：progress → meta → block*（进度条/表格/预览/确认卡）→ token* → block(执行步骤) → done
+    - 回复进行中再发消息：记为排队（queued 事件），不新开并行回复；
+      未开始输出最终回复时并入本轮，已开始输出时本轮说完后打包补答（followup_start）。
+    - 停止：/api/chat/stop 或发送「停」「取消」，只中止当前一轮，不停后台渲染。
+    """
+    from app import chat_runtime, chat_tasks
+
     chat = _resolve_chat_for_ui(body.chat_id)
     chat_id = chat["id"]
     message = body.message
     agent = body.agent
+    nid = chat_tasks.resolve_novel_id(store, body.novel_id, chat)
+    if nid and not chat.get("novel_id"):
+        try:
+            chat = store.link_chat_novel(chat_id, nid)
+        except Exception:
+            pass
+    if nid:
+        _bind_novel_chat(nid, chat_id)
+
+    def _sse(evt: dict) -> str:
+        return f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+
+    headers = {
+        "Cache-Control": "no-cache, no-store",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+        "Content-Type": "text/event-stream; charset=utf-8",
+    }
+
+    # 1) 明确停止指令
+    if chat_runtime.is_stop_command(message):
+        if chat_runtime.is_running(chat_id):
+            chat_runtime.request_stop(chat_id)
+            cur = store.load_chat(chat_id)
+            return StreamingResponse(
+                iter(
+                    [
+                        _sse(
+                            {
+                                "event": "stopped",
+                                "message": "已停止当前回复；后台任务与渲染队列未受影响。",
+                                "chat": cur,
+                            }
+                        ),
+                        _sse({"event": "done", "chat": cur}),
+                    ]
+                ),
+                media_type="text/event-stream; charset=utf-8",
+                headers=headers,
+            )
+        # 没有进行中的轮次：按普通消息由 reply_stream 给出停止说明
+
+    # 2) 进行中再发消息 → 排队
+    if chat_runtime.is_running(chat_id) and not chat_runtime.is_stop_command(message):
+        queued = list(chat.get("queued_messages") or [])
+        queued.append({"text": message, "agent": agent, "ts": time.time()})
+        chat["queued_messages"] = queued
+        chat = store.save_chat(chat)
+        chat_runtime.enqueue(chat_id, message, agent)
+        queued_evt = {
+            "event": "queued",
+            "queued": chat_runtime.queue_size(chat_id),
+            "note": "当前回复进行中：消息已排队，稍后并入/一次性补答。",
+            "chat": chat,
+        }
+        return StreamingResponse(
+            iter([_sse(queued_evt), _sse({"event": "done", "chat": chat, "queued_only": True})]),
+            media_type="text/event-stream; charset=utf-8",
+            headers=headers,
+        )
+
+    # 3) 正常开启一轮
+    turn = chat_runtime.begin_turn(chat_id)
 
     def generate():
         try:
-            for evt in engine.chat_reply_stream(chat_id, message, agent=agent):
+            for evt in engine.chat_reply_stream(
+                chat_id, message, agent=agent, novel_id=nid, selection=body.selection
+            ):
                 if evt.get("event") == "done":
                     chat_obj = evt.get("chat") or store.load_chat(chat_id)
-                    proposal = None
-                    try:
-                        proposal = _maybe_attach_text_proposal(chat_obj, message)
-                    except Exception:
-                        proposal = None
-                    if proposal is not None:
-                        from app.video import project_proposal as pp
-
-                        yield f"data: {json.dumps({'event': 'proposal', 'proposal': pp.public_proposal(proposal)}, ensure_ascii=False)}\n\n"
+                    if not (chat_obj.get("messages") or [{}])[-1].get("stopped"):
                         try:
-                            chat_obj = store.load_chat(chat_id)
+                            proposal = _maybe_attach_text_proposal(chat_obj, message)
                         except Exception:
-                            pass
+                            proposal = None
+                        if proposal is not None:
+                            from app.video import project_proposal as pp
+
+                            yield _sse(
+                                {
+                                    "event": "proposal",
+                                    "proposal": pp.public_proposal(proposal),
+                                }
+                            )
+                            try:
+                                chat_obj = store.load_chat(chat_id)
+                            except Exception:
+                                pass
                     evt = {**evt, "chat": chat_obj}
-                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                yield _sse(evt)
         except Exception as exc:  # noqa: BLE001
-            yield f"data: {json.dumps({'event': 'error', 'message': str(exc)[:200]}, ensure_ascii=False)}\n\n"
+            yield _sse({"event": "error", "message": str(exc)[:300]})
+        finally:
+            chat_runtime.end_turn(chat_id, turn["id"])
 
     return StreamingResponse(
         generate(),
         media_type="text/event-stream; charset=utf-8",
-        headers={
-            "Cache-Control": "no-cache, no-store",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Type": "text/event-stream; charset=utf-8",
-        },
+        headers=headers,
     )
 
 

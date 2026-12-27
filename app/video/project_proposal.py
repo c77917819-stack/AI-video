@@ -991,6 +991,15 @@ def _update_proposal_in_chat(store, proposal: dict) -> None:
                 }
             )
             changed = True
+    # 开书对话与新建作品绑定：之后新开对话归档，旧开书对话会出现在该作品的历史会话里
+    if pub.get("status") == "created" and str(pub.get("novel_id") or "").strip():
+        nid = str(pub.get("novel_id") or "").strip()
+        if not str(chat.get("novel_id") or "").strip():
+            chat["novel_id"] = nid
+            changed = True
+        if isinstance(chat.get("draft"), dict) and not str(chat["draft"].get("novel_id") or "").strip():
+            chat["draft"]["novel_id"] = nid
+            changed = True
     if changed:
         try:
             store.save_chat(chat)

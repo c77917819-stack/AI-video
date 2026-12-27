@@ -12,7 +12,9 @@
   let novels = [];
   let chat = null;
   let current = null;
-  let lastOpenedNovelId = ""; // 记住最近打开的作品，供顶栏模式切换续接（离开书架后失效）
+  let lastOpenedNovelId = ""; // 记住最近打开的作品，供顶栏模式切换续接（进书架或新对话后失效）
+  let lastOpenedNovelFormat = "";
+  let modeSwitchActive = "";
   let tab = "status";
   let selectedChapter = null;
   let progressTimer = null;
@@ -331,7 +333,10 @@
       $("video-studio").classList.remove("open");
     }
     hideCardShell();
+    sideChatOpen = false;
+    $("project-chat-drawer")?.setAttribute("hidden", "");
     syncModeSwitch("chat");
+    if (typeof updateProjectChatToggle === "function") updateProjectChatToggle();
     $("view-tag").textContent = "妙笔生影 · 对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
@@ -407,6 +412,16 @@
           const vpill = item.video?.has_project
             ? `<span class="pill is-video">视频 ${esc(vstatusMap[vstatusRaw] || vstatusRaw)}</span>`
             : "";
+          const task = item.task || {};
+          const taskActive = !!task.active || task.status === "paused";
+          const taskPill =
+            taskActive || Number(task.failed_count) > 0
+              ? `<span class="pill shelf-task-pill ${task.status === "error" ? "is-err" : task.status === "paused" ? "is-warn" : "is-run"}" title="${esc(
+                  (task.label || "") + (task.current ? " · " + task.current : "") + (task.eta_hours ? " · 预计 " + task.eta_hours + "h" : "")
+                )}">${esc(task.label || task.status || "任务")}${
+                  task.percent != null ? " " + Number(task.percent) + "%" : ""
+                }${Number(task.failed_count) > 0 ? " · 失败 " + task.failed_count : ""}</span>`
+              : "";
           return `<article class="shelf-card" data-shelf-id="${esc(item.id)}" tabindex="0" role="button" aria-label="打开《${esc(item.title || "未命名")}》">
             ${cover}
             <div class="shelf-card-body">
@@ -417,10 +432,11 @@
                 <span class="shelf-card-bar"><i style="width:${fkey === "short_drama" ? (written ? 100 : 0) : pct}%"></i></span>
                 <span class="shelf-card-progress-text">${fkey === "short_drama" ? `分集 ${total} · 底稿 ${written ? "已填" : "待填"}` : `已写 ${written}/${total} · 定稿 ${committed}`}</span>
               </div>
-              <div class="shelf-card-pills">${formatBadgeHtml(item.format)}${adaptedPill}${vpill}</div>
+              <div class="shelf-card-pills">${formatBadgeHtml(item.format)}${adaptedPill}${vpill}${taskPill}</div>
             </div>
             <div class="shelf-card-actions">
               <button type="button" class="primary" data-shelf-open="${esc(item.id)}">${fkey === "short_drama" ? "进入短剧台" : "继续写"}</button>
+              <button type="button" class="ghost" data-shelf-chat="${esc(item.id)}" title="打开这部作品的项目对话">对话</button>
               ${
                 fkey === "short_story" || fkey === "serial"
                   ? `<button type="button" class="ghost" data-shelf-adapt="${esc(item.id)}">改编为短剧</button>`
@@ -450,6 +466,16 @@
     grid.querySelectorAll("[data-shelf-open]").forEach((btn) => {
       btn.onclick = () => openNovel(btn.dataset.shelfOpen).catch((e) => status(e.message, "err"));
     });
+    grid.querySelectorAll("[data-shelf-chat]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await openNovel(btn.dataset.shelfChat);
+          await openProjectChat(true);
+        } catch (e) {
+          status(e.message, "err");
+        }
+      };
+    });
     grid.querySelectorAll("[data-shelf-adapt]").forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -472,8 +498,10 @@
     stopCastRefPoll();
     status("");
     hideCardShell();
-    syncModeSwitch("");
     current = null;
+    lastOpenedNovelId = "";
+    lastOpenedNovelFormat = "";
+    syncModeSwitch("");
     selectedChapter = null;
     inVideoStudio = false;
     videoState = null;
@@ -509,6 +537,7 @@
       $("video-studio").hidden = true;
       $("video-studio").classList.remove("open");
     }
+    if (typeof updateProjectChatToggle === "function") updateProjectChatToggle();
     $("view-tag").textContent = current.meta.title || "写作中";
     syncBookTitleUI();
     const committed = (current.chapters || []).filter((c) => c.status === "committed").length;
@@ -990,23 +1019,46 @@
   }
 
 
+  /** 视频进度面板 HTML（renderVideoStudio 与 H3 进度轮询共用） */
+  function videoProgressHtml(proj, prog, epSuggest, clipTotal) {
+    prog = prog || {};
+    proj = proj || {};
+    const hbView = proj.h3_batch || {};
+    const total = Number(prog.clips_total || clipTotal || 0) || 0;
+    const epN = epSuggest != null ? epSuggest : Number(proj.episode_count_target || (proj.episodes || []).length || 0) || 0;
+    return `状态 <strong>${esc(hbView.active ? "H3 本地渲染中" : proj.status || "")}</strong><br/>
+         集 ${esc(epN)} · 片 ${esc(hbView.active ? hbView.finished || prog.clips_done || 0 : prog.clips_done || 0)}/${esc(total)}<br/>
+         ${hbView.active ? esc(hbView.message || "") : `队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}`}
+         ${hbView.active ? "" : prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
+         ${prog.error && !hbView.active ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`;
+  }
+
   /** Sync #task-progress-video strip from project progress (queue / error / idle). */
   function syncVideoTaskBar(prog, proj, queueBusy, extra = {}) {
     const bar = $("task-progress-video");
     if (!bar) return;
     prog = prog || {};
     const st = (proj && proj.status) || prog.status || "";
-    const done = Number(prog.clips_done || prog.clips_filmed || 0) || 0;
-    const total = Number(prog.clips_total || 0) || 0;
+    // 本地 H3 常驻批量（scripts/sync_ep1_h3_status.py 每 20 秒刷进 project.h3_batch）
+    const hb = (proj && proj.h3_batch) || {};
+    const hbActive = !!hb.active;
+    const hbTotal = Number(hb.total || prog.clips_total || 0) || 0;
+    const done = hbActive ? Number(hb.finished || 0) || 0 : Number(prog.clips_done || prog.clips_filmed || 0) || 0;
+    const total = hbActive ? hbTotal : Number(prog.clips_total || 0) || 0;
     const left = Number(prog.queue_remaining || 0) || 0;
     const qPct = Number(prog.queue_pct);
     const run = (current && current.run) || {};
     const runBusy = !!(extra.forceBusy || (run.job_alive && ["running", "purifying"].includes(run.status || st)));
     const purifying = st === "purifying" || run.step === "director" || extra.phase === "director";
-    const busy = !!queueBusy || ["queued", "running_queue", "purifying"].includes(st) || runBusy || purifying && run.job_alive;
-    const err = !!(prog.error || st === "error" || run.status === "error" || extra.error);
-    const pct =
-      Number.isFinite(qPct) && left > 0
+    const busy =
+      hbActive || !!queueBusy || ["queued", "running_queue", "purifying"].includes(st) || runBusy || purifying && run.job_alive;
+    const err = !!(
+      (hbActive ? hb.error : prog.error || st === "error" || run.status === "error") || extra.error
+    );
+    const hbPct = Number.isFinite(Number(hb.percent)) ? Number(hb.percent) : null;
+    const pct = hbActive && hbPct != null
+      ? Math.min(100, Math.max(0, Math.round(hbPct)))
+      : Number.isFinite(qPct) && left > 0
         ? Math.min(100, Math.max(0, Math.round(qPct)))
         : total > 0
           ? Math.min(100, Math.round((Math.min(done, total) / total) * 100))
@@ -1026,37 +1078,63 @@
     if (title) {
       title.textContent = err
         ? "视频任务 · 出错"
-        : purifying || extra.phase === "director"
-          ? "导演提纯进行中"
-          : busy
-            ? "视频队列进行中"
-            : "视频队列";
+        : hbActive
+          ? "H3 本地渲染中"
+          : purifying || extra.phase === "director"
+            ? "导演提纯进行中"
+            : busy
+              ? "视频队列进行中"
+              : "视频队列";
     }
-    if (pctEl) pctEl.textContent = total > 0 ? `${pct}% · ${done}/${total}` : busy ? "进行中" : err ? "错误" : "—";
+    if (pctEl) {
+      pctEl.textContent = hbActive && hbTotal > 0
+        ? `${pct}% · ${done}/${total}`
+        : total > 0 ? `${pct}% · ${done}/${total}` : busy ? "进行中" : err ? "错误" : "—";
+    }
     if (fill) fill.style.width = `${pct}%`;
     if (meta) {
       const cur = prog.current
         ? `当前：集${prog.current.ep} 片${prog.current.clip} · ${prog.current.step}`
         : "";
-      meta.textContent =
-        [
-          extra.message || "",
-          prog.error || run.error || "",
-          run.message || "",
-          cur,
-          left ? `队列剩余 ${left}` : "",
-          st ? `状态 ${st}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ") || "待命";
+      const metaParts =
+        hbActive
+          ? [extra.message || "", hb.message || "", run.message || ""]
+          : [
+              extra.message || "",
+              prog.error || run.error || "",
+              run.message || "",
+              cur,
+              left ? `队列剩余 ${left}` : "",
+              st ? `状态 ${st}` : "",
+            ];
+      meta.textContent = [...new Set(metaParts.filter(Boolean))].join(" · ") || "待命";
     }
-    // 右侧：剩余队列条目
+    // 右侧：剩余条目（H3 批量运行时显示待渲染镜头；否则显示 app 队列）
     const qN = $("video-task-queue-n");
     const qList = $("video-task-queue-list");
     if (qN || qList) {
       const queue = Array.isArray(proj?.queue) ? proj.queue : [];
       const cursor = Math.max(0, Number(prog.queue_cursor || proj?.queue_cursor || 0) || 0);
       const rest = queue.slice(cursor);
+      if (hbActive) {
+        const pending = Array.isArray(hb.pending) ? hb.pending : [];
+        const curClip = (hb.current && hb.current.clip) || "";
+        if (qN) qN.textContent = String(hb.remaining != null ? hb.remaining : pending.length);
+        if (qList) {
+          const maxShow = 40;
+          const rows = pending.slice(0, maxShow).map((cid, i) => {
+            const isCur = cid === curClip || (i === 0 && curClip);
+            const on = i === 0 ? " is-on" : "";
+            const label = isCur && curClip ? `当前 · ${hb.current.n ? hb.current.n + " " : ""}${cid}` : cid;
+            return `<li class="video-task-qitem${on}"><span class="vq-i">${i + 1}</span><span class="vq-body">集1 · ${esc(
+              label
+            )} · ${esc(hb.stage === "decode" ? "解码" : hb.stage === "encode" ? "编码" : "去噪")}</span></li>`;
+          });
+          const more = Number(hb.pending_more || 0);
+          if (more > 0) rows.push(`<li class="video-task-qitem muted">…还有 ${more} 镜待渲染</li>`);
+          qList.innerHTML = rows.length ? rows.join("") : `<li class="video-task-qitem muted">渲染中…</li>`;
+        }
+      } else {
       if (qN) qN.textContent = String(rest.length);
       if (qList) {
         const STEP_LABEL = {
@@ -1082,6 +1160,7 @@
           rows.push(`<li class="video-task-qitem muted">…还有 ${rest.length - maxShow} 步</li>`);
         }
         qList.innerHTML = rows.length ? rows.join("") : `<li class="video-task-qitem muted">队列空</li>`;
+      }
       }
     }
     // 输出流默认收起；点标题切换
@@ -1773,10 +1852,25 @@
       <div class="aud-form-grid">
         <label class="aud-field">定位目标（target_id）
           <select id="aud-target">
-            <option value="">（不指定，按集/模式自动）</option>
-            ${targets
-              .map((t) => `<option value="${esc(t.target_id || "")}"${String(form.targetId || "") === String(t.target_id || "") ? " selected" : ""}>${esc(t.target_id || "")}${t.label ? ` · ${esc(t.label)}` : ""}</option>`)
-              .join("")}
+            <option value="">（不指定，按审查集/模式自动）</option>
+            ${
+              isDrama
+                ? `<optgroup label="整集（保持集数/时长）">${episodes
+                    .filter((e) => e.has_script)
+                    .map((e) => {
+                      const eid = `E${String(e.episode || "").padStart(2, "0")}`;
+                      return `<option value="${esc(eid)}"${String(form.targetId || "") === eid ? " selected" : ""}>${esc(eid)} · 第${esc(e.episode)}集（整集改写 · ${esc(e.scene_count ?? 0)}场/${esc(e.shot_count ?? 0)}镜）</option>`;
+                    })
+                    .join("")}</optgroup>`
+                : ""
+            }
+            ${
+              targets.length
+                ? `<optgroup label="总控定位目标">${targets
+                    .map((t) => `<option value="${esc(t.target_id || "")}"${String(form.targetId || "") === String(t.target_id || "") ? " selected" : ""}>${esc(t.target_id || "")}${t.label ? ` · ${esc(t.label)}` : ""}</option>`)
+                    .join("")}</optgroup>`
+                : ""
+            }
           </select>
         </label>
         <label class="aud-field">改写范围模式
@@ -2165,6 +2259,7 @@
   }
 
   function renderVideoStudio() {
+    if (typeof updateSideChatContext === "function") updateSideChatContext();
     if (!videoState || !current) return;
     const prog = videoState.progress || {};
     const proj = videoState.project;
@@ -2310,13 +2405,10 @@
         shortSpanHint = `篇幅偏短：全书约 ${chapN} 章却规划 ${lockedN} 集，仍按你填的集数执行（不改数）。`;
       }
     }
-    $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · ${epSuggest}集 · ${clipTotal || prog.clips_total || 0}片 · 锁脸 · ${videoState.exists ? proj?.status || "已建" : "未建项目"}`;
+    const hbView = proj?.h3_batch || {};
+    $("video-meta").textContent = `${aspectLabel} · ${styleLabel} · ${epSuggest}集 · ${clipTotal || prog.clips_total || 0}片 · 锁脸 · ${hbView.active ? "H3本地渲染中" : videoState.exists ? proj?.status || "已建" : "未建项目"}`;
     $("video-progress").innerHTML = videoState.exists
-      ? `状态 <strong>${esc(proj?.status || "")}</strong><br/>
-         集 ${esc(epSuggest)} · 片 ${esc(prog.clips_done || 0)}/${esc(prog.clips_total || clipTotal || 0)}<br/>
-         队列剩余 ${esc(prog.queue_remaining ?? "—")} · 游标 ${esc(prog.queue_cursor ?? 0)}
-         ${prog.current ? `<br/>当前：集${esc(prog.current.ep)} 片${esc(prog.current.clip)} · ${esc(prog.current.step)}` : ""}
-         ${prog.error ? `<br/><span class="err">${esc(prog.error)}</span>` : ""}`
+      ? videoProgressHtml(proj, prog, epSuggest, clipTotal)
       : "脚本→素材(定妆/BG)→配音→合成 · 点集进详情一键生成";
     const epSecDef = Number(proj.episode_sec || plan0.episode_sec || dur.episode_sec || durSug.episode_sec || 60) || 60;
     const epMinDef = Math.max(1, Math.min(10, Math.round(epSecDef / 60) || 1));
@@ -2454,6 +2546,13 @@
             storyboard: cl.assets?.storyboard || "",
             clip: cl.assets?.clip || "",
             provider: (cl.assets?.render_meta || {}).provider || "",
+            engine_used:
+              (cl.assets?.render_meta || {}).engine_used ||
+              (cl.assets?.render_meta || {}).video_engine ||
+              "",
+            api_id: (cl.assets?.render_meta || {}).api_id || "",
+            route_reason: (cl.assets?.render_meta || {}).route_reason || "",
+            cost_actual: Number((cl.assets?.render_meta || {}).cost_actual || 0),
             renderError:
               (cl.assets?.render_meta || {}).error_message ||
               (cl.assets?.render_meta || {}).error ||
@@ -2582,6 +2681,7 @@
                     </span>
                     <span class="cr-sum${warn ? " is-warn" : ""}">${esc(summary.slice(0, 46))}</span>
                     <span class="cr-meta muted">${esc(mark)} · ${start.toFixed(0)}–${tAcc.toFixed(0)}s</span>
+                    ${cl.engine_used ? "<span class=\"cr-route-meta muted\">" + esc(cl.engine_used) + (cl.api_id ? "/" + esc(cl.api_id) : "") + (cl.route_reason ? " · " + esc(cl.route_reason) : "") + (cl.cost_actual > 0 ? " · ¥" + cl.cost_actual.toFixed(2) : "") + "</span>" : ""}
                     ${dlgLine}
                   </span>
                 </button>`;
@@ -2599,9 +2699,15 @@
         const prov = selected.provider;
         const renderErr = String(selected.renderError || "").trim();
         if (clipPath) {
+          const routeParts = [];
+          if (selected.engine_used) routeParts.push("引擎:" + selected.engine_used);
+          if (selected.api_id) routeParts.push("API:" + selected.api_id);
+          if (selected.route_reason) routeParts.push("路由:" + selected.route_reason);
+          if (selected.cost_actual > 0) routeParts.push("费用:" + selected.cost_actual.toFixed(2));
+          const routeHtml = routeParts.length ? "<div class=\"muted\">" + esc(routeParts.join(" · ")) + "</div>" : "";
           return `<figure class="detail-preview-media">
             <video src="${coverUrl(current.id, clipPath)}" controls playsinline preload="metadata"></video>
-            <figcaption>成片视频${prov ? ` · ${esc(prov)}` : ""} · ${esc(selected.id)}</figcaption>
+            <figcaption>成片视频${prov ? ` · ${esc(prov)}` : ""} · ${esc(selected.id)}${routeHtml}</figcaption>
           </figure>`;
         }
         if (renderErr && !sbPath) {
@@ -4461,6 +4567,7 @@
         videoSelectedClipId = id;
         videoStudioView = "detail";
         videoSelectedEp = epn;
+        updateSideChatContext();
         renderVideoStudio();
         requestAnimationFrame(() => {
           panel.querySelector(`.clip-rail-item.is-on`)?.scrollIntoView({ block: "nearest" });
@@ -6046,64 +6153,76 @@ document.addEventListener("click", async (ev) => {
 
   const CHAT_AGENT_FALLBACK = [
     {
+      id: "advisor",
+      label: "总控",
+      mention: "@总控",
+      aliases: ["总控", "总控台", "顾问", "创意顾问", "ideation", "advisor", "chief", "controller"],
+      desc: "默认总控：任务调度 / 进度查询 / 改书改视频 / 确认卡",
+      flow: "总控",
+      create_format: "serial",
+      create_label: "根据对话创建书",
+      primary: true,
+      quick: true,
+    },
+    {
       id: "short_drama",
-      label: "短剧编剧",
-      mention: "@短剧编剧",
-      aliases: ["短剧编剧", "短剧", "写短剧", "short_drama"],
-      desc: "短剧策划/编剧：结构化项目底稿（分集大纲/人设/场景/钩子/可拍性）",
-      flow: "短剧编剧",
+      label: "短剧",
+      mention: "@短剧",
+      aliases: ["短剧", "短剧编剧", "写短剧", "short_drama", "shortdrama"],
+      desc: "短剧：剧本 / 分镜 / 镜头提示词 / 视频路由 / 重跑",
+      flow: "短剧",
       create_format: "short_drama",
       create_label: "根据对话创建短剧",
+      primary: true,
+      quick: true,
     },
     {
       id: "short_story",
-      label: "番茄短篇",
-      mention: "@番茄短篇",
-      aliases: ["番茄短篇", "短篇", "短篇小说", "short_story"],
-      desc: "番茄短篇：开篇入题 / 强冲突 / 分章完结 / 平台规范",
-      flow: "番茄短篇",
+      label: "短篇",
+      mention: "@短篇",
+      aliases: ["短篇", "番茄短篇", "短篇小说", "short_story"],
+      desc: "短篇：番茄短篇规则 / 钩子 / 节奏 / 成稿",
+      flow: "短篇",
       create_format: "short_story",
       create_label: "根据对话创建短篇",
+      primary: true,
+      quick: true,
     },
     {
       id: "serial",
-      label: "长篇小说",
-      mention: "@长篇小说",
-      aliases: ["长篇小说", "长篇", "连载", "serial"],
-      desc: "长篇小说：立意 / 核心冲突 / 框架方向 / 连载路线",
-      flow: "长篇小说",
+      label: "长篇",
+      mention: "@长篇",
+      aliases: ["长篇", "长篇小说", "连载", "serial"],
+      desc: "长篇：世界观 / 人设弧光 / 卷章框架 / 长篇连载",
+      flow: "长篇",
       create_format: "serial",
       create_label: "根据对话创建书",
+      primary: true,
+      quick: true,
     },
     {
       id: "worldbuilding",
       label: "世界观/人设",
       mention: "@世界观人设",
       aliases: ["世界观人设", "世界观/人设", "世界观", "人设", "worldbuilding"],
-      desc: "世界观体系 / 角色小传 / 人物关系与反差",
+      desc: "世界观体系 / 角色小传 / 人物关系与反差（@ 提及可用）",
       flow: "世界观/人设",
       create_format: "serial",
       create_label: "根据对话创建书",
+      primary: false,
+      quick: false,
     },
     {
       id: "episode_plan",
       label: "集数规划",
       mention: "@集数规划",
       aliases: ["集数规划", "集数", "分集", "分集规划", "剧集", "episode_plan"],
-      desc: "集数 / 每集时长 / 钩子与反转节奏（短剧向）",
+      desc: "集数 / 每集时长 / 钩子与反转节奏（@ 提及可用）",
       flow: "集数规划",
       create_format: "short_drama",
       create_label: "根据对话创建短剧",
-    },
-    {
-      id: "advisor",
-      label: "顾问",
-      mention: "@顾问",
-      aliases: ["顾问", "创意顾问", "ideation", "advisor"],
-      desc: "默认路由：题材 / 人物 / 冲突澄清与创作方向建议",
-      flow: "创意分析",
-      create_format: "serial",
-      create_label: "根据对话创建书",
+      primary: false,
+      quick: false,
     },
   ];
   let chatAgents = CHAT_AGENT_FALLBACK.slice();
@@ -6120,15 +6239,17 @@ document.addEventListener("click", async (ev) => {
 
   function chatAgentLabel(name) {
     const s = String(name || "").trim();
-    if (!s) return "顾问";
-    if (s === "Ideation" || s === "ideation") return "顾问";
+    if (!s) return "总控";
+    if (s === "Ideation" || s === "ideation") return "总控";
     if (s === "ShortDrama" || s === "short_drama") return "短剧";
     const hit = chatAgentById(s);
-    return hit ? hit.label : s;
+    if (hit) return hit.label;
+    if (s === "advisor" || s === "controller" || s === "chief" || s === "顾问") return "总控";
+    return s;
   }
 
   function assistantWho(m) {
-    return chatAgentLabel(m && m.agent) || "顾问";
+    return chatAgentLabel(m && m.agent) || "总控";
   }
 
   function chatAgentByToken(tok) {
@@ -6201,23 +6322,42 @@ document.addEventListener("click", async (ev) => {
     }
   }
 
-  function renderChatAgentBar() {
-    const bar = $("chat-agent-bar");
-    if (!bar) return;
-    bar.innerHTML =
-      `<span class="chat-agent-bar__label">@ 选择 Agent</span>` +
-      chatAgents
-        .map(
-          (a) =>
-            `<button type="button" class="chat-agent-chip" data-agent="${esc(a.id)}" title="${esc(
-              a.desc || ""
-            )}">${esc(a.mention || "@" + a.label)}</button>`
-        )
-        .join("") +
-      `<span id="chat-agent-current" class="chat-agent-current"></span>`;
-    bar.querySelectorAll(".chat-agent-chip").forEach((btn) => {
-      btn.onclick = () => insertChatMention(chatAgentById(btn.dataset.agent));
+  function primaryChatAgents() {
+    const list = chatAgents.filter((a) => a.primary !== false && a.quick !== false);
+    const use = list.length ? list : chatAgents.slice();
+    const order = ["advisor", "short_drama", "short_story", "serial", "worldbuilding", "episode_plan"];
+    return use.slice().sort((a, b) => {
+      const ia = order.indexOf(a.id);
+      const ib = order.indexOf(b.id);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
     });
+  }
+
+  function renderChatAgentBar() {
+    const list = primaryChatAgents();
+    const targets = [
+      { bar: $("chat-agent-bar"), curId: "chat-agent-current", defaultAgent: "advisor" },
+      { bar: $("side-chat-agent-bar"), curId: "side-chat-agent-current", defaultAgent: "advisor" },
+    ];
+    for (const cfg of targets) {
+      const bar = cfg.bar;
+      if (!bar) continue;
+      bar.innerHTML =
+        `<span class="chat-agent-bar__label">@ 选择 Agent</span>` +
+        list
+          .map(
+            (a) =>
+              `<button type="button" class="chat-agent-chip" data-agent="${esc(a.id)}" title="${esc(
+                a.desc || ""
+              )}">${esc(a.mention || "@" + a.label)}</button>`
+          )
+          .join("") +
+        `<span id="${cfg.curId}" class="chat-agent-current"></span>`;
+      const ta = cfg.bar.id === "side-chat-agent-bar" ? $("side-chat-text") : $("chat-text");
+      bar.querySelectorAll(".chat-agent-chip").forEach((btn) => {
+        btn.onclick = () => insertChatMention(chatAgentById(btn.dataset.agent), ta);
+      });
+    }
     syncChatAgentBarState();
     updateMentionMenu();
   }
@@ -6225,16 +6365,17 @@ document.addEventListener("click", async (ev) => {
   function syncChatAgentBarState() {
     const active = currentChatAgent();
     const activeId = active ? active.id : "advisor";
-    document.querySelectorAll("#chat-agent-bar .chat-agent-chip").forEach((btn) => {
+    document.querySelectorAll(".chat-agent-chip").forEach((btn) => {
       btn.classList.toggle("is-on", btn.dataset.agent === activeId);
     });
-    const cur = $("chat-agent-current");
-    if (cur && active) cur.textContent = `当前：${active.label} · ${active.create_label || ""}`;
+    document.querySelectorAll(".chat-agent-current").forEach((cur) => {
+      if (cur && active) cur.textContent = `当前：${active.label} · ${active.create_label || ""}`;
+    });
     updateCreateButtons(active);
   }
 
-  function insertChatMention(agent) {
-    const ta = $("chat-text");
+  function insertChatMention(agent, taOverride) {
+    const ta = taOverride || $("chat-text");
     if (!ta || !agent) return;
     activeChatAgentId = agent.id;
     const mention = agent.mention || `@${agent.label}`;
@@ -6246,7 +6387,7 @@ document.addEventListener("click", async (ev) => {
     const at = before.lastIndexOf("@");
     if (at >= 0 && !/[\s@]/.test(before.slice(at + 1))) cut = at;
     const left = ta.value.slice(0, cut);
-    const sep = left && !/\s$/.test(left) ? " " : "";
+    const sep = left && !/[\s]$/.test(left) ? " " : "";
     ta.value = `${left}${sep}${mention} ${after.replace(/^\s+/, "")}`;
     const pos = (left + sep + mention + " ").length;
     ta.focus();
@@ -6273,7 +6414,7 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (!mentionState.items.length) {
-      menu.innerHTML = `<div class="chat-mention-empty">没有匹配的 Agent，试试 @短剧编剧 / @番茄短篇 / @长篇小说</div>`;
+      menu.innerHTML = `<div class="chat-mention-empty">没有匹配的 Agent，试试 @总控 / @短剧 / @短篇 / @长篇</div>`;
     } else {
       menu.innerHTML = mentionState.items
         .map(
@@ -6832,76 +6973,638 @@ document.addEventListener("click", async (ev) => {
     return card;
   }
 
+  let chatStreamState = { active: false, chatId: "", assistantIdx: -1, stopRequested: false };
+  let sideChatOpen = false;
+
+  const TASK_ACTION_LABELS = {
+    pause: { label: "暂停" },
+    resume: { label: "继续" },
+    skip: { label: "跳过当前" },
+    stop: { label: "停止任务", danger: true },
+    retry_failed: { label: "重试失败镜头", danger: false },
+    clear_queue: { label: "清空队列", danger: true },
+    refresh: { label: "刷新状态" },
+  };
+
+  function mkEl(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = String(text);
+    return e;
+  }
+
+  function mkBtn(label, cls, onClick) {
+    const b = mkEl("button", cls || "ghost chat-mini-btn", label);
+    b.type = "button";
+    if (onClick) b.onclick = onClick;
+    return b;
+  }
+
+  function appendBlockToLastAssistant(block) {
+    if (!chat) chat = { messages: [] };
+    chat.messages = chat.messages || [];
+    let last = null;
+    for (let i = chat.messages.length - 1; i >= 0; i--) {
+      if (chat.messages[i]?.role === "assistant") {
+        last = chat.messages[i];
+        break;
+      }
+    }
+    if (!last) {
+      last = { role: "assistant", content: "", agent: "总控", blocks: [] };
+      chat.messages.push(last);
+    }
+    last.blocks = Array.isArray(last.blocks) ? last.blocks : [];
+    last.blocks.push(block);
+  }
+
+  function updateConfirmCardLocal(confirmId, patch) {
+    for (const m of chat?.messages || []) {
+      for (const b of m.blocks || []) {
+        if (b && b.type === "confirm" && b.data && b.data.confirm_id === confirmId) {
+          Object.assign(b.data, patch || {});
+        }
+      }
+    }
+  }
+
+  async function runConfirmDecision(confirmId, decision, btnWrap) {
+    if (!confirmId) return;
+    if (btnWrap) btnWrap.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    status(decision === "cancel" ? "正在取消…" : "正在执行…");
+    try {
+      const res = await api("/api/chat/confirm", {
+        method: "POST",
+        body: JSON.stringify({ confirm_id: confirmId, decision }),
+      });
+      const statusVal = res.status || res.card?.data?.status || "";
+      updateConfirmCardLocal(confirmId, {
+        status: statusVal,
+        message: res.message || res.card?.data?.message || "",
+        snapshot: res.snapshot || res.card?.data?.snapshot || "",
+        result: res.result,
+      });
+      const cid = chat?.id || "";
+      if (cid) {
+        try {
+          chat = await api("/api/chat?chat_id=" + encodeURIComponent(cid));
+        } catch (_) {}
+      }
+      renderChat();
+      status(res.message || (decision === "cancel" ? "已取消" : "已执行"), res.ok ? "ok" : "err");
+      const nid = res.card?.data?.novel_id || "";
+      await refreshCurrentView(nid && current?.id === nid ? nid : "");
+    } catch (err) {
+      if (btnWrap) btnWrap.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      status(err.message || "操作失败", "err");
+    }
+  }
+
+  async function chatTaskAction(action, novelId, payload) {
+    const cid = chat?.id || "";
+    const nid = novelId || current?.id || chat?.novel_id || "";
+    try {
+      const res = await api("/api/chat/task-action", {
+        method: "POST",
+        body: JSON.stringify({ chat_id: cid, novel_id: nid, action, payload: payload || {} }),
+      });
+      if (res.need_confirm && res.card) {
+        appendBlockToLastAssistant(res.card);
+        renderChat();
+        status(res.message || "已生成确认卡，请确认后执行", "ok");
+        return;
+      }
+      if (res.ok === false && (res.error || res.message)) {
+        return status(res.error || res.message, "err");
+      }
+      if (res.snapshot) {
+        const snap = res.snapshot;
+        let updated = false;
+        for (const m of chat?.messages || []) {
+          for (const b of m.blocks || []) {
+            if (
+              b &&
+              b.type === "progress" &&
+              (b.data?.novel_id === snap.novel_id || !b.data?.novel_id || b.data?.novel_id === nid)
+            ) {
+              b.data = snap;
+              updated = true;
+            }
+          }
+        }
+        if (!updated) appendBlockToLastAssistant({ type: "progress", data: snap });
+        renderChat();
+      }
+      status(res.message || (res.ok ? "已执行" : "操作完成"), res.ok === false ? "err" : "ok");
+    } catch (err) {
+      status(err.message || "任务操作失败", "err");
+    }
+  }
+
+  async function previewChatClip(novelId, clipId) {
+    const nid = novelId || current?.id || chat?.novel_id || "";
+    if (!nid || !clipId) return;
+    try {
+      const det = await api(
+        `/api/chat/clip-detail?novel_id=${encodeURIComponent(nid)}&clip_id=${encodeURIComponent(clipId)}`
+      );
+      const block = {
+        type: "preview",
+        data: {
+          title: `镜头 ${det.clip_id} · 第${det.ep || "?"}集`,
+          clip_id: det.clip_id,
+          ep: det.ep,
+          novel_id: nid,
+          visual: det.shot?.visual || "",
+          dialogue: det.shot?.dialogue || "",
+          media: det.previews || [],
+          note: "单镜重跑后可在此预览分镜首帧/成片。",
+        },
+      };
+      appendBlockToLastAssistant(block);
+      renderChat();
+      status(`已加载镜头 ${clipId} 预览`, "ok");
+    } catch (err) {
+      status(err.message || "预览失败", "err");
+    }
+  }
+
+  function buildProgressBlock(d) {
+    const wrap = mkEl("div", "chat-block chat-block-progress");
+    const head = mkEl("div", "chat-block__head");
+    head.append(mkEl("strong", "chat-block__title", d.title ? `任务进度 · ${d.title}` : "任务进度"));
+    const st = String(d.status || "idle");
+    const badgeCls =
+      st === "running" ? "is-run" : st === "paused" ? "is-warn" : st === "error" ? "is-err" : st === "done" ? "is-ok" : "is-idle";
+    head.append(mkEl("span", `chat-badge ${badgeCls}`, d.status_label || "空闲"));
+    head.append(mkEl("span", "chat-block__pct", `${Number(d.percent) || 0}%`));
+    wrap.append(head);
+    if (d.message) wrap.append(mkEl("p", "chat-block__sub", d.message));
+    const bar = mkEl("div", "chat-progress-bar");
+    const fill = mkEl("div", "chat-progress-fill");
+    fill.style.width = `${Math.max(0, Math.min(100, Number(d.percent) || 0))}%`;
+    bar.append(fill);
+    wrap.append(bar);
+    if (d.active || d.control?.pause) {
+      const tags = mkEl("div", "chat-progress-tags");
+      if (d.control?.pause) tags.append(mkEl("span", "chat-tag is-warn", "已暂停"));
+      if (d.control?.skip) tags.append(mkEl("span", "chat-tag is-warn", "将跳过当前"));
+      if (d.control?.stop) tags.append(mkEl("span", "chat-tag is-err", "停止中"));
+      if (tags.childNodes.length) wrap.append(tags);
+    }
+    const nowBits = [];
+    if (d.current) nowBits.push("当前：" + d.current + (d.current_step ? ` · ${d.current_step}` : ""));
+    if (d.denoise) nowBits.push("去噪：" + d.denoise);
+    if (d.decode) nowBits.push("解码/审片：" + d.decode);
+    if (nowBits.length) wrap.append(mkEl("div", "chat-progress-now", nowBits.join(" ｜ ")));
+    const grid = mkEl("div", "chat-progress-grid");
+    const failedIds = Array.isArray(d.failed_ids) ? d.failed_ids : [];
+    const failedText = d.failed_count
+      ? `${d.failed_count}（${failedIds.slice(0, 4).join("、")}${failedIds.length > 4 ? "…" : ""}）`
+      : "0";
+    const cells = [
+      ["镜头完成", `${Number(d.finished) || 0}/${Number(d.total) || 0}`],
+      ["队列剩余", String(Number(d.queue_remaining) || 0)],
+      ["失败镜头", failedText],
+      ["引擎", `本地 ${Number(d.local_count) || 0} / API ${Number(d.api_count) || 0}`],
+      ["预算/费用", `${d.budget?.cap != null ? "上限 ¥" + d.budget.cap : "未设上限"} · 已用 ¥${Number(d.cost) || 0}`],
+      ["更新时间", d.updated_human || d.updated_at || "—"],
+    ];
+    for (const [k, v] of cells) {
+      const c = mkEl("div", "chat-progress-cell");
+      c.append(mkEl("span", "k", k), mkEl("span", "v", v));
+      grid.append(c);
+    }
+    wrap.append(grid);
+    const actWrap = mkEl("div", "chat-block__actions");
+    const actions = Array.isArray(d.actions) && d.actions.length ? d.actions : ["refresh"];
+    for (const a of actions) {
+      const meta = TASK_ACTION_LABELS[a] || { label: a };
+      actWrap.append(
+        mkBtn(meta.label, "chat-mini-btn" + (meta.danger ? " is-danger" : ""), () => chatTaskAction(a, d.novel_id))
+      );
+    }
+    wrap.append(actWrap);
+    return wrap;
+  }
+
+  function buildTableBlock(d) {
+    const wrap = mkEl("div", "chat-block chat-block-table");
+    const head = mkEl("div", "chat-block__head");
+    head.append(mkEl("strong", "chat-block__title", d.title || "数据表"));
+    if (d.total != null) head.append(mkEl("span", "chat-badge is-idle", `共 ${d.total} 条`));
+    wrap.append(head);
+    const rows = Array.isArray(d.rows) ? d.rows : [];
+    const cols = Array.isArray(d.columns) ? d.columns : [];
+    if (!rows.length) {
+      wrap.append(mkEl("p", "chat-block__sub muted", d.note || "暂无数据"));
+      return wrap;
+    }
+    const scroll = mkEl("div", "chat-table-scroll");
+    const table = mkEl("table", "chat-table");
+    const actsEnabled = Array.isArray(d.actions)
+      ? d.actions.includes("preview") || d.actions.includes("rerun") || d.actions.includes("switch_api")
+      : false;
+    const failedIds = rows.map((r) => r.clip_id).filter((cid) => cid && rows.find((r) => r.clip_id === cid)?.failed);
+    const batchSwitchIds = Array.isArray(d.actions) && d.actions.includes("switch_api")
+      ? Array.from(new Set(rows.filter((r) => r.clip_id && (r.failed || failedIds.includes(r.clip_id))).map((r) => r.clip_id)))
+      : [];
+    if (Array.isArray(d.actions) && d.actions.includes("switch_api") && batchSwitchIds.length > 1) {
+      head.append(
+        mkBtn("失败镜切 API", "chat-mini-btn is-warn", (e) => {
+          e.stopPropagation();
+          chatTaskAction("switch_api", d.novel_id || current?.id || chat?.novel_id, { clip_ids: batchSwitchIds });
+        })
+      );
+    }
+    const thead = mkEl("thead");
+    const trh = mkEl("tr");
+    cols.forEach((c) => trh.append(mkEl("th", "", c)));
+    if (actsEnabled) trh.append(mkEl("th", "", "操作"));
+    thead.append(trh);
+    table.append(thead);
+    const tbody = mkEl("tbody");
+    rows.forEach((row) => {
+      const tr = mkEl("tr");
+      if (row.failed) tr.classList.add("is-failed");
+      const cells = Array.isArray(row.cells) ? row.cells : cols.map((c) => row[c] ?? "");
+      cells.forEach((cell) => {
+        const td = mkEl("td");
+        td.textContent = cell != null && typeof cell === "object" ? JSON.stringify(cell) : String(cell ?? "—");
+        tr.append(td);
+      });
+      if (actsEnabled) {
+        const td = mkEl("td", "chat-table-actions");
+        const cid = row.clip_id || "";
+        if (d.actions.includes("preview") && cid) {
+          td.append(
+            mkBtn("预览", "chat-mini-btn", (e) => {
+              e.stopPropagation();
+              previewChatClip(d.novel_id || current?.id || chat?.novel_id, cid);
+            })
+          );
+        }
+        if (d.actions.includes("rerun") && cid) {
+          td.append(
+            mkBtn(row.failed ? "重跑" : "重跑", "chat-mini-btn is-danger", (e) => {
+              e.stopPropagation();
+              chatTaskAction("retry_clip", d.novel_id || current?.id || chat?.novel_id, { clip_ids: [cid] });
+            })
+          );
+        }
+        if (d.actions.includes("switch_api") && cid) {
+          td.append(
+            mkBtn("切换 API", "chat-mini-btn is-warn", (e) => {
+              e.stopPropagation();
+              chatTaskAction("switch_api", d.novel_id || current?.id || chat?.novel_id, { clip_ids: [cid] });
+            })
+          );
+        }
+        tr.append(td);
+      }
+      tbody.append(tr);
+    });
+    table.append(tbody);
+    scroll.append(table);
+    wrap.append(scroll);
+    if (d.note) wrap.append(mkEl("p", "chat-block__foot muted", d.note));
+    if (Array.isArray(d.sources) && d.sources.length) {
+      wrap.append(mkEl("p", "chat-block__foot muted", "来源：" + d.sources.join(" / ")));
+    }
+    return wrap;
+  }
+
+  function buildPreviewBlock(d) {
+    const wrap = mkEl("div", "chat-block chat-block-preview");
+    const head = mkEl("div", "chat-block__head");
+    head.append(mkEl("strong", "chat-block__title", d.title || `镜头 ${d.clip_id || ""}`));
+    if (d.clip_id) head.append(mkEl("span", "chat-badge is-idle", d.clip_id));
+    wrap.append(head);
+    if (d.visual) wrap.append(mkEl("p", "chat-preview-visual", d.visual));
+    if (d.dialogue) wrap.append(mkEl("p", "chat-preview-dialogue", "台词：" + d.dialogue));
+    const media = Array.isArray(d.media) ? d.media : [];
+    if (media.length) {
+      const grid = mkEl("div", "chat-preview-media");
+      for (const m of media) {
+        if (!m || !m.url) continue;
+        const fig = mkEl("figure", "chat-preview-item");
+        const isVideo = m.kind === "video" || /\.mp4(\?|$)/i.test(m.url);
+        if (isVideo) {
+          const v = mkEl("video");
+          v.controls = true;
+          v.preload = "metadata";
+          v.src = m.url;
+          fig.append(v);
+        } else {
+          const img = mkEl("img");
+          img.loading = "lazy";
+          img.src = m.url;
+          img.alt = m.label || "预览";
+          fig.append(img);
+        }
+        fig.append(mkEl("figcaption", "muted", m.label || (isVideo ? "视频" : "图片")));
+        grid.append(fig);
+      }
+      wrap.append(grid);
+    } else if (d.note) {
+      wrap.append(mkEl("p", "chat-block__sub muted", d.note));
+    }
+    const actWrap = mkEl("div", "chat-block__actions");
+    if (d.clip_id) {
+      actWrap.append(
+        mkBtn("重跑此镜", "chat-mini-btn is-danger", () =>
+          chatTaskAction("retry_clip", d.novel_id || current?.id || chat?.novel_id, { clip_ids: [d.clip_id] })
+        )
+      );
+      actWrap.append(
+        mkBtn("切换 API 重跑", "chat-mini-btn is-warn", () =>
+          chatTaskAction("switch_api", d.novel_id || current?.id || chat?.novel_id, { clip_ids: [d.clip_id] })
+        )
+      );
+    }
+    if (actWrap.childNodes.length) wrap.append(actWrap);
+    return wrap;
+  }
+
+  function buildStepsBlock(d) {
+    const det = mkEl("details", "chat-block chat-block-steps");
+    const sum = mkEl("summary", "chat-steps-summary");
+    sum.append(mkEl("strong", "", d.title || "执行步骤"));
+    if (d.summary) sum.append(mkEl("span", "muted", " · " + d.summary));
+    det.append(sum);
+    const ol = mkEl("ol", "chat-steps-list");
+    for (const st of Array.isArray(d.steps) ? d.steps : []) {
+      const li = mkEl("li", "chat-step");
+      const dotCls =
+        st.status === "running"
+          ? "is-run"
+          : st.status === "pending"
+            ? "is-idle"
+            : st.status === "stopped"
+              ? "is-warn"
+              : st.status === "error"
+                ? "is-err"
+                : "is-ok";
+      const dot = mkEl("span", "chat-step__dot " + dotCls);
+      const main = mkEl("div", "chat-step__main");
+      const top = mkEl("div", "chat-step__top");
+      top.append(mkEl("span", "chat-step__name", st.name || "步骤"));
+      if (st.status === "running") top.append(mkEl("span", "chat-badge is-run", "进行中"));
+      if (st.status === "stopped") top.append(mkEl("span", "chat-badge is-warn", "已停止"));
+      if (st.ms) top.append(mkEl("span", "chat-step__ms muted", st.ms >= 1000 ? `${(st.ms / 1000).toFixed(1)}s` : `${st.ms}ms`));
+      if (st.status === "running" && st.step_id) {
+        const stopBtn = mkBtn("停止此步", "chat-mini-btn is-danger chat-step-stop", (e) => {
+          e.stopPropagation();
+          stopChatStep(st.step_id, stopBtn);
+        });
+        top.append(stopBtn);
+      }
+      main.append(top);
+      if (st.detail) main.append(mkEl("div", "chat-step__detail muted", st.detail));
+      li.append(dot, main);
+      ol.append(li);
+    }
+    det.append(ol);
+    return det;
+  }
+
+  function buildConfirmBlock(d) {
+    const wrap = mkEl("div", `chat-block chat-block-confirm risk-${esc(d.risk || "medium")}`);
+    const head = mkEl("div", "chat-block__head");
+    head.append(mkEl("strong", "chat-block__title", d.title || "请确认操作"));
+    const riskLabel = d.risk === "high" ? "高风险" : d.risk === "low" ? "低风险" : "中风险";
+    head.append(mkEl("span", "chat-badge " + (d.risk === "high" ? "is-err" : "is-warn"), riskLabel));
+    const statusVal = String(d.status || "pending");
+    const stLabel = statusVal === "confirmed" ? "已执行" : statusVal === "cancelled" ? "已取消" : statusVal === "failed" ? "失败" : "待确认";
+    const stCls = statusVal === "confirmed" ? "is-ok" : statusVal === "cancelled" ? "is-idle" : statusVal === "failed" ? "is-err" : "is-warn";
+    head.append(mkEl("span", `chat-badge ${stCls}`, stLabel));
+    wrap.append(head);
+    if (d.summary) wrap.append(mkEl("p", "chat-confirm-summary", d.summary));
+    const changes = Array.isArray(d.changes) ? d.changes : [];
+    if (changes.length) {
+      const ul = mkEl("ul", "chat-confirm-changes");
+      for (const c of changes) {
+        const li = mkEl("li");
+        const label = c.label || c.field || c.key || "";
+        const before = c.before != null ? String(c.before) : "";
+        const after = c.after != null ? String(c.after) : "";
+        li.textContent = label
+          ? `${label}：${before ? before + " → " : ""}${after}`
+          : `${before}${before && after ? " → " : ""}${after}`;
+        ul.append(li);
+      }
+      wrap.append(ul);
+    }
+    const metaBits = [];
+    if (d.impact) metaBits.push("影响：" + d.impact);
+    if (d.cost) metaBits.push("费用：" + d.cost);
+    if (metaBits.length) wrap.append(mkEl("p", "chat-confirm-meta", metaBits.join(" ｜ ")));
+    if (statusVal === "pending") {
+      const actions = mkEl("div", "chat-block__actions chat-confirm-actions");
+      const okBtn = mkBtn("确认执行", "primary chat-mini-btn", () => runConfirmDecision(d.confirm_id, "confirm", actions));
+      const cancelBtn = mkBtn("取消", "ghost chat-mini-btn", () => runConfirmDecision(d.confirm_id, "cancel", actions));
+      actions.append(okBtn, cancelBtn);
+      wrap.append(actions);
+      wrap.append(mkEl("p", "chat-block__foot muted", "确认后才会执行；执行前自动保存作品快照，可撤回。"));
+    } else {
+      const msg = d.message || (statusVal === "confirmed" ? "已执行完成。" : statusVal === "cancelled" ? "已取消，未做任何修改。" : "执行失败。");
+      wrap.append(mkEl("p", "chat-confirm-result", msg));
+      const snapName = d.snapshot || d.result?.snapshot || "";
+      if (snapName) wrap.append(mkEl("p", "chat-block__foot muted", "已留快照：" + snapName));
+    }
+    return wrap;
+  }
+
+  function renderBlockEl(block) {
+    if (!block || typeof block !== "object") return mkEl("div");
+    const d = block.data && typeof block.data === "object" ? block.data : block;
+    switch (block.type) {
+      case "progress":
+        return buildProgressBlock(d);
+      case "table":
+        return buildTableBlock(d);
+      case "steps":
+        return buildStepsBlock(d);
+      case "confirm":
+        return buildConfirmBlock(d);
+      case "preview":
+        return buildPreviewBlock(d);
+      default: {
+        const wrap = mkEl("div", "chat-block");
+        wrap.append(mkEl("pre", "chat-block__raw", JSON.stringify(block, null, 2)));
+        return wrap;
+      }
+    }
+  }
+
   function makeChatMsgEl(m, i, streamIdx) {
     const isUser = m.role === "user";
+    const blocks = !isUser && Array.isArray(m.blocks) ? m.blocks : [];
     const el = document.createElement("article");
     el.className =
       "chat-msg " +
       (isUser ? "chat-msg--user" : "chat-msg--assistant") +
       (streamIdx === i ? " chat-msg--streaming" : "") +
-      (m.project_proposal && !isUser ? " chat-msg--has-proposal" : "");
+      (m.project_proposal && !isUser ? " chat-msg--has-proposal" : "") +
+      (blocks.length ? " chat-msg--rich" : "") +
+      (m._localQueued || m.queued ? " chat-msg--queued" : "");
     el.dataset.idx = String(i);
     el.dataset.role = isUser ? "user" : "assistant";
 
     const role = document.createElement("div");
     role.className = "chat-msg__role";
-    role.textContent = isUser ? "你" : assistantWho(m);
+    role.textContent =
+      (isUser ? "你" : assistantWho(m)) + (m._localQueued || m.queued ? " · 排队中" : "");
 
     const text = document.createElement("div");
     text.className = "chat-msg__text";
     const body = cleanChatText(m.content || "");
-    text.textContent = body || (streamIdx === i ? "…" : "");
+    text.textContent = body || (streamIdx === i ? "…" : blocks.length ? "" : "");
+    if (!body && blocks.length && !isUser) text.hidden = true;
 
     el.append(role, text);
+    if (blocks.length) {
+      const box = mkEl("div", "chat-msg__blocks");
+      blocks.forEach((b) => box.append(renderBlockEl(b)));
+      el.append(box);
+    }
     if (!isUser && m.project_proposal) {
       el.appendChild(makeProposalCardEl(m.project_proposal));
     }
     return el;
   }
 
-  function renderChat(opts = {}) {
-    const log = $("chat-log");
+  function fillChatLog(log, opts = {}) {
     if (!log) return;
     const messages = chat?.messages || [];
     const streamIdx = opts.streamIdx;
     const frag = document.createDocumentFragment();
     messages.forEach((m, i) => frag.appendChild(makeChatMsgEl(m, i, streamIdx)));
+    if (!messages.length) {
+      const hint = document.createElement("p");
+      hint.className = "muted";
+      hint.textContent = "直接说想法，或上传剧本/参考图；输入 @ 可选择 总控 / 短剧 / 短篇 / 长篇。";
+      log.replaceChildren(hint);
+      return;
+    }
     log.replaceChildren(frag);
     log.scrollTop = log.scrollHeight;
+  }
+
+  const chatPollState = { timer: null, busy: false };
+
+  function ensureChatPolling() {
+    if (chatPollState.timer) return;
+    chatPollState.timer = setInterval(() => {
+      pollChatBlocks().catch(() => {});
+    }, 5000);
+  }
+
+  function patchRenderedBlock(i, bi, block) {
+    document.querySelectorAll(`.chat-msg[data-idx="${i}"] .chat-msg__blocks`).forEach((box) => {
+      const old = box.children[bi];
+      if (!old) return;
+      try {
+        box.replaceChild(renderBlockEl(block), old);
+      } catch (_) {}
+    });
+  }
+
+  async function pollChatBlocks() {
+    if (document.hidden || chatPollState.busy || chatStreamState?.active) return;
+    const msgs = chat?.messages || [];
+    if (!msgs.length) return;
+    const progressByNovel = new Map();
+    const confirmItems = [];
+    msgs.forEach((m, i) => {
+      if (!m || m.role === "user" || !Array.isArray(m.blocks)) return;
+      m.blocks.forEach((b, bi) => {
+        if (!b || !b.data) return;
+        if (b.type === "progress") {
+          const nid = b.data.novel_id || chat?.novel_id || current?.id || "";
+          if (!nid) return;
+          if (!progressByNovel.has(nid)) progressByNovel.set(nid, []);
+          progressByNovel.get(nid).push({ i, bi, b });
+        } else if (b.type === "confirm" && b.data.confirm_id && (b.data.status || "pending") === "pending") {
+          confirmItems.push({ i, bi, b });
+        }
+      });
+    });
+    if (!progressByNovel.size && !confirmItems.length) return;
+    chatPollState.busy = true;
+    try {
+      const watched = [
+        "percent", "status", "status_label", "finished", "total", "message", "current",
+        "current_step", "denoise", "decode", "failed_count", "queue_remaining", "updated_at",
+        "updated_human", "eta_hours", "active", "failed_ids",
+      ];
+      for (const [nid, items] of progressByNovel) {
+        try {
+          const res = await api(`/api/chat/task-snapshot?novel_id=${encodeURIComponent(nid)}`);
+          const snap = res?.snapshot;
+          if (!snap) continue;
+          for (const { i, bi, b } of items) {
+            const prev = b.data || {};
+            const merged = { ...snap, novel_id: nid };
+            const changed = watched.some((k) => JSON.stringify(prev[k] ?? null) !== JSON.stringify(merged[k] ?? null));
+            if (!changed) continue;
+            const nb = { type: "progress", data: merged };
+            if (chat.messages?.[i]?.blocks) chat.messages[i].blocks[bi] = nb;
+            patchRenderedBlock(i, bi, nb);
+          }
+        } catch (_) {}
+      }
+      for (const item of confirmItems) {
+        const { i, bi, b } = item;
+        try {
+          const res = await api(`/api/chat/confirm-status?confirm_id=${encodeURIComponent(b.data.confirm_id)}`);
+          const card = res?.card?.data || res?.card;
+          if (!card || !card.status || card.status === (b.data.status || "pending")) continue;
+          const nb = { ...b, data: { ...b.data, ...card } };
+          if (chat.messages?.[i]?.blocks) chat.messages[i].blocks[bi] = nb;
+          patchRenderedBlock(i, bi, nb);
+        } catch (_) {}
+      }
+    } finally {
+      chatPollState.busy = false;
+    }
+  }
+
+  function renderChat(opts = {}) {
+    fillChatLog($("chat-log"), opts);
+    fillChatLog($("side-chat-log"), opts);
     if (typeof renderCardChat === "function" && inCardMode) renderCardChat();
+    ensureChatPolling();
   }
 
   function paintChatStream(idx) {
-    const log = $("chat-log");
     const m = chat?.messages?.[idx];
-    if (!log || !m) {
+    if (!m) {
       renderChat({ streamIdx: idx });
       return;
     }
-    let el = log.querySelector(`.chat-msg[data-idx="${idx}"]`);
-    if (!el) {
-      renderChat({ streamIdx: idx });
-      el = log.querySelector(`.chat-msg[data-idx="${idx}"]`);
+    let painted = false;
+    for (const id of ["chat-log", "side-chat-log"]) {
+      const log = $(id);
+      if (!log) continue;
+      const el = log.querySelector(`.chat-msg[data-idx="${idx}"]`);
+      if (!el) {
+        renderChat({ streamIdx: idx });
+        return;
+      }
+      el.classList.add("chat-msg--streaming");
+      let text = el.querySelector(":scope > .chat-msg__text");
+      if (!text) {
+        text = mkEl("div", "chat-msg__text");
+        el.insertBefore(text, el.querySelector(".chat-msg__blocks") || null);
+      }
+      const body = cleanChatText(m.content || "");
+      text.hidden = false;
+      text.textContent = body || "…";
+      log.scrollTop = log.scrollHeight;
+      painted = true;
     }
-    if (!el) return;
-    el.classList.add("chat-msg--streaming");
-    // 只改唯一正文节点；禁止追加兄弟节点
-    let text = el.querySelector(":scope > .chat-msg__text");
-    if (!text) {
-      text = document.createElement("div");
-      text.className = "chat-msg__text";
-      el.appendChild(text);
-    }
-    // 清掉误入的多余正文节点 / 裸文本
-    [...el.children].forEach((child) => {
-      if (child.classList.contains("chat-msg__text") && child !== text) child.remove();
-      if (child.classList.contains("bubble-body") || child.classList.contains("who")) child.remove();
-    });
-    [...el.childNodes].forEach((n) => {
-      if (n.nodeType === Node.TEXT_NODE) n.remove();
-    });
-    text.textContent = cleanChatText(m.content || "") || "…";
-    log.scrollTop = log.scrollHeight;
+    if (!painted) renderChat({ streamIdx: idx });
     if (typeof renderCardChat === "function" && inCardMode) renderCardChat();
   }
 
@@ -6994,6 +7697,7 @@ document.addEventListener("click", async (ev) => {
   }
 
   function renderChapters() {
+    if (typeof updateSideChatContext === "function") updateSideChatContext();
     const list = current?.chapters || [];
     if (!selectedChapter && list.length) selectedChapter = list[0].number;
     $("chapter-list").innerHTML =
@@ -7016,6 +7720,7 @@ document.addEventListener("click", async (ev) => {
         selectedChapter = Number(node.dataset.n);
         tab = "text";
         syncTabs();
+        updateSideChatContext();
         renderChapters();
         renderToolbar();
         await loadBundle(selectedChapter);
@@ -8552,9 +9257,58 @@ document.addEventListener("click", async (ev) => {
     renderShelf();
   }
 
+  async function refreshCurrentView(forceNovelId = "") {
+    try {
+      await refreshBooks();
+    } catch (_) {}
+    const nid = forceNovelId || current?.id || "";
+    if (!nid) return;
+    if (forceNovelId && current?.id && forceNovelId !== current.id) return;
+    try {
+      current = await api("/api/novels/" + nid);
+    } catch (_) {
+      return;
+    }
+    if (inVideoStudio) {
+      try {
+        await refreshVideo();
+      } catch (_) {}
+      updateSideChatContext();
+      return;
+    }
+    if (inCardMode) {
+      try {
+        await refreshCards();
+      } catch (_) {}
+      updateSideChatContext();
+      return;
+    }
+    if ($("desk")?.classList.contains("open")) {
+      const chapters = current.chapters || [];
+      if (selectedChapter == null || !chapters.some((c) => c.number === selectedChapter)) {
+        selectedChapter = chapters[0]?.number ?? null;
+      }
+      try {
+        await loadBundle(selectedChapter);
+      } catch (_) {}
+      renderChapters();
+      renderToolbar();
+      renderPanel();
+      renderContext();
+    }
+    updateSideChatContext();
+  }
+
   async function refreshChat(chatId = "") {
     const cid = String(chatId || "").trim();
     chat = await api("/api/chat" + (cid ? `?chat_id=${encodeURIComponent(cid)}` : ""));
+    if (chat?.running && !chatStreamState.active && chat?.id) {
+      // 页面刷新/重连时：服务端仍在本轮回复，显示停止按钮并允许排队，不假装本地有流
+      chatStreamState = { active: true, chatId: chat.id, assistantIdx: -1, stopRequested: false, detached: true };
+      updateChatStreamUI();
+      const qn = Array.isArray(chat.queue) ? chat.queue.length : 0;
+      if (qn) setChatQueueCount(qn);
+    }
     renderChat();
   }
 
@@ -8573,6 +9327,13 @@ document.addEventListener("click", async (ev) => {
   async function openNovel(id, { syncHash = true, page = null, autoRoute = true } = {}) {
     current = await api("/api/novels/" + id);
     lastOpenedNovelId = current?.id || id || "";
+    lastOpenedNovelFormat = formatKey(current?.meta?.format);
+    // 切书时若项目对话抽屉开着，先收起，避免抽屉仍显示上一部作品的会话
+    if (sideChatOpen) {
+      sideChatOpen = false;
+      $("project-chat-drawer")?.setAttribute("hidden", "");
+      updateChatStreamUI();
+    }
     // 对话区跟随当前作品：切到该作品绑定的 chat_id（避免显示另一部书的会话）
     await refreshChat(current?.chat_id || current?.meta?.chat_id || "");
     selectedChapter = current.chapters?.[0]?.number ?? null;
@@ -8608,8 +9369,11 @@ document.addEventListener("click", async (ev) => {
   function setBusy(on) {
     document.querySelectorAll("button").forEach((b) => {
       if (b.id === "open-settings" || b.id === "close-settings" || b.id === "theme-toggle" || b.id === "lang-toggle") return;
+      // 对话输入/发送/停止/历史/项目对话抽屉始终可用（非阻塞流式回复）
+      if (b.closest("#chat-input-wrap, .chat-agent-bar, #project-chat-drawer, #chat-history-panel, .card-chat-input")) return;
       b.disabled = !!on;
     });
+    if (!on) syncModeSwitch(modeSwitchActive);
   }
 
   /* —— 暗黑模式 —— */
@@ -9104,27 +9868,204 @@ document.addEventListener("click", async (ev) => {
     syncModelChip();
   }
 
-  async function sendChatStreaming(message, agentId = "", agentLabel = "顾问") {
-    // progress → 步骤条 only；气泡等 token 再流式填充
+  let chatStreamAbort = null;
+
+  function chatNovelId() {
+    return current?.id || chat?.novel_id || "";
+  }
+
+  function updateChatStreamUI() {
+    const active = !!chatStreamState.active;
+    const pairs = [
+      [$("chat-send"), $("chat-stop")],
+      [$("side-chat-send"), $("side-chat-stop")],
+      [$("card-chat-send"), $("card-chat-stop")],
+    ];
+    for (const [send, stop] of pairs) {
+      if (stop) stop.hidden = !active;
+      if (send) {
+        send.textContent = active ? "排队" : "发送";
+        send.title = active ? "当前回复进行中：点击把消息加入队列，稍后自动补答" : "";
+      }
+    }
+  }
+
+  function setChatQueueCount(n) {
+    const count = Math.max(0, Number(n) || 0);
+    for (const q of [$("chat-queue-bar"), $("side-chat-queue-bar")]) {
+      if (!q) continue;
+      if (count > 0) {
+        q.hidden = false;
+        q.textContent = `已排队 ${count} 条消息：当前回复结束后自动补答（「停止本轮」只中止当前对话，不影响后台渲染/写作）`;
+      } else {
+        q.hidden = true;
+        q.textContent = "";
+      }
+    }
+  }
+
+  function isStopCommandText(text) {
+    const t = String(text || "").trim();
+    return /^(停|停止|取消|停止本轮|停止回复|取消回复|\/stop|stop|cancel)$/i.test(t);
+  }
+
+  async function stopChatTurn() {
+    if (!chatStreamState.active) return status("当前没有进行中的回复", "ok");
+    chatStreamState.stopRequested = true;
+    status("正在停止本轮回复（后台任务不受影响）…");
+    const wasDetached = !!chatStreamState.detached;
+    try {
+      await api("/api/chat/stop", {
+        method: "POST",
+        body: JSON.stringify({ chat_id: chatStreamState.chatId || chat?.id || "" }),
+      });
+      if (wasDetached) {
+        chatStreamState.active = false;
+        chatStreamState.stopRequested = false;
+        chatStreamState.detached = false;
+        updateChatStreamUI();
+        setChatQueueCount(0);
+        try {
+          chat = await api("/api/chat" + (chat?.id ? `?chat_id=${encodeURIComponent(chat.id)}` : ""));
+          renderChat();
+        } catch (_) {}
+        status("已停止当前回复（后台任务与渲染队列未受影响）", "ok");
+      }
+    } catch (err) {
+      if (chatStreamAbort) {
+        try {
+          chatStreamAbort.abort();
+        } catch (_) {}
+      }
+      status("停止请求失败：" + (err.message || "未知错误"), "err");
+    }
+  }
+
+  async function stopChatStep(stepId, btn) {
+    const sid = String(stepId || "").trim();
+    if (!sid) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "停止中…";
+    }
+    try {
+      const res = await api("/api/chat/step-stop", {
+        method: "POST",
+        body: JSON.stringify({ chat_id: chatStreamState.chatId || chat?.id || "", step_id: sid }),
+      });
+      if (res && res.step_stopped) status("已请求停止该步骤（后台任务不受影响）", "ok");
+      else status("该步骤当前未在运行", "ok");
+    } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "停止此步";
+      }
+      status(err.message || "停止步骤失败", "err");
+    }
+  }
+
+  function queueChatMessage(message, agentId = "", agentLabel = "总控") {
     if (!chat) chat = { messages: [] };
+    chat.messages = chat.messages || [];
+    const optimistic = { role: "user", content: message, _localQueued: true };
+    chat.messages.push(optimistic);
+    renderChat({ streamIdx: chatStreamState.assistantIdx >= 0 ? chatStreamState.assistantIdx : undefined });
+    setChatQueueCount(1);
+    status("当前回复进行中：消息已排队，稍后自动补答", "ok");
     const chatId = chat?.id || "";
+    api("/api/chat/queue", {
+      method: "POST",
+      body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId, novel_id: chatNovelId() }),
+    })
+      .then((res) => {
+        if (res?.queued) {
+          setChatQueueCount(Number(res.count) || 1);
+          return;
+        }
+        // 竞态兜底：服务端本轮刚好已结束 → 撤回乐观占位，等本地流收尾后按普通消息发送
+        if (chat?.messages) {
+          const idx = chat.messages.indexOf(optimistic);
+          if (idx >= 0) chat.messages.splice(idx, 1);
+          renderChat({
+            streamIdx: chatStreamState.assistantIdx >= 0 ? chatStreamState.assistantIdx : undefined,
+          });
+        }
+        setChatQueueCount(0);
+        const retry = () => {
+          if (chatStreamState.active) {
+            setTimeout(retry, 80);
+            return;
+          }
+          sendChatStreaming(message, agentId, agentLabel);
+        };
+        setTimeout(retry, 80);
+      })
+      .catch(() => {
+        if (chat?.messages) {
+          const idx = chat.messages.indexOf(optimistic);
+          if (idx >= 0) chat.messages.splice(idx, 1);
+          renderChat();
+        }
+        setChatQueueCount(0);
+        status("排队请求失败，请稍后重试", "err");
+      });
+  }
+
+  async function sendChatStreaming(message, agentId = "", agentLabel = "总控") {
+    const stopCmd = isStopCommandText(message);
+    if (stopCmd) {
+      await stopChatTurn();
+      return;
+    }
+    if (!chat) chat = { messages: [] };
+    if (chatStreamState.active && chatStreamState.detached) {
+      // 重连后的“分离态”：先确认服务端本轮是否仍在跑；已结束则恢复普通发送
+      try {
+        const live = await api("/api/chat" + (chat?.id ? `?chat_id=${encodeURIComponent(chat.id)}` : ""));
+        if (!live.running) {
+          chat = live;
+          chatStreamState.active = false;
+          chatStreamState.detached = false;
+          updateChatStreamUI();
+          setChatQueueCount(0);
+        }
+      } catch (_) {}
+    }
+    if (chatStreamState.active) {
+      // 当前有回复在生成：不阻塞输入，直接入队，等本轮结束自动补答
+      queueChatMessage(message, agentId, agentLabel);
+      return;
+    }
+    const chatId = chat?.id || "";
+    const novelId = chatNovelId();
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
-    chat.messages.push({ role: "assistant", content: "", agent: agentLabel || "顾问" });
-    const assistantIdx = chat.messages.length - 1;
+    chat.messages.push({ role: "assistant", content: "", agent: agentLabel || "总控", agent_id: agentId || "", blocks: [] });
+    let assistantIdx = chat.messages.length - 1;
+    chatStreamState = { active: true, chatId, assistantIdx, stopRequested: false, detached: false };
+    chatStreamAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    updateChatStreamUI();
+    setChatQueueCount(0);
     renderChat({ streamIdx: assistantIdx });
     setChatSkills([], {}, [], CHAT_FLOW_LABEL);
-    setChatFlowProgress({ step: "search", label: "联网摘要", detail: "正在检索并压缩联网摘要…", pct: 5 });
-    status("对话中…");
-    setBusy(true);
+    setChatFlowProgress({ step: "search", label: "检索", detail: "正在读取项目数据 / 检索上下文…", pct: 5 });
+    status("对话中…（可继续输入排队，或点「停止本轮」）");
     let gotToken = false;
     let gotDone = false;
+    let endedStopped = false;
     try {
       const res = await fetch("/api/chat/message/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId }),
+        body: JSON.stringify({
+          message,
+          agent: agentId || "",
+          chat_id: chatId,
+          novel_id: novelId,
+          selection: currentProjectSelection() || {},
+        }),
         cache: "no-store",
+        signal: chatStreamAbort ? chatStreamAbort.signal : undefined,
       });
       if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
@@ -9153,7 +10094,6 @@ document.addEventListener("click", async (ev) => {
             continue;
           }
           if (evt.event === "progress") {
-            // 进度只进步骤条，绝不写入气泡正文
             setChatFlowProgress(evt);
             status(evt.detail || evt.label || "对话中…");
           } else if (evt.event === "meta") {
@@ -9168,32 +10108,71 @@ document.addEventListener("click", async (ev) => {
               pct: 80,
               flow_label: evt.flow_label || CHAT_FLOW_LABEL,
             });
-          } else if (evt.event === "token" && evt.text) {
-            if (!gotToken) {
-              gotToken = true;
-              chat.messages[assistantIdx].content = "";
+          } else if (evt.event === "block" && evt.block) {
+            const m = chat.messages[assistantIdx];
+            if (m) {
+              m.blocks = Array.isArray(m.blocks) ? m.blocks : [];
+              const bid = evt.block?.data?.block_id;
+              const prevIdx = bid
+                ? m.blocks.findIndex((b) => b && b.data && b.data.block_id === bid)
+                : -1;
+              if (prevIdx >= 0) m.blocks[prevIdx] = evt.block;
+              else m.blocks.push(evt.block);
+              renderChat({ streamIdx: assistantIdx });
             }
+          } else if (evt.event === "step_stopped") {
+            status(evt.message || "已停止该步骤（后台任务不受影响）", "ok");
+          } else if (evt.event === "token" && evt.text) {
+            gotToken = true;
             chat.messages[assistantIdx].content += evt.text;
             paintChatStream(assistantIdx);
+          } else if (evt.event === "queued") {
+            // 页面刷新等场景：服务端已在跑，本轮没有活动连接；提示排队并允许停止
+            const qn = Number(evt.queued) || 1;
+            if (!chatStreamState.active) {
+              chatStreamState = { active: true, chatId: chatId || evt.chat?.id || "", assistantIdx, stopRequested: false, detached: false };
+              updateChatStreamUI();
+            }
+            setChatQueueCount(qn);
+          } else if (evt.event === "queued_merged") {
+            setChatQueueCount(0);
+            for (const mm of evt.messages || []) {
+              const localIdx = (chat.messages || []).findIndex((x) => x && x._localQueued && x.content === mm.content);
+              if (localIdx >= 0) delete chat.messages[localIdx]._localQueued;
+              else if (!(chat.messages || []).some((x) => x && x.role === "user" && x.content === mm.content)) {
+                chat.messages.push({ role: "user", content: mm.content });
+              }
+            }
+            renderChat({ streamIdx: assistantIdx });
+          } else if (evt.event === "followup_start") {
+            setChatQueueCount(0);
+            if (evt.chat) chat = evt.chat;
+            chat.messages = chat.messages || [];
+            chat.messages.push({ role: "assistant", content: "", agent: "总控", agent_id: "", blocks: [] });
+            assistantIdx = chat.messages.length - 1;
+            chatStreamState.assistantIdx = assistantIdx;
+            gotToken = false;
+            setChatFlowProgress({ step: "reply", label: "补答", detail: evt.note || "排队消息补答中…", pct: 45 });
+            renderChat({ streamIdx: assistantIdx });
+            status(evt.note || "正在补答排队消息…");
+          } else if (evt.event === "stopped") {
+            endedStopped = true;
+            status(evt.message || "已停止本轮回复；后台任务未受影响", "ok");
           } else if (evt.event === "proposal" && evt.proposal) {
             if (chat.messages[assistantIdx]) {
               chat.messages[assistantIdx].project_proposal = evt.proposal;
-              const msgEl = $("chat-log")?.querySelector(`.chat-msg[data-idx="${assistantIdx}"]`);
-              if (msgEl && !msgEl.querySelector(".proposal-card")) {
-                msgEl.classList.add("chat-msg--has-proposal");
-                msgEl.appendChild(makeProposalCardEl(evt.proposal));
-              }
+              renderChat({ streamIdx: assistantIdx });
             }
           } else if (evt.event === "done") {
+            if (evt.queued_only) continue;
             gotDone = true;
             if (evt.chat) chat = evt.chat;
             const msgs = chat.messages || [];
             for (const m of msgs) {
-              if (m?.role === "assistant" && typeof m.content === "string") {
-                m.content = cleanChatText(m.content);
-              }
+              if (m?.role === "assistant" && typeof m.content === "string") m.content = cleanChatText(m.content);
             }
             clearChatFlowProgress();
+            setChatQueueCount(0);
             setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
             renderChat();
           } else if (evt.event === "error") {
@@ -9201,12 +10180,14 @@ document.addEventListener("click", async (ev) => {
           }
         }
       }
-      if (!gotToken && !gotDone) {
+      if (!gotToken && !gotDone && !endedStopped) {
         throw new Error("流式无内容");
       }
-      status(gotToken ? "已流式回复" : "已回复", "ok");
+      if (endedStopped) status("已停止本轮回复（后台任务与渲染队列未受影响）", "ok");
+      else status(gotToken ? "已流式回复" : "已回复", "ok");
     } catch (err) {
-      if (!gotToken) {
+      const wasStopped = chatStreamState.stopRequested || endedStopped;
+      if (!gotToken && !wasStopped) {
         try {
           if (chat?.messages?.[assistantIdx]?.role === "assistant") chat.messages.pop();
           if (chat?.messages?.length && chat.messages[chat.messages.length - 1]?.role === "user") {
@@ -9214,9 +10195,10 @@ document.addEventListener("click", async (ev) => {
           }
           chat = await api("/api/chat/message", {
             method: "POST",
-            body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId }),
+            body: JSON.stringify({ message, agent: agentId || "", chat_id: chatId, novel_id: novelId }),
           });
           clearChatFlowProgress();
+          setChatQueueCount(0);
           renderChat();
           setChatSkills([], chat.last_research, ["Ideation"], CHAT_FLOW_LABEL);
           status("已回复（非流式兜底）", "ok");
@@ -9224,14 +10206,21 @@ document.addEventListener("click", async (ev) => {
           status(err2.message || err.message, "err");
         }
       } else {
-        status(err.message || "流式中断", "err");
+        status(
+          wasStopped ? "已停止本轮回复（后台任务与渲染队列未受影响）" : err.message || "流式中断",
+          wasStopped ? "ok" : "err"
+        );
         try {
           chat = await api("/api/chat" + (chatId ? `?chat_id=${encodeURIComponent(chatId)}` : ""));
           renderChat();
         } catch (_) {}
       }
     } finally {
-      setBusy(false);
+      chatStreamState.active = false;
+      chatStreamState.stopRequested = false;
+      chatStreamAbort = null;
+      updateChatStreamUI();
+      setChatQueueCount(0);
     }
   }
 
@@ -9250,6 +10239,17 @@ document.addEventListener("click", async (ev) => {
     $("chat-text").value = "";
     hideMentionMenu();
     syncChatAgentBarState();
+    if (isStopCommandText(message)) {
+      await stopChatTurn();
+      $("chat-text").focus();
+      return;
+    }
+    // 回复生成中：不阻塞输入，自动入队，等本轮说完后补答
+    if (chatStreamState.active) {
+      queueChatMessage(message, active ? active.id : "", active ? active.label : "总控");
+      $("chat-text").focus();
+      return;
+    }
     // 粘贴的剧本/长文材料：走流式解析（分阶段过程回显 + 卡片渐进出现 + 最终确认卡），不让前端解析半截 JSON
     if (looksLikeProposalText(message)) {
       await previewProjectProposal([], [], { text: message });
@@ -9258,8 +10258,9 @@ document.addEventListener("click", async (ev) => {
     await sendChatStreaming(
       message,
       active ? active.id : "",
-      active ? active.label : "顾问"
+      active ? active.label : "总控"
     );
+    $("chat-text").focus();
   };
 
   $("chat-text").addEventListener("input", () => {
@@ -9368,11 +10369,239 @@ document.addEventListener("click", async (ev) => {
   $("new-chat").onclick = async () => {
     chat = await api("/api/chat/new", { method: "POST" });
     lastOpenedNovelId = "";
+    lastOpenedNovelFormat = "";
     activeChatAgentId = "advisor";
+    setChatQueueCount(0);
     syncChatAgentBarState();
     renderChat();
-    status("已开新对话", "ok");
+    updateChatStreamUI();
+    if (!$("chat-history-panel")?.hidden) loadChatHistory();
+    status("已开新对话（上一段会话已归档到历史对话）", "ok");
   };
+
+  function currentProjectSelection() {
+    if (!current?.id) return null;
+    if (inVideoStudio) {
+      if (videoStudioView === "detail" && videoSelectedClipId) {
+        return { kind: "clip", clip_id: videoSelectedClipId, ep: videoSelectedEp ?? null };
+      }
+      if (videoSelectedEp != null) return { kind: "episode", ep: Number(videoSelectedEp) };
+      return null;
+    }
+    if (!inCardMode && selectedChapter != null) {
+      return { kind: "chapter", chapter: Number(selectedChapter) };
+    }
+    return null;
+  }
+
+  function updateSideChatContext() {
+    const el = $("side-chat-context");
+    if (!el) return;
+    const drawer = $("project-chat-drawer");
+    const sel = currentProjectSelection();
+    if (!sel || (drawer && drawer.hidden)) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    if (sel.kind === "chapter") {
+      el.textContent = `对话已关联左侧选中：第 ${sel.chapter} 章`;
+    } else if (sel.kind === "clip") {
+      el.textContent = `对话已关联左侧选中：镜头 ${sel.clip_id}${sel.ep ? ` · 第${sel.ep}集` : ""}`;
+    } else if (sel.kind === "episode") {
+      el.textContent = `对话已关联左侧选中：第 ${sel.ep} 集`;
+    } else {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    el.hidden = false;
+  }
+
+  function updateProjectChatToggle() {
+    const btn = $("toggle-project-chat");
+    if (!btn) return;
+    const can = !!(current?.id && (inVideoStudio || $("desk")?.classList.contains("open") || inCardMode));
+    btn.hidden = !can;
+    updateSideChatContext();
+  }
+
+  async function openProjectChat(forceOpen = true) {
+    if (!current?.id) return status("请先打开一部作品", "err");
+    const drawer = $("project-chat-drawer");
+    if (!drawer) return;
+    sideChatOpen = !!forceOpen;
+    drawer.hidden = !sideChatOpen;
+    updateSideChatContext();
+    if (!sideChatOpen) return;
+    $("side-chat-title").textContent = "项目对话 · " + (current.meta?.title || "未命名");
+    $("side-chat-sub").textContent =
+      formatZh(formatKey(current.meta?.format)) + (current.chat_id ? "" : " · 首次发送后自动绑定");
+    try {
+      const boundId = current.chat_id || current.meta?.chat_id || "";
+      if (boundId) {
+        if (!chat || chat.id !== boundId) chat = await api("/api/chat?chat_id=" + encodeURIComponent(boundId));
+      } else if (chat && chat.novel_id === current.id) {
+        // 已绑定当前作品
+      } else if (chat && !chat.novel_id) {
+        // 延续刚开书前的对话：把当前会话绑定到这部作品
+        try {
+          const res = await api("/api/chat/link", {
+            method: "POST",
+            body: JSON.stringify({ chat_id: chat.id, novel_id: current.id }),
+          });
+          if (res?.chat) chat = res.chat;
+        } catch (_) {}
+        current.chat_id = chat?.id || "";
+      } else {
+        chat = await api(`/api/chat/new?novel_id=${encodeURIComponent(current.id)}`, { method: "POST" });
+        current.chat_id = chat.id;
+      }
+    } catch (err) {
+      status("打开项目对话失败：" + (err.message || "未知错误"), "err");
+    }
+    renderChatAgentBar();
+    renderChat({
+      streamIdx:
+        chatStreamState.active && chatStreamState.chatId === (chat?.id || "")
+          ? chatStreamState.assistantIdx
+          : undefined,
+    });
+    updateChatStreamUI();
+    setTimeout(() => $("side-chat-text")?.focus(), 30);
+  }
+
+  async function sendSideChat() {
+    const ta = $("side-chat-text");
+    const raw = (ta?.value || "").trim();
+    if (!raw) return status("先输入指令", "err");
+    const picked = selectedChatAgentFromText(raw);
+    if (picked) activeChatAgentId = picked.id;
+    const active = picked || chatAgentById(activeChatAgentId) || chatAgentById("advisor");
+    ta.value = "";
+    syncChatAgentBarState();
+    if (isStopCommandText(raw)) {
+      await stopChatTurn();
+      ta.focus();
+      return;
+    }
+    await sendChatStreaming(raw, active ? active.id : "", active ? active.label : "总控");
+    ta.focus();
+  }
+
+  function toggleChatHistory(force) {
+    const panel = $("chat-history-panel");
+    if (!panel) return;
+    const open = force != null ? !!force : panel.hidden;
+    panel.hidden = !open;
+    if (open) loadChatHistory();
+  }
+
+  function fmtHistoryTime(s) {
+    if (!s) return "";
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return String(s);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  async function loadChatHistory() {
+    const list = $("chat-history-list");
+    if (!list) return;
+    const filterNovel = sideChatOpen && current?.id ? current.id : "";
+    const sub = $("chat-history-sub");
+    if (sub) {
+      sub.textContent = filterNovel
+        ? `当前作品：${current?.meta?.title || filterNovel}`
+        : `全部会话 · 当前作品：${current?.meta?.title || "未打开"}`;
+    }
+    list.innerHTML = `<p class="muted">加载中…</p>`;
+    try {
+      const data = await api(
+        `/api/chat/list?limit=80${filterNovel ? `&novel_id=${encodeURIComponent(filterNovel)}` : ""}`
+      );
+      const chats = data.chats || [];
+      if (!chats.length) {
+        list.innerHTML = `<p class="muted">暂无历史对话${filterNovel ? "（当前作品还没有其他会话）" : ""}。每次点「新开对话」都会把上一段自动归档到这里。</p>`;
+        return;
+      }
+      list.innerHTML = chats
+        .map(
+          (c) => `<button type="button" class="chat-history-item${c.active ? " is-active" : ""}" data-chat-id="${esc(
+            c.id
+          )}">
+            <span class="chat-history-item__head">
+              <span class="chat-history-item__title">${esc(c.title || "新对话")}</span>
+              ${c.active ? `<span class="chat-badge is-ok">当前</span>` : c.archived ? `<span class="chat-badge is-idle">已归档</span>` : ""}
+            </span>
+            <span class="chat-history-item__meta">${esc(fmtHistoryTime(c.updated_at))} · ${Number(c.message_count) || 0} 条${
+              c.novel_id ? " · 已绑定作品" : " · 未绑定"
+            }</span>
+            <span class="chat-history-item__preview">${esc((c.preview || "").slice(0, 90))}</span>
+          </button>`
+        )
+        .join("");
+      list.querySelectorAll(".chat-history-item").forEach((btn) => {
+        btn.onclick = () => openChatSession(btn.dataset.chatId);
+      });
+    } catch (err) {
+      list.innerHTML = `<p class="muted">历史加载失败：${esc(err.message || "")}</p>`;
+    }
+  }
+
+  async function openChatSession(id) {
+    if (!id) return;
+    try {
+      chat = await api("/api/chat?chat_id=" + encodeURIComponent(id));
+      if (chat?.novel_id && current?.id === chat.novel_id) {
+        try {
+          current = await api("/api/novels/" + current.id);
+        } catch (_) {}
+      }
+      renderChat();
+      toggleChatHistory(false);
+      const firstUser = (chat.messages || []).find((m) => m && m.role === "user" && m.content);
+      status("已切换历史对话：" + ((firstUser && firstUser.content) || "新对话").slice(0, 26), "ok");
+    } catch (err) {
+      status("加载会话失败：" + (err.message || "未知错误"), "err");
+    }
+  }
+
+  if ($("card-chat-stop")) $("card-chat-stop").onclick = () => stopChatTurn();
+  if ($("chat-stop")) $("chat-stop").onclick = () => stopChatTurn();
+  if ($("side-chat-stop")) $("side-chat-stop").onclick = () => stopChatTurn();
+  if ($("chat-history-btn")) $("chat-history-btn").onclick = () => toggleChatHistory();
+  if ($("chat-history-close")) $("chat-history-close").onclick = () => toggleChatHistory(false);
+  if ($("side-chat-history")) $("side-chat-history").onclick = () => toggleChatHistory(true);
+  if ($("side-chat-close")) $("side-chat-close").onclick = () => openProjectChat(false);
+  if ($("toggle-project-chat")) $("toggle-project-chat").onclick = () => openProjectChat(!sideChatOpen);
+  if ($("side-chat-send")) $("side-chat-send").onclick = () => sendSideChat();
+  if ($("side-chat-new")) {
+    $("side-chat-new").onclick = async () => {
+      if (!current?.id) return status("请先打开一部作品", "err");
+      try {
+        chat = await api(`/api/chat/new?novel_id=${encodeURIComponent(current.id)}`, { method: "POST" });
+        current.chat_id = chat.id;
+        activeChatAgentId = "advisor";
+        setChatQueueCount(0);
+        syncChatAgentBarState();
+        renderChat();
+        updateChatStreamUI();
+        status("已为当前作品新开对话（上一段已归档）", "ok");
+      } catch (err) {
+        status(err.message || "新开对话失败", "err");
+      }
+    };
+  }
+  if ($("side-chat-text")) {
+    $("side-chat-text").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendSideChat();
+      }
+    });
+    $("side-chat-text").addEventListener("input", () => syncChatAgentBarState());
+  }
 
   $("back").onclick = () => {
     showHome();
@@ -9429,9 +10658,192 @@ document.addEventListener("click", async (ev) => {
     }
   }
 
+  let _vrConfig = null;
+  let _vrRuntime = null;
+  function _syncPostLipConfirmVis() {
+    const sel = $("vr-lipsync-policy");
+    const wrap = $("vr-post-lip-wrap");
+    if (sel && wrap) wrap.style.display = sel.value === "allow_api_with_post_lipsync" ? "flex" : "none";
+  }
+  function renderVideoRoutingPanel() {
+    if (!_vrConfig || !$("vr-local-enabled")) return;
+    $("vr-local-enabled").checked = !!_vrConfig.local_enabled;
+    $("vr-h3-enabled").checked = !!_vrConfig.h3_enabled;
+    $("vr-ltx-enabled").checked = !!_vrConfig.ltx_enabled;
+    $("vr-lipsync-policy").value = _vrConfig.lipsync_policy || "local_h3_only";
+    $("vr-post-lipsync-confirmed").checked = !!_vrConfig.post_lipsync_confirmed;
+    _syncPostLipConfirmVis();
+    $("vr-allow-complex").checked = !!_vrConfig.allow_complex_direct_api;
+    $("vr-allow-upgrade").checked = !!_vrConfig.allow_local_fail_upgrade_api;
+    $("vr-allow-fallback").checked = !!_vrConfig.allow_api_fail_fallback_local;
+    $("vr-budget-ep").value = _vrConfig.budget_per_episode ?? 20;
+    const apis = _vrConfig.video_apis || [];
+    const cbs = (_vrRuntime && _vrRuntime.circuit_breakers) || {};
+    const stats = (_vrRuntime && _vrRuntime.stats) || {};
+    const listEl = $("vr-api-list");
+    if (!apis.length) {
+      listEl.innerHTML = "<div class=\"muted\">暂无配置的视频 API，点「+ 新增 API」添加。</div>";
+    } else {
+      listEl.innerHTML = apis.map((a) => {
+        const tripped = cbs[a.id];
+        const st = stats[a.id] || {};
+        const caps = a.capabilities || {};
+        const capTags = [caps.first_frame ? "首帧" : "", caps.ref_image ? "参考图" : "", caps.native_lipsync ? "原生口型" : "", caps.max_duration ? (caps.max_duration + "s") : ""].filter(Boolean).join(" / ");
+        const keyTxt = a.api_key_env ? ("ENV:" + a.api_key_env + (a.has_api_key ? " ✓" : " (未设)")) : (a.api_key_masked ? ("Key:" + a.api_key_masked) : "未配密钥");
+        const badgeCls = tripped ? "vr-badge-tripped" : (a.enabled ? "vr-badge-on" : "");
+        const badgeTxt = tripped ? "已熔断" : (a.enabled ? "已启用" : "已关闭");
+        const statTxt = st.calls ? (" · 调用 " + st.calls + " (成 " + (st.succeeded || 0) + "/败 " + (st.failed || 0) + ", 费 " + (st.cost_total || 0).toFixed(2) + ")") : "";
+        return "<div class=\"vr-api-card\">" +
+          "<div class=\"row between\"><strong>#" + a.priority + " " + esc(a.name) + " <span class=\"muted\">(" + esc(a.provider_type) + ")</span></strong>" +
+          "<span class=\"vr-badge " + badgeCls + "\">" + badgeTxt + "</span></div>" +
+          "<div class=\"muted vr-api-meta\">" + esc(a.model || "默认模型") + " · 并发 " + a.max_concurrency + " · 上限 " + a.cost_limit + " · " + esc(keyTxt) + "</div>" +
+          "<div class=\"muted vr-api-meta\">能力：" + esc(capTags || "—") + statTxt + "</div>" +
+          "<div class=\"row vr-api-actions\">" +
+          "<button type=\"button\" class=\"ghost\" data-vr-test=\"" + esc(a.id) + "\">测试连接</button>" +
+          "<button type=\"button\" class=\"ghost\" data-vr-edit=\"" + esc(a.id) + "\">编辑</button>" +
+          "<button type=\"button\" class=\"ghost\" data-vr-del=\"" + esc(a.id) + "\">删除</button>" +
+          "</div></div>";
+      }).join("");
+      listEl.querySelectorAll("[data-vr-test]").forEach((btn) => {
+        btn.onclick = async () => {
+          const aid = btn.getAttribute("data-vr-test");
+          try {
+            const res = await api("/api/video-routing/apis/" + encodeURIComponent(aid) + "/test", { method: "POST" });
+            status(aid + ": " + (res.message || (res.ok ? "连接成功" : "连接失败")), res.ok ? "ok" : "err");
+          } catch (err) { status(err.message, "err"); }
+        };
+      });
+      listEl.querySelectorAll("[data-vr-edit]").forEach((btn) => {
+        btn.onclick = () => {
+          const aid = btn.getAttribute("data-vr-edit");
+          const item = (_vrConfig.video_apis || []).find((x) => x.id === aid);
+          if (item) openVideoApiForm(item);
+        };
+      });
+      listEl.querySelectorAll("[data-vr-del]").forEach((btn) => {
+        btn.onclick = async () => {
+          const aid = btn.getAttribute("data-vr-del");
+          try {
+            const res = await api("/api/video-routing/apis/" + encodeURIComponent(aid), { method: "DELETE" });
+            _vrConfig = res.config; renderVideoRoutingPanel(); status("已删除视频 API: " + aid, "ok");
+          } catch (err) { status(err.message, "err"); }
+        };
+      });
+    }
+    const rtEl = $("vr-runtime-status");
+    if (rtEl) {
+      const cbKeys = Object.keys(cbs);
+      const stKeys = Object.keys(stats);
+      if (!cbKeys.length && !stKeys.length) {
+        rtEl.textContent = "运行正常 · 暂无熔断与外部 API 调用记录";
+      } else {
+        const lines = [];
+        if (cbKeys.length) {
+          lines.push("【已熔断 API】");
+          cbKeys.forEach((k) => lines.push("- " + k + ": " + cbs[k].reason + " (" + cbs[k].tripped_at + ")"));
+        }
+        if (stKeys.length) {
+          lines.push("【调用统计】");
+          stKeys.forEach((k) => { const s = stats[k]; lines.push("- " + k + ": 总 " + s.calls + " · 成 " + s.succeeded + " · 败 " + s.failed + " · 审拒 " + s.moderation_rejected + " · 费用 " + (s.cost_total || 0).toFixed(2)); });
+        }
+        rtEl.textContent = lines.join("\n");
+      }
+    }
+  }
+  function openVideoApiForm(item = null) {
+    const f = $("vr-api-form"); if (!f) return;
+    f.style.display = "block";
+    $("vr-form-title").textContent = item ? ("编辑视频 API：" + item.id) : "新增视频 API";
+    $("vr-f-id").value = item ? item.id : ("api_" + (((_vrConfig && _vrConfig.video_apis) || []).length + 1));
+    $("vr-f-name").value = item ? item.name : "";
+    $("vr-f-type").value = item ? item.provider_type : "generic_async";
+    $("vr-f-priority").value = item ? item.priority : (((_vrConfig && _vrConfig.video_apis) || []).length + 1);
+    $("vr-f-base-url").value = item ? (item.base_url || "") : "";
+    $("vr-f-key-env").value = item ? (item.api_key_env || "") : "";
+    $("vr-f-key").value = "";
+    $("vr-f-model").value = item ? (item.model || "") : "";
+    $("vr-f-enabled").checked = item ? !!item.enabled : true;
+    const caps = (item && item.capabilities) || {};
+    $("vr-f-cap-ff").checked = caps.first_frame !== false;
+    $("vr-f-cap-ref").checked = !!caps.ref_image;
+    $("vr-f-cap-lip").checked = !!caps.native_lipsync;
+    $("vr-f-max-dur").value = caps.max_duration ?? 10;
+    $("vr-f-res").value = (caps.resolutions || ["720p"]).join(",");
+    $("vr-f-conc").value = item ? item.max_concurrency : 2;
+    $("vr-f-timeout").value = item ? item.timeout_sec : 600;
+    $("vr-f-cost-limit").value = item ? item.cost_limit : 50;
+  }
+  async function loadVideoRouting() {
+    try {
+      const data = await api("/api/video-routing");
+      _vrConfig = data.config; _vrRuntime = data.runtime; renderVideoRoutingPanel();
+    } catch (err) { if ($("vr-runtime-status")) $("vr-runtime-status").textContent = err.message; }
+  }
+  if ($("vr-lipsync-policy")) $("vr-lipsync-policy").onchange = _syncPostLipConfirmVis;
+  if ($("vr-new-api")) $("vr-new-api").onclick = () => openVideoApiForm(null);
+  if ($("vr-form-cancel")) $("vr-form-cancel").onclick = () => { $("vr-api-form").style.display = "none"; };
+  if ($("vr-save-policy")) {
+    $("vr-save-policy").onclick = async () => {
+      try {
+        const payload = Object.assign({}, _vrConfig || {}, {
+          local_enabled: !!$("vr-local-enabled").checked,
+          h3_enabled: !!$("vr-h3-enabled").checked,
+          ltx_enabled: !!$("vr-ltx-enabled").checked,
+          lipsync_policy: $("vr-lipsync-policy").value,
+          post_lipsync_confirmed: !!$("vr-post-lipsync-confirmed").checked,
+          allow_complex_direct_api: !!$("vr-allow-complex").checked,
+          allow_local_fail_upgrade_api: !!$("vr-allow-upgrade").checked,
+          allow_api_fail_fallback_local: !!$("vr-allow-fallback").checked,
+          budget_per_episode: Number($("vr-budget-ep").value) || 0,
+        });
+        const res = await api("/api/video-routing", { method: "PUT", body: JSON.stringify(payload) });
+        _vrConfig = res.config; _vrRuntime = res.runtime; renderVideoRoutingPanel(); status("视频路由策略已保存", "ok");
+      } catch (err) { status(err.message, "err"); }
+    };
+  }
+  if ($("vr-form-save")) {
+    $("vr-form-save").onclick = async () => {
+      try {
+        const aid = ($("vr-f-id").value || "").trim() || ("api_" + Date.now());
+        const body = {
+          id: aid,
+          name: ($("vr-f-name").value || "").trim() || aid,
+          provider_type: $("vr-f-type").value,
+          enabled: !!$("vr-f-enabled").checked,
+          priority: Number($("vr-f-priority").value) || 1,
+          base_url: ($("vr-f-base-url").value || "").trim(),
+          api_key_env: ($("vr-f-key-env").value || "").trim(),
+          model: ($("vr-f-model").value || "").trim(),
+          capabilities: {
+            first_frame: !!$("vr-f-cap-ff").checked,
+            ref_image: !!$("vr-f-cap-ref").checked,
+            native_lipsync: !!$("vr-f-cap-lip").checked,
+            max_duration: Number($("vr-f-max-dur").value) || 10,
+            resolutions: ($("vr-f-res").value || "720p").split(",").map((s) => s.trim()).filter(Boolean),
+          },
+          max_concurrency: Number($("vr-f-conc").value) || 2,
+          timeout_sec: Number($("vr-f-timeout").value) || 600,
+          cost_limit: Number($("vr-f-cost-limit").value) || 50,
+        };
+        const rawKey = ($("vr-f-key").value || "").trim();
+        if (rawKey) body.api_key = rawKey;
+        const res = await api("/api/video-routing/apis/" + encodeURIComponent(aid), { method: "PUT", body: JSON.stringify(body) });
+        _vrConfig = res.config; $("vr-api-form").style.display = "none"; renderVideoRoutingPanel(); status("视频 API " + aid + " 已保存", "ok");
+      } catch (err) { status(err.message, "err"); }
+    };
+  }
+  if ($("vr-reset-cb")) {
+    $("vr-reset-cb").onclick = async () => {
+      try {
+        const res = await api("/api/video-routing/circuit-breakers/reset", { method: "POST" });
+        _vrRuntime = res.runtime; renderVideoRoutingPanel(); status("已重置所有 API 熔断状态", "ok");
+      } catch (err) { status(err.message, "err"); }
+    };
+  }
   $("open-settings").onclick = () => {
     $("settings-drawer").classList.add("open");
     loadSystemCatalog();
+    loadVideoRouting();
   };
   // 点工具栏外任意处收起「更多」菜单
   document.addEventListener("click", () => {
@@ -9823,12 +11235,51 @@ document.addEventListener("click", async (ev) => {
     );
   }
 
+  function modeContext() {
+    if (current?.id) {
+      return { id: current.id, format: formatKey(current.meta?.format) };
+    }
+    const shelf = $("shelf");
+    const onShelf = !!(shelf && !shelf.hidden);
+    if (!onShelf && lastOpenedNovelId) {
+      return { id: lastOpenedNovelId, format: lastOpenedNovelFormat || "serial", remembered: true };
+    }
+    return null;
+  }
+
   function syncModeSwitch(mode) {
+    modeSwitchActive = mode;
+    const ctx = modeContext();
+    const drama = !!(ctx && ctx.format === "short_drama");
+    const novel = !!(ctx && ctx.format !== "short_drama");
     document.querySelectorAll("#mode-switch [data-mode]").forEach((b) => {
-      const on = b.dataset.mode === mode;
+      const m = b.dataset.mode;
+      const on = m === mode;
       b.classList.toggle("is-on", on);
       b.setAttribute("aria-pressed", on ? "true" : "false");
+      if (!b.dataset.baseTitle) b.dataset.baseTitle = b.getAttribute("title") || "";
+      let disabled = false;
+      let title = b.dataset.baseTitle;
+      if (m === "desk") {
+        disabled = !ctx || drama;
+        if (!ctx) title = "请先在书架打开一部作品";
+        else if (drama) title = "短剧不进书桌，请用卡片或视频";
+      } else if (m === "video") {
+        disabled = !ctx;
+        if (!ctx) title = "请先在书架打开一部作品";
+        else if (novel) title = "短篇/长篇需先改编为短剧";
+      } else if (m === "cards") {
+        disabled = novel;
+        if (novel) title = "对话卡片用于短剧项目";
+      }
+      b.disabled = disabled;
+      b.title = title;
+      if (m === "video") {
+        const label = novel ? _tr("改编短剧", "Adapt") : _tr("视频", "Video");
+        if (b.textContent !== label) b.textContent = label;
+      }
     });
+    if (typeof updateProjectChatToggle === "function") updateProjectChatToggle();
   }
 
   function hideCardShell() {
@@ -9875,10 +11326,16 @@ document.addEventListener("click", async (ev) => {
   async function openCardMode({ syncHash = true, novelId = null, ep = null } = {}) {
     if (novelId && (!current || current.id !== novelId)) {
       current = await api("/api/novels/" + novelId);
-      if (current?.id) lastOpenedNovelId = current.id;
+      if (current?.id) {
+        lastOpenedNovelId = current.id;
+        lastOpenedNovelFormat = formatKey(current?.meta?.format);
+      }
       await refreshChat(current?.chat_id || current?.meta?.chat_id || "");
     }
-    if (current?.id) lastOpenedNovelId = current.id;
+    if (current?.id) {
+      lastOpenedNovelId = current.id;
+      lastOpenedNovelFormat = formatKey(current?.meta?.format);
+    }
     enterCardShell();
     if (ep != null) cardExpandedEp = Number(ep) || null;
     const hashWant = current?.id ? `#/book/${current.id}/cards` : "#/cards";
@@ -11364,7 +12821,15 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
       const message = (ta?.value || "").trim();
       if (!message) return status("先输入想法", "err");
       if (ta) ta.value = "";
-      await sendChatStreaming(message, "short_drama", "@短剧编剧");
+      if (isStopCommandText(message)) {
+        await stopChatTurn();
+        return;
+      }
+      const picked = selectedChatAgentFromText(message);
+      if (picked) activeChatAgentId = picked.id;
+      const active = picked || chatAgentById(activeChatAgentId) || chatAgentById("short_drama") || chatAgentById("advisor");
+      await sendChatStreaming(message, active ? active.id : "short_drama", active ? active.label : "短剧");
+      ta?.focus();
     };
   }
   if ($("card-chat-text")) {
@@ -11375,44 +12840,53 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
       }
     });
   }
+  async function ensureModeContextNovel() {
+    if (current?.id) return current;
+    const shelf = $("shelf");
+    if (shelf && !shelf.hidden) return null;
+    if (!lastOpenedNovelId) return null;
+    return restoreLastOpenedNovel();
+  }
+
   document.querySelectorAll("#mode-switch [data-mode]").forEach((btn) => {
     btn.onclick = () =>
       handleCardActionSafe(async () => {
         const mode = btn.dataset.mode;
+        if (btn.disabled) return;
         if (mode === "chat") {
+          // 回到对话开书，但不丢掉刚打开的作品：从对话再点卡片/书桌/视频仍回到那部作品。
+          // 进书架或点「新对话」才会清掉这份续接。
           showHome();
           return;
         }
         if (mode === "cards") {
-          // 若刚从某部作品切到「对话」，再点卡片会续接该作品；在书架/冷启动无作品时仍是“上传剧本开书”落地页
-          if (!current?.id) await restoreLastOpenedNovel();
+          const ctx = await ensureModeContextNovel();
+          if (ctx?.id && formatKey(ctx.meta?.format) !== "short_drama") {
+            showDesk({ syncHash: true });
+            return status("对话卡片用于短剧项目。短篇/长篇请在书桌继续写。", "err");
+          }
           await openCardMode({ syncHash: true });
           return;
         }
         if (mode === "desk") {
-          if (!current?.id) await restoreLastOpenedNovel();
-          if (!current?.id) {
-            showShelf();
+          const ctx = await ensureModeContextNovel();
+          if (!ctx?.id) {
             return status("请先在书架点开一部作品，再进书桌", "err");
           }
-          if (formatKey(current.meta?.format) === "short_drama") {
+          if (formatKey(ctx.meta?.format) === "short_drama") {
             await openCardMode({ syncHash: true });
-            return status("短剧项目不进传统书桌：已切到对话卡片模式（与视频工作台共用同一 project）。", "ok");
+            return status("短剧项目不进传统书桌：已切到对话卡片模式。", "ok");
           }
           showDesk({ syncHash: true });
-          syncModeSwitch("desk");
           return;
         }
         if (mode === "video") {
-          if (!current?.id) await restoreLastOpenedNovel();
-          if (!current?.id) {
-            showShelf();
-            return status("请先在书架点开一部短剧作品，再进视频工作台", "err");
+          const ctx = await ensureModeContextNovel();
+          if (!ctx?.id) {
+            return status("请先在书架点开一部作品，再进视频工作台", "err");
           }
-          if (formatKey(current.meta?.format) !== "short_drama") {
-            // 与 video 入口闸门保持一致：短篇/长篇不能直达视频流水线，弹显式改编确认框（原作品保留）
+          if (formatKey(ctx.meta?.format) !== "short_drama") {
             showDesk({ syncHash: true });
-            syncModeSwitch("desk");
             status("短篇/长篇不直接进入视频流水线：请先确认「改编为短剧」（原作品保留，新建 short_drama 改编项目）。");
             openAdaptModal();
             return;
@@ -11577,4 +13051,26 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
       status(err.message, "err");
     }
   })();
+
+  // 本地 H3 常驻批量进度轮询：每 15 秒拉一次 /video，只更新任务条/进度面板，不重绘当前子页
+  let __h3PollBusy = false;
+  setInterval(async () => {
+    if (__h3PollBusy || !current?.id || !videoState?.exists) return;
+    const hb = videoState?.project?.h3_batch || {};
+    if (!hb.active && hb.stage !== "done") return;
+    __h3PollBusy = true;
+    try {
+      const v = await api(`/api/novels/${current.id}/video`);
+      videoState = v;
+      syncVideoTaskBar(v.progress, v.project, false);
+      const vp = $("video-progress");
+      if (vp && videoState?.exists) {
+        vp.innerHTML = videoProgressHtml(v.project, v.progress, null, null);
+      }
+    } catch (err) {
+      // 轮询失败静默，避免打扰当前操作
+    } finally {
+      __h3PollBusy = false;
+    }
+  }, 15000);
 })();
