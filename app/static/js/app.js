@@ -413,12 +413,14 @@
     setHashQuiet("#/");
   }
 
-  /** 书架页没有项目上下文：隐藏顶栏模式切换，避免「对话/卡片」看起来同时处于激活态 */
+  /** 没有项目上下文（书架页 / 未绑定新对话）时隐藏顶栏模式切换，避免出现不可用的「卡片/书桌/视频」 */
   function syncModeSwitchVisibility() {
     const sw = $("mode-switch");
     if (!sw) return;
     const shelf = $("shelf");
-    sw.hidden = !!(shelf && !shelf.hidden);
+    const onShelf = !!(shelf && !shelf.hidden);
+    const hasProjectCtx = !!(current?.id || (!onShelf && lastOpenedNovelId));
+    sw.hidden = onShelf || !hasProjectCtx;
   }
 
   /* —— 书架：顶栏入口 → #/shelf —— */
@@ -10967,6 +10969,7 @@ document.addEventListener("click", async (ev) => {
     }
     setChatQueueCount(0);
     syncChatAgentScope();
+    syncModeSwitchVisibility();
     renderChat();
     updateChatStreamUI();
     $("chat-skills") && ($("chat-skills").hidden = true);
