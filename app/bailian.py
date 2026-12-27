@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import json
 import os
@@ -1016,6 +1017,126 @@ def call_chat_model_meta(
     return {"text": content, "usage": data.get("usage") or {}, "elapsed": elapsed, "model_id": model_id, "model": spec.get("model")}
 
 
+def call_chat_model_stream(
+    model_id: str,
+    messages: list[dict],
+    *,
+    temperature: float = 0.6,
+    max_tokens: int = 1024,
+    timeout: float | None = None,
+    task: str = "",
+):
+    """流式调用百炼 OpenAI 兼容 chat（SSE）；逐块 yield 正文增量。
+
+    门禁/统计/错误分类与 call_chat_model_meta 一致；失败在首个 token 前抛出，
+    由 RoutedLLM 决定是否切下一个模型。使用 read1 避免 4KB 缓冲导致「一次性整段输出」。
+    """
+    with _LOCK:
+        doc = _load_catalog_doc()
+        st = _load_state()
+        ok, reason = model_available(model_id, task=task, doc=doc, st=st)
+        spec = _get_model_entry(doc, model_id) or {}
+    if not ok:
+        if reason == "exhausted":
+            raise BailianQuotaExhausted(model_id, f"{model_id} 已标记额度耗尽")
+        raise BailianModelUnavailable(f"{model_id} 不可用：{reason}")
+    key = resolve_api_key()
+    if not key:
+        raise BailianError("未配置 DASHSCOPE_API_KEY")
+    payload = _build_chat_payload(spec, messages, temperature, max_tokens)
+    payload["stream"] = True
+    timeout = float(timeout or os.environ.get("AI_VIDEO_BAILIAN_TIMEOUT") or 120)
+    req = urllib.request.Request(
+        f"{COMPAT_BASE}/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    slot = _rate_gate(spec)
+    t0 = time.time()
+    resp = None
+    try:
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            body = exc.read().decode("utf-8", "replace")
+            kind, msg = _classify_error(code, body)
+            _record_usage(model_id, ok=False, kind="chat", detail=msg)
+            if kind == "quota_exhausted":
+                _mark_exhausted(model_id, f"HTTP {code} {msg}")
+                raise BailianQuotaExhausted(model_id, f"HTTP {code} {msg}") from exc
+            if kind in {"unavailable", "rate_limited"}:
+                _mark_unavailable(model_id, f"HTTP {code} {msg}", cooldown_sec=600.0 if kind == "rate_limited" else 3600.0)
+                raise BailianModelUnavailable(f"{model_id} HTTP {code} {msg}") from exc
+            raise BailianError(f"{model_id} HTTP {code} {msg}") from exc
+        except BailianError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise BailianError(f"{type(exc).__name__}: {str(exc)[:180]}") from exc
+        read_chunk = getattr(resp, "read1", None) or resp.read
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        buf = ""
+        pieces: list[str] = []
+        usage: dict[str, Any] = {}
+
+        def _consume(line: str):
+            nonlocal usage
+            line = line.strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                return None
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                return None
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                return None
+            if obj.get("usage"):
+                usage = obj.get("usage") or usage
+            choices = obj.get("choices") or []
+            if not choices:
+                return None
+            delta_obj = choices[0].get("delta") or {}
+            piece = str(delta_obj.get("content") or "")
+            return piece or None
+
+        while True:
+            chunk = read_chunk(4096)
+            if not chunk:
+                buf += decoder.decode(b"", final=True)
+                break
+            buf += decoder.decode(chunk)
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                piece = _consume(line)
+                if piece:
+                    pieces.append(piece)
+                    yield piece
+        piece = _consume(buf.strip())
+        if piece:
+            pieces.append(piece)
+            yield piece
+        text = "".join(pieces).strip()
+        if not text:
+            raise BailianError(f"{model_id} 流式返回为空")
+        elapsed = round(time.time() - t0, 2)
+        _record_usage(model_id, ok=True, usage=usage, kind="chat", detail=text)
+        self_info = {"text": text, "usage": usage, "elapsed": elapsed, "model_id": model_id, "model": spec.get("model")}
+        return self_info
+    finally:
+        slot.release()
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
 # ── 缓存（200 观众分批评分）────────────────────────────────────────────────
 
 def _cache_key(model_id: str, messages: list[dict], temperature: float, max_tokens: int) -> str:
@@ -1224,14 +1345,59 @@ class RoutedLLM:
             raise LLMError(f"模型未返回可用 JSON：{(text or '')[:180]}") from exc
 
     def stream_chat_messages(self, messages: list[dict], *, temperature: float | None = None, max_tokens: int | None = None):
-        # 主线对话流式：本地可用就走本地流式；否则整段云/兜底结果一次性输出
-        if self.local is not None and self._local_ready() and self.task == "local_primary":
+        """主线对话流式：本地可用走本地 SSE；本地不可用/失败时云端同样走 SSE，
+        逐块产出 token（不再等整段回答完成才一次性输出）。"""
+        from app.llm import LLMError
+
+        temp = self.temperature if temperature is None else float(temperature)
+        mt = int(self.max_tokens if max_tokens is None else max_tokens)
+        chain = self._chain()
+        errors: list[str] = []
+        tried: list[str] = []
+        yielded = False
+        for item in chain:
+            tried.append(item)
+            if item == "local":
+                if not self._local_ready():
+                    continue
+                try:
+                    for delta in self.local.stream_chat_messages(messages, temperature=temp, max_tokens=mt):
+                        if delta:
+                            yielded = True
+                            yield delta
+                    if not yielded:
+                        raise LLMError("local 流式返回为空")
+                    self.last_route = {"task": self.task, "used": "local", "tried": tried, "stream": True}
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if yielded:
+                        return  # 已输出部分内容，不能再换模型重答
+                    errors.append(f"local: {str(exc)[:120]}")
+                    continue
+            ok, reason = model_available(item, task=self.task)
+            if not ok:
+                errors.append(f"{item}: {reason}")
+                continue
             try:
-                yield from self.local.stream_chat_messages(messages, temperature=temperature, max_tokens=max_tokens)
+                for delta in call_chat_model_stream(item, messages, temperature=temp, max_tokens=mt, task=self.task):
+                    if delta:
+                        yielded = True
+                        yield delta
+                if not yielded:
+                    raise LLMError("模型流式返回为空")
+                if errors:
+                    prev = tried[tried.index(item) - 1] if tried.index(item) > 0 else "local"
+                    _mark_fallback(prev, item, errors[-1])
+                self.last_route = {"task": self.task, "used": item, "tried": tried, "stream": True}
                 return
-            except Exception:
-                pass
-        yield self.chat_messages(messages, temperature=temperature, max_tokens=max_tokens)
+            except Exception as exc:  # noqa: BLE001
+                if yielded:
+                    # 已经输出给前端一部分，不能换模型重来（会重复/错乱）
+                    return
+                errors.append(f"{item}: {str(exc)[:160]}")
+                continue
+        self.last_route = {"task": self.task, "used": "", "tried": tried, "errors": errors[-4:]}
+        raise LLMError(f"所有模型均不可用（task={self.task}）：" + "；".join(errors[-4:]))
 
 
 # ── 视觉：少量首帧/修图/兜底/A-B（主力仍 Flux）──────────────────────────────

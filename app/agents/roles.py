@@ -766,11 +766,8 @@ class IdeationAgent(Agent):
             try:
                 snap = chat_tasks.task_snapshot(store, nid, chat)
                 result["snapshot"] = snap
-                if (
-                    chat_tasks.detect_task_intent(text)
-                    or snap.get("active")
-                    or snap.get("status") in {"running", "paused", "error"}
-                ):
+                # 仅在用户明确问任务/进度时展示进度卡；普通闲聊仍把真实快照注入上下文，但不弹整张卡片
+                if chat_tasks.detect_task_intent(text):
                     result["blocks"].append(chat_tasks.progress_block(snap))
                 result["context_parts"].append(
                     "【任务快照（真实数据，必须据此回答，禁止编造）】\n" + chat_tasks.task_progress_text(snap)

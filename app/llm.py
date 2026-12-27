@@ -180,8 +180,11 @@ class LocalLLM:
             # Incremental UTF-8: never decode mid-character byte cuts (was causing ��).
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             buf = ""
+            # 流式必须用 read1（有多少读多少）；resp.read(4096) 会等满 4KB 或 EOF，
+            # 导致整段回复攒到结束才一次性出现（对话看起来「一下全出来」）。
+            read_chunk = getattr(resp, "read1", None) or resp.read
             while True:
-                chunk = resp.read(4096)
+                chunk = read_chunk(4096)
                 if not chunk:
                     buf += decoder.decode(b"", final=True)
                     break
