@@ -409,7 +409,16 @@
     renderBooks();
     // 首页恢复独立的对话会话：不能在卡片/书桌/视频之间共用项目的 chat
     await ensureHomeChat();
+    syncModeSwitchVisibility();
     setHashQuiet("#/");
+  }
+
+  /** 书架页没有项目上下文：隐藏顶栏模式切换，避免「对话/卡片」看起来同时处于激活态 */
+  function syncModeSwitchVisibility() {
+    const sw = $("mode-switch");
+    if (!sw) return;
+    const shelf = $("shelf");
+    sw.hidden = !!(shelf && !shelf.hidden);
   }
 
   /* —— 书架：顶栏入口 → #/shelf —— */
@@ -584,6 +593,7 @@
     if (shelf) shelf.removeAttribute("hidden");
     $("view-tag").textContent = "书架";
     renderShelf();
+    syncModeSwitchVisibility();
     setHashQuiet("#/shelf");
   }
 
@@ -631,6 +641,7 @@
     renderContext();
     renderProgress(current.run);
     maybeWatchRun();
+    syncModeSwitchVisibility();
     if (syncHash && current?.id) setHashQuiet(`#/book/${current.id}`);
   }
 
@@ -867,6 +878,7 @@
     $("home").classList.add("hidden");
     $("shelf")?.setAttribute("hidden", "");
     $("desk").classList.remove("open");
+    syncModeSwitchVisibility();
     $("video-studio").hidden = false;
     $("video-studio").classList.add("open");
     $("view-tag").textContent = "视频工作室";
@@ -11908,6 +11920,7 @@ document.addEventListener("click", async (ev) => {
     document.body.classList.add("card-mode-open");
     $("view-tag").textContent = "对话卡片模式";
     syncModeSwitch("cards");
+    syncModeSwitchVisibility();
     syncChatAgentScope();
     initCardColResizer();
   }

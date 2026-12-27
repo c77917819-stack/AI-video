@@ -5437,6 +5437,7 @@ select.script-in { padding-right: 6px; text-overflow: ellipsis; }
 }
 
 /* ───────────────────────── 模式切换 + 对话卡片模式 ───────────────────────── */
+.mode-switch[hidden] { display: none !important; }
 .mode-switch {
   display: flex;
   align-items: center;
