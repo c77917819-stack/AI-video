@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261227-chatflow1" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261228-agentscope" />
   <link rel="stylesheet" href="/static/css/liquid-glass.css?v=20261216-liquid-glass" />
   <script>
     // 首帧前定主题，避免亮色闪一下
@@ -83,14 +83,7 @@
           </div>
         </div>
         <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
-        <div id="chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent">
-          <span class="chat-agent-bar__label">@ 选择 Agent</span>
-          <button type="button" class="chat-agent-chip" data-agent="advisor" title="总控：任务调度 / 编辑 / 确认卡（默认）">@总控</button>
-          <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧：剧本 / 分镜 / 镜头提示词 / 视频路由">@短剧</button>
-          <button type="button" class="chat-agent-chip" data-agent="short_story" title="短篇：番茄短篇规则 / 钩子 / 节奏 / 成稿">@短篇</button>
-          <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇：世界观 / 人设弧光 / 卷章框架 / 长篇连载">@长篇</button>
-          <span id="chat-agent-current" class="chat-agent-current"></span>
-        </div>
+        <div id="chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent"></div>
         <div id="chat-input-wrap" class="chat-input-wrap">
           <div id="chat-mention-menu" class="chat-mention-menu" role="listbox" aria-label="Agent 候选" hidden></div>
           <div class="chat-upload-row">
@@ -104,7 +97,7 @@
           </div>
           <div id="chat-queue-bar" class="chat-queue-bar" hidden></div>
           <div class="chat-input">
-            <textarea id="chat-text" placeholder="说想法、粘贴剧本或上传文件/图片；生成中也可继续输入（自动排队）。输入 @ 选择 Agent（@世界设定/@人设/@集数规划 也可用），↑↓ + 回车选择，回车发送……"></textarea>
+            <textarea id="chat-text" placeholder="说想法、粘贴剧本或上传文件/图片；生成中也可继续输入（自动排队）。点上方下拉选择 Agent（选择后持续生效，无需每条消息重复 @），也可输入 @ 临时指定，回车发送……"></textarea>
             <button id="chat-stop" type="button" class="ghost chat-stop-btn" hidden title="停止当前这一轮对话（不影响后台视频/写作任务）">停止本轮</button>
             <button id="chat-send">发送</button>
           </div>
@@ -265,6 +258,7 @@
             <span id="video-type-badge" class="format-badge format-short_drama">短剧</span>
             <span id="video-source-badge" class="format-badge format-short_drama">原生短剧</span>
             <span id="video-source-note" class="muted"></span>
+            <button type="button" id="video-task-collapse" class="video-task-collapse-btn" aria-expanded="true" aria-controls="video-task-body" title="收起视频任务卡片，露出下方功能区" hidden>▴ 收起任务</button>
           </div>
           <nav id="video-top-nav" class="video-top-nav" aria-label="视频工作室顶栏分页">
             <button type="button" class="ghost" data-vpage="draft">短剧底稿</button>
@@ -278,25 +272,29 @@
             <button type="button" class="ghost" data-vpage="export">导出</button>
           </nav>
           <div id="task-progress-video" class="task-progress video-task-panel" hidden>
-            <div class="video-task-grid">
-              <div class="video-task-main">
-                <div class="task-progress-head">
-                  <strong id="video-task-title">视频任务</strong>
-                  <span id="video-task-pct">0%</span>
-                </div>
-                <div class="task-progress-bar" aria-hidden="true"><i id="video-task-fill"></i></div>
-                <div id="video-task-meta" class="task-progress-meta">待命</div>
-                <div class="video-task-stream-wrap is-collapsed" id="video-task-stream-wrap">
-                  <button type="button" class="video-task-stream-sum" id="video-task-stream-toggle" aria-expanded="false" aria-controls="video-task-stream">
-                    任务输出流
-                  </button>
-                  <pre id="video-task-stream" class="task-stream" aria-live="polite" hidden></pre>
-                </div>
+            <div class="video-task-headbar">
+              <div class="task-progress-head">
+                <strong id="video-task-title">视频任务</strong>
+                <span id="video-task-pct">0%</span>
               </div>
-              <aside class="video-task-queue" aria-label="队列剩余">
-                <div class="video-task-queue-h">队列剩余 <span id="video-task-queue-n">0</span></div>
-                <ol id="video-task-queue-list" class="video-task-queue-list"></ol>
-              </aside>
+            </div>
+            <div id="video-task-body" class="video-task-body">
+              <div class="video-task-grid">
+                <div class="video-task-main">
+                  <div class="task-progress-bar" aria-hidden="true"><i id="video-task-fill"></i></div>
+                  <div id="video-task-meta" class="task-progress-meta">待命</div>
+                  <div class="video-task-stream-wrap is-collapsed" id="video-task-stream-wrap">
+                    <button type="button" class="video-task-stream-sum" id="video-task-stream-toggle" aria-expanded="false" aria-controls="video-task-stream">
+                      任务输出流
+                    </button>
+                    <pre id="video-task-stream" class="task-stream" aria-live="polite" hidden></pre>
+                  </div>
+                </div>
+                <aside class="video-task-queue" aria-label="队列剩余">
+                  <div class="video-task-queue-h">队列剩余 <span id="video-task-queue-n">0</span></div>
+                  <ol id="video-task-queue-list" class="video-task-queue-list"></ol>
+                </aside>
+              </div>
             </div>
           </div>
         </div>
@@ -326,14 +324,18 @@
       <div id="card-pending" class="card-pending" hidden></div>
       <div class="card-layout">
         <section class="card-chat-col" aria-label="对话">
-          <div class="panel-title">对话 · @短剧编剧</div>
+          <div class="card-chat-head">
+            <span class="panel-title" id="card-chat-title">对话</span>
+            <div id="card-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent"></div>
+          </div>
           <div id="card-chat-log" class="card-chat-log" role="log" aria-live="polite"></div>
           <div class="card-chat-input">
-            <textarea id="card-chat-text" placeholder="继续和 @总控 / @短剧 对话；回车发送，Shift+回车换行；生成中可继续输入排队…"></textarea>
+            <textarea id="card-chat-text" rows="1" placeholder="输入指令，回车发送；Shift+回车换行（左侧下拉切换 Agent）"></textarea>
             <button id="card-chat-stop" type="button" class="ghost chat-stop-btn" hidden>停止</button>
             <button id="card-chat-send" type="button" class="primary">发送</button>
           </div>
         </section>
+        <div class="card-col-resizer" id="card-col-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整左右宽度" title="按住左右拖动，调整对话区宽度（双击恢复默认）"></div>
         <section id="card-deck" class="card-deck" aria-label="对话卡片">
           <p class="muted">加载卡片中…</p>
         </section>
@@ -609,14 +611,7 @@
     </div>
     <div id="side-chat-log" class="chat-log side-chat-log" role="log" aria-live="polite"></div>
     <div id="side-chat-context" class="chat-context-chip" hidden></div>
-    <div id="side-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent">
-      <span class="chat-agent-bar__label">@ 选择 Agent</span>
-      <button type="button" class="chat-agent-chip" data-agent="advisor" title="总控：任务调度 / 编辑 / 确认卡（默认）">@总控</button>
-      <button type="button" class="chat-agent-chip" data-agent="short_drama" title="短剧：剧本 / 分镜 / 镜头提示词 / 视频路由">@短剧</button>
-      <button type="button" class="chat-agent-chip" data-agent="short_story" title="短篇：番茄短篇规则 / 钩子 / 节奏 / 成稿">@短篇</button>
-      <button type="button" class="chat-agent-chip" data-agent="serial" title="长篇：世界观 / 人设弧光 / 卷章框架 / 长篇连载">@长篇</button>
-      <span id="side-chat-agent-current" class="chat-agent-current"></span>
-    </div>
+    <div id="side-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent"></div>
     <div class="chat-input-wrap side-chat-input-wrap">
       <div id="side-chat-queue-bar" class="chat-queue-bar" hidden></div>
       <div class="chat-input">
@@ -628,7 +623,7 @@
   </aside>
 
   <script src="/static/js/i18n.js?v=20261220-i18n"></script>
-  <script src="/static/js/app.js?v=20261227-chatflow1"></script>
+  <script src="/static/js/app.js?v=20261228-agentscope"></script>
   <script src="/static/js/liquid-glass.js?v=20261216-liquid-glass"></script>
 </body>
 </html>

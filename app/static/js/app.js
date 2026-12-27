@@ -337,6 +337,7 @@
     $("project-chat-drawer")?.setAttribute("hidden", "");
     syncModeSwitch("chat");
     if (typeof updateProjectChatToggle === "function") updateProjectChatToggle();
+    if (typeof syncChatAgentScope === "function" && chatAgents.length) syncChatAgentScope();
     $("view-tag").textContent = "妙笔生影 · 对话开书";
     if ($("task-progress")) $("task-progress").hidden = true;
     renderBooks();
@@ -1002,11 +1003,9 @@
     $("video-back")?.click();
   }
 
-  function videoPageHeader(title, { backLabel = "返回" } = {}) {
-    return `<div class="video-page-head">
-      <button type="button" class="ghost" data-video-page-back>← ${backLabel}</button>
-      <h2 class="video-page-title">${title}</h2>
-    </div>`;
+  function videoPageHeader() {
+    // 顶栏 #video-top-nav 已提供全部页面切换，面板内不再重复「← 返回 / 标题」子头
+    return "";
   }
 
   function videoPageTabs(active) {
@@ -1034,6 +1033,7 @@
   }
 
   /** Sync #task-progress-video strip from project progress (queue / error / idle). */
+  const VIDEO_TASK_COLLAPSED_KEY = "mb-video-task-collapsed";
   function syncVideoTaskBar(prog, proj, queueBusy, extra = {}) {
     const bar = $("task-progress-video");
     if (!bar) return;
@@ -1179,6 +1179,43 @@
         streamToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
         if (streamBox) streamBox.hidden = !expanded;
       };
+    }
+    // 右上角「收起/展开」按钮：位于视频工作区卡片最顶部；收起后只留任务标题+百分比一条，露出下方功能区
+    const collapseBtn = $("video-task-collapse");
+    if (collapseBtn) {
+      if (!collapseBtn.dataset.inited) {
+        collapseBtn.dataset.inited = "1";
+        collapseBtn.onclick = () => {
+          const next = !bar.classList.contains("is-collapsed");
+          try {
+            localStorage.setItem(VIDEO_TASK_COLLAPSED_KEY, next ? "1" : "0");
+          } catch (_) {}
+          applyVideoTaskCollapsed(next);
+        };
+      }
+      collapseBtn.hidden = !show;
+    }
+    applyVideoTaskCollapsed();
+  }
+
+  function applyVideoTaskCollapsed(force) {
+    const bar = $("task-progress-video");
+    const btn = $("video-task-collapse");
+    if (!bar) return;
+    let collapsed;
+    if (force != null) collapsed = !!force;
+    else {
+      try {
+        collapsed = localStorage.getItem(VIDEO_TASK_COLLAPSED_KEY) === "1";
+      } catch (_) {
+        collapsed = false;
+      }
+    }
+    bar.classList.toggle("is-collapsed", collapsed);
+    if (btn) {
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      btn.textContent = collapsed ? "▾ 展开任务" : "▴ 收起任务";
+      btn.title = collapsed ? "展开视频任务卡片" : "收起视频任务卡片，露出下方功能区";
     }
   }
 
@@ -2918,7 +2955,6 @@
       panel.innerHTML = `
         <div class="video-page video-detail-page">
           <header class="video-detail-head">
-            <button type="button" class="ghost video-detail-back" data-video-back-list>← 返回集列表</button>
             <div class="video-detail-heading">
               <h2 class="video-page-title">第 ${epn} 集${cleanTitle ? ` · ${esc(cleanTitle)}` : ""}</h2>
               <p class="muted video-detail-sub">${esc(nClips)} 片 · ${esc(statusLabel)} · 当前「${esc(
@@ -3988,10 +4024,8 @@
         videoEpFilter === "all" || (videoEpFilter === "done" ? state === "done" : state !== "done");
       bodyHtml = listSource.length
         ? `<div class="video-page v-episodes-page">
-            <div class="video-page-head ep-head">
-              <button type="button" class="ghost" data-video-page-back>← 返回</button>
+            <div class="ep-head">
               <div class="ep-head-main">
-                <h2 class="video-page-title">切片对镜 · 集列表</h2>
                 <p class="ep-head-sub">规划 ${esc(epSuggest)} 集 · 展示 ${esc(listSource.length)} 集 · 共 ${esc(totalClips)} 片 · 已过 ${esc(passedClips)}</p>
               </div>
               <div class="ep-head-actions">
@@ -6107,6 +6141,128 @@ document.addEventListener("click", async (ev) => {
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   }
 
+  /** 助手回复的轻量 Markdown 渲染（先转义再套标签，禁止原始 HTML 注入）。 */
+  function mdInline(raw) {
+    const codes = [];
+    let s = esc(String(raw ?? ""));
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+      codes.push(`<code>${code}</code>`);
+      return `\u0000C${codes.length - 1}\u0000`;
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, (_, label, url) => {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
+    s = s.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_\n]+?)__/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+    s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)] || "");
+    return s;
+  }
+
+  function renderChatMarkdown(src) {
+    const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let para = [];
+    let listType = "";
+    const flushPara = () => {
+      if (!para.length) return;
+      out.push(`<p>${para.map(mdInline).join("<br>")}</p>`);
+      para = [];
+    };
+    const closeList = () => {
+      if (!listType) return;
+      out.push(`</${listType}>`);
+      listType = "";
+    };
+    const openList = (tag) => {
+      if (listType && listType !== tag) closeList();
+      if (!listType) {
+        out.push(`<${tag}>`);
+        listType = tag;
+      }
+    };
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        flushPara();
+        closeList();
+        const buf = [];
+        i++;
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+          buf.push(lines[i]);
+          i++;
+        }
+        i++; // 跳过结束围栏
+        out.push(`<pre class="chat-md-code"><code>${esc(buf.join("\n"))}</code></pre>`);
+        continue;
+      }
+      if (!line.trim()) {
+        flushPara();
+        closeList();
+        i++;
+        continue;
+      }
+      const head = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+      if (head) {
+        flushPara();
+        closeList();
+        const lvl = Math.min(6, head[1].length + 2);
+        out.push(`<h${lvl}>${mdInline(head[2])}</h${lvl}>`);
+        i++;
+        continue;
+      }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        flushPara();
+        closeList();
+        out.push("<hr>");
+        i++;
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        flushPara();
+        closeList();
+        const buf = [];
+        while (i < lines.length) {
+          const q = lines[i].match(/^\s*>\s?(.*)$/);
+          if (!q) break;
+          buf.push(q[1]);
+          i++;
+        }
+        out.push(`<blockquote>${buf.map(mdInline).join("<br>")}</blockquote>`);
+        continue;
+      }
+      const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+      if (ul) {
+        flushPara();
+        openList("ul");
+        out.push(`<li>${mdInline(ul[1])}</li>`);
+        i++;
+        continue;
+      }
+      const ol = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+      if (ol) {
+        flushPara();
+        openList("ol");
+        out.push(`<li>${mdInline(ol[2])}</li>`);
+        i++;
+        continue;
+      }
+      if (listType && /^\s{2,}\S/.test(line)) {
+        out.push(`<li class="chat-md-cont">${mdInline(line.trim())}</li>`);
+        i++;
+        continue;
+      }
+      closeList();
+      para.push(line);
+      i++;
+    }
+    flushPara();
+    closeList();
+    return out.join("");
+  }
+
   const CHAT_FLOW_ORDER = ["search", "ideation", "reply"];
   const CHAT_FLOW_LABEL = "本轮：联网摘要 → 创意分析 → 答复";
 
@@ -6228,6 +6384,8 @@ document.addEventListener("click", async (ev) => {
   let chatAgents = CHAT_AGENT_FALLBACK.slice();
   let activeChatAgentId = "advisor";
   let mentionState = { open: false, items: [], index: 0, start: -1, end: -1 };
+  const CHAT_AGENT_STORAGE_KEY = "mb-chat-agent";
+  const CHAT_AGENT_SCOPES_KEY = "mb-chat-agent-scopes";
 
   function chatAgentById(id) {
     const key = String(id || "").trim();
@@ -6236,6 +6394,62 @@ document.addEventListener("click", async (ev) => {
       null
     );
   }
+
+  /** Agent 选择按场景隔离：首页新对话 / 项目对话（书桌·视频·侧栏）/ 卡片页互不串选。 */
+  function chatAgentScopeKey() {
+    const homeVisible = $("home") && !$("home").classList.contains("hidden");
+    if (!homeVisible) {
+      if (inCardMode) return "card";
+      if (inVideoStudio || $("desk")?.classList.contains("open") || sideChatOpen) return "side";
+      return "home-bound";
+    }
+    return isChatBoundToNovel() ? "home-bound" : "home-new";
+  }
+
+  function scopeDefaultChatAgent(scope) {
+    return scope === "home-new" || scope === "card" ? "short_drama" : "advisor";
+  }
+
+  function loadScopedChatAgent() {
+    const scope = chatAgentScopeKey();
+    let saved = "";
+    try {
+      const map = JSON.parse(localStorage.getItem(CHAT_AGENT_SCOPES_KEY) || "{}") || {};
+      saved = String(map[scope] || "").trim();
+    } catch (_) {}
+    let id = saved && chatAgentById(saved) ? saved : scopeDefaultChatAgent(scope);
+    if (scope === "home-new" && id === "advisor") id = "short_drama";
+    activeChatAgentId = id;
+    return scope;
+  }
+
+  function syncChatAgentScope() {
+    loadScopedChatAgent();
+    if (chatAgents.length) renderChatAgentBar();
+  }
+
+  function persistChatAgent(id) {
+    const key = String(id || "").trim();
+    if (!key) return;
+    const scope = chatAgentScopeKey();
+    if (scope === "home-new" && key === "advisor") key = "short_drama";
+    activeChatAgentId = key;
+    try {
+      const map = JSON.parse(localStorage.getItem(CHAT_AGENT_SCOPES_KEY) || "{}") || {};
+      map[scope] = key;
+      localStorage.setItem(CHAT_AGENT_SCOPES_KEY, JSON.stringify(map));
+      localStorage.setItem(CHAT_AGENT_STORAGE_KEY, key);
+    } catch (_) {}
+  }
+
+  function restoreStoredChatAgent() {
+    try {
+      const saved = String(localStorage.getItem(CHAT_AGENT_STORAGE_KEY) || "").trim();
+      if (saved && (chatAgentById(saved) || saved === "advisor")) activeChatAgentId = saved;
+    } catch (_) {}
+  }
+
+  restoreStoredChatAgent();
 
   function chatAgentLabel(name) {
     const s = String(name || "").trim();
@@ -6249,7 +6463,13 @@ document.addEventListener("click", async (ev) => {
   }
 
   function assistantWho(m) {
-    return chatAgentLabel(m && m.agent) || "总控";
+    const raw = m && m.agent;
+    const label = chatAgentLabel(raw);
+    if (!label || label === "总控") {
+      const unboundHome = (typeof isChatBoundToNovel === "function" && typeof current !== "undefined") && !isChatBoundToNovel();
+      if (!raw && unboundHome) return "助手";
+    }
+    return label || "总控";
   }
 
   function chatAgentByToken(tok) {
@@ -6279,19 +6499,45 @@ document.addEventListener("click", async (ev) => {
     return hit;
   }
 
+  /** 当前会话是否已关联作品（书架卡片/书桌/视频/卡片页的项目对话）。
+   *  首页还没关联作品的新对话不提供「总控」：总控用于管理已建好的作品。 */
+  function isChatBoundToNovel() {
+    if (current?.id) return true;
+    return !!(chat && String(chat.novel_id || "").trim());
+  }
+
   function currentChatAgent() {
     const ta = $("chat-text");
     const hit = selectedChatAgentFromText(ta ? ta.value : "");
-    if (hit) {
+    if (hit && (hit.id !== "advisor" || isChatBoundToNovel() || !inHomeChatContext())) {
       activeChatAgentId = hit.id;
       return hit;
     }
+    const unboundHome = inHomeChatContext() && !isChatBoundToNovel();
+    let agent = chatAgentById(activeChatAgentId);
+    if (unboundHome && (!agent || agent.id === "advisor")) {
+      agent = chatAgentById("short_drama");
+    }
     return (
-      chatAgentById(activeChatAgentId) ||
-      chatAgentById("advisor") ||
+      agent ||
+      chatAgentById(unboundHome ? "short_drama" : "advisor") ||
       chatAgents[0] ||
       CHAT_AGENT_FALLBACK[CHAT_AGENT_FALLBACK.length - 1]
     );
+  }
+
+  function inHomeChatContext() {
+    const home = $("home");
+    return !!(home && !home.classList.contains("hidden"));
+  }
+
+  /** 发送消息时使用的缺省 Agent：首页未关联作品时不用总控，退回短剧。 */
+  function activeChatAgentOrDefault() {
+    let agent = chatAgentById(activeChatAgentId);
+    if (inHomeChatContext() && !isChatBoundToNovel() && (!agent || agent.id === "advisor")) {
+      agent = chatAgentById("short_drama");
+    }
+    return agent || chatAgentById("short_drama") || chatAgentById("advisor") || chatAgents[0];
   }
 
   function updateCreateButtons(activeAgent) {
@@ -6322,41 +6568,95 @@ document.addEventListener("click", async (ev) => {
     }
   }
 
-  function primaryChatAgents() {
-    const list = chatAgents.filter((a) => a.primary !== false && a.quick !== false);
-    const use = list.length ? list : chatAgents.slice();
+  function dropdownChatAgents(opts = {}) {
     const order = ["advisor", "short_drama", "short_story", "serial", "worldbuilding", "episode_plan"];
-    return use.slice().sort((a, b) => {
+    let list = chatAgents.slice().sort((a, b) => {
       const ia = order.indexOf(a.id);
       const ib = order.indexOf(b.id);
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
     });
+    // 首页未关联作品的新对话不提供总控；总控只在已关联作品的项目对话里出现
+    if (opts.forHome && !isChatBoundToNovel()) {
+      list = list.filter((a) => a.id !== "advisor");
+    }
+    return list;
   }
 
+  function closeChatAgentDropdowns() {
+    document.querySelectorAll(".chat-agent-menu").forEach((m) => {
+      m.hidden = true;
+    });
+    document.querySelectorAll(".chat-agent-trigger").forEach((t) => {
+      t.setAttribute("aria-expanded", "false");
+    });
+  }
+
+  function selectChatAgent(agent) {
+    if (!agent) return;
+    persistChatAgent(agent.id);
+    closeChatAgentDropdowns();
+    syncChatAgentBarState();
+  }
+
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!(t instanceof Element) || !t.closest(".chat-agent-select")) closeChatAgentDropdowns();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeChatAgentDropdowns();
+  });
+
   function renderChatAgentBar() {
-    const list = primaryChatAgents();
     const targets = [
-      { bar: $("chat-agent-bar"), curId: "chat-agent-current", defaultAgent: "advisor" },
+      { bar: $("chat-agent-bar"), curId: "chat-agent-current", defaultAgent: "short_drama", forHome: true },
       { bar: $("side-chat-agent-bar"), curId: "side-chat-agent-current", defaultAgent: "advisor" },
+      { bar: $("card-chat-agent-bar"), curId: "card-chat-agent-current", defaultAgent: "short_drama", compact: true },
     ];
     for (const cfg of targets) {
       const bar = cfg.bar;
       if (!bar) continue;
+      const list = dropdownChatAgents({ forHome: !!cfg.forHome });
       bar.innerHTML =
-        `<span class="chat-agent-bar__label">@ 选择 Agent</span>` +
+        (cfg.compact ? "" : `<span class="chat-agent-bar__label">对话 Agent</span>`) +
+        `<div class="chat-agent-select">` +
+        `<button type="button" class="chat-agent-trigger" aria-haspopup="listbox" aria-expanded="false" title="点击选择对话 Agent；选择后对后续消息持续生效，无需每条消息重复 @">` +
+        `<span class="chat-agent-trigger__label">@总控</span>` +
+        `<span class="chat-agent-trigger__caret" aria-hidden="true">▾</span>` +
+        `</button>` +
+        `<div class="chat-agent-menu" role="listbox" aria-label="选择对话 Agent" hidden>` +
         list
           .map(
             (a) =>
-              `<button type="button" class="chat-agent-chip" data-agent="${esc(a.id)}" title="${esc(
-                a.desc || ""
-              )}">${esc(a.mention || "@" + a.label)}</button>`
+              `<button type="button" class="chat-agent-option" role="option" aria-selected="false" data-agent="${esc(
+                a.id
+              )}" title="${esc(a.desc || "")}">` +
+              `<span class="chat-agent-option__label">${esc(a.mention || "@" + a.label)}</span>` +
+              `<span class="chat-agent-option__desc">${esc(a.desc || "")}</span>` +
+              `</button>`
           )
           .join("") +
-        `<span id="${cfg.curId}" class="chat-agent-current"></span>`;
-      const ta = cfg.bar.id === "side-chat-agent-bar" ? $("side-chat-text") : $("chat-text");
-      bar.querySelectorAll(".chat-agent-chip").forEach((btn) => {
-        btn.onclick = () => insertChatMention(chatAgentById(btn.dataset.agent), ta);
-      });
+        `</div>` +
+        `</div>` +
+        (cfg.compact ? "" : `<span id="${cfg.curId}" class="chat-agent-current"></span>`);
+      const trigger = bar.querySelector(".chat-agent-trigger");
+      const menu = bar.querySelector(".chat-agent-menu");
+      if (trigger && menu) {
+        trigger.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const willOpen = menu.hidden;
+          closeChatAgentDropdowns();
+          if (willOpen) {
+            menu.hidden = false;
+            trigger.setAttribute("aria-expanded", "true");
+          }
+        });
+        menu.querySelectorAll(".chat-agent-option").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            selectChatAgent(chatAgentById(btn.dataset.agent));
+          });
+        });
+      }
     }
     syncChatAgentBarState();
     updateMentionMenu();
@@ -6365,35 +6665,23 @@ document.addEventListener("click", async (ev) => {
   function syncChatAgentBarState() {
     const active = currentChatAgent();
     const activeId = active ? active.id : "advisor";
-    document.querySelectorAll(".chat-agent-chip").forEach((btn) => {
-      btn.classList.toggle("is-on", btn.dataset.agent === activeId);
+    document.querySelectorAll(".chat-agent-trigger").forEach((btn) => {
+      const label = btn.querySelector(".chat-agent-trigger__label");
+      if (label && active) label.textContent = active.mention || `@${active.label}`;
+      btn.title =
+        `当前对话 Agent：${active ? active.label : "总控"}（点击切换；选择后持续生效，无需每条消息重复 @）`;
+    });
+    document.querySelectorAll(".chat-agent-option").forEach((btn) => {
+      const on = btn.dataset.agent === activeId;
+      btn.classList.toggle("is-on", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
     });
     document.querySelectorAll(".chat-agent-current").forEach((cur) => {
       if (cur && active) cur.textContent = `当前：${active.label} · ${active.create_label || ""}`;
     });
+    const cardTitle = $("card-chat-title");
+    if (cardTitle) cardTitle.textContent = "对话";
     updateCreateButtons(active);
-  }
-
-  function insertChatMention(agent, taOverride) {
-    const ta = taOverride || $("chat-text");
-    if (!ta || !agent) return;
-    activeChatAgentId = agent.id;
-    const mention = agent.mention || `@${agent.label}`;
-    const start = ta.selectionStart ?? ta.value.length;
-    const end = ta.selectionEnd ?? start;
-    const before = ta.value.slice(0, start);
-    const after = ta.value.slice(end);
-    let cut = start;
-    const at = before.lastIndexOf("@");
-    if (at >= 0 && !/[\s@]/.test(before.slice(at + 1))) cut = at;
-    const left = ta.value.slice(0, cut);
-    const sep = left && !/[\s]$/.test(left) ? " " : "";
-    ta.value = `${left}${sep}${mention} ${after.replace(/^\s+/, "")}`;
-    const pos = (left + sep + mention + " ").length;
-    ta.focus();
-    ta.setSelectionRange(pos, pos);
-    hideMentionMenu();
-    syncChatAgentBarState();
   }
 
   function hideMentionMenu() {
@@ -6438,7 +6726,7 @@ document.addEventListener("click", async (ev) => {
     const agent = chatAgentById(id);
     const ta = $("chat-text");
     if (!agent || !ta) return;
-    activeChatAgentId = agent.id;
+    persistChatAgent(agent.id);
     const start = mentionState.start >= 0 ? mentionState.start : ta.selectionStart ?? 0;
     const end = mentionState.end >= 0 ? mentionState.end : start;
     const mention = agent.mention || `@${agent.label}`;
@@ -6469,7 +6757,9 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     const q = query.trim().toLowerCase();
+    const homeUnbound = inHomeChatContext() && !isChatBoundToNovel();
     const items = chatAgents.filter((a) => {
+      if (homeUnbound && a.id === "advisor") return false;
       const hay = [
         a.id,
         a.label,
@@ -6495,7 +6785,12 @@ document.addEventListener("click", async (ev) => {
   async function loadChatAgents() {
     try {
       const data = await api("/api/chat/agents");
-      if (Array.isArray(data.agents) && data.agents.length) chatAgents = data.agents;
+      if (Array.isArray(data.agents) && data.agents.length) {
+        chatAgents = data.agents;
+        if (!chatAgentById(activeChatAgentId)) {
+          activeChatAgentId = chatAgentById(data.default) ? data.default : "advisor";
+        }
+      }
     } catch (_) {}
     renderChatAgentBar();
   }
@@ -6974,7 +7269,34 @@ document.addEventListener("click", async (ev) => {
   }
 
   let chatStreamState = { active: false, chatId: "", assistantIdx: -1, stopRequested: false };
+  /** 切换会话/新开对话时递增；旧流式请求的回包据此丢弃，避免把旧回复写回新会话。 */
+  let chatStreamEpoch = 0;
   let sideChatOpen = false;
+
+  /** 切换会话前：中止并停掉仍在进行的流式回复，重置流式 UI 状态。 */
+  async function resetChatStreamForSwitch() {
+    const wasActive = !!chatStreamState.active;
+    const oldChatId = chatStreamState.chatId || chat?.id || "";
+    chatStreamEpoch += 1;
+    if (chatStreamAbort) {
+      try {
+        chatStreamAbort.abort();
+      } catch (_) {}
+    }
+    chatStreamAbort = null;
+    chatStreamState = { active: false, chatId: "", assistantIdx: -1, stopRequested: false, detached: false };
+    clearChatFlowProgress();
+    setChatQueueCount(0);
+    updateChatStreamUI();
+    if (wasActive && oldChatId) {
+      try {
+        await api("/api/chat/stop", {
+          method: "POST",
+          body: JSON.stringify({ chat_id: oldChatId }),
+        });
+      } catch (_) {}
+    }
+  }
 
   const TASK_ACTION_LABELS = {
     pause: { label: "暂停" },
@@ -7415,6 +7737,118 @@ document.addEventListener("click", async (ev) => {
     return wrap;
   }
 
+  const SUGGEST_IGNORE = new Set([
+    "停止本轮",
+    "发送",
+    "继续",
+    "暂停",
+    "重试",
+    "刷新状态",
+    "确认执行",
+    "取消",
+    "下一步",
+    "根据对话创建",
+    "新开对话",
+    "历史对话",
+  ]);
+
+  /** 从助手回复里提取「可点击选项」短语；只生成建议卡，不在这里放创建项目按钮。 */
+  function extractReplySuggestions(content) {
+    const text = cleanChatText(content || "");
+    if (!text) return null;
+    const options = [];
+    const cueRe = /(回一句|回我|回复|告诉我|选一个|选哪个|选择|定一个|确认一下|还是)/;
+    const pairRe = /[「『“"][^」』”"]+[」』”"]\s*(或|还是|\/|｜)\s*[「『“"]/;
+    const quoteRe = /[「『“"]([^「」『』“”"\n]{2,24})[」』”"]/g;
+    for (const sent of text.split(/[。！？!?\n]+/)) {
+      const quotes = [];
+      let m;
+      quoteRe.lastIndex = 0;
+      while ((m = quoteRe.exec(sent))) quotes.push(m[1].trim());
+      if (!quotes.length) continue;
+      if (!cueRe.test(sent) && !pairRe.test(sent)) continue;
+      for (const q of quotes) {
+        if (!q || options.includes(q)) continue;
+        if (SUGGEST_IGNORE.has(q) || /^根据对话创建/.test(q)) continue;
+        if (q.length > 18 || /[，,；;。！？]| vs | × /.test(q)) continue;
+        if (sent.includes(`点「${q}」`) || sent.includes(`点"${q}"`)) continue;
+        options.push(q);
+      }
+    }
+    if (!options.length) return null;
+    return {
+      type: "suggest",
+      data: {
+        title: "下一步建议",
+        options: options.slice(0, 4),
+        hint: "点选项可直接发送；也可以在输入框里补充其他要求。",
+      },
+    };
+  }
+
+  function buildSuggestBlock(d, ctx = {}) {
+    const picked = String(ctx.picked || d.picked || "");
+    const wrap = mkEl("div", "chat-block chat-block-suggest");
+    const head = mkEl("div", "chat-block__head");
+    head.append(mkEl("strong", "chat-block__title", d.title || "下一步建议"));
+    head.append(mkEl("span", "chat-badge is-ok", "建议卡"));
+    wrap.append(head);
+    const options = Array.isArray(d.options) ? d.options.filter(Boolean) : [];
+    if (options.length) {
+      const row = mkEl("div", "chat-suggest-options");
+      for (const opt of options) {
+        const label = typeof opt === "string" ? opt : opt?.label || opt?.text || "";
+        if (!label) continue;
+        const btn = mkBtn(label, "chat-suggest-btn", () => {
+          if (picked) return;
+          row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+          btn.classList.add("is-picked");
+          if (typeof ctx.onPick === "function") ctx.onPick(label);
+          sendSuggestedReply(label);
+        });
+        btn.title = picked === label ? "已作为回复发送" : "点击直接把这句话发出去";
+        if (picked) {
+          if (picked === label) {
+            btn.classList.add("is-picked");
+            btn.textContent = label + " ✓";
+          } else {
+            btn.disabled = true;
+          }
+        }
+        row.append(btn);
+      }
+      if (row.childElementCount) wrap.append(row);
+    }
+    if (d.hint) wrap.append(mkEl("p", "chat-block__foot muted", d.hint));
+    return wrap;
+  }
+
+  /** 当前真正可见的对话输入框（卡片模式 / 项目抽屉 / 主对话）。 */
+  function activeChatComposer() {
+    const cands = [
+      [$("card-chat-text"), $("card-chat-send")],
+      [$("side-chat-text"), $("side-chat-send")],
+      [$("chat-text"), $("chat-send")],
+    ];
+    for (const [ta, btn] of cands) {
+      if (ta && btn && ta.offsetParent !== null && !btn.disabled) return [ta, btn];
+    }
+    for (const [ta, btn] of cands) {
+      if (ta && btn) return [ta, btn];
+    }
+    return [null, null];
+  }
+
+  function sendSuggestedReply(text) {
+    const msg = String(text || "").trim();
+    if (!msg) return;
+    const [ta, btn] = activeChatComposer();
+    if (!ta || !btn) return;
+    ta.value = msg;
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    btn.click();
+  }
+
   function renderBlockEl(block) {
     if (!block || typeof block !== "object") return mkEl("div");
     const d = block.data && typeof block.data === "object" ? block.data : block;
@@ -7429,6 +7863,8 @@ document.addEventListener("click", async (ev) => {
         return buildConfirmBlock(d);
       case "preview":
         return buildPreviewBlock(d);
+      case "suggest":
+        return buildSuggestBlock(d);
       default: {
         const wrap = mkEl("div", "chat-block");
         wrap.append(mkEl("pre", "chat-block__raw", JSON.stringify(block, null, 2)));
@@ -7456,16 +7892,55 @@ document.addEventListener("click", async (ev) => {
     role.textContent =
       (isUser ? "你" : assistantWho(m)) + (m._localQueued || m.queued ? " · 排队中" : "");
 
+    const stepsNodes = [];
+    const otherNodes = [];
+    blocks.forEach((b, bi) => {
+      const node = renderBlockEl(b);
+      if (node && node.dataset) node.dataset.bi = String(bi);
+      if (b && b.type === "steps") stepsNodes.push(node);
+      else otherNodes.push(node);
+    });
+
+    // 最新一条助手回复若给出可直接选的选项/下一步按钮，自动渲染成可点击「建议卡」
+    const hasSuggestBlock = blocks.some((b) => b && b.type === "suggest");
+    const isLatestAssistant =
+      !isUser && i === (Array.isArray(chat?.messages) ? chat.messages.length : 0) - 1;
+    if (isLatestAssistant && !hasSuggestBlock) {
+      const sug = extractReplySuggestions(m.content || "");
+      if (sug) {
+        const node = buildSuggestBlock(sug.data, {
+          picked: m._suggestPicked || "",
+          onPick: (lbl) => {
+            m._suggestPicked = lbl;
+          },
+        });
+        if (node && node.dataset) node.dataset.bi = "suggest";
+        otherNodes.push(node);
+      }
+    }
+
     const text = document.createElement("div");
     text.className = "chat-msg__text";
     const body = cleanChatText(m.content || "");
-    text.textContent = body || (streamIdx === i ? "…" : blocks.length ? "" : "");
+    if (isUser) {
+      text.textContent = body || (streamIdx === i ? "…" : blocks.length ? "" : "");
+    } else {
+      text.classList.add("chat-msg__text--md");
+      text.innerHTML = renderChatMarkdown(body) || (streamIdx === i ? "…" : "");
+    }
     if (!body && blocks.length && !isUser) text.hidden = true;
 
-    el.append(role, text);
-    if (blocks.length) {
+    // 执行步骤卡放在回复正文上方（其余富内容块仍在正文下方）
+    el.append(role);
+    if (stepsNodes.length) {
+      const stepsBox = mkEl("div", "chat-msg__blocks chat-msg__blocks--steps");
+      stepsNodes.forEach((n) => stepsBox.append(n));
+      el.append(stepsBox);
+    }
+    el.append(text);
+    if (otherNodes.length) {
       const box = mkEl("div", "chat-msg__blocks");
-      blocks.forEach((b) => box.append(renderBlockEl(b)));
+      otherNodes.forEach((n) => box.append(n));
       el.append(box);
     }
     if (!isUser && m.project_proposal) {
@@ -7501,11 +7976,11 @@ document.addEventListener("click", async (ev) => {
   }
 
   function patchRenderedBlock(i, bi, block) {
-    document.querySelectorAll(`.chat-msg[data-idx="${i}"] .chat-msg__blocks`).forEach((box) => {
-      const old = box.children[bi];
-      if (!old) return;
+    document.querySelectorAll(`.chat-msg[data-idx="${i}"] .chat-block[data-bi="${bi}"]`).forEach((old) => {
       try {
-        box.replaceChild(renderBlockEl(block), old);
+        const node = renderBlockEl(block);
+        if (node && node.dataset) node.dataset.bi = String(bi);
+        old.replaceWith(node);
       } catch (_) {}
     });
   }
@@ -7596,11 +8071,20 @@ document.addEventListener("click", async (ev) => {
       let text = el.querySelector(":scope > .chat-msg__text");
       if (!text) {
         text = mkEl("div", "chat-msg__text");
-        el.insertBefore(text, el.querySelector(".chat-msg__blocks") || null);
+        el.insertBefore(
+          text,
+          el.querySelector(".chat-msg__blocks:not(.chat-msg__blocks--steps)") || null
+        );
       }
       const body = cleanChatText(m.content || "");
       text.hidden = false;
-      text.textContent = body || "…";
+      if (m.role === "user") {
+        text.classList.remove("chat-msg__text--md");
+        text.textContent = body || "…";
+      } else {
+        text.classList.add("chat-msg__text--md");
+        text.innerHTML = renderChatMarkdown(body) || "…";
+      }
       log.scrollTop = log.scrollHeight;
       painted = true;
     }
@@ -9301,7 +9785,12 @@ document.addEventListener("click", async (ev) => {
 
   async function refreshChat(chatId = "") {
     const cid = String(chatId || "").trim();
+    // 切到别的会话前，先把旧会话仍在跑的流式请求停掉并丢弃回包
+    if (chatStreamState.active && cid && cid !== chatStreamState.chatId) {
+      await resetChatStreamForSwitch();
+    }
     chat = await api("/api/chat" + (cid ? `?chat_id=${encodeURIComponent(cid)}` : ""));
+    if (chatAgents.length) syncChatAgentScope();
     if (chat?.running && !chatStreamState.active && chat?.id) {
       // 页面刷新/重连时：服务端仍在本轮回复，显示停止按钮并允许排队，不假装本地有流
       chatStreamState = { active: true, chatId: chat.id, assistantIdx: -1, stopRequested: false, detached: true };
@@ -10038,6 +10527,8 @@ document.addEventListener("click", async (ev) => {
     }
     const chatId = chat?.id || "";
     const novelId = chatNovelId();
+    const streamEpoch = chatStreamEpoch;
+    const isCurrentStream = () => streamEpoch === chatStreamEpoch && (chat?.id || "") === chatId;
     chat.messages = chat.messages || [];
     chat.messages.push({ role: "user", content: message });
     chat.messages.push({ role: "assistant", content: "", agent: agentLabel || "总控", agent_id: agentId || "", blocks: [] });
@@ -10076,6 +10567,7 @@ document.addEventListener("click", async (ev) => {
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buf = "";
+      let stale = false;
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -10092,6 +10584,14 @@ document.addEventListener("click", async (ev) => {
             evt = JSON.parse(line.slice(5).trim());
           } catch (_) {
             continue;
+          }
+          // 已切到别的会话/新开对话：丢弃旧会话的流式回包
+          if (!isCurrentStream()) {
+            stale = true;
+            try {
+              reader.cancel();
+            } catch (_) {}
+            break;
           }
           if (evt.event === "progress") {
             setChatFlowProgress(evt);
@@ -10179,13 +10679,16 @@ document.addEventListener("click", async (ev) => {
             throw new Error(evt.message || "对话失败");
           }
         }
+        if (stale) break;
       }
+      if (stale) return;
       if (!gotToken && !gotDone && !endedStopped) {
         throw new Error("流式无内容");
       }
       if (endedStopped) status("已停止本轮回复（后台任务与渲染队列未受影响）", "ok");
       else status(gotToken ? "已流式回复" : "已回复", "ok");
     } catch (err) {
+      if (streamEpoch !== chatStreamEpoch) return; // 已切换会话：丢弃旧请求错误
       const wasStopped = chatStreamState.stopRequested || endedStopped;
       if (!gotToken && !wasStopped) {
         try {
@@ -10216,11 +10719,13 @@ document.addEventListener("click", async (ev) => {
         } catch (_) {}
       }
     } finally {
-      chatStreamState.active = false;
-      chatStreamState.stopRequested = false;
-      chatStreamAbort = null;
-      updateChatStreamUI();
-      setChatQueueCount(0);
+      if (streamEpoch === chatStreamEpoch) {
+        chatStreamState.active = false;
+        chatStreamState.stopRequested = false;
+        chatStreamAbort = null;
+        updateChatStreamUI();
+        setChatQueueCount(0);
+      }
     }
   }
 
@@ -10234,8 +10739,8 @@ document.addEventListener("click", async (ev) => {
     const message = $("chat-text").value.trim();
     if (!message) return status("先输入想法", "err");
     const picked = selectedChatAgentFromText(message);
-    if (picked) activeChatAgentId = picked.id;
-    const active = picked || chatAgentById(activeChatAgentId) || chatAgentById("advisor");
+    if (picked) persistChatAgent(picked.id);
+    const active = picked || activeChatAgentOrDefault();
     $("chat-text").value = "";
     hideMentionMenu();
     syncChatAgentBarState();
@@ -10305,10 +10810,11 @@ document.addEventListener("click", async (ev) => {
     }
   });
 
-  $("create-from-chat").onclick = async () => {
+  async function createNovelFromChatWithFormat(fmtOverride, labelOverride) {
     const agent = currentChatAgent();
-    const fmt = agent?.create_format || "serial";
+    const fmt = fmtOverride || agent?.create_format || "serial";
     const label =
+      labelOverride ||
       agent?.create_label ||
       (fmt === "short_drama"
         ? "根据对话创建短剧"
@@ -10318,7 +10824,7 @@ document.addEventListener("click", async (ev) => {
     try {
       const novel = await run(label, "/api/chat/create-novel", {
         method: "POST",
-        body: JSON.stringify({ format: fmt, agent: agent?.id || "", chat_id: chat?.id || "" }),
+        body: JSON.stringify({ format: fmt, agent: fmtOverride ? "" : agent?.id || "", chat_id: chat?.id || "" }),
       });
       await refreshBooks();
       await refreshChat();
@@ -10344,7 +10850,9 @@ document.addEventListener("click", async (ev) => {
     } catch (err) {
       status(err.message, "err");
     }
-  };
+  }
+
+  $("create-from-chat").onclick = () => createNovelFromChatWithFormat();
 
   $("create-short-from-chat").onclick = async () => {
     try {
@@ -10367,14 +10875,25 @@ document.addEventListener("click", async (ev) => {
   };
 
   $("new-chat").onclick = async () => {
+    // 先停掉/丢弃旧会话仍在进行的流式回复，避免旧回包把旧消息写回新会话
+    await resetChatStreamForSwitch();
     chat = await api("/api/chat/new", { method: "POST" });
     lastOpenedNovelId = "";
     lastOpenedNovelFormat = "";
-    activeChatAgentId = "advisor";
+    if (current) {
+      current.chat_id = "";
+    }
     setChatQueueCount(0);
-    syncChatAgentBarState();
+    syncChatAgentScope();
     renderChat();
     updateChatStreamUI();
+    $("chat-skills") && ($("chat-skills").hidden = true);
+    // 新会话回到顶部，避免停留在旧会话滚下去的位置导致标题栏被顶栏遮住
+    try {
+      window.scrollTo(0, 0);
+      document.scrollingElement && (document.scrollingElement.scrollTop = 0);
+      if ($("chat-log")) $("chat-log").scrollTop = 0;
+    } catch (_) {}
     if (!$("chat-history-panel")?.hidden) loadChatHistory();
     status("已开新对话（上一段会话已归档到历史对话）", "ok");
   };
@@ -10434,6 +10953,7 @@ document.addEventListener("click", async (ev) => {
     drawer.hidden = !sideChatOpen;
     updateSideChatContext();
     if (!sideChatOpen) return;
+    syncChatAgentScope();
     $("side-chat-title").textContent = "项目对话 · " + (current.meta?.title || "未命名");
     $("side-chat-sub").textContent =
       formatZh(formatKey(current.meta?.format)) + (current.chat_id ? "" : " · 首次发送后自动绑定");
@@ -10476,8 +10996,8 @@ document.addEventListener("click", async (ev) => {
     const raw = (ta?.value || "").trim();
     if (!raw) return status("先输入指令", "err");
     const picked = selectedChatAgentFromText(raw);
-    if (picked) activeChatAgentId = picked.id;
-    const active = picked || chatAgentById(activeChatAgentId) || chatAgentById("advisor");
+    if (picked) persistChatAgent(picked.id);
+    const active = picked || activeChatAgentOrDefault();
     ta.value = "";
     syncChatAgentBarState();
     if (isStopCommandText(raw)) {
@@ -10552,12 +11072,14 @@ document.addEventListener("click", async (ev) => {
   async function openChatSession(id) {
     if (!id) return;
     try {
+      if (id !== (chat?.id || "")) await resetChatStreamForSwitch();
       chat = await api("/api/chat?chat_id=" + encodeURIComponent(id));
       if (chat?.novel_id && current?.id === chat.novel_id) {
         try {
           current = await api("/api/novels/" + current.id);
         } catch (_) {}
       }
+      syncChatAgentScope();
       renderChat();
       toggleChatHistory(false);
       const firstUser = (chat.messages || []).find((m) => m && m.role === "user" && m.content);
@@ -10580,9 +11102,9 @@ document.addEventListener("click", async (ev) => {
     $("side-chat-new").onclick = async () => {
       if (!current?.id) return status("请先打开一部作品", "err");
       try {
+        await resetChatStreamForSwitch();
         chat = await api(`/api/chat/new?novel_id=${encodeURIComponent(current.id)}`, { method: "POST" });
         current.chat_id = chat.id;
-        activeChatAgentId = "advisor";
         setChatQueueCount(0);
         syncChatAgentBarState();
         renderChat();
@@ -11312,6 +11834,60 @@ document.addEventListener("click", async (ev) => {
     document.body.classList.add("card-mode-open");
     $("view-tag").textContent = "对话卡片模式";
     syncModeSwitch("cards");
+    syncChatAgentScope();
+    initCardColResizer();
+  }
+
+  const CARD_CHAT_W_KEY = "mb-card-chat-width";
+
+  function initCardColResizer() {
+    const layout = document.querySelector(".card-layout");
+    const handle = $("card-col-resizer");
+    if (!layout || !handle) return;
+    // 恢复上次拖拽宽度
+    try {
+      const saved = Number(localStorage.getItem(CARD_CHAT_W_KEY) || 0);
+      if (saved >= 260) layout.style.setProperty("--card-chat-w", `${saved}px`);
+    } catch (_) {}
+    if (handle.dataset.inited) return;
+    handle.dataset.inited = "1";
+    const clampW = (w) => {
+      const total = layout.getBoundingClientRect().width || 0;
+      const min = 280;
+      const max = Math.max(min, total - 360);
+      return Math.min(max, Math.max(min, w));
+    };
+    const onMove = (e) => {
+      const left = layout.getBoundingClientRect().left;
+      const w = clampW(e.clientX - left);
+      layout.style.setProperty("--card-chat-w", `${w}px`);
+    };
+    const onUp = () => {
+      handle.classList.remove("is-dragging");
+      document.body.classList.remove("card-col-resizing");
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      const w = parseFloat(layout.style.getPropertyValue("--card-chat-w") || "0");
+      if (w >= 260) {
+        try {
+          localStorage.setItem(CARD_CHAT_W_KEY, String(Math.round(w)));
+        } catch (_) {}
+      }
+    };
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button != null && e.button !== 0) return;
+      e.preventDefault();
+      handle.classList.add("is-dragging");
+      document.body.classList.add("card-col-resizing");
+      document.addEventListener("pointermove", onMove);
+      document.addEventListener("pointerup", onUp);
+    });
+    handle.addEventListener("dblclick", () => {
+      layout.style.removeProperty("--card-chat-w");
+      try {
+        localStorage.removeItem(CARD_CHAT_W_KEY);
+      } catch (_) {}
+    });
   }
 
   function applyCardsPayload(data) {
@@ -12826,8 +13402,8 @@ Diff 变更数：${esc(pending.change_count ?? "—")}（采用后生成新版�
         return;
       }
       const picked = selectedChatAgentFromText(message);
-      if (picked) activeChatAgentId = picked.id;
-      const active = picked || chatAgentById(activeChatAgentId) || chatAgentById("short_drama") || chatAgentById("advisor");
+      if (picked) persistChatAgent(picked.id);
+      const active = picked || activeChatAgentOrDefault();
       await sendChatStreaming(message, active ? active.id : "short_drama", active ? active.label : "短剧");
       ta?.focus();
     };
