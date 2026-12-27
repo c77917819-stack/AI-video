@@ -40,6 +40,12 @@ Stage-based character cards (teen / young / adult) with Flux + IP-Adapter face-l
 
 ![Video Studio Cast Lock](docs/media/screenshot-cast-lock.png)
 
+### Video Studio — Episode Production Progress
+
+Batch rendering dashboard: first-frame, encode, denoise, decode, and review throughput breakdown with current shot, per-shot latency, and real ETA.
+
+![Video Studio Production Progress](docs/media/screenshot-production-progress.png)
+
 ---
 
 ## Key Capabilities

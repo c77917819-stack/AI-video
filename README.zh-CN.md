@@ -40,6 +40,12 @@
 
 ![视频工作台定妆](docs/media/screenshot-cast-lock.png)
 
+### 视频工作台 · 第一集生产进度
+
+批量渲染仪表盘：首帧完成、编码完成、去噪完成、解码出片、审片通过等环节拆分，叠加当前镜头、单镜耗时与真实 ETA。
+
+![视频工作台第一集生产进度](docs/media/screenshot-production-progress.png)
+
 ---
 
 ## 核心能力
