@@ -5622,9 +5622,22 @@ body.card-col-resizing { cursor: col-resize; user-select: none; }
   font-size: 12px;
 }
 .card-chat-col .chat-agent-menu {
-  top: calc(100% + 6px);
-  bottom: auto;
+  top: auto;
+  bottom: calc(100% + 6px);
+  left: auto;
+  right: 0;
   min-width: 240px;
+}
+.card-chat-compose {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.card-chat-compose .chat-agent-bar {
+  margin: 0;
+  justify-content: flex-end;
 }
 .card-chat-log {
   flex: 1;
@@ -5642,14 +5655,14 @@ body.card-col-resizing { cursor: col-resize; user-select: none; }
   flex-direction: row;
   gap: 8px;
   align-items: flex-end;
-  margin-top: 8px;
+  margin-top: 0;
 }
 .card-chat-input textarea {
   flex: 1 1 auto;
   width: auto;
   min-width: 0;
-  min-height: 44px;
-  max-height: 120px;
+  min-height: 58px;
+  max-height: 140px;
   resize: vertical;
   line-height: 1.45;
   padding: 8px 10px;

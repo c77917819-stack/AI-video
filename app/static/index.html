@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;550;650&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261228-newchatmode" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261228-cardcompose" />
   <link rel="stylesheet" href="/static/css/liquid-glass.css?v=20261216-liquid-glass" />
   <script>
     // 首帧前定主题，避免亮色闪一下
@@ -326,13 +326,15 @@
         <section class="card-chat-col" aria-label="对话">
           <div class="card-chat-head">
             <span class="panel-title" id="card-chat-title">对话</span>
-            <div id="card-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent"></div>
           </div>
           <div id="card-chat-log" class="card-chat-log" role="log" aria-live="polite"></div>
-          <div class="card-chat-input">
-            <textarea id="card-chat-text" rows="1" placeholder="输入指令，回车发送；Shift+回车换行（左侧下拉切换 Agent）"></textarea>
-            <button id="card-chat-stop" type="button" class="ghost chat-stop-btn" hidden>停止</button>
-            <button id="card-chat-send" type="button" class="primary">发送</button>
+          <div class="card-chat-compose">
+            <div id="card-chat-agent-bar" class="chat-agent-bar" role="group" aria-label="选择对话 Agent"></div>
+            <div class="card-chat-input">
+              <textarea id="card-chat-text" rows="2" placeholder="输入指令，回车发送；Shift+回车换行（下拉可切换 Agent）"></textarea>
+              <button id="card-chat-stop" type="button" class="ghost chat-stop-btn" hidden>停止</button>
+              <button id="card-chat-send" type="button" class="primary">发送</button>
+            </div>
           </div>
         </section>
         <div class="card-col-resizer" id="card-col-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整左右宽度" title="按住左右拖动，调整对话区宽度（双击恢复默认）"></div>
@@ -623,7 +625,7 @@
   </aside>
 
   <script src="/static/js/i18n.js?v=20261220-i18n"></script>
-  <script src="/static/js/app.js?v=20261228-newchatmode"></script>
+  <script src="/static/js/app.js?v=20261228-cardcompose"></script>
   <script src="/static/js/liquid-glass.js?v=20261216-liquid-glass"></script>
 </body>
 </html>
